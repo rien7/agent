@@ -1,0 +1,61 @@
+# Context
+
+What the model sees each turn, and how it gets into any runtime. Same rules as the memory package: pure core, capabilities by presence, no product copy, constraints in code.
+
+## Pieces
+
+Discussed and built in this order; each depends only on the ones above it.
+
+| # | Piece | Question it answers | Status |
+| --- | --- | --- | --- |
+| 1 | blocks + delivery | The unit of context and how each unit is delivered | done (`core/blocks`) |
+| 2 | budget + pack | Budgets from the window; which blocks go out at which level | done (`core/budget`, `core/pack`, `core/render`) |
+| 3 | surface | What a runtime can do, by presence, filled from an oar session | next |
+| 4 | ledger + lifecycle | What the session's context still holds; when to recycle | |
+| 5 | brief | The handoff written before a session is retired | |
+| 6 | references + recall | Resolve refs to cards; search old conversation after compaction (over `@rien7/agent-index`) | |
+
+## Decisions
+
+1. **Turn context is part of the record.** What goes with a user message is stored with it (`TurnRecord`: message id, the exact text, the ledger entries) and replayed verbatim, never recomputed; on retry the first record wins. Nothing is attached without being stored: context that disappears from earlier messages changes the cached prefix and hides what the model's earlier answers relied on.
+2. **Stable context is not rewritten mid-session.** A session keeps the stable context it opened with (`StableSnapshot`). `stableDelta` gives the cumulative change since then, line by line and order-insensitive; it is delivered as a once block. Drift beyond `budget.drift` recycles the session at the next idle point.
+3. **Blocks carry content and delivery, not wording.** Framing is the host's renderer; the default renderer is a neutral tag format.
+4. **Lower levels, never cut text.** A block has up to three levels: full text, a one-line `summary` (≤ 80 tokens), or a count shared with the other blocks of its source. With a `ref` the full text is one tool call away, so lowering loses nothing; the model never sees half a list it could take for the whole. Without a resolve tool, lowered blocks are reported as not retrievable.
+5. **Budgets are shares of the context window** (`deriveContextBudget`), calibrated later from measured `TurnRecord` sizes.
+6. **What the context still holds is not re-sent.** A once key already delivered, or a turn block whose content is unchanged since its last delivery, is skipped, as long as the message carrying it is still in context (piece 4 voids entries whose carrier was compacted away, so they go out again).
+7. **Tools are never text.** Tool definitions go through the runtime's tool registration (piece 3), not into context blocks.
+
+## Budgets
+
+| Budget | Share | At 128k | Caps |
+| --- | --- | --- | --- |
+| `stable` | 10% of window | 12.8k | The opening context |
+| `turnCap` | 1.2% of window | 1.5k | One turn's turn + once blocks |
+| `turnTotal` | 12% of window | 15k | A session's turn + once blocks; when spent, recycle |
+| `drift` | 50% of `turnCap` | 0.77k | Stable drift that calls for a recycle; the delta still fits one turn |
+
+A turn packs within `min(turnCap, turnTotal − used)`.
+
+## What goes where
+
+| Delivery | Content (high priority first) |
+| --- | --- |
+| stable | identity and role → owner's instructions → mechanism → environment (time zone) → memory entry note (≤ 2.4k) → notes catalog (≤ 1.2k) → domain, skill and role catalogs |
+| turn | time, the turn's source ids, current page, referenced records and attachments, trigger and follow-up events (lowest; summarised first) |
+| once | the stable delta, owner edits to memory, changes since the last turn, attention changes, the day's idea, memory health findings |
+| not context | tool definitions (surface tool registration) |
+
+## Pack
+
+`packStable(blocks, options)` builds the opening context; `packTurn(blocks, { …options, held })` the context of one message. The pools never lend to each other. Over budget, lowest priority first: blocks become their summary, then counts grouped by source, then leave (a once block is deferred to the next turn, anything else dropped); then blocks are raised back, highest priority first, while they fit. Sizes are measured on the rendered text. The result reports `placed` (with levels), `omitted` (level, ref, retrievable), `unchanged`, `already`, `problems` (malformed blocks are left out), and `delivered`, the ledger entries for the `TurnRecord`. Count-level and summary-level blocks count as delivered: their text is a ref away. When the runtime cannot resolve refs, the ledger treats them as not held.
+
+The stable delta keeps full priority; if it ever does not fit, removed and changed lines go first and the session recycles after the turn.
+
+## From alma
+
+Taken: per-turn context stored and replayed verbatim, first record wins; once state that survives compaction; volatile facts kept out of the opening context, time per turn; tools only through the API, loaded on demand; window-relative budgets. Not taken: memory re-sent whole on every edit; uncapped persona and memory files; ephemeral, unstored context; recall results injected every turn.
+
+## Open
+
+- Compactions before a recycle (proposed 3); cold idle (agent-center uses 60 min with a large context).
+- The brief: written by a separate call before recycling (proposed), validated and retried, or by the session's last turn.
