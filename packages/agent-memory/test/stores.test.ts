@@ -3,8 +3,10 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PGlite } from "@electric-sql/pglite";
 import { createFsStore } from "../src/store/fs-store.ts";
 import { createMemoryStore } from "../src/store/memory-store.ts";
+import { createPgStore } from "../src/store/pg-store.ts";
 import { createSqliteStore } from "../src/store/sqlite-store.ts";
 import { storeContract } from "../src/testkit/index.ts";
 
@@ -13,6 +15,54 @@ describe("sqlite store", () =>
   storeContract(test, () =>
     createSqliteStore({ db: new Database(":memory:"), space: "agent-1" }),
   ));
+
+const pg = new PGlite();
+afterAll(() => pg.close());
+let pgN = 0;
+describe("pg store", () => {
+  storeContract(test, () =>
+    createPgStore({ client: pg, space: "agent-1", prefix: `m${pgN++}_` }),
+  );
+
+  test("spaces and prefixes are isolated; tables survive a reopen", async () => {
+    const at = "2026-12-25T00:00:00.000Z";
+    const attribution = { kind: "turn", id: "t", author: "agent", at } as const;
+    const a = await createPgStore({ client: pg, space: "a", prefix: "iso_" });
+    const b = await createPgStore({ client: pg, space: "b", prefix: "iso_" });
+    await a.write({ key: "MEMORY.md", content: "x", base: 0, attribution });
+    expect(await b.list()).toEqual([]);
+    const again = await createPgStore({
+      client: pg,
+      space: "a",
+      prefix: "iso_",
+    });
+    expect((await again.read("MEMORY.md"))?.content).toBe("x");
+    expect((await again.changes?.(null))?.cursor).toBe("1");
+  });
+
+  test("concurrent writes on one base: exactly one wins", async () => {
+    const s = await createPgStore({ client: pg, space: "c", prefix: "conc_" });
+    const attribution = {
+      kind: "turn",
+      id: "t",
+      author: "agent",
+      at: "2026-12-25T00:00:00.000Z",
+    } as const;
+    const results = await Promise.all(
+      ["a", "b", "c"].map((content) =>
+        s.write({ key: "k.md", content, base: 0, attribution }),
+      ),
+    );
+    expect(results.filter((r) => r.ok).length).toBe(1);
+    expect((await s.read("k.md"))?.version).toBe(1);
+  });
+
+  test("rejects unsafe prefixes", async () => {
+    expect(
+      createPgStore({ client: pg, space: "x", prefix: "a;drop" }),
+    ).rejects.toThrow("invalid prefix");
+  });
+});
 
 const dirs: string[] = [];
 const tmp = async () => {

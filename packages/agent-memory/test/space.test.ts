@@ -3,11 +3,14 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PGlite } from "@electric-sql/pglite";
 import { createMemoryIndex, createSqliteIndex } from "@rien7/agent-index";
+import { createPgIndex } from "@rien7/agent-index/pg";
 import { type Attribution, lineId } from "../src/core/index.ts";
 import { createFileView, createFsStore } from "../src/fs.ts";
 import {
   createMemoryStore,
+  createPgStore,
   createSqliteStore,
   type MemoryStore,
   memoryCorpus,
@@ -16,6 +19,9 @@ import {
   stageTools,
 } from "../src/index.ts";
 
+const pglite = new PGlite();
+afterAll(() => pglite.close());
+let pgN = 0;
 const dirs: string[] = [];
 const tmp = async () => {
   const d = await mkdtemp(join(tmpdir(), "agent-memory-space-"));
@@ -47,6 +53,11 @@ const backends: [string, () => Promise<MemoryStore>][] = [
   [
     "sqlite",
     async () => createSqliteStore({ db: new Database(":memory:"), space: "a" }),
+  ],
+  [
+    "pg",
+    async () =>
+      createPgStore({ client: pglite, space: "a", prefix: `s${pgN++}_` }),
   ],
   [
     "fs (no commit)",
@@ -346,6 +357,7 @@ describe("indexed search", () => {
     for (const index of [
       createMemoryIndex(),
       createSqliteIndex({ db: new Database(":memory:") }),
+      await createPgIndex({ client: pglite, prefix: "ix_" }),
     ]) {
       const space = openMemory({ store: createMemoryStore() });
       const search = memoryTools(space, { index }).find(
