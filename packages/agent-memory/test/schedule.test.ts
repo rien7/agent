@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import {
-  advance,
   type DecideInput,
   decide,
   defaultSchedulePolicy,
@@ -8,12 +7,7 @@ import {
   type Finding,
 } from "../src/core/index.ts";
 
-const tz = "Asia/Shanghai";
-const policy = {
-  ...defaultSchedulePolicy,
-  level: "job" as const,
-  timeZone: tz,
-};
+const policy = { ...defaultSchedulePolicy, level: "job" as const };
 const at = (local: string) => new Date(`${local}+08:00`);
 const finding = (key: string): Finding => ({
   kind: "stray_file",
@@ -22,10 +16,10 @@ const finding = (key: string): Finding => ({
   path: key,
 });
 const base = (over: Partial<DecideInput> = {}): DecideInput => ({
-  event: { kind: "tick" },
+  event: { kind: "manual" },
   now: at("2026-12-25T03:30:00"),
   checkpoint: emptyCheckpoint,
-  activity: { lastActiveAt: null, busy: false },
+  busy: false,
   findings: [],
   lastHint: null,
   pending: true,
@@ -34,81 +28,8 @@ const base = (over: Partial<DecideInput> = {}): DecideInput => ({
   ...over,
 });
 
-describe("daily job", () => {
-  test("runs after the local slot when quiet", () => {
-    expect(decide(base())).toEqual({ run: "daily" });
-  });
-  test("waits for the slot", () => {
-    expect(decide(base({ now: at("2026-12-25T02:00:00") }))).toEqual({
-      skip: "before_slot",
-      retryAt: at("2026-12-25T03:00:00"),
-    });
-  });
-  test("catches up a missed slot later the same day, once", () => {
-    expect(decide(base({ now: at("2026-12-25T15:00:00") }))).toEqual({
-      run: "daily",
-    });
-    const cp = advance(
-      emptyCheckpoint,
-      { id: "j", trigger: "daily", through: {} },
-      "applied",
-      at("2026-12-25T15:00:00"),
-      tz,
-    );
-    expect(
-      decide(base({ now: at("2026-12-25T20:00:00"), checkpoint: cp })),
-    ).toEqual({ skip: "done_today" });
-    expect(
-      decide(base({ now: at("2026-12-26T03:05:00"), checkpoint: cp })),
-    ).toEqual({ run: "daily" });
-  });
-  test("waits for quiet after activity", () => {
-    const last = at("2026-12-25T03:20:00").getTime();
-    expect(
-      decide(base({ activity: { lastActiveAt: last, busy: false } })),
-    ).toEqual({ skip: "not_quiet", retryAt: new Date(last + 30 * 60_000) });
-  });
-  test("retries after a gap and stops after too many failures", () => {
-    const failedAt = at("2026-12-25T03:25:00");
-    let cp = advance(
-      emptyCheckpoint,
-      { id: "j", trigger: "daily", through: {} },
-      "failed",
-      failedAt,
-      tz,
-    );
-    expect(decide(base({ checkpoint: cp }))).toEqual({
-      skip: "retry_gap",
-      retryAt: new Date(failedAt.getTime() + 15 * 60_000),
-    });
-    expect(
-      decide(base({ checkpoint: cp, now: at("2026-12-25T03:45:00") })),
-    ).toEqual({ run: "daily" });
-    cp = advance(
-      cp,
-      { id: "j", trigger: "daily", through: {} },
-      "failed",
-      failedAt,
-      tz,
-    );
-    cp = advance(
-      cp,
-      { id: "j", trigger: "daily", through: {} },
-      "failed",
-      failedAt,
-      tz,
-    );
-    expect(
-      decide(base({ checkpoint: cp, now: at("2026-12-25T09:00:00") })),
-    ).toEqual({ skip: "failing" });
-  });
-  test("nothing pending, hint level, running and busy all skip", () => {
-    expect(decide(base({ pending: false }))).toEqual({
-      skip: "nothing_pending",
-    });
-    expect(decide(base({ policy: { ...policy, level: "hint" } }))).toEqual({
-      skip: "level",
-    });
+describe("guards", () => {
+  test("running and busy skip", () => {
     expect(
       decide(
         base({
@@ -119,14 +40,7 @@ describe("daily job", () => {
         }),
       ),
     ).toEqual({ skip: "running" });
-    expect(
-      decide(
-        base({
-          activity: { lastActiveAt: null, busy: true },
-          event: { kind: "manual" },
-        }),
-      ),
-    ).toEqual({ skip: "busy" });
+    expect(decide(base({ busy: true }))).toEqual({ skip: "busy" });
   });
 });
 

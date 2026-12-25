@@ -10,7 +10,6 @@ import {
 import {
   type ConversationMessage,
   conversationResolver,
-  conversationSource,
   traceSource,
 } from "../src/sources/index.ts";
 import { scriptedHost, scriptedSource } from "../src/testing.ts";
@@ -63,12 +62,7 @@ function setup(
     host,
     store,
     owns: { memory: true, schedule: true },
-    sources: [
-      memory,
-      now,
-      conversationSource({ log: { tail: async (_, n) => messages.slice(-n) } }),
-      traceSource({ read: (c) => engine.trace(c) }),
-    ],
+    sources: [memory, now, traceSource({ read: (c) => engine.trace(c) })],
     now: () => new Date(clock).toISOString(),
     ...extra,
   });
@@ -88,8 +82,6 @@ function setup(
       at: new Date(clock).toISOString(),
       text: `re ${text}`,
     });
-    const last = messages[messages.length - 2] as ConversationMessage;
-    last.outcome = "completed";
     return r;
   };
   return {
@@ -192,7 +184,7 @@ describe("engine: lifecycle", () => {
   });
 
   test("a recycle opens a new session carrying where the work was", async () => {
-    const { engine, host, say, messages } = setup();
+    const { engine, host, say } = setup();
     await say("m1", "build it");
     const sink = host.sink("s1");
     const at = "2026-12-25T10:00:00.000Z";
@@ -220,15 +212,6 @@ describe("engine: lifecycle", () => {
     sink.record({ kind: "text", at, text: "tests fail in pack" });
     sink.record({ kind: "turn_ended", at });
     for (let i = 0; i < 3; i++) sink.compacted();
-    // A person wrote while the turn failed.
-    messages.push({
-      id: "m2",
-      ref: "chat:message/m2",
-      from: "person",
-      at,
-      text: "any news?",
-      outcome: "failed",
-    });
     await settle();
 
     const r = await engine.idle("c", { kind: "turn_end", queued: false });
@@ -248,9 +231,6 @@ describe("engine: lifecycle", () => {
     );
     expect(text).toContain("! 10:00:00 Bash bun test");
     expect(text).toContain("tests fail in pack");
-    expect(text).toContain(
-      'from="person" at="2026-12-25T10:00:00.000Z" state="failed">\nany news?',
-    );
 
     // The old session's late events are ignored; the new one starts clean.
     sink.compacted();

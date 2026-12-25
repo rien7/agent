@@ -12,6 +12,8 @@ import {
   type InboxTool,
   inboxArchive,
   inboxSource,
+  inboxText,
+  inboxToolNames,
   inboxTools,
   type Stream,
 } from "../src/index.ts";
@@ -502,6 +504,96 @@ describe("tools, source, archive", () => {
     expect((await inbox.cursor("a", "s1")).seen).toBe(0);
     await source.commit("a-main");
     expect((await inbox.cursor("a", "s1")).seen).toBe(1);
+  });
+
+  test("earlier pages back from what was read and moves nothing; history with before takes the newest", async () => {
+    const { inbox, tg } = setup();
+    await inbox.saveStream(S1);
+    for (let i = 1; i <= 5; i++) await tg(`50${i}`, `m${i}`);
+    await tg("506", "m2!", { kind: "edit", target: "502" });
+    await inbox.read("a", "s1", { limit: 4 });
+    const back = await inbox.earlier("a", "s1", { limit: 2 });
+    expect(back.entries.map((e) => e.text)).toEqual(["m3", "m4"]);
+    expect(back).toMatchObject({ from: 3, more: 2 });
+    const older = await inbox.earlier("a", "s1", { before: back.from });
+    expect(older.entries.map((e) => [e.text, e.edited ?? false])).toEqual([
+      ["m1", false],
+      ["m2!", true],
+    ]);
+    expect(older.more).toBe(0);
+    expect((await inbox.cursor("a", "s1")).seen).toBe(4);
+    expect(
+      (await inbox.history("s1", { before: 5, limit: 2 })).map((e) => e.seq),
+    ).toEqual([3, 4]);
+    await expect(inbox.earlier("w", "s1")).rejects.toThrow("not a member");
+  });
+
+  test("inbox_read with before pages back without marking read", async () => {
+    const { inbox, tg } = setup();
+    await inbox.saveStream(S1);
+    for (let i = 1; i <= 3; i++) await tg(`50${i}`, `m${i}`);
+    const [, read] = inboxTools(inbox);
+    await invoke(
+      read as InboxTool,
+      { limit: 1 },
+      { scope: { reader: "a", stream: "s1" } },
+    );
+    const r = await invoke(
+      read as InboxTool,
+      { before: 3, limit: 1 },
+      { scope: { reader: "a", stream: "s1" } },
+    );
+    expect(r.text).toBe(
+      "1 earlier: read with before=2 for the page before.\n" +
+        r.text.split("\n")[1],
+    );
+    expect(r.text).toContain("m2");
+    expect((await inbox.cursor("a", "s1")).seen).toBe(1);
+  });
+
+  test("the source repeats a focused stream's read entries once per session, before the unread", async () => {
+    const { inbox, tg } = setup();
+    await inbox.saveStream(S1);
+    await tg("501", "列三家");
+    await inbox.read("a", "s1");
+    await inbox.append("s1", { author: "a", body: { text: "A B C" } });
+    await tg("503", "第二家");
+    const source = inboxSource({
+      inbox,
+      reader: () => "a",
+      focus: () => ["s1"],
+      text: inboxText("x_"),
+      maxChars: 5,
+    });
+    await tg("504", "要大床房间");
+    const blocks = await source.blocks({
+      conversation: "a-main",
+      now: "2026-12-25T11:00:00.000Z",
+    });
+    expect(blocks.map((b) => [b.id, b.delivery])).toEqual([
+      ["inbox.recent.0", "once"],
+      ["inbox.focus.0", "turn"],
+    ]);
+    expect(blocks[0]?.key).toBe("inbox.recent:s1");
+    expect(blocks[0]?.text).toContain("A B C");
+    expect(blocks[1]?.text).toContain("第二家");
+    expect(blocks[1]?.text).toContain(
+      "1 more unread: read them with x_inbox_read.",
+    );
+  });
+
+  test("the text names the tools under their prefix", () => {
+    const t = inboxText("x_");
+    expect(t.turn(["s1"])).toContain("x_message_post");
+    expect(t.reminder(["s1"])).toContain("x_inbox_done");
+    expect(t.notice(["l"])).toBe(
+      "New in the inbox (read with x_inbox_read):\nl",
+    );
+    expect(
+      inboxTools(createInbox({ store: createMemoryStore() }), {
+        prefix: "x_",
+      }).map((x) => x.name),
+    ).toEqual(Object.values(inboxToolNames("x_")));
   });
 
   test("the archive is the record", async () => {

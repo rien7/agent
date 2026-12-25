@@ -8,18 +8,8 @@
  * term used the index.
  */
 
+import type { SqlDatabase, SqlValue } from "./sql.ts";
 import { type AttrValue, type Hit, type SearchIndex, terms } from "./types.ts";
-
-export interface SqlDatabase {
-  exec(sql: string): unknown;
-  prepare(sql: string): SqlStatement;
-}
-export interface SqlStatement {
-  run(...params: SqlValue[]): unknown;
-  get(...params: SqlValue[]): unknown;
-  all(...params: SqlValue[]): unknown[];
-}
-export type SqlValue = string | number | null;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS idx_doc (
