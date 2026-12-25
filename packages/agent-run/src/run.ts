@@ -22,7 +22,12 @@
  * next turn.
  */
 
-import type { Inbox, InboxItem } from "@rien7/agent-inbox";
+import {
+  type Inbox,
+  type InboxItem,
+  type InboxText,
+  inboxText,
+} from "@rien7/agent-inbox";
 import type { Driver, DriverEvent } from "./driver.ts";
 import {
   memoryRunStore,
@@ -84,14 +89,14 @@ export interface FollowUp {
 export type TurnPolicy = (end: TurnEnd) => FollowUp | null | undefined;
 
 /** Remind once when a turn ended without answering what waited on the reader. */
-export function answerReminder(): TurnPolicy {
+export function answerReminder(options: { text?: InboxText } = {}): TurnPolicy {
+  const say = options.text ?? inboxText();
   return (end) => {
     if (end.outcome !== "completed" || end.turn.reason === "follow_up")
       return null;
     if (end.unanswered.length === 0) return null;
-    const refs = end.unanswered.map((s) => `inbox:stream/${s}`).join(", ");
     return {
-      note: `The turn ended without a reply in ${refs}, where entries wait on you. Reply with message_post, or mark the stream done with inbox_done when no reply is needed.`,
+      note: say.reminder(end.unanswered),
       focus: end.unanswered,
     };
   };
@@ -157,6 +162,8 @@ export interface RunOptions {
   store?: RunStore;
   /** A turn's text; default: which streams it is about (the content is in its context). */
   text?: (turn: Turn) => string;
+  /** What the run says about the inbox (turn text, notices, the default reminder): pass `inboxText(prefix)` when the tools have a prefix. */
+  words?: InboxText;
   /** The runtime asks something during a turn: the host answers it (an approval card, say). */
   onApproval?: (
     request: { requestId: string; type: string },
@@ -196,17 +203,14 @@ export interface Run {
 
 type Timer = ReturnType<typeof setTimeout>;
 
-const defaultText = (turn: Turn) => {
-  const refs = turn.focus.map((s) => `inbox:stream/${s}`).join(", ");
-  return turn.focus.length > 0
-    ? `${turn.focus.length} stream(s) need attention: ${refs}. Their new entries are in the context; read more with inbox_read, reply with message_post, mark a stream done with inbox_done.`
-    : "Check the inbox.";
-};
-
 export function createRun(options: RunOptions): Run {
   const { reader, conversation, inbox, engine, driver } = options;
   const policy: WakePolicy = { ...defaultWakePolicy, ...options.wake };
-  const policies = options.policies ?? [answerReminder(), retryTransient()];
+  const words = options.words ?? inboxText();
+  const policies = options.policies ?? [
+    answerReminder({ text: words }),
+    retryTransient(),
+  ];
   const store = options.store ?? memoryRunStore();
   const now = options.now ?? Date.now;
   let seq = 0;
@@ -369,7 +373,7 @@ export function createRun(options: RunOptions): Run {
       await driver.bind();
       await engine.send(conversation, {
         id,
-        text: t.note ?? options.text?.(t) ?? defaultText(t),
+        text: t.note ?? options.text?.(t) ?? words.turn(t.focus),
       });
       await driver.bind();
     } catch (e) {
@@ -521,9 +525,7 @@ export function createRun(options: RunOptions): Run {
       (i) =>
         `${i.ref}: ${i.untold} new${i.waiting > 0 ? `, ${i.waiting} waiting on you` : ""}${i.title ? ` (${i.title})` : ""}`,
     );
-    const steered = await driver
-      .steer(`New in the inbox (read with inbox_read):\n${lines.join("\n")}`)
-      .catch(() => false);
+    const steered = await driver.steer(words.notice(lines)).catch(() => false);
     if (steered)
       for (const i of items) await inbox.tell(reader, i.stream, i.seq);
     emit({

@@ -3,6 +3,9 @@
  *
  * - each stream the turn is about: its unread entries in full, oldest
  *   first, within a budget, then how many are left;
+ * - before them, once per session, its last entries already read: a new
+ *   session or a compaction voids what the context held, so the stream's
+ *   recent past goes out again then, and not every turn;
  * - the rest of the inbox: one line each, waiting ones first.
  *
  * A source reads and never writes, so nothing is marked read here: `commit`
@@ -16,7 +19,7 @@ import type {
   ContextSource,
 } from "@rien7/agent-context/core";
 import type { Inbox } from "./inbox.ts";
-import { entryLine, itemLine } from "./tools.ts";
+import { entryLine, type InboxText, inboxText, itemLine } from "./tools.ts";
 import { ref } from "./types.ts";
 
 export interface InboxSourceOptions {
@@ -29,6 +32,12 @@ export interface InboxSourceOptions {
   maxChars?: number;
   /** Most inbox lines; default 20. */
   lines?: number;
+  /** Entries already read repeated per focused stream, once per session; default 6. 0: none. */
+  recent?: number;
+  /** Characters of those; default 2000. */
+  recentChars?: number;
+  /** The tool names the text points at; default `inboxText()` (no prefix). */
+  text?: InboxText;
   id?: string;
 }
 
@@ -39,6 +48,8 @@ export interface InboxSource extends ContextSource {
 
 export function inboxSource(options: InboxSourceOptions): InboxSource {
   const id = options.id ?? "inbox";
+  const say = options.text ?? inboxText();
+  const recent = options.recent ?? 6;
   const shown = new Map<string, { stream: string; through: number }[]>();
   return {
     id,
@@ -48,6 +59,29 @@ export function inboxSource(options: InboxSourceOptions): InboxSource {
       const blocks: Block[] = [];
       const marks: { stream: string; through: number }[] = [];
       for (const [i, stream] of focus.entries()) {
+        if (recent > 0) {
+          const back = await options.inbox.earlier(reader, stream, {
+            limit: recent,
+            maxChars: options.recentChars ?? 2000,
+          });
+          if (back.entries.length > 0) {
+            const lines = back.entries.map(entryLine);
+            if (back.more > 0)
+              lines.unshift(say.moreEarlier(back.more, back.from));
+            blocks.push({
+              id: `${id}.recent.${i}`,
+              source: id,
+              delivery: "once",
+              key: `${id}.recent:${stream}`,
+              text: lines.join("\n"),
+              summary: `${back.entries.length} already read in ${stream}`,
+              ref: ref.stream(stream),
+              standing: "record",
+              priority: 5,
+              attrs: { stream, read: "yes", from: String(back.from) },
+            });
+          }
+        }
         const page = await options.inbox.read(reader, stream, {
           peek: true,
           maxChars: options.maxChars ?? 6000,
@@ -57,10 +91,7 @@ export function inboxSource(options: InboxSourceOptions): InboxSource {
         marks.push({ stream, through: page.through });
         const st = await options.inbox.stream(stream);
         const lines = page.entries.map(entryLine);
-        if (page.remaining > 0)
-          lines.push(
-            `${page.remaining} more unread: read them with inbox_read.`,
-          );
+        if (page.remaining > 0) lines.push(say.moreUnread(page.remaining));
         blocks.push({
           id: `${id}.focus.${i}`,
           source: id,
@@ -84,8 +115,7 @@ export function inboxSource(options: InboxSourceOptions): InboxSource {
       if (items.length > 0) {
         const max = options.lines ?? 20;
         const lines = items.slice(0, max).map((it) => itemLine(it, scope.now));
-        if (items.length > max)
-          lines.push(`${items.length - max} more: inbox_check lists them all.`);
+        if (items.length > max) lines.push(say.moreItems(items.length - max));
         blocks.push({
           id: `${id}.list`,
           source: id,

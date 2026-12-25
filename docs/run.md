@@ -43,7 +43,7 @@ The numbers are defaults, carried over from agent-center and Raft; each is an op
 ```ts
 const run = createRun({
   reader, conversation, inbox, engine, driver, source?,
-  wake?, policies?, store?, text?, onApproval?,
+  wake?, policies?, store?, text?, words?, onApproval?,
   watchdogMs?, noticeMs?, graceMs?, tickMs?, recoverAttempts?, now?, id?,
 })
 run.start() / stop() / close() / poke()
@@ -55,4 +55,5 @@ run.background(name, task) / current() / on(listener)
 - **Driver port:** `{ bind, events, steer, abort, close }`. It reports `activity`, `turn_ended`, `approval`, `approval_answered` and `exited` for the root agent.
   - `/oar` has `oarDriver({ engine, live, conversation })`. It follows the engine's current session, and on a new session it replays that session's retained events, so a turn that ended before the bind is not missed.
   - `/testkit` has `driverContract`; `/testing` has `scriptedDriver`.
+- **Words:** what the run says (a turn's text, notices, the default reminder) comes from `inboxText()` of `@rien7/agent-inbox`; pass `words: inboxText(prefix)` (and `answerReminder({ text })` in your own policies) when the tools have a prefix.
 - **Stores:** `memoryRunStore()`, and `kvRunStore(kv, key)` over any JSON key-value store, such as a `ContextStore`.

@@ -4,6 +4,7 @@
  *
  * - `inbox_check`: what needs attention, in order; lists, reads nothing.
  * - `inbox_read`: one page of a stream after what was read; moves the position.
+ *   With `before`, a page of history going back instead; moves nothing.
  * - `message_post`: say something in a stream. `held` when others spoke
  *   since what the reader saw: the newer entries come with the error, and
  *   the text is kept as a proposal to resend unchanged.
@@ -21,7 +22,13 @@ import {
   type Tool,
   type ToolResult,
 } from "@rien7/agent-tools";
-import { type Inbox, InboxError, type InboxItem, type Page } from "./inbox.ts";
+import {
+  type EarlierPage,
+  type Inbox,
+  InboxError,
+  type InboxItem,
+  type Page,
+} from "./inbox.ts";
 import type { ViewEntry } from "./project.ts";
 
 export interface InboxScope {
@@ -41,6 +48,52 @@ export interface InboxToolsOptions {
 }
 
 const STREAM_PREFIX = "inbox:stream/";
+
+/** The tool names under a prefix. */
+export function inboxToolNames(prefix = "") {
+  return {
+    check: `${prefix}inbox_check`,
+    read: `${prefix}inbox_read`,
+    post: `${prefix}message_post`,
+    done: `${prefix}inbox_done`,
+  };
+}
+
+/** What hosts tell the agent about the inbox, naming the tools as `inboxTools({ prefix })` does. */
+export interface InboxText {
+  /** A turn about these streams (their new entries are in its context). */
+  turn(streams: readonly string[]): string;
+  /** A turn ended without answering these streams. */
+  reminder(streams: readonly string[]): string;
+  /** New entries arrived during a turn: one line per stream. */
+  notice(lines: readonly string[]): string;
+  /** More unread in a stream shown in the context. */
+  moreUnread(n: number): string;
+  /** More inbox items than shown. */
+  moreItems(n: number): string;
+  /** Earlier entries before a page shown going back. */
+  moreEarlier(n: number, from: number): string;
+}
+
+export function inboxText(prefix = ""): InboxText {
+  const t = inboxToolNames(prefix);
+  const refs = (streams: readonly string[]) =>
+    streams.map((x) => `${STREAM_PREFIX}${x}`).join(", ");
+  return {
+    turn: (streams) =>
+      streams.length > 0
+        ? `${streams.length} stream(s) need attention: ${refs(streams)}. Their new entries are in the context; read more with ${t.read}, reply with ${t.post}, mark a stream done with ${t.done}.`
+        : `Check the inbox with ${t.check}.`,
+    reminder: (streams) =>
+      `The turn ended without a reply in ${refs(streams)}, where entries wait on you. Reply with ${t.post}, or mark the stream done with ${t.done} when no reply is needed.`,
+    notice: (lines) =>
+      `New in the inbox (read with ${t.read}):\n${lines.join("\n")}`,
+    moreUnread: (n) => `${n} more unread: read them with ${t.read}.`,
+    moreItems: (n) => `${n} more: ${t.check} lists them all.`,
+    moreEarlier: (n, from) =>
+      `${n} earlier: ${t.read} with before=${from} pages back.`,
+  };
+}
 
 const streamOf = (target: string | undefined, scope: InboxScope) => {
   const t = target?.trim();
@@ -108,6 +161,16 @@ function pageText(p: Page): string {
   return lines.join("\n");
 }
 
+function earlierText(p: EarlierPage): string {
+  const lines = p.entries.map(entryLine);
+  if (lines.length === 0) lines.push("Nothing earlier.");
+  if (p.more > 0 && p.entries.length > 0)
+    lines.unshift(
+      `${p.more} earlier: read with before=${p.from} for the page before.`,
+    );
+  return lines.join("\n");
+}
+
 /** A stable short hash (for idempotency keys). */
 export function hashKey(text: string): string {
   let h1 = 0xdeadbeef;
@@ -130,7 +193,7 @@ export function inboxTools(
   inbox: Inbox,
   options: InboxToolsOptions = {},
 ): InboxTool[] {
-  const p = options.prefix ?? "";
+  const names = inboxToolNames(options.prefix);
   const pageChars = options.pageChars ?? 8000;
   const proposals = new Map<
     string,
@@ -140,7 +203,7 @@ export function inboxTools(
 
   return [
     defineTool({
-      name: `${p}inbox_check`,
+      name: names.check,
       description:
         "List what needs your attention: streams with unread entries (and ones not yet marked done), those waiting on you first, longest wait first. Lists only: nothing is read. Previews are not reads; read a stream before acting on it.",
       input: s.object({}),
@@ -157,21 +220,33 @@ export function inboxTools(
       },
     }),
     defineTool({
-      name: `${p}inbox_read`,
+      name: names.read,
       description:
-        "Read one page of a stream, oldest unread first; what is shown counts as read. Default target: the stream this turn is about. Entries carry ids: an id already handled needs nothing more, even when shown again.",
+        "Read one page of a stream, oldest unread first; what is shown counts as read. With `before`, page back through what came before that #seq instead (already read; nothing is marked). Default target: the stream this turn is about. Entries carry ids: an id already handled needs nothing more, even when shown again.",
       input: s.object({
         target: s
           .string()
           .describe("A stream ref (inbox:stream/<id>).")
           .optional(),
         limit: s.integer({ min: 1, max: 50 }).optional(),
+        before: s
+          .integer({ min: 1 })
+          .describe("Show the entries before this #seq, newest that fit.")
+          .optional(),
       }),
       effect: "write",
       run: async (input, ctx) => {
         const stream = streamOf(input.target, ctx.scope);
         if (!stream) return noTarget();
         try {
+          if (input.before !== undefined) {
+            const back = await inbox.earlier(ctx.scope.reader, stream, {
+              before: input.before,
+              maxChars: pageChars,
+              ...(input.limit === undefined ? {} : { limit: input.limit }),
+            });
+            return ok(back, earlierText(back));
+          }
           const page = await inbox.read(ctx.scope.reader, stream, {
             maxChars: pageChars,
             ...(input.limit === undefined ? {} : { limit: input.limit }),
@@ -183,7 +258,7 @@ export function inboxTools(
       },
     }),
     defineTool({
-      name: `${p}message_post`,
+      name: names.post,
       description:
         "Say something in a stream. When others spoke after what you last read, nothing is sent: the error is `held` and carries their entries. Then decide: resend the proposal unchanged (`resend`), post a new text, or say nothing. Default target: the stream this turn is about.",
       input: s.object({
@@ -268,7 +343,7 @@ export function inboxTools(
       },
     }),
     defineTool({
-      name: `${p}inbox_done`,
+      name: names.done,
       description:
         "Mark a stream done: read up to its last entry, and out of the inbox until something new arrives.",
       input: s.object({

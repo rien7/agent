@@ -165,6 +165,25 @@ export interface ReadOptions {
   peek?: boolean;
 }
 
+export interface EarlierOptions {
+  /** Entries before this seq; default the reader's `seen` + 1 (what was read). */
+  before?: number;
+  /** Most entries; default 20. */
+  limit?: number;
+  /** Most characters of text; default 8000. A longer entry comes alone, cut. */
+  maxChars?: number;
+}
+
+/** A page of history going back: the newest that fit, oldest first. */
+export interface EarlierPage {
+  stream: string;
+  entries: ViewEntry[];
+  /** The first seq in the page: pass it as `before` for the page before. */
+  from: number;
+  /** Entries before the page. */
+  more: number;
+}
+
 export interface SyncResult {
   sent: number;
   retried: number;
@@ -209,13 +228,19 @@ export interface Inbox {
   ): Promise<AppendResult>;
   /** An entry by id, as seen in its stream. */
   get(id: string): Promise<(ViewEntry & { stream: string }) | null>;
-  /** The stream as people browse it: oldest first, edits folded in. */
+  /** The stream as people browse it: oldest first, edits folded in. With `before` only, the newest `limit` before it. */
   history(
     stream: string,
     options: { after?: number; before?: number; limit: number },
   ): Promise<ViewEntry[]>;
   list(reader: string): Promise<InboxItem[]>;
   read(reader: string, stream: string, options?: ReadOptions): Promise<Page>;
+  /** Page back through a stream the reader is in; moves nothing. */
+  earlier(
+    reader: string,
+    stream: string,
+    options?: EarlierOptions,
+  ): Promise<EarlierPage>;
   cursor(reader: string, stream: string): Promise<Cursor>;
   /** Move `seen` (and `told`) forward; never back. */
   seen(reader: string, stream: string, upTo: number): Promise<void>;
@@ -332,6 +357,29 @@ export function createInbox(options: InboxOptions): Inbox {
       const c = (await tx.cursor(reader, stream)) ?? zero(reader, stream);
       await tx.saveCursor(f(c, st.seq));
     });
+  }
+
+  /** A span of entries, oldest first, with later edits and retracts of it folded in. */
+  async function fold(
+    tx: InboxTx,
+    stream: string,
+    span: readonly Entry[],
+  ): Promise<ViewEntry[]> {
+    const last = span.at(-1)?.seq;
+    if (last === undefined) return [];
+    const first = span[0]?.seq ?? last;
+    const changes: Entry[] = [];
+    let after = last;
+    for (let scanned = 0; scanned < EDIT_SCAN; ) {
+      const batch = await tx.entries(stream, { after, limit: 200 });
+      if (batch.length === 0) break;
+      for (const x of batch)
+        if (x.target !== undefined && x.target >= first && x.target <= last)
+          changes.push(x);
+      after = batch.at(-1)?.seq ?? after;
+      scanned += batch.length;
+    }
+    return project([...span, ...changes]).filter((v) => v.seq <= last);
   }
 
   async function readPage(
@@ -733,27 +781,41 @@ export function createInbox(options: InboxOptions): Inbox {
 
     history: (stream, opts) =>
       store.transaction(async (tx) => {
+        const back = opts.before !== undefined && opts.after === undefined;
         const span = await tx.entries(stream, {
           limit: opts.limit,
           ...(opts.after === undefined ? {} : { after: opts.after }),
           ...(opts.before === undefined ? {} : { before: opts.before }),
+          ...(back ? { desc: true } : {}),
         });
-        const last = span.at(-1)?.seq;
-        if (last === undefined) return [];
-        const first = span[0]?.seq ?? last;
-        const changes: Entry[] = [];
-        let after = last;
-        for (let scanned = 0; scanned < EDIT_SCAN; ) {
-          const batch = await tx.entries(stream, { after, limit: 200 });
-          if (batch.length === 0) break;
-          for (const x of batch)
-            if (x.target !== undefined && x.target >= first && x.target <= last)
-              changes.push(x);
-          after = batch.at(-1)?.seq ?? after;
-          scanned += batch.length;
+        return fold(tx, stream, back ? span.reverse() : span);
+      }),
+
+    earlier: (reader, stream, opts = {}) =>
+      store.transaction(async (tx) => {
+        await member(tx, stream, reader);
+        const c = (await tx.cursor(reader, stream)) ?? zero(reader, stream);
+        const before = opts.before ?? c.seen + 1;
+        const limit = opts.limit ?? 20;
+        const maxChars = opts.maxChars ?? 8000;
+        const raw = await tx.entries(stream, { before, limit, desc: true });
+        const taken: Entry[] = [];
+        let chars = 0;
+        for (const e of raw) {
+          const n = e.body.text.length;
+          if (taken.length > 0 && chars + n > maxChars) break;
+          taken.push(e);
+          chars += n;
         }
-        const out = project([...span, ...changes]);
-        return out.filter((v) => v.seq <= last);
+        taken.reverse();
+        const entries = await fold(tx, stream, taken);
+        const first = entries[0];
+        if (entries.length === 1 && first && first.text.length > maxChars) {
+          first.text = first.text.slice(0, maxChars);
+          first.cut = true;
+        }
+        const from = taken[0]?.seq ?? Math.max(1, before);
+        return { stream, entries, from, more: Math.max(0, from - 1) };
       }),
 
     list: (reader) =>
