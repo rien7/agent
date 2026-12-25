@@ -1,0 +1,58 @@
+/**
+ * What a run keeps across restarts: the turn in flight, and its wake memory.
+ * Everything else (what was read, what was said) is in the inbox already.
+ */
+
+import type { WakeState } from "./wake.ts";
+
+export type TurnReason = "person" | "auto" | "follow_up" | "retry" | "recover";
+
+export interface Turn {
+  id: string;
+  focus: string[];
+  reason: TurnReason;
+  /** 1 for the first send; resends of the same turn count up. */
+  attempt: number;
+  startedAt: number;
+  /** `starting`: sent, not yet confirmed (nothing committed); `active`: running, its context committed. */
+  state: "starting" | "active" | "stopping";
+  /** A follow-up's own text. */
+  note?: string;
+  /** The turn this one follows up. */
+  parent?: string;
+}
+
+export interface RunRecord {
+  turn: Turn | null;
+  wake: WakeState;
+}
+
+export interface RunStore {
+  get(): Promise<RunRecord | null>;
+  put(record: RunRecord): Promise<void>;
+}
+
+export function memoryRunStore(): RunStore & { record: RunRecord | null } {
+  const s = {
+    record: null as RunRecord | null,
+    get: async () => (s.record ? structuredClone(s.record) : null),
+    put: async (r: RunRecord) => {
+      s.record = structuredClone(r);
+    },
+  };
+  return s;
+}
+
+/** Over any key-value store with JSON values (a `ContextStore`, say). */
+export function kvRunStore(
+  kv: {
+    get(key: string): Promise<unknown>;
+    put(key: string, value: unknown): Promise<void>;
+  },
+  key: string,
+): RunStore {
+  return {
+    get: async () => ((await kv.get(key)) as RunRecord | undefined) ?? null,
+    put: (r) => kv.put(key, r),
+  };
+}
