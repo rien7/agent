@@ -12,7 +12,7 @@ import {
   owed,
   traceSource,
 } from "../src/sources/index.ts";
-import { scriptedSource } from "../src/testing.ts";
+import { scriptedResolver, scriptedSource } from "../src/testing.ts";
 import { sourceContract } from "../src/testkit.ts";
 
 const now = "2026-12-25T12:00:00.000Z";
@@ -94,7 +94,6 @@ describe("conversation source", () => {
     const source = conversationSource({ log: { tail: async () => [long] } });
     const [b] = await source.blocks(opening());
     expect(b?.summary?.endsWith("…")).toBe(true);
-    expect(source.resolve).toBeUndefined();
   });
 });
 
@@ -186,9 +185,9 @@ describe("source contract", () => {
             ref: "mem:doc/1",
           },
         ],
-        refs: { "mem:doc/1": "x" },
       }),
       scopes,
+      resolvers: [scriptedResolver(["mem:doc"], { "mem:doc/1": "x" })],
     }));
   });
   test("the contract catches a source that misnames its blocks", async () => {

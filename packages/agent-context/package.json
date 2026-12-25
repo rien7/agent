@@ -19,5 +19,8 @@
     "@botiverse/oar": {
       "optional": true
     }
+  },
+  "dependencies": {
+    "@rien7/agent-index": "workspace:*"
   }
 }
