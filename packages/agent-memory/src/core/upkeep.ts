@@ -18,7 +18,7 @@
  * Pure: no IO.
  */
 
-import { estimateTokens, type TokenRates } from "@rien7/context/core";
+import { estimateTokens, type TokenRates } from "@rien7/agent-context/core";
 import type { MemoryBudget } from "./budget.ts";
 import { defaultLayout, type Layout } from "./catalog.ts";
 import { type GuardPolicy, guard, type Violation } from "./guard.ts";
