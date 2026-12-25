@@ -45,6 +45,8 @@ export interface LineMeta {
   /** Last time an upkeep job confirmed the line still holds. Cleared by any edit. */
   confirmedAt?: string;
   verdict?: "verified" | "unsourced";
+  /** Set on a tombstone: the line left the notes at this time. */
+  retiredAt?: string;
 }
 
 export interface LineageOptions {
