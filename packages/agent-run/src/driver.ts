@@ -28,7 +28,10 @@ export interface Driver {
   bind(): Promise<void>;
   events(listener: (event: DriverEvent) => void): () => void;
   /** Put text into the running turn; false when the runtime cannot or did not take it. */
-  steer(text: string): Promise<boolean>;
+  steer(
+    text: string,
+    images?: readonly { path: string; mediaType?: string }[],
+  ): Promise<boolean>;
   /** Stop the running turn; it ends `aborted`. */
   abort(): Promise<void>;
   /** Replace the session (a runtime that ignores abort, or exited). */
