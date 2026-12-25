@@ -2,6 +2,7 @@ export * from "./budget.ts";
 export * from "./catalog.ts";
 export * from "./guard.ts";
 export * from "./health.ts";
+export * from "./keys.ts";
 export * from "./lineage.ts";
 export * from "./lines.ts";
 export * from "./links.ts";
