@@ -1,0 +1,102 @@
+/**
+ * The driver over oar: follows the conversation's current session as the
+ * context engine opens and recycles it (`engine.session`, then the host's
+ * `live`), reads the root agent's events, steers and aborts. Nothing here
+ * names a runtime: whether it can steer is whether the session has `steer`.
+ *
+ * On binding to a new session the driver replays that session's retained
+ * events first, so a turn that ended before the bind is not missed.
+ */
+
+import type { Event, Session } from "@botiverse/oar";
+import type { Driver, DriverEvent } from "./driver.ts";
+
+export interface OarDriverOptions {
+  engine: {
+    session(conversation: string): Promise<string | null>;
+    recycle(
+      conversation: string,
+      reason: "switch" | "restart",
+    ): Promise<unknown>;
+  };
+  /** The live session by id (`oarHost(...).live`). */
+  live: (session: string) => Session | undefined;
+  conversation: string;
+}
+
+/** The run's reading of one oar event (root agent only; null: not a fact the run uses). */
+export function driverEvent(e: Event): DriverEvent | null {
+  if (e.agentPath.length > 0) return { kind: "activity" };
+  switch (e.kind) {
+    case "turn_ended": {
+      const o = e.outcome;
+      if (o.kind === "failed")
+        return {
+          kind: "turn_ended",
+          outcome: "failed",
+          failure: o.failure,
+          reason: o.reason,
+        };
+      return { kind: "turn_ended", outcome: o.kind };
+    }
+    case "app_request":
+      return { kind: "approval", requestId: e.requestId, type: e.type };
+    case "app_answered":
+      return { kind: "approval_answered", requestId: e.requestId };
+    case "exited":
+      return e.reason === undefined
+        ? { kind: "exited" }
+        : { kind: "exited", reason: e.reason };
+    case "turn_started":
+    case "control_rejected":
+      return null;
+    default:
+      return { kind: "activity" };
+  }
+}
+
+export function oarDriver(options: OarDriverOptions): Driver {
+  const listeners = new Set<(e: DriverEvent) => void>();
+  let current: { id: string; session: Session; off: () => void } | null = null;
+  const emit = (e: DriverEvent) => {
+    for (const l of listeners) l(e);
+  };
+  const detach = () => {
+    current?.off();
+    current = null;
+  };
+  return {
+    async bind() {
+      const id = await options.engine.session(options.conversation);
+      if (id === current?.id) return;
+      detach();
+      if (!id) return;
+      const session = options.live(id);
+      if (!session) return;
+      const off = session.events(
+        (e) => {
+          const d = driverEvent(e);
+          if (d) emit(d);
+        },
+        { cursor: { sessionId: session.id, afterSeq: -1 } },
+      );
+      current = { id, session, off };
+    },
+    events(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    async steer(text) {
+      const s = current?.session;
+      if (!s?.steer) return false;
+      return (await s.steer(text)).kind === "accepted";
+    },
+    async abort() {
+      await current?.session.abort();
+    },
+    async close() {
+      detach();
+      await options.engine.recycle(options.conversation, "restart");
+    },
+  };
+}
