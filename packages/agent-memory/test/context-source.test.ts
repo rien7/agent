@@ -1,7 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { sourceContract } from "@rien7/agent-context/testkit";
+import { parseRef } from "@rien7/agent-context/core";
+import { resolverContract, sourceContract } from "@rien7/agent-context/testkit";
 import type { Attribution } from "../src/core/index.ts";
-import { createMemoryStore, memorySource, openMemory } from "../src/index.ts";
+import {
+  createMemoryStore,
+  memoryResolver,
+  memorySource,
+  openMemory,
+} from "../src/index.ts";
 
 const turn: Attribution = {
   kind: "turn",
@@ -21,7 +27,11 @@ const scopes = [
 async function filled() {
   const space = openMemory({ store: createMemoryStore() });
   await space.write("MEMORY.md", "- 喜欢喝茶", turn);
-  await space.write("notes/trips.md", "# 旅行\n- 去过海边", turn);
+  await space.write(
+    "notes/trips.md",
+    "# 旅行\n- 去过海边\n[海边](chat:message/m1)",
+    turn,
+  );
   return space;
 }
 
@@ -33,10 +43,20 @@ describe("memory source", () => {
       ["memory.entry", "- 喜欢喝茶"],
       ["memory.catalog", "- notes/trips.md: 旅行"],
     ]);
-    expect(await source.resolve?.("memory:doc/notes/trips.md")).toBe(
-      "# 旅行\n- 去过海边",
-    );
-    expect(await source.resolve?.("memory:doc/notes/none.md")).toBeNull();
+    expect(blocks[0]?.ref).toBe("memory:note/MEMORY.md");
+    const resolver = memoryResolver(await filled());
+    const ref = parseRef("memory:note/notes/trips.md", {});
+    if (!ref || ref.form !== "full") throw new Error("not a ref");
+    const card = await resolver.resolve(ref, {
+      scope: { conversation: "c" },
+      budget: 1000,
+    });
+    expect(card).toMatchObject({
+      ref: "memory:note/notes/trips.md",
+      title: "旅行",
+      text: "# 旅行\n- 去过海边\n[海边](chat:message/m1)",
+      refs: ["chat:message/m1"],
+    });
   });
 
   test("an empty memory gives no blocks", async () => {
@@ -44,8 +64,16 @@ describe("memory source", () => {
     expect(await source.blocks(scopes[0] as never)).toEqual([]);
   });
 
-  sourceContract(test, async () => ({
-    source: memorySource(await filled()),
-    scopes,
+  sourceContract(test, async () => {
+    const space = await filled();
+    return {
+      source: memorySource(space),
+      scopes,
+      resolvers: [memoryResolver(space)],
+    };
+  });
+  resolverContract(test, async () => ({
+    resolver: memoryResolver(await filled()),
+    known: ["memory:note/MEMORY.md", "memory:note/notes/trips.md"],
   }));
 });

@@ -23,6 +23,11 @@
  *   session when any source fails, so nothing is decided on unknown facts.
  * - `record` / `compacted`: the runtime's events as they happen.
  *
+ * With resolvers or recall the engine has `tools` (resolve, search, read):
+ * the host registers them with every session, and blocks whose ref has a
+ * resolver may then be lowered without loss. Recall's index is synced at
+ * every idle point.
+ *
  * There is no handoff step. A recycled session opens from the same sources
  * as any other, with `scope.opening` saying it replaces one: the trace and
  * conversation sources then give where the work was.
@@ -30,6 +35,8 @@
  * Operations on one conversation run one at a time.
  */
 
+import { type SyncResult, syncIndex } from "@rien7/agent-index";
+import type { Aliases, Resolver } from "./core/index.ts";
 import {
   applyTrace,
   type Block,
@@ -80,6 +87,16 @@ import {
   type TurnRecord,
   traceSession,
 } from "./core/index.ts";
+import {
+  type ContextTool,
+  contextTools,
+  defaultToolBudgets,
+  type Recall,
+  type Resolved,
+  resolverRegistry,
+  type ToolBudgets,
+} from "./recall.ts";
+import { conversationCorpus } from "./sources/conversation.ts";
 
 /** Capabilities the host owns, so the runtime's own versions are turned off. */
 export interface Ownership {
@@ -150,7 +167,17 @@ export interface ContextOptions {
   shares?: Partial<ContextShares>;
   renderer?: Renderer;
   rates?: TokenRates;
-  /** The host registered a resolve tool that calls `engine.resolve`. */
+  /** Resolvers by ref kind: their refs can be fetched with `engine.tools`. */
+  resolvers?: readonly Resolver[];
+  /** Search over every conversation, synced at idle points. */
+  recall?: Recall;
+  /** Short reference aliases (`m` → `chat:message`); refs are shown short where a resolver can find them. */
+  aliases?: Aliases;
+  toolBudgets?: Partial<ToolBudgets>;
+  /**
+   * The host registers `engine.tools` with its sessions, so lowered blocks
+   * whose ref has a resolver lose nothing. Default: true when there are tools.
+   */
   resolvable?: boolean;
   now?: () => string;
   /** Between the context and the user's text. */
@@ -193,8 +220,15 @@ export interface ContextEngine {
   ): Promise<IdleResult>;
   record(conversation: string, event: TraceEvent): Promise<void>;
   compacted(conversation: string): Promise<void>;
-  /** The full text behind a ref, from the first source that has it. */
-  resolve(ref: string): Promise<string | null>;
+  /** A reference to its card, through the resolver of its kind. */
+  resolve(
+    ref: string,
+    options: { conversation: string; cursor?: string; budget?: number },
+  ): Promise<Resolved>;
+  /** Bring the recall index up to date (also run at every idle point). Null without recall. */
+  sync(): Promise<SyncResult | null>;
+  /** Present when there are resolvers or recall: register them with every session (`hostTools`). */
+  readonly tools?: readonly ContextTool[];
   session(conversation: string): Promise<string | null>;
   ledger(conversation: string): Promise<Ledger | null>;
   trace(conversation: string): Promise<Trace | null>;
@@ -228,7 +262,34 @@ export function createContext(options: ContextOptions): ContextEngine {
     if (ids.has(s.id)) throw new Error(`duplicate source id: ${s.id}`);
     ids.add(s.id);
   }
-  const byId = new Map(sources.map((s) => [s.id, s]));
+  const registry =
+    options.resolvers && options.resolvers.length > 0
+      ? resolverRegistry(options.resolvers, options.aliases)
+      : null;
+  const recall = options.recall ?? null;
+  const tools =
+    registry || recall
+      ? contextTools({
+          registry,
+          recall,
+          ...(options.toolBudgets ? { budgets: options.toolBudgets } : {}),
+        })
+      : null;
+  const resolvable = options.resolvable ?? tools !== null;
+  let syncing: Promise<SyncResult | null> | null = null;
+  const sync = (): Promise<SyncResult | null> => {
+    if (!recall) return Promise.resolve(null);
+    if (!syncing)
+      syncing = syncIndex(
+        recall.index,
+        conversationCorpus(recall.archive, {
+          ...(recall.source ? { source: recall.source } : {}),
+        }),
+      ).finally(() => {
+        syncing = null;
+      });
+    return syncing;
+  };
   const queues = new Map<string, Promise<unknown>>();
   const traces = new Map<string, Trace>();
 
@@ -247,9 +308,24 @@ export function createContext(options: ContextOptions): ContextEngine {
     ((await store.get(key.state(c))) as State | undefined) ?? null;
   const save = (c: string, s: State) => store.put(key.state(c), s);
 
-  const fetchable = (from: Map<string, string>) => (b: Block) =>
-    options.resolvable === true &&
-    byId.get(from.get(b.id) ?? "")?.resolve !== undefined;
+  const fetchable = (b: Block) =>
+    resolvable &&
+    b.ref !== undefined &&
+    registry !== null &&
+    registry.owns(b.ref);
+
+  /** Refs shown short where they can be found again. */
+  const present = (blocks: readonly Block[]): Block[] =>
+    registry && options.aliases
+      ? blocks.map((b) => {
+          if (b.ref === undefined && b.refs === undefined) return b;
+          const out: Block = { ...b };
+          if (b.ref !== undefined) out.ref = registry.short(b.ref);
+          if (b.refs !== undefined)
+            out.refs = b.refs.map((r) => registry.short(r));
+          return out;
+        })
+      : [...blocks];
 
   function sink(conversation: string, session: string): SessionSink {
     return {
@@ -301,9 +377,9 @@ export function createContext(options: ContextOptions): ContextEngine {
     if (strict && g.failed.length > 0)
       return { ok: false as const, failed: g.failed };
     const budget = budgetFor(host.surface, observed, options.shares);
-    const packed = packStable(g.blocks, {
+    const packed = packStable(present(g.blocks), {
       budget: budget.stable,
-      resolvable: fetchable(g.from),
+      resolvable: fetchable,
       ...(options.renderer ? { renderer: options.renderer } : {}),
       ...(options.rates ? { rates: options.rates } : {}),
     });
@@ -549,7 +625,7 @@ export function createContext(options: ContextOptions): ContextEngine {
         });
 
         const h = held(ledger);
-        const blocks: Block[] = [...g.blocks];
+        const blocks: Block[] = present(g.blocks);
         if (db) blocks.push(db.block);
         const packed = packTurn(blocks, {
           budget: Math.max(
@@ -557,7 +633,7 @@ export function createContext(options: ContextOptions): ContextEngine {
             Math.min(budget.turnCap, budget.turnTotal - ledger.used.tokens),
           ),
           held: h,
-          resolvable: fetchable(g.from),
+          resolvable: fetchable,
           ...(options.renderer ? { renderer: options.renderer } : {}),
           ...(options.rates ? { rates: options.rates } : {}),
         });
@@ -635,6 +711,9 @@ export function createContext(options: ContextOptions): ContextEngine {
           observed,
           ...(options.policy ? { policy: options.policy } : {}),
         });
+        // Recall catches up at every idle point, outside the conversation's lock.
+        if (e.kind === "turn_end" && !e.queued)
+          queueMicrotask(() => void sync().catch(() => {}));
         return apply(conversation, st, decision);
       }),
 
@@ -674,14 +753,17 @@ export function createContext(options: ContextOptions): ContextEngine {
         });
       }),
 
-    resolve: async (ref) => {
-      for (const s of sources) {
-        if (!s.resolve) continue;
-        const text = await s.resolve(ref);
-        if (text !== null) return text;
-      }
-      return null;
+    resolve: async (ref, o) => {
+      if (!registry) return { ok: false, error: "unknown_kind" };
+      return registry.resolve(ref, {
+        scope: { conversation: o.conversation },
+        budget: o.budget ?? defaultToolBudgets.card,
+        ...(o.cursor === undefined ? {} : { cursor: o.cursor }),
+      });
     },
+
+    sync,
+    ...(tools ? { tools } : {}),
 
     session: async (c) => (await load(c))?.session ?? null,
     ledger: async (c) => {
@@ -694,3 +776,5 @@ export function createContext(options: ContextOptions): ContextEngine {
       null,
   };
 }
+
+export * from "./recall.ts";
