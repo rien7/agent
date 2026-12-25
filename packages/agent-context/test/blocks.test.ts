@@ -32,12 +32,17 @@ describe("checkBlocks", () => {
         b("a..b", "turn", "z"),
         b("notice", "turn", "z", { key: "k" }),
         b("notice-2", "once", "z", { key: "k" }),
+        b("s1", "turn", "z", { summary: "a\nb" }),
+        b("s2", "turn", "z", { summary: "长".repeat(81) }),
+        b("s3", "turn", "z", { summary: "长".repeat(80) }),
       ]),
     ).toEqual([
       { kind: "duplicate_id", id: "memory.entry" },
       { kind: "invalid_id", id: "Memory" },
       { kind: "invalid_id", id: "a..b" },
       { kind: "key_without_once", id: "notice" },
+      { kind: "multiline_summary", id: "s1" },
+      { kind: "summary_too_long", id: "s2", tokens: 81 },
     ]);
   });
 });
@@ -51,16 +56,19 @@ describe("once and delivered", () => {
     );
   });
 
-  test("delivered records text and hash; stable blocks are not per-turn", () => {
-    expect(delivered(b("t", "turn", "now"))).toEqual({
+  test("delivered records level, hash of the full text, key and ref", () => {
+    expect(
+      delivered(b("t", "turn", "now", { ref: "x:y/1" }), "summary"),
+    ).toEqual({
       id: "t",
       source: "test",
       delivery: "turn",
-      text: "now",
+      level: "summary",
       hash: contentHash("now"),
+      ref: "x:y/1",
     });
-    expect(delivered(b("o", "once", "x", { key: "k" })).key).toBe("k");
-    expect(() => delivered(b("s", "stable", "x"))).toThrow();
+    expect(delivered(b("o", "once", "x", { key: "k" }), "full").key).toBe("k");
+    expect(() => delivered(b("s", "stable", "x"), "full")).toThrow();
   });
 
   test("contentHash is 16 hex and sensitive to every character", () => {
