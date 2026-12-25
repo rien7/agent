@@ -9,7 +9,7 @@
  * Pure: no IO.
  */
 
-import { estimateTokens, type TokenRates } from "@rien7/context/core";
+import { estimateTokens, type TokenRates } from "@rien7/agent-context/core";
 import type { MemoryBudget } from "./budget.ts";
 import {
   catalog,
