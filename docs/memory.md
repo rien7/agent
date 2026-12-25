@@ -29,6 +29,8 @@ An LLM agent's context is finite and gets lost (sessions end, compact, switch mo
                  upkeep (plan / verify / advance with applied | nothing | failed), schedule decide;
                  stores + MemorySpace + tool/file views (done); ContextSource binding (next)
                        (replica is the file view: createFileView over any MemoryStore)
+@rien7/agent-index     SearchIndex contract + memory / SQLite FTS5 backends + syncIndex + testkit (done);
+                       memoryCorpus (in agent-memory) indexes notes; conversation corpus (with context)
 ```
 
 ## Storage
@@ -43,6 +45,17 @@ An LLM agent's context is finite and gets lost (sessions end, compact, switch mo
 | Center (`memory_file.*`, lives in agent-center) | planned | yes | yes | yes | planned | planned |
 
 `openMemory({ store })` returns a `MemorySpace`: `apply` (guard → lineage → commit), `blame`, `catalog`, `findings`, and upkeep (`plan`, `stage` → `finish`, `fail`, `recover`, checkpoint kept in `state`). `memoryTools(space)` / `stageTools(stage)` are the tool view; `createFileView(space, dir)` (`/fs`) is the file view, where the store wins a conflict and the discarded local text is returned to the host.
+
+## Search index
+
+Retrieval indexes are derived: nothing lives only in an index, and dropping one and syncing again gives the same answers. `@rien7/agent-index` defines `SearchIndex` (upsert / remove documents of chunks, `search`, per-source `versions` and `state`) with one matching rule on every backend — every whitespace-separated query term occurs in the chunk, ignoring case — so CJK text needs no tokenizer. Ranking may differ (BM25 on SQLite, density in memory). Queries filter by source, document key, chunk attributes and an `at` time range, and sort by relevance or time.
+
+| Backend | Matching | Ranking |
+| --- | --- | --- |
+| `createMemoryIndex` | linear scan | term count / √length |
+| `createSqliteIndex` (injected bun:sqlite or node:sqlite) | FTS5 trigram for terms ≥ 3 characters, `instr` for shorter ones | BM25 |
+
+A `Corpus` lists its documents with versions and loads chunks on demand; `syncIndex(index, corpus)` re-reads only documents whose version changed and removes the gone ones, so it can run before every search. `memoryCorpus(space)` makes one document per live note and one chunk per distinct line (id = line id; attrs `line`, `author`, `origin`; `at` = when the line was written). `memoryTools(space, { index })` searches through it and returns lines with author and time; without an index it falls back to the store's own `search`. A conversation corpus (messages after compaction, searchable by text and resolvable by ref) belongs with the context package and uses the same index.
 
 ## Upkeep and schedule
 

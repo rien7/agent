@@ -3,12 +3,14 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createMemoryIndex, createSqliteIndex } from "@rien7/agent-index";
 import { type Attribution, lineId } from "../src/core/index.ts";
 import { createFileView, createFsStore } from "../src/fs.ts";
 import {
   createMemoryStore,
   createSqliteStore,
   type MemoryStore,
+  memoryCorpus,
   memoryTools,
   openMemory,
   stageTools,
@@ -336,6 +338,62 @@ describe("tool view", () => {
       ),
     ).toMatchObject({ ok: true });
     expect((await space.load()).snapshot.get("notes/a.md")).toBe("$&b $&b");
+  });
+});
+
+describe("indexed search", () => {
+  test("memoryTools with an index: synced on search, filtered, attributed", async () => {
+    for (const index of [
+      createMemoryIndex(),
+      createSqliteIndex({ db: new Database(":memory:") }),
+    ]) {
+      const space = openMemory({ store: createMemoryStore() });
+      const search = memoryTools(space, { index }).find(
+        (t) => t.name === "memory_search",
+      );
+      const q = async (text: string) =>
+        search?.call({ q: text }, { attribution: turn("t9") });
+      await space.write(
+        "MEMORY.md",
+        "# 关于\n- 住在杭州滨江\n- 喜欢绿茶",
+        turn("t1"),
+      );
+      await space.write("notes/run.md", "- 周二晨跑 5km", turn("t2", "owner"));
+      expect(await q("杭州")).toEqual({
+        ok: true,
+        value: [
+          {
+            key: "MEMORY.md",
+            line: 1,
+            text: "- 住在杭州滨江",
+            author: "agent",
+            at: "2026-12-25T00:00:00.000Z",
+          },
+        ],
+      });
+      expect(await q("5KM 周二")).toMatchObject({
+        ok: true,
+        value: [{ key: "notes/run.md", author: "owner" }],
+      });
+      await space.write("MEMORY.md", "- 住在上海", turn("t3"));
+      await space.write("notes/run.md", null, turn("t4"));
+      expect(await q("杭州")).toEqual({ ok: true, value: [] });
+      expect(await q("5km")).toEqual({ ok: true, value: [] });
+      expect(await q("上海")).toMatchObject({
+        value: [{ key: "MEMORY.md", line: 0 }],
+      });
+    }
+  });
+
+  test("memoryCorpus indexes each distinct line once", async () => {
+    const space = openMemory({ store: createMemoryStore() });
+    await space.write("notes/a.md", "- x1\n\n- x1\n- y2", turn("t1"));
+    const [doc] = await memoryCorpus(space).load(["notes/a.md", "missing"]);
+    expect(doc?.chunks.map((c) => [c.text, c.attrs?.line])).toEqual([
+      ["- x1", 0],
+      ["- y2", 3],
+    ]);
+    expect(doc?.version).toBe(1);
   });
 });
 

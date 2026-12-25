@@ -14,11 +14,16 @@
       "name": "@rien7/agent-context",
       "version": "0.0.0",
     },
+    "packages/agent-index": {
+      "name": "@rien7/agent-index",
+      "version": "0.0.0",
+    },
     "packages/agent-memory": {
       "name": "@rien7/agent-memory",
       "version": "0.0.0",
       "dependencies": {
         "@rien7/agent-context": "workspace:*",
+        "@rien7/agent-index": "workspace:*",
       },
     },
   },
@@ -42,6 +47,8 @@
     "@biomejs/cli-win32-x64": ["@biomejs/cli-win32-x64@2.2.6", "", { "os": "win32", "cpu": "x64" }, "sha512-yx0CqeOhPjYQ5ZXgPfu8QYkgBhVJyvWe36as7jRuPrKPO5ylVDfwVtPQ+K/mooNTADW0IhxOZm3aPu16dP8yNQ=="],
 
     "@rien7/agent-context": ["@rien7/agent-context@workspace:packages/agent-context"],
+
+    "@rien7/agent-index": ["@rien7/agent-index@workspace:packages/agent-index"],
 
     "@rien7/agent-memory": ["@rien7/agent-memory@workspace:packages/agent-memory"],
 

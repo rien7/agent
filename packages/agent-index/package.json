@@ -1,0 +1,11 @@
+{
+  "name": "@rien7/agent-index",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts",
+    "./testkit": "./src/testkit.ts"
+  }
+}
