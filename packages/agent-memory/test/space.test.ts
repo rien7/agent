@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import { createMemoryIndex, createSqliteIndex } from "@rien7/agent-index";
 import { createPgIndex } from "@rien7/agent-index/pg";
+import { invoke } from "@rien7/agent-tools";
 import { type Attribution, lineId } from "../src/core/index.ts";
 import { createFileView, createFsStore } from "../src/fs.ts";
 import {
@@ -13,6 +14,7 @@ import {
   createPgStore,
   createSqliteStore,
   type MemoryStore,
+  type MemoryTool,
   memoryCorpus,
   memoryTools,
   openMemory,
@@ -150,9 +152,10 @@ for (const [name, make] of backends) {
         at: "2026-12-25T00:00:00.000Z",
       };
       expect(
-        await edit?.call(
+        await callTool(
+          edit,
           { key: "MEMORY.md", old: "住在杭州西湖区", new: "住在杭州滨江区" },
-          { attribution: jobAttr },
+          jobAttr,
         ),
       ).toMatchObject({ ok: true });
       expect((await space.load()).snapshot.get("MEMORY.md")).toContain(
@@ -271,15 +274,21 @@ for (const [name, make] of backends) {
   });
 }
 
+const callTool = async (
+  tool: MemoryTool | undefined,
+  args: Record<string, unknown>,
+  attribution: Attribution,
+) => {
+  if (!tool) throw new Error("no such tool");
+  return (await invoke(tool, args, { scope: { attribution } })).result;
+};
+
 describe("tool view", () => {
   test("list, read, write with versions, edit, delete, search", async () => {
     const space = openMemory({ store: createMemoryStore() });
     const tools = new Map(memoryTools(space).map((t) => [t.name, t]));
     const call = (name: string, args: Record<string, unknown>) =>
-      (tools.get(name) as NonNullable<ReturnType<typeof tools.get>>).call(
-        args,
-        { attribution: turn("t1") },
-      );
+      callTool(tools.get(name), args, turn("t1"));
     expect([...tools.keys()]).toEqual([
       "memory_list",
       "memory_read",
@@ -301,16 +310,22 @@ describe("tool view", () => {
         content: "x",
         version: 0,
       }),
-    ).toMatchObject({ ok: false, error: "conflict" });
+    ).toMatchObject({ ok: false, error: { code: "conflict" } });
     expect(
       await call("memory_write", { key: "draft.txt", content: "x" }),
-    ).toMatchObject({ ok: false, error: "outside_layout" });
+    ).toMatchObject({
+      ok: false,
+      error: { code: "invalid_input", details: { reason: "outside_layout" } },
+    });
     expect(
       await call("memory_edit", { key: "MEMORY.md", old: "杭州", new: "上海" }),
     ).toMatchObject({ ok: true });
     expect(
       await call("memory_edit", { key: "MEMORY.md", old: "北京", new: "x" }),
-    ).toMatchObject({ ok: false, error: "old_not_found" });
+    ).toMatchObject({
+      ok: false,
+      error: { details: { reason: "old_not_found" } },
+    });
     expect(await call("memory_read", { key: "MEMORY.md" })).toMatchObject({
       ok: true,
       value: { content: "- 住在上海", version: 2 },
@@ -328,7 +343,7 @@ describe("tool view", () => {
     });
     expect(await call("memory_read", { key: "MEMORY.md" })).toMatchObject({
       ok: false,
-      error: "not_found",
+      error: { code: "not_found" },
     });
   });
 
@@ -337,15 +352,22 @@ describe("tool view", () => {
     const edit = memoryTools(space).find((t) => t.name === "memory_edit");
     await space.write("notes/a.md", "a a", turn("t1"));
     expect(
-      await edit?.call(
+      await callTool(
+        edit,
         { key: "notes/a.md", old: "a", new: "b" },
-        { attribution: turn("t2") },
+        turn("t2"),
       ),
-    ).toMatchObject({ error: "old_not_unique" });
+    ).toMatchObject({
+      error: {
+        code: "conflict",
+        details: { reason: "old_not_unique", count: 2 },
+      },
+    });
     expect(
-      await edit?.call(
+      await callTool(
+        edit,
         { key: "notes/a.md", old: "a", new: "$&b", all: true },
-        { attribution: turn("t2") },
+        turn("t2"),
       ),
     ).toMatchObject({ ok: true });
     expect((await space.load()).snapshot.get("notes/a.md")).toBe("$&b $&b");
@@ -364,7 +386,7 @@ describe("indexed search", () => {
         (t) => t.name === "memory_search",
       );
       const q = async (text: string) =>
-        search?.call({ q: text }, { attribution: turn("t9") });
+        callTool(search, { q: text }, turn("t9"));
       await space.write(
         "MEMORY.md",
         "# 关于\n- 住在杭州滨江\n- 喜欢绿茶",

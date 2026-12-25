@@ -227,7 +227,7 @@ export interface ContextEngine {
   ): Promise<Resolved>;
   /** Bring the recall index up to date (also run at every idle point). Null without recall. */
   sync(): Promise<SyncResult | null>;
-  /** Present when there are resolvers or recall: register them with every session (`hostTools`). */
+  /** Present when there are resolvers or recall: register them with every session (`toHostTools` in `@rien7/agent-tools/oar`, scope `{ conversation }`). */
   readonly tools?: readonly ContextTool[];
   session(conversation: string): Promise<string | null>;
   ledger(conversation: string): Promise<Ledger | null>;
