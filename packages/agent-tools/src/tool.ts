@@ -1,0 +1,89 @@
+/**
+ * A tool: a name, a description of its mechanism, an input schema, what it
+ * does to the world, and a handler. `defineTool` checks the definition once;
+ * `invoke` (`call.ts`) runs calls.
+ *
+ * `scope` is the host's: who the call is for (an agent, a conversation, a
+ * turn, an attribution). The binding that serves the tool supplies it; a
+ * tool never reads identity from its input.
+ *
+ * Pure: no IO.
+ */
+
+import type { ToolResult } from "./result.ts";
+import type { InferShape, ObjectSchema, Shape } from "./schema.ts";
+
+/** What a call does to the world. */
+export type Effect = "read" | "write" | "destructive";
+
+export interface ToolContext<S> {
+  call: { id: string; tool: string; parent?: string };
+  scope: S;
+  /** Aborts on the runtime's cancel, the tool's timeout, or the server closing. */
+  signal: AbortSignal;
+  /** Call another tool through the same pipeline (validation, policies, events): for tools that dispatch. */
+  invoke(tool: Tool<S>, input: unknown): Promise<ToolResult>;
+}
+
+export interface Tool<S = unknown> {
+  readonly name: string;
+  /** For people: shown where the call is reported. */
+  readonly title?: string;
+  readonly description: string;
+  // biome-ignore lint/suspicious/noExplicitAny: input types vary per tool
+  readonly input: ObjectSchema<any>;
+  readonly effect: Effect;
+  /** Calling twice with the same input does what calling once does. */
+  readonly idempotent?: boolean;
+  /** Reaches outside the host (sends a message, calls a third party). */
+  readonly external?: boolean;
+  /**
+   * Runs other tools through `ctx.invoke` (a catalog's call tool): its own
+   * call skips the `before` policies, the inner call meets them.
+   */
+  readonly dispatches?: boolean;
+  /** Most characters of text the model reads; over it the call fails `too_large`. */
+  readonly maxChars?: number;
+  readonly timeoutMs?: number;
+  readonly run: (
+    // biome-ignore lint/suspicious/noExplicitAny: input types vary per tool
+    input: any,
+    ctx: ToolContext<S>,
+  ) => Promise<ToolResult> | ToolResult;
+}
+
+export interface ToolSpec<Sh extends Shape, S>
+  extends Omit<Tool<S>, "input" | "run"> {
+  readonly input: ObjectSchema<InferShape<Sh>> & { shape: Sh };
+  readonly run: (
+    input: InferShape<Sh>,
+    ctx: ToolContext<S>,
+  ) => Promise<ToolResult> | ToolResult;
+}
+
+export const NAME = /^[A-Za-z0-9_-]{1,64}$/;
+export const DESCRIPTION_MAX = 2000;
+export const DEFAULT_MAX_CHARS = 24_000;
+/** Under the shortest common MCP client timeout (60 s). */
+export const DEFAULT_TIMEOUT_MS = 45_000;
+
+/** A tool, checked: a bad name, an empty or overlong description or a non-object input throws. */
+export function defineTool<Sh extends Shape, S = unknown>(
+  spec: ToolSpec<Sh, S>,
+): Tool<S> {
+  return check(spec as unknown as Tool<S>);
+}
+
+/** The same checks for a tool built without `defineTool` (an input from `fromStandard`, say). */
+export function check<S>(tool: Tool<S>): Tool<S> {
+  if (!NAME.test(tool.name)) throw new Error(`invalid tool name: ${tool.name}`);
+  const d = tool.description.trim();
+  if (d === "") throw new Error(`${tool.name}: empty description`);
+  if (d.length > DESCRIPTION_MAX)
+    throw new Error(
+      `${tool.name}: description over ${DESCRIPTION_MAX} characters`,
+    );
+  if (tool.input.json().type !== "object")
+    throw new Error(`${tool.name}: input must be an object schema`);
+  return tool;
+}
