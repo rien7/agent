@@ -27,8 +27,8 @@ An LLM agent's context is finite and gets lost (sessions end, compact, switch mo
                  handoff brief schema; shell: per-session delivery ledger; references registry; recall
 @rien7/agent-memory    core (done): lines, lineage, links, guard, catalog, budget, health,
                  upkeep (plan / verify / advance with applied | nothing | failed), schedule decide;
-                 shell (next): createMemory(ports) implementing context's ContextSource
-@rien7/agent-replica   pure sync state machine with spaces, quotas, staging; IO shell; testkit
+                 stores + MemorySpace + tool/file views (done); ContextSource binding (next)
+                       (replica is the file view: createFileView over any MemoryStore)
 ```
 
 ## Storage
