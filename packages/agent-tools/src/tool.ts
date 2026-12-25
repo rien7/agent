@@ -54,7 +54,7 @@ export interface Tool<S = unknown> {
 
 export interface ToolSpec<Sh extends Shape, S>
   extends Omit<Tool<S>, "input" | "run"> {
-  readonly input: ObjectSchema<InferShape<Sh>> & { shape: Sh };
+  readonly input: ObjectSchema<InferShape<Sh>, Sh>;
   readonly run: (
     input: InferShape<Sh>,
     ctx: ToolContext<S>,
