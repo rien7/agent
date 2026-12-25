@@ -11,6 +11,8 @@ Reusable building blocks for long-lived LLM agents. Each package is designed fro
 | [`@rien7/agent-tools`](packages/agent-tools) | Tool definitions independent of runtime and transport: a checked schema (built-in `s` or any Standard Schema), coded errors with retry hints, effects, budgets (chars, timeout), scope from the binding, policies with hold/ask, masked events, a discovery catalog (search / describe / call) | `.`, `/oar` (`toHostTools`, `serveTools`), `/testkit` |
 | [`@rien7/agent-index`](packages/agent-index) | Derived full-text search over any corpus (notes, conversations): chunks with time and attributes, in-memory, SQLite FTS5 trigram and Postgres (`/pg`, optional `pg_trgm`) backends, version-based sync; the shared `SqlDatabase` and `PgClient` connection ports | backends, `syncIndex`, `/testkit` |
 
+Example: [examples/personal-agent](examples/personal-agent), a personal agent you text, composed from all six packages (about 320 lines of glue, tested end to end over oar).
+
 Design notes: [docs/memory.md](docs/memory.md), [docs/context.md](docs/context.md), [docs/tools.md](docs/tools.md), [docs/inbox.md](docs/inbox.md), [docs/run.md](docs/run.md).
 
 ```sh

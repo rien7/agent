@@ -73,7 +73,7 @@ export interface InboxText {
   moreItems(n: number): string;
   /** Earlier entries before a page shown going back. */
   moreEarlier(n: number, from: number): string;
-  /** A chat's new messages as a turn's own text: one per line, with the time, attachments named. */
+  /** A chat's new messages as a turn's own text: one per line, with the time, attachments named; a non-person author is named. */
   chat(entries: readonly ViewEntry[]): string;
 }
 
@@ -105,7 +105,11 @@ export function inboxText(prefix = ""): InboxText {
             : e.retracted
               ? " (retracted)"
               : "";
-          return `[${e.at}]${mark} ${e.text}${files}`.trimEnd();
+          const who =
+            e.author.kind === "person"
+              ? ""
+              : ` (${e.author.name ?? e.author.id})`;
+          return `[${e.at}]${who}${mark} ${e.text}${files}`.trimEnd();
         })
         .join("\n"),
   };
