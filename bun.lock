@@ -16,6 +16,21 @@
         "zod": "^4",
       },
     },
+    "examples/personal-agent": {
+      "name": "@rien7/example-personal-agent",
+      "version": "0.0.0",
+      "dependencies": {
+        "@rien7/agent-context": "workspace:*",
+        "@rien7/agent-inbox": "workspace:*",
+        "@rien7/agent-index": "workspace:*",
+        "@rien7/agent-memory": "workspace:*",
+        "@rien7/agent-run": "workspace:*",
+        "@rien7/agent-tools": "workspace:*",
+      },
+      "peerDependencies": {
+        "@botiverse/oar": ">=0.159.0",
+      },
+    },
     "packages/agent-context": {
       "name": "@rien7/agent-context",
       "version": "0.0.0",
@@ -216,6 +231,8 @@
     "@rien7/agent-run": ["@rien7/agent-run@workspace:packages/agent-run"],
 
     "@rien7/agent-tools": ["@rien7/agent-tools@workspace:packages/agent-tools"],
+
+    "@rien7/example-personal-agent": ["@rien7/example-personal-agent@workspace:examples/personal-agent"],
 
     "@silvia-odwyer/photon-node": ["@silvia-odwyer/photon-node@0.3.4", "", {}, "sha512-bnly4BKB3KDTFxrUIcgCLbaeVVS8lrAkri1pEzskpmxu9MdfGQTy8b8EgcD83ywD3RPMsIulY8xJH5Awa+t9fA=="],
 
