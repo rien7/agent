@@ -9,7 +9,7 @@
  * Pure: no IO.
  */
 
-import { type Aliases, extractRefs, type Ref } from "@rien7/context/core";
+import { type Aliases, extractRefs, type Ref } from "@rien7/agent-context/core";
 import { type Snapshot, splitLines } from "./lines.ts";
 
 /** A key that is equal for equal references: `kind/id`, or `kind/~suffix` for a short one. */
