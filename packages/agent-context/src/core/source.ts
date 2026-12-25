@@ -4,10 +4,11 @@
  * the engine asks every source at each moment and packs what they give.
  *
  * Capabilities are members that may be absent, as in oar:
- * - `resolve`: the model can fetch a block's `ref` through the host's
- *   resolve tool, so the source's blocks may be lowered without loss.
  * - `watch`: the source says when its content changed, so a host can act
  *   between turns; without it, changes are seen at the next turn.
+ *
+ * Fetching a block's `ref` is a resolver's job (`card.ts`), registered by
+ * ref kind: a block whose ref has a resolver can be lowered without loss.
  *
  * A source reads; it never writes. What the agent does is written by the
  * agent's own tools or recorded from the runtime as it happens, so a
@@ -52,8 +53,6 @@ export interface ContextSource {
   readonly id: string;
   /** The blocks for this scope. Throws when it cannot tell; never returns [] for "unknown". */
   blocks(scope: ContextScope): Promise<readonly Block[]>;
-  /** The full text behind a `ref` of one of its blocks, or null when it has none. */
-  resolve?(ref: string): Promise<string | null>;
   /** Calls `changed` when content for this conversation may have changed; returns the unsubscribe. */
   watch?(conversation: string, changed: () => void): () => void;
 }

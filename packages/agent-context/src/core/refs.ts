@@ -2,6 +2,9 @@
  * Reference grammar: how text points at a record.
  *
  * - A full reference is `<domain>:<noun>/<id>`, e.g. `agent:message/0193…`.
+ *   The id is letters, digits, `_` and `-`; written as a link target it may
+ *   also be a path (`memory:note/notes/trips.md`): segments joined by `/`,
+ *   with `.` inside a segment, never `.`/`..` segments or a trailing dot.
  * - A short reference is `<alias>:<suffix>`: the alias stands for a
  *   `<domain>:<noun>` kind (the host configures the table) and the suffix is
  *   the last {@link SHORT_LENGTH} hex digits of the record's UUID. Short
@@ -32,8 +35,9 @@ export type Ref =
     };
 
 const NAME = "[a-z][a-z0-9_-]*";
+const SEGMENT = "[A-Za-z0-9_-](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?";
 const FULL = new RegExp(
-  `^(${NAME}):([a-z][a-z0-9_]*)/([A-Za-z0-9][A-Za-z0-9_-]*)$`,
+  `^(${NAME}):([a-z][a-z0-9_]*)/(${SEGMENT}(?:/${SEGMENT})*)$`,
 );
 const SHORT = new RegExp(`^(${NAME}):([0-9a-f]{${SHORT_LENGTH}})$`);
 
@@ -94,7 +98,8 @@ export interface FoundRef {
 
 const LINK = /\[([^\]\n]*)\]\(([^)\s]+)\)/g;
 const BARE = new RegExp(
-  `(?<![\\w/:(-])${NAME}:[a-z][a-z0-9_]*/[A-Za-z0-9][A-Za-z0-9_-]*`,
+  // Not followed by more of a path: bare references are never paths.
+  `(?<![\\w/:(-])${NAME}:[a-z][a-z0-9_]*/[A-Za-z0-9][A-Za-z0-9_-]*(?![\\w/-]|\\.\\w)`,
   "g",
 );
 

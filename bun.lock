@@ -18,6 +18,15 @@
     "packages/agent-context": {
       "name": "@rien7/agent-context",
       "version": "0.0.0",
+      "dependencies": {
+        "@rien7/agent-index": "workspace:*",
+      },
+      "peerDependencies": {
+        "@botiverse/oar": ">=0.159.0",
+      },
+      "optionalPeers": [
+        "@botiverse/oar",
+      ],
     },
     "packages/agent-index": {
       "name": "@rien7/agent-index",

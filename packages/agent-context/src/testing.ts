@@ -4,6 +4,8 @@
  */
 
 import type { Block } from "./core/blocks.ts";
+import { pageText, type Resolver } from "./core/card.ts";
+import { matchesShort } from "./core/refs.ts";
 import type { ContextScope, ContextSource } from "./core/source.ts";
 import type { Observed, Surface } from "./core/surface.ts";
 import type { ContextHost, OpenRequest, SessionSink } from "./engine.ts";
@@ -11,21 +13,42 @@ import type { ContextHost, OpenRequest, SessionSink } from "./engine.ts";
 export interface ScriptedSourceOptions {
   /** Blocks per scope; a thrown error makes the source fail. */
   blocks: (scope: ContextScope) => readonly Block[];
-  /** Refs it can resolve: ref → full text. */
-  refs?: Readonly<Record<string, string>>;
 }
 
 export function scriptedSource(
   id: string,
   options: ScriptedSourceOptions,
 ): ContextSource {
-  const source: ContextSource = {
+  return { id, blocks: async (scope) => options.blocks(scope) };
+}
+
+/** A resolver over fixed records: full ref → text. Short refs find by id suffix. */
+export function scriptedResolver(
+  kinds: readonly string[],
+  records: Readonly<Record<string, string>>,
+  id = "scripted",
+): Resolver {
+  return {
     id,
-    blocks: async (scope) => options.blocks(scope),
+    kinds,
+    async resolve(ref, { budget, cursor }) {
+      const text = records[ref.text];
+      if (text === undefined) return null;
+      const page = pageText(text, budget, cursor);
+      return {
+        ref: ref.text,
+        kind: ref.kind,
+        text: page.text,
+        ...(page.more === undefined ? {} : { more: page.more }),
+      };
+    },
+    async find(kind, suffix) {
+      return Object.keys(records)
+        .filter((r) => r.startsWith(`${kind}/`))
+        .map((r) => r.slice(kind.length + 1))
+        .filter((rid) => matchesShort(rid, suffix));
+    },
   };
-  const refs = options.refs;
-  if (refs) source.resolve = async (ref) => refs[ref] ?? null;
-  return source;
 }
 
 export interface ScriptedHost extends ContextHost {

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createMemoryIndex } from "@rien7/agent-index";
 import type { Block, ContextScope, Surface } from "../src/core/index.ts";
 import {
   type ContextEngine,
@@ -8,6 +9,7 @@ import {
 } from "../src/engine.ts";
 import {
   type ConversationMessage,
+  conversationResolver,
   conversationSource,
   traceSource,
 } from "../src/sources/index.ts";
@@ -319,5 +321,117 @@ describe("engine: lifecycle", () => {
     const r = await say("m2", "b");
     expect(r.failed).toEqual([{ source: "memory", error: "memory offline" }]);
     expect(r.text).toBe("b");
+  });
+});
+
+describe("engine: references and recall", () => {
+  const uuid = "0193f0a0-0000-7000-8000-000000000042";
+  const ref = `chat:message/${uuid}`;
+  const archive = () => {
+    const data = new Map<string, ConversationMessage[]>([
+      [
+        "c",
+        [
+          {
+            id: uuid,
+            ref,
+            from: "person",
+            at: "2026-12-25T09:00:00.000Z",
+            text: "订青岛的酒店",
+          },
+        ],
+      ],
+    ]);
+    return {
+      data,
+      versions: async () => new Map([...data].map(([k, v]) => [k, v.length])),
+      messages: async (c: string) => data.get(c) ?? [],
+      get: async (r: string) => {
+        const m = data.get("c")?.find((x) => x.ref === r);
+        return m ? { ...m, conversation: "c" } : null;
+      },
+      find: async (suffix: string) =>
+        (data.get("c") ?? [])
+          .map((m) => m.ref)
+          .filter((r) => r.replaceAll("-", "").endsWith(suffix)),
+    };
+  };
+  const big = scriptedSource("quote", {
+    blocks: (scope) =>
+      scope.opening
+        ? []
+        : [
+            {
+              id: "quote.msg",
+              source: "quote",
+              delivery: "turn",
+              text: "长".repeat(3000),
+              summary: "一条很长的消息",
+              ref,
+            },
+          ],
+  });
+
+  test("tools exist with resolvers or recall; refs go short; lowered blocks stay retrievable; recall syncs at idle", async () => {
+    const a = archive();
+    const index = createMemoryIndex();
+    const host = scriptedHost({ opening: { mode: "append" }, window: 128_000 });
+    const engine = createContext({
+      host,
+      store: memoryContextStore(),
+      sources: [big],
+      resolvers: [
+        conversationResolver({ archive: a, kinds: ["chat:message"] }),
+      ],
+      recall: { index, archive: a },
+      aliases: { m: "chat:message" },
+    });
+    expect(engine.tools?.map((t) => t.name)).toEqual([
+      "context_resolve",
+      "context_search",
+      "context_read",
+    ]);
+    const r = await engine.send("c", { id: "m1", text: "hi" });
+    expect(r.text).toBe(
+      '<context id="quote.msg" source="quote" ref="m:0000000042" level="summary">一条很长的消息</context>\n\nhi',
+    );
+    const ledger = await engine.ledger("c");
+    expect(ledger?.entries[0]).toMatchObject({
+      id: "quote.msg",
+      level: "summary",
+      retrievable: true,
+    });
+    // Still held: not sent again while unchanged.
+    expect((await engine.send("c", { id: "m2", text: "again" })).text).toBe(
+      "again",
+    );
+
+    expect(
+      await engine.resolve("m:0000000042", { conversation: "c" }),
+    ).toMatchObject({ ok: true, card: { text: "订青岛的酒店" } });
+
+    await engine.idle("c", { kind: "turn_end", queued: false });
+    await settle();
+    const hits = await index.search({ text: "青岛", limit: 5 });
+    expect(hits.map((h) => h.chunkId)).toEqual([uuid]);
+    expect(await engine.sync()).toEqual({ upserted: [], removed: [] });
+  });
+
+  test("without resolvers there are no tools, and a lowered block is not held", async () => {
+    const host = scriptedHost({ opening: { mode: "append" }, window: 128_000 });
+    const engine = createContext({
+      host,
+      store: memoryContextStore(),
+      sources: [big],
+    });
+    expect(engine.tools).toBeUndefined();
+    expect(await engine.sync()).toBeNull();
+    const r = await engine.send("c", { id: "m1", text: "hi" });
+    expect(r.text).toContain(`ref="${ref}" level="summary"`);
+    expect((await engine.ledger("c"))?.entries[0]?.retrievable).toBe(false);
+    expect(await engine.resolve(ref, { conversation: "c" })).toEqual({
+      ok: false,
+      error: "unknown_kind",
+    });
   });
 });
