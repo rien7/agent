@@ -94,14 +94,16 @@ export interface ApplyOptions {
 }
 
 export interface Loaded {
+  /** Live documents' content. */
   snapshot: Snapshot;
+  /** Every document's info, soft-deleted ones included (`deleted: true`). */
   docs: Map<string, DocInfo>;
 }
 
 export interface MemorySpace {
   readonly store: MemoryStore;
   readonly policy: MemoryPolicy;
-  /** Live documents. */
+  /** Current documents: live content plus every document's info. */
   load(signal?: AbortSignal): Promise<Loaded>;
   /** Live line metadata (tombstones excluded). */
   meta(): Promise<Map<string, LineMeta>>;

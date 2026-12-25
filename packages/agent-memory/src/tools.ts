@@ -9,8 +9,10 @@
  * work, so models already know how to use it.
  */
 
+import { type SearchIndex, syncIndex } from "@rien7/agent-index";
 import { defaultLayout, type Layout } from "./core/catalog.ts";
 import type { Attribution } from "./core/lineage.ts";
+import { memoryCorpus } from "./index-corpus.ts";
 import { inLayout, type MemorySpace, type Stage } from "./space.ts";
 
 export interface ToolDef<A = Record<string, unknown>> {
@@ -125,7 +127,8 @@ function build(access: Access, prefix: string): ToolDef[] {
     const search = access.search;
     tools.push({
       name: `${prefix}search`,
-      description: "Search memory documents for a substring.",
+      description:
+        "Search memory lines. Every space-separated term must occur in the line.",
       inputSchema: schema(
         { q: str, limit: { type: "integer", minimum: 1, maximum: 100 } },
         ["q"],
@@ -142,13 +145,44 @@ function build(access: Access, prefix: string): ToolDef[] {
   return tools;
 }
 
-/** Tools over the live memory: every write goes through `space.apply`. */
+/**
+ * Tools over the live memory: every write goes through `space.apply`.
+ *
+ * With an `index`, search syncs it first (only changed notes are re-read)
+ * and returns lines with their author and time; otherwise it falls back to
+ * the store's own search, when the store has one.
+ */
 export function memoryTools(
   space: MemorySpace,
-  options: { prefix?: string } = {},
+  options: { prefix?: string; index?: SearchIndex; source?: string } = {},
 ): ToolDef[] {
   const layout = space.policy.layout;
-  const search = space.store.search;
+  const index = options.index;
+  const corpus = index
+    ? memoryCorpus(space, options.source ? { source: options.source } : {})
+    : null;
+  const storeSearch = space.store.search;
+  const search =
+    index && corpus
+      ? async (q: string, limit: number) => {
+          await syncIndex(index, corpus);
+          const hits = await index.search({
+            text: q,
+            sources: [corpus.source],
+            limit,
+          });
+          return hits.map((h) => ({
+            key: h.key,
+            line: h.attrs?.line ?? null,
+            text: h.text,
+            ...(h.attrs?.author ? { author: h.attrs.author } : {}),
+            ...(h.at ? { at: h.at } : {}),
+          }));
+        }
+      : storeSearch
+        ? (q: string, limit: number) =>
+            storeSearch.call(space.store, q, { limit })
+        : undefined;
   return build(
     {
       keys: async () => [...(await space.load()).snapshot.keys()].sort(),
@@ -182,12 +216,7 @@ export function memoryTools(
           };
         return { ok: false, error: "rejected", detail: r.detail };
       },
-      ...(search
-        ? {
-            search: (q: string, limit: number) =>
-              search.call(space.store, q, { limit }),
-          }
-        : {}),
+      ...(search ? { search } : {}),
     },
     options.prefix ?? "memory_",
   );
