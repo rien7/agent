@@ -86,10 +86,11 @@ export function oarDriver(options: OarDriverOptions): Driver {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-    async steer(text) {
+    async steer(text, images) {
       const s = current?.session;
       if (!s?.steer) return false;
-      return (await s.steer(text)).kind === "accepted";
+      const r = await s.steer(text, images?.length ? { images } : undefined);
+      return r.kind === "accepted";
     },
     async abort() {
       await current?.session.abort();

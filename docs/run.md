@@ -38,12 +38,22 @@
 
 The numbers are defaults, carried over from agent-center and Raft; each is an option.
 
+## Chat mode
+
+`createRun({ chat: streamId })` is for an agent people text, like messaging a contact. The person texts; the agent answers with as many messages as it wants (`message_post`, one call per message), at the moments it chooses, or with none. Its own output text is not sent: it is its thinking.
+
+- **Input:** the chat's new messages are the turn's own text, as they were written, one per line with the time, attachments named. Images among the attachments go with it (`image(attachment)` maps one to a path; default: an image media type with an absolute path as uri). Give the inbox source `inline: () => [chat]` so the messages are not repeated in the context; the chat's recent read messages still repeat once per session.
+- **During a turn:** a new text is steered in as it is, and counts as read. Where the runtime cannot steer, it waits for the next turn; a post written before the agent saw it is held (`held`) so the agent can reconsider.
+- **Replies:** the tools' default target is the chat. No reply is a choice: `inbox_done`; a turn that ends with neither is reminded once.
+- **Bursts** end sooner: `quietMs` 300, `maxWaitMs` 2000, unless `wake` sets them.
+- Other streams (a task's reports, say) are still woken for, and named in the turn's text after the chat's messages.
+
 ## API
 
 ```ts
 const run = createRun({
   reader, conversation, inbox, engine, driver, source?,
-  wake?, policies?, store?, text?, words?, onApproval?,
+  wake?, policies?, store?, text?, words?, chat?, image?, onApproval?,
   watchdogMs?, noticeMs?, graceMs?, tickMs?, recoverAttempts?, now?, id?,
 })
 run.start() / stop() / close() / poke()
@@ -52,7 +62,7 @@ run.focus()        // for inboxSource({ focus: () => run.focus() })
 run.background(name, task) / current() / on(listener)
 ```
 
-- **Driver port:** `{ bind, events, steer, abort, close }`. It reports `activity`, `turn_ended`, `approval`, `approval_answered` and `exited` for the root agent.
+- **Driver port:** `{ bind, events, steer(text, images?), abort, close }`. It reports `activity`, `turn_ended`, `approval`, `approval_answered` and `exited` for the root agent.
   - `/oar` has `oarDriver({ engine, live, conversation })`. It follows the engine's current session, and on a new session it replays that session's retained events, so a turn that ended before the bind is not missed.
   - `/testkit` has `driverContract`; `/testing` has `scriptedDriver`.
 - **Words:** what the run says (a turn's text, notices, the default reminder) comes from `inboxText()` of `@rien7/agent-inbox`; pass `words: inboxText(prefix)` (and `answerReminder({ text })` in your own policies) when the tools have a prefix.

@@ -324,7 +324,10 @@ export function oarHost(input: OarHostOptions): ContextHost & {
     send: async (request) => {
       const entry = live.get(request.session);
       if (!entry) throw new Error(`no live session ${request.session}`);
-      const r = await entry.session.prompt(request.text);
+      const r = await entry.session.prompt(
+        request.text,
+        request.images?.length ? { images: request.images } : undefined,
+      );
       if (r.kind === "rejected")
         throw new Error(`prompt rejected (${r.code}): ${r.reason}`);
     },

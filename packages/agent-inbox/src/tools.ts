@@ -73,6 +73,8 @@ export interface InboxText {
   moreItems(n: number): string;
   /** Earlier entries before a page shown going back. */
   moreEarlier(n: number, from: number): string;
+  /** A chat's new messages as a turn's own text: one per line, with the time, attachments named. */
+  chat(entries: readonly ViewEntry[]): string;
 }
 
 export function inboxText(prefix = ""): InboxText {
@@ -92,6 +94,20 @@ export function inboxText(prefix = ""): InboxText {
     moreItems: (n) => `${n} more: ${t.check} lists them all.`,
     moreEarlier: (n, from) =>
       `${n} earlier: ${t.read} with before=${from} pages back.`,
+    chat: (entries) =>
+      entries
+        .map((e) => {
+          const files = e.attachments?.length
+            ? ` [${e.attachments.map((a) => a.name).join(", ")}]`
+            : "";
+          const mark = e.edited
+            ? " (edited)"
+            : e.retracted
+              ? " (retracted)"
+              : "";
+          return `[${e.at}]${mark} ${e.text}${files}`.trimEnd();
+        })
+        .join("\n"),
   };
 }
 

@@ -55,12 +55,7 @@ export interface ScriptedHost extends ContextHost {
   surface: Surface;
   opens: (OpenRequest & { session: string })[];
   resumes: (OpenRequest & { session: string })[];
-  sends: {
-    conversation: string;
-    session: string;
-    messageId: string;
-    text: string;
-  }[];
+  sends: Parameters<ContextHost["send"]>[0][];
   compactions: string[];
   closed: string[];
   /** What `observed` reports, per session (default: nothing known). */

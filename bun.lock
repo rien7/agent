@@ -58,6 +58,7 @@
       "dependencies": {
         "@rien7/agent-context": "workspace:*",
         "@rien7/agent-inbox": "workspace:*",
+        "@rien7/agent-tools": "workspace:*",
       },
       "peerDependencies": {
         "@botiverse/oar": ">=0.159.0",
