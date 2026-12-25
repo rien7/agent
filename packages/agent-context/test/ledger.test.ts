@@ -255,6 +255,7 @@ describe("decide", () => {
       ).toEqual({
         action: "recycle",
         reason: "drift",
+        warm: true,
       });
     }
   });
@@ -284,6 +285,7 @@ describe("decide", () => {
     ).toEqual({
       action: "recycle",
       reason: "compactions",
+      warm: true,
     });
     l = { ...l, used: { tokens: budget.turnTotal, compactions: 2 } };
     expect(
@@ -297,6 +299,7 @@ describe("decide", () => {
     ).toEqual({
       action: "recycle",
       reason: "turn_total",
+      warm: true,
     });
     l = markRecycle(l, "drift_overflow", at(4));
     expect(
@@ -310,6 +313,7 @@ describe("decide", () => {
     ).toEqual({
       action: "recycle",
       reason: "drift_overflow",
+      warm: true,
     });
     expect(markRecycle(l, "cold", at(9)).recycle?.reason).toBe(
       "drift_overflow",
@@ -337,6 +341,7 @@ describe("decide", () => {
     ).toEqual({
       action: "recycle",
       reason: "cold",
+      warm: false,
     });
     expect(
       decide({

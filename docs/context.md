@@ -12,8 +12,8 @@ Discussed and built in this order; each depends only on the ones above it.
 | 2 | budget + pack | Budgets from the window; which blocks go out at which level | done (`core/budget`, `core/pack`, `core/render`) |
 | 3 | surface | What a runtime can do, by presence, filled from oar declarations | done (`core/surface`, `/oar`) |
 | 4 | ledger + lifecycle | What the session's context still holds; when to refresh or recycle | done (`core/ledger`, `core/lifecycle`) |
-| 5 | brief | The handoff written before a session is retired | next |
-| 6 | references + recall | Resolve refs to cards; search old conversation after compaction (over `@rien7/agent-index`) | |
+| 5 | sources + engine | Where context comes from; the pieces run together, a recycled session opening from the same sources | done (`core/source`, `core/plan`, `core/trace`, engine, `/sources`, `/oar` host, `/testkit`, `/testing`) |
+| 6 | references + recall | Resolve refs to cards; search old conversation after compaction (over `@rien7/agent-index`) | next |
 
 ## Decisions
 
@@ -24,8 +24,12 @@ Discussed and built in this order; each depends only on the ones above it.
 5. **Budgets are shares of the context window** (`deriveContextBudget`), calibrated later from measured `TurnRecord` sizes.
 6. **What the context still holds is not re-sent.** A once key already delivered, or a turn block whose content is unchanged since its last delivery, is skipped, as long as the message carrying it is still in context (piece 4 voids entries whose carrier was compacted away, so they go out again).
 7. **Tools are never text.** Tool definitions go through the runtime's tool registration (piece 3), not into context blocks. The tool set is fixed when a session opens; changes the runtime cannot take wait for the next open.
-8. **Refresh before recycle.** Resuming with the current opening clears stable drift without losing the conversation or writing a brief, where the runtime applies it (at once, or at the next compaction). A new session is only for what refresh cannot fix: no refresh, `turnTotal` spent, too many compactions, cold idle.
-9. **The surface declares, the host acts.** Surface functions say what to do (open with this option, refresh, recycle, defer a tool change); the host does it. Per-turn context needs no capability: it is joined to the user's text, so the runtime's own transcript holds it verbatim.
+8. **Refresh before recycle.** Resuming with the current opening clears stable drift without losing the conversation, where the runtime applies it (at once, or at the next compaction). A new session is only for what refresh cannot fix: no refresh, `turnTotal` spent, too many compactions, cold idle.
+9. **The surface declares, the host acts.** Surface functions say what to do (open with this option, refresh, recycle, defer a tool change); the host does it. Per-turn context needs no capability: it is joined to the user's text, so the runtime's own transcript holds it verbatim. The engine (piece 5) is the host's side done once: it acts through a `ContextHost` port.
+10. **No handoff step.** Nobody writes a brief when a session is retired: a recycled session opens from the same sources as any other, told that it replaces one (`scope.opening`). Where the work was is read from what was written while working: the host's own objects, the conversation, and the runtime's trace (todo list, actions, last words). Nothing depends on a hidden turn, so a crash loses nothing, and the opening carries no announcement (a "you were recycled" header made fresh sessions run recovery rituals instead of answering).
+11. **Sources read, owners write.** A source never writes. Memory is written by the agent's memory tools; the todo list by the runtime's own todo tool, read back as it is written; the host's objects by the host's tools.
+12. **The host owns what is shared; the runtime keeps the scratch.** A host declares what it owns (`owns: { memory, schedule }`) and the runtime's own version is turned off (oar's `nativeMemoryDefault`, else the runtime's known switch; native scheduling tools disallowed). Scratch stays with the runtime (todo lists, sub-agents, in-turn shells) and is only read back.
+13. **Unknown is not empty.** A source that fails is reported, never taken as having nothing. A recycle whose opening cannot be built (or whose open fails) keeps the old session and holds recycles back for `retryMs` (6 h); at a turn, a failed source's stable content is kept out of the delta.
 
 ## Budgets
 
@@ -75,6 +79,36 @@ Measured in oar 0.159.1 (pinned by `test/oar.test.ts`):
 
 No runtime declares `compactionEvents` yet (unmeasured); refresh at compaction is still safe without it, since until a compaction is seen deltas keep going out and drift past the threshold recycles.
 
+## Sources
+
+`ContextSource { id, blocks(scope), resolve?, watch? }`: capabilities by presence. `scope.opening` is present only while a new session's opening is built (`reason: new | recycle`, `warm`, the `previous` session, the `trigger` message); sources return `opening` blocks only then. Every source passes `sourceContract` (`/testkit`): well-formed blocks naming the source, opening blocks only in an opening, the same scope gives the same blocks, every ref it gives resolves.
+
+A block may carry `standing` (`live` state read now, the agent's `own` earlier notes, a `record` of what happened) and neutral `attrs`; the default renderer writes both as attributes, so the model weighs an old note against live state without being told how.
+
+| Source | Package | Gives |
+| --- | --- | --- |
+| `memorySource(space)` | `@rien7/agent-memory` | stable: the entry note (ref `memory:doc/<key>`), the notes catalog (`- key: title`, no times so edits elsewhere are not drift); every note resolves |
+| `conversationSource({ log })` | `/sources` | opening: the last messages (`record`); a person's message after the agent's last one whose turn did not complete is marked `state` failed / stopped / interrupted / unanswered and kept first; the trigger is left out |
+| `traceSource({ read })` | `/sources` | opening, on a recycle: the replaced session's last actions (`record`, failed ones `!`); when warm, the open steps of its todo list if written within 2 h (`own`) and its last words of its last turns (`own`) |
+| the host's own | the host | e.g. its work items, open questions, running workers, as `live` blocks |
+
+The trace (`core/trace`) is recorded from the runtime's events as they happen: tool calls with a one-line detail and failure, the text after a turn's last tool call, and the todo list (`core/plan`: `TodoWrite`, `update_plan`, codex `turn/plan/updated`, ACP `plan`; each call replaces the list).
+
+## Engine
+
+`createContext({ host, sources, store, owns?, policy?, shares?, renderer?, resolvable? })`:
+
+| Call | Does |
+| --- | --- |
+| `open(conversation)` / the first `send` | asks every source for an opening; packs stable + opening blocks; opens through the host with the owned capabilities and a sink for the session's events |
+| `send(conversation, { id, text })` | asks the sources; packs turn and once blocks the context does not hold, plus the stable delta; prepends them; records the exact text with the message (a retry sends it again verbatim); sends |
+| `idle(conversation, turn_end \| tick)` | `decide`; compacts, refreshes (resume with the current opening) or recycles. A recycle builds the new opening first and keeps the old session when any source fails or the open fails |
+| `recycle(conversation, switch \| restart)` | the host needs a new session now (model or runtime changed, cannot resume) |
+| `record` / `compacted` | the runtime's events; the oar host feeds them through the sink, and late events of a replaced session are ignored |
+| `resolve(ref)` | the first source that has it, for the host's resolve tool |
+
+Ports: `ContextHost { surface, open, resume?, send, compact?, close, observed }` (`oarHost` in `/oar`), `ContextStore { get, put }` (JSON; `memoryContextStore`). Operations on one conversation run one at a time. Without an opening option the opening goes with the first message and again after each compaction.
+
 ## Ledger
 
 One per session, persisted as JSON (`ledgerToJson` / `ledgerFromJson`) in the host's state store.
@@ -87,7 +121,7 @@ One per session, persisted as JSON (`ledgerToJson` / `ledgerFromJson`) in the ho
 
 ## Lifecycle
 
-`decide({ event, ledger, surface, budget, drift, observed })` → `none`, `refresh`, `recycle(reason)`, or `wait(due)` when input is queued. Decisions are acted on only at an idle point (a turn ended with nothing queued, or a tick while nothing runs); the brief is written in the background and input arriving meanwhile waits for the new session.
+`decide({ event, ledger, surface, budget, drift, observed })` → `none`, `compact`, `refresh`, `recycle(reason, warm)`, or `wait(due)` when input is queued. Decisions are acted on only at an idle point (a turn ended with nothing queued, or a tick while nothing runs). Nothing is decided on unknown usage. A recycle is `warm` unless the session went cold. After a failed recycle, recycles are held back for `retryMs` (6 h), except the host's own (`switch`, `restart`); a refresh still happens.
 
 | Due | When |
 | --- | --- |
@@ -96,7 +130,9 @@ One per session, persisted as JSON (`ledgerToJson` / `ledgerFromJson`) in the ho
 | `turn_total` | this epoch's turn tokens ≥ `turnTotal` |
 | `refresh` | drift ≥ `budget.drift` and the opening applies at once on resume |
 | `drift` | drift ≥ `budget.drift` otherwise (refresh only at compaction, or not at all) |
-| `cold` | on a tick: idle ≥ 60 min and context ≥ 50% of the window (the cache is gone; recycle instead of recomputing) |
+| `cold` | on a tick: idle ≥ 60 min (12 min when the runtime reports a five-minute cache) and context ≥ 50% of the window (the cache is gone; recycle instead of recomputing) |
+| `compact` | the host can ask for one, the context is ≥ 60% of the window, and none was asked for in this epoch |
+| `switch`, `restart` | marked by the host (`engine.recycle`) |
 
 ## From alma
 
@@ -104,5 +140,9 @@ Taken: per-turn context stored and replayed verbatim, first record wins; once st
 
 ## Open
 
-- The brief (piece 5): written by a separate call before recycling (proposed), validated and retried.
+- References and recall (piece 6): a resolve tool over `engine.resolve`, a conversation corpus over `@rien7/agent-index`.
+- Memory lines the agent wrote in this session (and epoch) need not come back in the delta: lineage knows the writer, the memory source does not use it yet.
+- Opening priorities across sources (memory vs. conversation vs. trace vs. the host's) are set per source; calibrate on real openings.
+- `refresh_at_compaction` runtimes: the engine does not yet resume with the current opening ahead of a compaction, so their drift recycles.
+- Files the agent touched (raft re-reads them live into the opening) need a filesystem source; not built.
 - Calibrating token rates from measured usage (`observe`): record first, adjust later.

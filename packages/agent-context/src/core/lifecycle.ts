@@ -1,10 +1,23 @@
 /**
- * Lifecycle: when a session should be refreshed (resumed with the current
- * opening) or recycled (a brief, then a new session). Decisions are only
- * acted on at an idle point: a turn ended with no input queued, or a tick
- * while nothing runs. Then the brief is written in the background and input
- * that arrives meanwhile waits for the new session, so nobody waits on a
- * recycle unless they write during it.
+ * Lifecycle: when a session should be compacted, refreshed (resumed with
+ * the current opening) or recycled (a new session that opens from the same
+ * sources). Decisions are only acted on at an idle point: a turn ended with
+ * no input queued, or a tick while nothing runs.
+ *
+ * In order:
+ * 1. A recycle, unless one failed within `retryMs` (then the session goes
+ *    on; a host-requested `switch` or `restart` is never held back):
+ *    marked earlier, too many compactions, the epoch's turn context spent,
+ *    stable drift (a refresh where the runtime applies one at once), or a
+ *    cold session (idle past the cache's life with a large context).
+ * 2. A compaction, where the host can ask for one: the context is past
+ *    `compactShare` of the window and none was asked for in this epoch.
+ *
+ * Nothing is decided on unknown facts: without a reported token count there
+ * is no cold recycle and no compaction.
+ *
+ * A recycle is `warm` unless the session went cold: the agent was working
+ * recently, so its own notes and todo list are still worth carrying over.
  *
  * Pure: no IO.
  */
@@ -19,14 +32,23 @@ export interface LifecyclePolicy {
   compactions: number;
   /** Idle this long with a large context: the cache is gone, recycle instead of recomputing it. */
   coldIdleMs: number;
+  /** The same, when the runtime reports a five-minute cache. */
+  coldIdleShortCacheMs: number;
   /** "Large": context tokens at least this share of the window. */
   coldShare: number;
+  /** Ask for a compaction at an idle point past this share of the window. */
+  compactShare: number;
+  /** After a recycle failed, hold further recycles back this long. */
+  retryMs: number;
 }
 
 export const defaultLifecyclePolicy: LifecyclePolicy = {
   compactions: 3,
   coldIdleMs: 60 * 60_000,
+  coldIdleShortCacheMs: 12 * 60_000,
   coldShare: 0.5,
+  compactShare: 0.6,
+  retryMs: 6 * 60 * 60_000,
 };
 
 export type LifecycleEvent =
@@ -35,13 +57,17 @@ export type LifecycleEvent =
   /** A periodic check while nothing runs. */
   | { kind: "tick"; at: string };
 
+export type Due = "refresh" | "compact" | RecycleReason;
+
 export type Decision =
   | { action: "none" }
   /** Resume with the current opening: clears stable drift, keeps the conversation. */
   | { action: "refresh" }
-  | { action: "recycle"; reason: RecycleReason }
+  /** Ask the runtime to compact now. */
+  | { action: "compact" }
+  | { action: "recycle"; reason: RecycleReason; warm: boolean }
   /** Something is due but input is queued: decide again at the next idle point. */
-  | { action: "wait"; due: "refresh" | RecycleReason };
+  | { action: "wait"; due: Due };
 
 export interface DecideInput {
   event: LifecycleEvent;
@@ -54,35 +80,57 @@ export interface DecideInput {
   policy?: Partial<LifecyclePolicy>;
 }
 
-export function decide(input: DecideInput): Decision {
-  const policy = { ...defaultLifecyclePolicy, ...input.policy };
-  const { ledger, event } = input;
-  const due = dueAction(input, policy);
-  if (due === null) return { action: "none" };
-  if (event.kind === "turn_end" && event.queued) return { action: "wait", due };
-  return due === "refresh"
-    ? { action: "refresh" }
-    : { action: "recycle", reason: due };
+const HOST_REQUESTED: ReadonlySet<RecycleReason> = new Set([
+  "switch",
+  "restart",
+]);
 
-  function dueAction(
-    i: DecideInput,
-    p: LifecyclePolicy,
-  ): "refresh" | RecycleReason | null {
-    if (ledger.recycle) return ledger.recycle.reason;
-    if (ledger.used.compactions >= p.compactions) return "compactions";
-    if (ledger.used.tokens >= i.budget.turnTotal) return "turn_total";
-    if (i.drift.driftTokens >= i.budget.drift)
-      return driftRemedy(i.surface) === "refresh" ? "refresh" : "drift";
-    if (event.kind === "tick" && ledger.lastTurnAt !== null) {
-      const idle = Date.parse(event.at) - Date.parse(ledger.lastTurnAt);
-      const tokens = i.observed?.tokens ?? null;
+export function decide(input: DecideInput): Decision {
+  const p = { ...defaultLifecyclePolicy, ...input.policy };
+  const { ledger, event, budget } = input;
+  const now = Date.parse(event.at);
+  const tokens = input.observed?.tokens ?? null;
+  const held =
+    ledger.recycleFailed !== null &&
+    now - Date.parse(ledger.recycleFailed) < p.retryMs;
+
+  const due = ((): Due | null => {
+    if (ledger.recycle && (!held || HOST_REQUESTED.has(ledger.recycle.reason)))
+      return ledger.recycle.reason;
+    if (!held) {
+      if (ledger.used.compactions >= p.compactions) return "compactions";
+      if (ledger.used.tokens >= budget.turnTotal) return "turn_total";
+    }
+    if (input.drift.driftTokens >= budget.drift) {
+      if (driftRemedy(input.surface) === "refresh") return "refresh";
+      if (!held) return "drift";
+    }
+    if (!held && event.kind === "tick" && ledger.lastTurnAt !== null) {
+      const idle = now - Date.parse(ledger.lastTurnAt);
+      const limit =
+        input.observed?.cacheTtl === "5m"
+          ? p.coldIdleShortCacheMs
+          : p.coldIdleMs;
       if (
-        idle >= p.coldIdleMs &&
+        idle >= limit &&
         tokens !== null &&
-        tokens >= p.coldShare * i.budget.window
+        tokens >= p.coldShare * budget.window
       )
         return "cold";
     }
+    if (
+      input.surface.manualCompaction &&
+      tokens !== null &&
+      tokens >= p.compactShare * budget.window &&
+      ledger.compactAsked !== ledger.epoch
+    )
+      return "compact";
     return null;
-  }
+  })();
+
+  if (due === null) return { action: "none" };
+  if (event.kind === "turn_end" && event.queued) return { action: "wait", due };
+  if (due === "refresh") return { action: "refresh" };
+  if (due === "compact") return { action: "compact" };
+  return { action: "recycle", reason: due, warm: due !== "cold" };
 }

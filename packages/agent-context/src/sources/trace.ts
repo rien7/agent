@@ -1,0 +1,127 @@
+/**
+ * Where the agent was, from the engine's trace (`core/trace.ts`), for a
+ * session that replaces another:
+ * - `trace.plan`: the open steps of the todo list the agent last wrote, when
+ *   the recycle is warm, the list is the replaced session's and is recent;
+ *   standing `own`.
+ * - `trace.actions`: the replaced session's last actions, failed ones
+ *   prefixed with `!`; standing `record`. Longer when warm.
+ * - `trace.note.N`: the agent's last words of its last turns, when warm;
+ *   standing `own`.
+ *
+ * Nothing on a conversation's first session or at a turn: the trace is what
+ * the session itself just did.
+ */
+
+import type { Block } from "../core/blocks.ts";
+import type { ContextScope, ContextSource } from "../core/source.ts";
+import { fitLines } from "../core/tokens.ts";
+import type { Trace } from "../core/trace.ts";
+
+export interface TraceSourceOptions {
+  /** The engine's trace for a conversation: `engine.trace` or a read of the same store. */
+  read(conversation: string): Promise<Trace | null>;
+  /** A todo list older than this is not shown; default 2 h. */
+  planMaxAgeMs?: number;
+  /** Actions shown; default 15, warm 30. */
+  actions?: number;
+  warmActions?: number;
+  /** Last notes shown when warm; default 2. */
+  notes?: number;
+  /** Tokens per note; default 400. */
+  noteTokens?: number;
+  id?: string;
+}
+
+const time = (iso: string) => (iso.length >= 19 ? iso.slice(11, 19) : iso);
+
+export function traceSource(options: TraceSourceOptions): ContextSource {
+  const id = options.id ?? "trace";
+  const maxAge = options.planMaxAgeMs ?? 2 * 60 * 60_000;
+  return {
+    id,
+    async blocks(scope: ContextScope): Promise<readonly Block[]> {
+      const opening = scope.opening;
+      if (!opening || opening.reason !== "recycle" || !opening.previous)
+        return [];
+      const trace = await options.read(scope.conversation);
+      if (!trace) return [];
+      const previous = opening.previous;
+      const out: Block[] = [];
+
+      const plan = trace.plan;
+      if (
+        opening.warm &&
+        plan &&
+        plan.session === previous &&
+        Date.parse(scope.now) - Date.parse(plan.at) <= maxAge
+      ) {
+        const open = plan.steps.filter((s) => s.state !== "done");
+        if (open.length > 0)
+          out.push({
+            id: `${id}.plan`,
+            source: id,
+            delivery: "opening",
+            standing: "own",
+            priority: 20,
+            attrs: { at: plan.at, open: `${open.length}/${plan.steps.length}` },
+            text: open
+              .map((s) => `[${s.state === "active" ? "~" : " "}] ${s.text}`)
+              .join("\n"),
+          });
+      }
+
+      const limit = opening.warm
+        ? (options.warmActions ?? 30)
+        : (options.actions ?? 15);
+      const actions = trace.actions
+        .filter((a) => a.session === previous)
+        .slice(-limit);
+      if (actions.length > 0) {
+        const failed = actions.filter((a) => a.failed).length;
+        out.push({
+          id: `${id}.actions`,
+          source: id,
+          delivery: "opening",
+          standing: "record",
+          priority: 10,
+          attrs: {
+            from: (actions[0] as { at: string }).at,
+            to: (actions[actions.length - 1] as { at: string }).at,
+            total: String(actions.length),
+            ...(failed ? { failed: String(failed) } : {}),
+          },
+          summary: `${actions.length} actions${failed ? `, ${failed} failed` : ""}`,
+          text: actions
+            .map(
+              (a) =>
+                `${a.failed ? "! " : ""}${time(a.at)} ${a.tool}${a.detail ? ` ${a.detail}` : ""}`,
+            )
+            .join("\n"),
+        });
+      }
+
+      if (opening.warm) {
+        const notes = trace.notes
+          .filter((n) => n.session === previous)
+          .slice(-(options.notes ?? 2));
+        notes.forEach((n, i) => {
+          const fit = fitLines(n.text, options.noteTokens ?? 400);
+          out.push({
+            id: `${id}.note.${i}`,
+            source: id,
+            delivery: "opening",
+            standing: "own",
+            priority: i,
+            attrs: {
+              at: n.at,
+              ...(fit.complete ? {} : { cut: String(fit.omittedLines) }),
+            },
+            text: fit.text,
+          });
+        });
+      }
+      return out;
+    },
+  };
+}
