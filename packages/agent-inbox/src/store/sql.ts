@@ -1,0 +1,368 @@
+/**
+ * One SQL implementation of the store port for SQLite and Postgres: the
+ * statements are portable (`?` placeholders, `ON CONFLICT` upserts, JSON as
+ * text); the dialect only changes placeholders, locking and the DDL types.
+ */
+
+import type {
+  Cursor,
+  Delivery,
+  Entry,
+  ExternalRef,
+  Member,
+  Stream,
+  StreamState,
+} from "../types.ts";
+import type { InboxTx } from "./types.ts";
+
+export type SqlValue = string | number | null;
+export type Exec = (
+  sql: string,
+  params?: SqlValue[],
+) => Promise<Record<string, unknown>[]>;
+export type Dialect = "sqlite" | "pg";
+
+export function checkPrefix(prefix: string): string {
+  if (!/^[a-z_][a-z0-9_]*$/i.test(prefix))
+    throw new Error(`invalid prefix: ${prefix}`);
+  return prefix;
+}
+
+export function schema(p: string): string[] {
+  return [
+    `CREATE TABLE IF NOT EXISTS ${p}stream (
+      id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT, parent TEXT, settle TEXT,
+      members TEXT NOT NULL, bindings TEXT NOT NULL,
+      seq INTEGER NOT NULL DEFAULT 0, last_at TEXT)`,
+    `CREATE TABLE IF NOT EXISTS ${p}member (
+      stream TEXT NOT NULL, member TEXT NOT NULL, PRIMARY KEY (stream, member))`,
+    `CREATE INDEX IF NOT EXISTS ${p}member_by ON ${p}member (member)`,
+    `CREATE TABLE IF NOT EXISTS ${p}binding (
+      channel TEXT NOT NULL, chat TEXT NOT NULL, thread TEXT NOT NULL, stream TEXT NOT NULL,
+      PRIMARY KEY (channel, chat, thread))`,
+    `CREATE TABLE IF NOT EXISTS ${p}entry (
+      stream TEXT NOT NULL, seq INTEGER NOT NULL, id TEXT NOT NULL UNIQUE,
+      author TEXT NOT NULL, author_id TEXT NOT NULL, at TEXT NOT NULL, kind TEXT NOT NULL,
+      body TEXT NOT NULL, mentions TEXT, reply_to INTEGER, target INTEGER, key TEXT,
+      PRIMARY KEY (stream, seq))`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS ${p}entry_key ON ${p}entry (stream, key) WHERE key IS NOT NULL`,
+    `CREATE TABLE IF NOT EXISTS ${p}external (
+      channel TEXT NOT NULL, chat TEXT NOT NULL, external_id TEXT NOT NULL,
+      stream TEXT NOT NULL, seq INTEGER NOT NULL, n INTEGER NOT NULL,
+      PRIMARY KEY (channel, chat, external_id))`,
+    `CREATE INDEX IF NOT EXISTS ${p}external_of ON ${p}external (stream, seq, n)`,
+    `CREATE TABLE IF NOT EXISTS ${p}delivery (
+      stream TEXT NOT NULL, seq INTEGER NOT NULL, channel TEXT NOT NULL, chat TEXT NOT NULL,
+      thread TEXT, state TEXT NOT NULL, external_ids TEXT NOT NULL, attempts INTEGER NOT NULL,
+      next_at TEXT NOT NULL, reason TEXT, PRIMARY KEY (stream, seq, channel, chat))`,
+    `CREATE INDEX IF NOT EXISTS ${p}delivery_due ON ${p}delivery (state, next_at)`,
+    `CREATE TABLE IF NOT EXISTS ${p}cursor (
+      reader TEXT NOT NULL, stream TEXT NOT NULL, seen INTEGER NOT NULL,
+      told INTEGER NOT NULL, done INTEGER NOT NULL, PRIMARY KEY (reader, stream))`,
+  ];
+}
+
+const str = (v: unknown): string => String(v);
+const num = (v: unknown): number => Number(v);
+const opt = (v: unknown): string | undefined =>
+  v === null || v === undefined ? undefined : String(v);
+const json = <T>(v: unknown): T => JSON.parse(String(v)) as T;
+
+function toStream(r: Record<string, unknown>): StreamState {
+  const s: StreamState = {
+    id: str(r.id),
+    kind: str(r.kind),
+    members: json<Member[]>(r.members),
+    bindings: json(r.bindings),
+    seq: num(r.seq),
+    lastAt: opt(r.last_at) ?? null,
+  };
+  const title = opt(r.title);
+  const parent = opt(r.parent);
+  const settle = opt(r.settle);
+  if (title !== undefined) s.title = title;
+  if (parent !== undefined) s.parent = parent;
+  if (settle === "read" || settle === "done") s.settle = settle;
+  return s;
+}
+
+function toEntry(r: Record<string, unknown>): Entry {
+  const e: Entry = {
+    stream: str(r.stream),
+    seq: num(r.seq),
+    id: str(r.id),
+    author: json(r.author),
+    at: str(r.at),
+    kind: str(r.kind) as Entry["kind"],
+    body: json(r.body),
+  };
+  if (r.mentions !== null && r.mentions !== undefined)
+    e.mentions = json(r.mentions);
+  if (r.reply_to !== null && r.reply_to !== undefined)
+    e.replyTo = num(r.reply_to);
+  if (r.target !== null && r.target !== undefined) e.target = num(r.target);
+  const key = opt(r.key);
+  if (key !== undefined) e.key = key;
+  return e;
+}
+
+function toDelivery(r: Record<string, unknown>): Delivery {
+  const d: Delivery = {
+    stream: str(r.stream),
+    seq: num(r.seq),
+    channel: str(r.channel),
+    chat: str(r.chat),
+    state: str(r.state) as Delivery["state"],
+    externalIds: json(r.external_ids),
+    attempts: num(r.attempts),
+    nextAt: str(r.next_at),
+  };
+  const thread = opt(r.thread);
+  const reason = opt(r.reason);
+  if (thread !== undefined) d.thread = thread;
+  if (reason !== undefined) d.reason = reason;
+  return d;
+}
+
+const toExternal = (r: Record<string, unknown>): ExternalRef => ({
+  channel: str(r.channel),
+  chat: str(r.chat),
+  externalId: str(r.external_id),
+  stream: str(r.stream),
+  seq: num(r.seq),
+});
+
+const ENTRY_COLS =
+  "stream, seq, id, author, author_id, at, kind, body, mentions, reply_to, target, key";
+
+export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
+  const one = async (sql: string, params: SqlValue[]) =>
+    (await q(sql, params))[0] ?? null;
+  const streamSql = `SELECT id, kind, title, parent, settle, members, bindings, seq, last_at FROM ${p}stream WHERE id = ?`;
+  return {
+    async stream(id) {
+      const r = await one(streamSql, [id]);
+      return r ? toStream(r) : null;
+    },
+    async lock(id) {
+      const r = await one(
+        dialect === "pg" ? `${streamSql} FOR UPDATE` : streamSql,
+        [id],
+      );
+      return r ? toStream(r) : null;
+    },
+    async saveStream(s: Stream) {
+      await q(
+        `INSERT INTO ${p}stream (id, kind, title, parent, settle, members, bindings, seq, last_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL)
+         ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, title = excluded.title,
+           parent = excluded.parent, settle = excluded.settle,
+           members = excluded.members, bindings = excluded.bindings`,
+        [
+          s.id,
+          s.kind,
+          s.title ?? null,
+          s.parent ?? null,
+          s.settle ?? null,
+          JSON.stringify(s.members),
+          JSON.stringify(s.bindings),
+        ],
+      );
+      await q(`DELETE FROM ${p}member WHERE stream = ?`, [s.id]);
+      for (const m of s.members)
+        await q(`INSERT INTO ${p}member (stream, member) VALUES (?, ?)`, [
+          s.id,
+          m.id,
+        ]);
+      await q(`DELETE FROM ${p}binding WHERE stream = ?`, [s.id]);
+      for (const b of s.bindings)
+        await q(
+          `INSERT INTO ${p}binding (channel, chat, thread, stream) VALUES (?, ?, ?, ?)`,
+          [b.channel, b.chat, b.thread ?? "", s.id],
+        );
+    },
+    async bound(channel, chat, thread) {
+      const r = await one(
+        `SELECT stream FROM ${p}binding WHERE channel = ? AND chat = ? AND thread = ?`,
+        [channel, chat, thread ?? ""],
+      );
+      return r ? str(r.stream) : null;
+    },
+    async streamsOf(member) {
+      const rows = await q(
+        `SELECT stream FROM ${p}member WHERE member = ? ORDER BY stream`,
+        [member],
+      );
+      return rows.map((r) => str(r.stream));
+    },
+    async insert(e) {
+      const st = await one(`SELECT seq FROM ${p}stream WHERE id = ?`, [
+        e.stream,
+      ]);
+      if (!st) throw new Error(`no stream ${e.stream}`);
+      if (e.seq !== num(st.seq) + 1) throw new Error("seq out of order");
+      await q(
+        `INSERT INTO ${p}entry (${ENTRY_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          e.stream,
+          e.seq,
+          e.id,
+          JSON.stringify(e.author),
+          e.author.id,
+          e.at,
+          e.kind,
+          JSON.stringify(e.body),
+          e.mentions ? JSON.stringify(e.mentions) : null,
+          e.replyTo ?? null,
+          e.target ?? null,
+          e.key ?? null,
+        ],
+      );
+      await q(`UPDATE ${p}stream SET seq = ?, last_at = ? WHERE id = ?`, [
+        e.seq,
+        e.at,
+        e.stream,
+      ]);
+    },
+    async entries(stream, qy) {
+      const params: SqlValue[] = [stream, qy.after ?? 0];
+      let where = "stream = ? AND seq > ?";
+      if (qy.before !== undefined) {
+        where += " AND seq < ?";
+        params.push(qy.before);
+      }
+      params.push(qy.limit);
+      const rows = await q(
+        `SELECT ${ENTRY_COLS} FROM ${p}entry WHERE ${where} ORDER BY seq ${qy.desc ? "DESC" : "ASC"} LIMIT ?`,
+        params,
+      );
+      return rows.map(toEntry);
+    },
+    async entry(stream, seq) {
+      const r = await one(
+        `SELECT ${ENTRY_COLS} FROM ${p}entry WHERE stream = ? AND seq = ?`,
+        [stream, seq],
+      );
+      return r ? toEntry(r) : null;
+    },
+    async byId(id) {
+      const r = await one(`SELECT ${ENTRY_COLS} FROM ${p}entry WHERE id = ?`, [
+        id,
+      ]);
+      return r ? toEntry(r) : null;
+    },
+    async byKey(stream, key) {
+      const r = await one(
+        `SELECT ${ENTRY_COLS} FROM ${p}entry WHERE stream = ? AND key = ?`,
+        [stream, key],
+      );
+      return r ? toEntry(r) : null;
+    },
+    async count(stream, after, notAuthor) {
+      const r = await one(
+        `SELECT COUNT(*) AS n FROM ${p}entry WHERE stream = ? AND seq > ? AND author_id <> ?`,
+        [stream, after, notAuthor],
+      );
+      return r ? num(r.n) : 0;
+    },
+    async external(channel, chat, externalId) {
+      const r = await one(
+        `SELECT channel, chat, external_id, stream, seq FROM ${p}external WHERE channel = ? AND chat = ? AND external_id = ?`,
+        [channel, chat, externalId],
+      );
+      return r ? toExternal(r) : null;
+    },
+    async addExternal(r: ExternalRef) {
+      await q(
+        `INSERT INTO ${p}external (channel, chat, external_id, stream, seq, n)
+         VALUES (?, ?, ?, ?, ?, (SELECT COUNT(*) FROM ${p}external WHERE stream = ? AND seq = ?))`,
+        [r.channel, r.chat, r.externalId, r.stream, r.seq, r.stream, r.seq],
+      );
+    },
+    async externalsOf(stream, seq) {
+      const rows = await q(
+        `SELECT channel, chat, external_id, stream, seq FROM ${p}external WHERE stream = ? AND seq = ? ORDER BY n`,
+        [stream, seq],
+      );
+      return rows.map(toExternal);
+    },
+    async pendingBefore(stream, channel, chat, seq) {
+      const r = await one(
+        `SELECT 1 AS x FROM ${p}delivery WHERE state = 'pending' AND stream = ? AND channel = ? AND chat = ? AND seq < ? LIMIT 1`,
+        [stream, channel, chat, seq],
+      );
+      return r !== null;
+    },
+    async addDelivery(d) {
+      await q(
+        `INSERT INTO ${p}delivery (stream, seq, channel, chat, thread, state, external_ids, attempts, next_at, reason)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          d.stream,
+          d.seq,
+          d.channel,
+          d.chat,
+          d.thread ?? null,
+          d.state,
+          JSON.stringify(d.externalIds),
+          d.attempts,
+          d.nextAt,
+          d.reason ?? null,
+        ],
+      );
+    },
+    async saveDelivery(d) {
+      await q(
+        `UPDATE ${p}delivery SET state = ?, external_ids = ?, attempts = ?, next_at = ?, reason = ?
+         WHERE stream = ? AND seq = ? AND channel = ? AND chat = ?`,
+        [
+          d.state,
+          JSON.stringify(d.externalIds),
+          d.attempts,
+          d.nextAt,
+          d.reason ?? null,
+          d.stream,
+          d.seq,
+          d.channel,
+          d.chat,
+        ],
+      );
+    },
+    async due(now, limit) {
+      const rows = await q(
+        `SELECT * FROM ${p}delivery WHERE state = 'pending' AND next_at <= ? ORDER BY next_at, seq LIMIT ?`,
+        [now, limit],
+      );
+      return rows.map(toDelivery);
+    },
+    async deliveries(stream, seq) {
+      const rows = await q(
+        `SELECT * FROM ${p}delivery WHERE stream = ? AND seq = ? ORDER BY channel, chat`,
+        [stream, seq],
+      );
+      return rows.map(toDelivery);
+    },
+    async cursor(reader, stream) {
+      const r = await one(
+        `SELECT reader, stream, seen, told, done FROM ${p}cursor WHERE reader = ? AND stream = ?`,
+        [reader, stream],
+      );
+      return r
+        ? {
+            reader: str(r.reader),
+            stream: str(r.stream),
+            seen: num(r.seen),
+            told: num(r.told),
+            done: num(r.done),
+          }
+        : null;
+    },
+    async saveCursor(c: Cursor) {
+      await q(
+        `INSERT INTO ${p}cursor (reader, stream, seen, told, done) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (reader, stream) DO UPDATE SET seen = excluded.seen, told = excluded.told, done = excluded.done`,
+        [c.reader, c.stream, c.seen, c.told, c.done],
+      );
+    },
+  };
+}
