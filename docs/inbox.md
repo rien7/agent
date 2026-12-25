@@ -1,0 +1,87 @@
+# agent-inbox
+
+`@rien7/agent-inbox`: what reaches a long-lived agent and what it says, as one record.
+
+There is no separate inbox table and no separate outbox table. There are four kinds of fact:
+
+| Fact | Table | Changes? |
+| --- | --- | --- |
+| Something was said or happened somewhere | `Stream`, `Entry` | Entries are append-only |
+| A reader saw up to some point | `Cursor { seen, told, done }` | Only positions |
+| An entry is some message in an outside channel | `ExternalRef`, `Delivery` | Sync progress |
+
+The inbox is the list derived from positions. The outbox is the pending deliveries.
+
+## Decisions
+
+1. **Streams, shared.**
+   - A stream is where things are said or happen: a direct chat, a group, a thread, or one object (a job, a rule, a reminder).
+   - `kind` is the product's word.
+   - The record is stored once. Every member reads it with its own cursor, so a group of agents needs no copies, and agents talk to each other by appending to a shared stream.
+2. **Entries never change.**
+   - Edits and retractions are entries of their own (`edit` / `retract` with a `target`).
+   - Reading a span folds those whose target is inside the span. Otherwise the change is itself the new thing: a reader who saw the original learns that it changed.
+3. **Positions, not flags.**
+   - `seen` is how far content was given to the reader.
+   - `told` is how far the reader was told that there is more.
+   - `done` is where the reader marked the stream done. A stream with `settle: "done"`, such as a reminder, stays in the inbox until marked done, and new activity brings it back.
+   - Reading is contiguous (a page starts after `seen`), so one number per stream is enough. Fetching an entry by ref does not move it.
+4. **Waiting on you is about unread only.**
+   - `awaits(entry, stream, reader)` decides which unread entries expect the reader. It is replaceable. By default: a message in a two-party stream, or one that mentions you.
+   - Whether the reader answered is not inferred. A reminder to answer belongs to the run loop, as a policy at turn end.
+5. **The inbox is derived and ordered.**
+   - `list(reader)` holds streams with something unread, or not yet done.
+   - Order: waiting ones first, longest wait first; then the newest activity.
+   - Each item has counts, whether it mentions you, and a preview of the newest entry. A preview is not a read.
+6. **Held is optimistic concurrency.**
+   - An append carries the author's `seen` as its basis. When someone else spoke after it, nothing is written. The newer entries are given back, and they are now seen.
+   - Events never hold.
+   - `basis: null` speaks regardless.
+   - This is the same mechanism as a memory write's `base`.
+7. **Idempotent both ways.**
+   - Inbound, `(channel, chat, externalId)` is taken once.
+   - Outbound, an append's `key` is unique per stream: the same content returns the entry, other content is `conflict`.
+   - Entries carry ids, and the tools tell the model that an id already handled needs nothing more.
+8. **Sync is one table in two directions.**
+   - Inbound: an adapter calls `ingest`. An unbound chat goes to `route`, which may create its stream. The author becomes a member. Replies and edits are resolved through `ExternalRef`.
+   - Outbound: an entry is said when appended. `sync` then sends it to every binding but the one it came from:
+     - split into parts at paragraph, line, sentence or space;
+     - kept in order per chat;
+     - resumed after the parts already sent;
+     - backoff of 5 s, 30 s, 2 min, then 10 min, up to 8 attempts;
+     - a `ChannelError` with `retryable: false` fails it at once.
+   - Edits and retractions use the channel's ids. A channel without `edit` or `retract` fails them `unsupported`.
+9. **Membership is permission.** Only members read a stream or write to it.
+10. **No scheduling here.** When to wake the agent (debounce, hourly caps, quiet hours, loop guards) belongs to the run loop. The inbox gives facts: `list`, and `appended` events with the readers now behind.
+
+Notifying people (push, mutes, quiet hours, collapse) is not a channel. A channel keeps a conversation faithfully; a notifier interrupts as little as it can. People are readers with cursors too, so whether they have already seen an entry is a fact of the record.
+
+## API
+
+```ts
+const inbox = createInbox({ store, awaits?, route?, now?, id?, backoff?, maxAttempts? })
+
+inbox.saveStream(stream) / stream(id)
+inbox.ingest({ channel, chat, thread?, externalId, author, kind?, body, at?, mentions?, replyTo?, target? })
+inbox.append(stream, { author, kind?, body, mentions?, replyTo?, target?, key? }, { basis? })
+inbox.get(id) / history(stream, { after?, before?, limit })   // the stream view, edits folded
+inbox.list(reader)                                            // the inbox view
+inbox.read(reader, stream, { limit?, maxChars?, peek? })      // a page after `seen`
+inbox.seen / tell / done(reader, stream, …) / cursor(reader, stream)
+inbox.sync(channels, { limit? })
+inbox.on(listener)   // appended { entry, stream, behind } | synced | sync_failed
+```
+
+- **Stores:** `createMemoryStore()`, `createSqliteStore({ db })` (`bun:sqlite` or `node:sqlite`) and `createPgStore({ client })` (PGlite, node-postgres, Bun.sql). Every rule lives above the store port, and every backend passes `storeContract` (`/testkit`).
+- **Tools** (`@rien7/agent-tools`): `inboxTools(inbox)` gives `inbox_check`, `inbox_read`, `message_post` and `inbox_done`, with scope `{ reader, stream?, turn? }`.
+  - The scope's stream is the default target.
+  - A held post fails `held`, with the newer entries and a proposal id to `resend`.
+  - A post within a turn is keyed by turn, stream and text.
+- **Context** (`@rien7/agent-context`): `inboxSource({ inbox, reader, focus })` puts each focused stream's unread entries in full, then one line per other inbox item. It reads only. `commit(conversation)` marks what it showed as seen once the turn has started.
+- **Recall:** `inboxArchive(inbox, { reader, streams })` is a `ConversationArchive` over the record, with refs `inbox:entry/<id>`.
+- **Channels** (`/channels`):
+  - `Channel { id, limits, send, edit?, retract?, typing? }`, `ChannelError` and `splitText`;
+  - `channelContract` in `/testkit`;
+  - `scriptedChannel` in `/testing`.
+
+  Concrete adapters (Telegram, Feishu…) are a separate package.
