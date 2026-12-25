@@ -16,6 +16,15 @@
  *   recomputed, so replays and forks see what the model saw.
  * - `once`: sent at most once per session per `onceKey` (a notice, a stable
  *   delta). The ledger remembers which keys a session has had.
+ * - `opening`: part of a new session's opening only, like `stable`, but
+ *   never re-sent and never measured for drift: what a session starts from
+ *   (recent messages, the work in progress), which the session itself then
+ *   moves past.
+ *
+ * A block may say how far it can be trusted (`Standing`): `live` state read
+ * as the session opens, the agent's `own` earlier notes, or a `record` of
+ * what happened. Renderers show it as a neutral attribute, so the model can
+ * weigh an old note of its own against the live state without being told.
  *
  * Every block has up to three levels (`Level`): its full text, a one-line
  * summary, or a count shared with the other blocks of its source. Packing
@@ -32,7 +41,14 @@ import {
   type TokenRates,
 } from "./tokens.ts";
 
-export type Delivery = "stable" | "turn" | "once";
+export type Delivery = "stable" | "turn" | "once" | "opening";
+
+/**
+ * - `live`: current state, read when the block was made (the host's own objects).
+ * - `own`: what the agent itself wrote earlier (its todo list, its last notes); may be out of date.
+ * - `record`: what happened (messages, actions), as recorded.
+ */
+export type Standing = "live" | "own" | "record";
 
 /**
  * How much of a block was delivered. `summary` and `count` are lossless for
@@ -57,6 +73,10 @@ export interface Block {
   refs?: readonly string[];
   /** `once` only: identifies the occurrence. Default: id plus content hash. */
   key?: string;
+  /** How far the content can be trusted; rendered as an attribute. */
+  standing?: Standing;
+  /** Neutral facts about the content (`at`, `state`…), rendered as attributes. Keys: lowercase words. */
+  attrs?: Readonly<Record<string, string>>;
 }
 
 /** What the ledger keeps about one delivered turn or once block. */
@@ -69,6 +89,8 @@ export interface DeliveredBlock {
   hash: string;
   key?: string;
   ref?: string;
+  /** Lowered, but the model can fetch the rest (set by packing). */
+  retrievable?: true;
 }
 
 /**
@@ -83,6 +105,17 @@ export interface TurnRecord {
 }
 
 const ID = /^[a-z0-9][a-z0-9_-]*(\.[a-z0-9][a-z0-9_-]*)*$/;
+const ATTR = /^[a-z][a-z0-9_-]*$/;
+/** Attribute names the default renderer writes itself. */
+const RESERVED = new Set([
+  "id",
+  "source",
+  "ref",
+  "refs",
+  "level",
+  "count",
+  "standing",
+]);
 
 /** 64-bit FNV-1a variant as 16 hex characters: change detection, not security. */
 export function contentHash(text: string): string {
@@ -101,6 +134,7 @@ export type BlockProblem =
   | { kind: "invalid_id"; id: string }
   | { kind: "duplicate_id"; id: string }
   | { kind: "key_without_once"; id: string }
+  | { kind: "invalid_attr"; id: string; attr: string }
   | { kind: "summary_too_long"; id: string; tokens: number }
   | { kind: "multiline_summary"; id: string };
 
@@ -120,6 +154,9 @@ export function checkBlocks(
     seen.add(b.id);
     if (b.key !== undefined && b.delivery !== "once")
       problems.push({ kind: "key_without_once", id: b.id });
+    for (const a of Object.keys(b.attrs ?? {}))
+      if (!ATTR.test(a) || RESERVED.has(a))
+        problems.push({ kind: "invalid_attr", id: b.id, attr: a });
     if (b.summary !== undefined) {
       if (b.summary.includes("\n"))
         problems.push({ kind: "multiline_summary", id: b.id });
@@ -136,8 +173,10 @@ export function onceKey(block: Block): string {
 }
 
 export function delivered(block: Block, level: Level): DeliveredBlock {
-  if (block.delivery === "stable")
-    throw new Error(`stable block ${block.id} is not delivered per turn`);
+  if (block.delivery === "stable" || block.delivery === "opening")
+    throw new Error(
+      `${block.delivery} block ${block.id} is not delivered per turn`,
+    );
   const out: DeliveredBlock = {
     id: block.id,
     source: block.source,

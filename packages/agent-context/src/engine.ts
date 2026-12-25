@@ -1,0 +1,696 @@
+/**
+ * The context engine: blocks, packing, the surface, the ledger and the
+ * lifecycle put together, so a host gives sources and a runtime and gets
+ * context that is packed, delivered once, kept within budget, and carried
+ * into a new session when the old one is recycled.
+ *
+ * The host supplies three ports:
+ * - `ContextHost`: opens, resumes, prompts, compacts and closes sessions of
+ *   its runtime (`@rien7/agent-context/oar` implements it for oar);
+ * - `ContextSource`s: where context comes from;
+ * - `ContextStore`: where the engine keeps its state (ledger, turn records,
+ *   trace) as JSON.
+ *
+ * Moments:
+ * - `open` / the first `send`: every source is asked for an opening; stable
+ *   and opening blocks are packed into it.
+ * - `send`: sources are asked again; turn and once blocks the context does
+ *   not already hold go before the message, with any stable change as a
+ *   delta. The text sent is recorded with the message and replayed verbatim
+ *   on a retry.
+ * - `idle`: the lifecycle decides; the engine compacts, refreshes or
+ *   recycles. A recycle builds the new opening first and keeps the old
+ *   session when any source fails, so nothing is decided on unknown facts.
+ * - `record` / `compacted`: the runtime's events as they happen.
+ *
+ * There is no handoff step. A recycled session opens from the same sources
+ * as any other, with `scope.opening` saying it replaces one: the trace and
+ * conversation sources then give where the work was.
+ *
+ * Operations on one conversation run one at a time.
+ */
+
+import {
+  applyTrace,
+  type Block,
+  budgetFor,
+  type ContextScope,
+  type ContextShares,
+  type ContextSource,
+  type Decision,
+  type DeliveredBlock,
+  decide,
+  delivered,
+  deltaBlock,
+  type Gathered,
+  gather,
+  held,
+  type Ledger,
+  type LedgerJson,
+  type LifecycleEvent,
+  type LifecyclePolicy,
+  ledgerFromJson,
+  ledgerToJson,
+  markCompactAsked,
+  markRecycle,
+  markRecycleFailed,
+  type Observed,
+  type OpeningPlan,
+  type OpeningReason,
+  onceKey,
+  openLedger,
+  openTrace,
+  type Packed,
+  packStable,
+  packTurn,
+  planOpening,
+  type RecycleReason,
+  type Renderer,
+  recordCompaction,
+  recordResume,
+  recordTurn,
+  type StableDelta,
+  type StableSnapshot,
+  type Surface,
+  stableDelta,
+  stableSnapshot,
+  type TokenRates,
+  type Trace,
+  type TraceEvent,
+  type TurnRecord,
+  traceSession,
+} from "./core/index.ts";
+
+/** Capabilities the host owns, so the runtime's own versions are turned off. */
+export interface Ownership {
+  /** The host keeps the agent's memory: the runtime's background memory is turned off. */
+  memory?: true;
+  /** The host schedules the agent's future work: the runtime's own wake-up and cron tools are turned off. */
+  schedule?: true;
+}
+
+/** Where a session's events go; given to the host with every open and resume. */
+export interface SessionSink {
+  record(event: TraceEvent): void;
+  /** A compaction completed. */
+  compacted(): void;
+}
+
+export interface OpenRequest {
+  conversation: string;
+  opening: OpeningPlan;
+  owns: Ownership;
+  sink: SessionSink;
+}
+
+export interface ContextHost {
+  readonly surface: Surface;
+  /** Open a new session; returns its id. */
+  open(request: OpenRequest): Promise<string>;
+  /** Resume a session with a new opening (a refresh). Absent: refreshes become recycles. */
+  resume?(request: OpenRequest & { session: string }): Promise<void>;
+  /** Start a turn with this exact text. */
+  send(request: {
+    conversation: string;
+    session: string;
+    messageId: string;
+    text: string;
+  }): Promise<void>;
+  /** Ask for a compaction. Absent: never asked. */
+  compact?(session: string): Promise<void>;
+  close(session: string): Promise<void>;
+  /** What the runtime last reported for the session. */
+  observed(session: string): Observed;
+}
+
+export interface ContextStore {
+  get(key: string): Promise<unknown>;
+  put(key: string, value: unknown): Promise<void>;
+}
+
+export function memoryContextStore(): ContextStore & {
+  data: Map<string, unknown>;
+} {
+  const data = new Map<string, unknown>();
+  return {
+    data,
+    get: async (k) => structuredClone(data.get(k)),
+    put: async (k, v) => {
+      data.set(k, structuredClone(v));
+    },
+  };
+}
+
+export interface ContextOptions {
+  host: ContextHost;
+  sources: readonly ContextSource[];
+  store: ContextStore;
+  owns?: Ownership;
+  policy?: Partial<LifecyclePolicy>;
+  shares?: Partial<ContextShares>;
+  renderer?: Renderer;
+  rates?: TokenRates;
+  /** The host registered a resolve tool that calls `engine.resolve`. */
+  resolvable?: boolean;
+  now?: () => string;
+  /** Between the context and the user's text. */
+  separator?: string;
+}
+
+export interface SendResult {
+  session: string;
+  text: string;
+  /** A retry: the recorded text was sent again. */
+  replayed: boolean;
+  packed: Packed | null;
+  failed: Gathered["failed"];
+}
+
+export interface IdleResult {
+  decision: Decision;
+  /** What happened: `failed` when a recycle could not build its opening or open. */
+  outcome: "none" | "done" | "failed" | "unsupported";
+  session: string | null;
+  failed?: Gathered["failed"] | string;
+}
+
+export interface ContextEngine {
+  /** Open the conversation's session if it has none. */
+  open(conversation: string, options?: { trigger?: string }): Promise<string>;
+  send(
+    conversation: string,
+    message: { id: string; text: string },
+  ): Promise<SendResult>;
+  /** An idle point: a turn ended (`queued`: input waits), or a periodic tick. */
+  idle(
+    conversation: string,
+    event: { kind: "turn_end"; queued: boolean } | { kind: "tick" },
+  ): Promise<IdleResult>;
+  /** The host needs a new session now (it changed the model or runtime, or cannot resume). */
+  recycle(
+    conversation: string,
+    reason: Extract<RecycleReason, "switch" | "restart">,
+  ): Promise<IdleResult>;
+  record(conversation: string, event: TraceEvent): Promise<void>;
+  compacted(conversation: string): Promise<void>;
+  /** The full text behind a ref, from the first source that has it. */
+  resolve(ref: string): Promise<string | null>;
+  session(conversation: string): Promise<string | null>;
+  ledger(conversation: string): Promise<Ledger | null>;
+  trace(conversation: string): Promise<Trace | null>;
+}
+
+interface State {
+  session: string;
+  ledger: LedgerJson;
+  /** The opening went with the first message: it goes again after a compaction. */
+  first: Block | null;
+  /** Stable block id → source, to keep a failed source's blocks out of the delta. */
+  stableFrom: Record<string, string>;
+  /** The drift measured at the last turn. */
+  drift: StableDelta;
+}
+
+const NO_DRIFT: StableDelta = { changes: [], driftTokens: 0 };
+const key = {
+  state: (c: string) => `context/${c}`,
+  turn: (c: string, m: string) => `context/${c}/turn/${m}`,
+  trace: (c: string) => `context/${c}/trace`,
+};
+
+export function createContext(options: ContextOptions): ContextEngine {
+  const { host, store, sources } = options;
+  const owns = options.owns ?? {};
+  const now = options.now ?? (() => new Date().toISOString());
+  const sep = options.separator ?? "\n\n";
+  const ids = new Set<string>();
+  for (const s of sources) {
+    if (ids.has(s.id)) throw new Error(`duplicate source id: ${s.id}`);
+    ids.add(s.id);
+  }
+  const byId = new Map(sources.map((s) => [s.id, s]));
+  const queues = new Map<string, Promise<unknown>>();
+  const traces = new Map<string, Trace>();
+
+  function lock<T>(name: string, fn: () => Promise<T>): Promise<T> {
+    const prev = queues.get(name) ?? Promise.resolve();
+    const run = prev.then(fn, fn);
+    const settled = run.catch(() => {});
+    queues.set(name, settled);
+    void settled.then(() => {
+      if (queues.get(name) === settled) queues.delete(name);
+    });
+    return run;
+  }
+
+  const load = async (c: string) =>
+    ((await store.get(key.state(c))) as State | undefined) ?? null;
+  const save = (c: string, s: State) => store.put(key.state(c), s);
+
+  const fetchable = (from: Map<string, string>) => (b: Block) =>
+    options.resolvable === true &&
+    byId.get(from.get(b.id) ?? "")?.resolve !== undefined;
+
+  function sink(conversation: string, session: string): SessionSink {
+    return {
+      record: (event) => {
+        void lock(`trace/${conversation}`, async () => {
+          const st = await load(conversation);
+          if (st && st.session !== session) return;
+          await applyRecord(conversation, session, event);
+        });
+      },
+      compacted: () => {
+        void lock(conversation, async () => {
+          const st = await load(conversation);
+          if (!st || st.session !== session) return;
+          await save(conversation, {
+            ...st,
+            ledger: ledgerToJson(recordCompaction(ledgerFromJson(st.ledger))),
+          });
+        });
+      },
+    };
+  }
+
+  async function loadTrace(c: string, session: string): Promise<Trace> {
+    const cached =
+      traces.get(c) ?? ((await store.get(key.trace(c))) as Trace | undefined);
+    return traceSession(cached ?? openTrace(c, session), session);
+  }
+
+  async function applyRecord(c: string, session: string, event: TraceEvent) {
+    const next = applyTrace(await loadTrace(c, session), event);
+    traces.set(c, next);
+    if (event.kind !== "text") await store.put(key.trace(c), next);
+  }
+
+  /** Build an opening. `strict`: any failed source aborts (a recycle keeps the old session instead). */
+  async function buildOpening(
+    conversation: string,
+    opening: ContextScope["opening"] | undefined,
+    observed: Observed,
+    strict: boolean,
+  ) {
+    const scope: ContextScope = {
+      conversation,
+      now: now(),
+      ...(opening ? { opening } : {}),
+    };
+    const g = await gather(sources, scope);
+    if (strict && g.failed.length > 0)
+      return { ok: false as const, failed: g.failed };
+    const budget = budgetFor(host.surface, observed, options.shares);
+    const packed = packStable(g.blocks, {
+      budget: budget.stable,
+      resolvable: fetchable(g.from),
+      ...(options.renderer ? { renderer: options.renderer } : {}),
+      ...(options.rates ? { rates: options.rates } : {}),
+    });
+    const stable = g.blocks.filter((b) => b.delivery === "stable");
+    const stableFrom: Record<string, string> = {};
+    for (const b of stable) stableFrom[b.id] = g.from.get(b.id) as string;
+    return {
+      ok: true as const,
+      plan: planOpening(host.surface, packed.text),
+      snapshot: stableSnapshot(stable),
+      stableFrom,
+      failed: g.failed,
+    };
+  }
+
+  async function openSession(
+    conversation: string,
+    reason: OpeningReason,
+    extra: {
+      warm: boolean;
+      previous?: string;
+      trigger?: string;
+      observed?: Observed;
+    },
+  ): Promise<
+    | { ok: true; state: State }
+    | { ok: false; failed: Gathered["failed"] | string }
+  > {
+    const opening = {
+      reason,
+      warm: extra.warm,
+      ...(extra.previous ? { previous: extra.previous } : {}),
+      ...(extra.trigger ? { trigger: extra.trigger } : {}),
+    };
+    const built = await buildOpening(
+      conversation,
+      opening,
+      extra.observed ?? {},
+      reason === "recycle",
+    );
+    if (!built.ok) return built;
+    let session: string;
+    const pending: TraceEvent[] = [];
+    let ready: SessionSink | null = null;
+    const early: SessionSink = {
+      record: (e) => (ready ? ready.record(e) : pending.push(e)),
+      compacted: () => ready?.compacted(),
+    };
+    try {
+      session = await host.open({
+        conversation,
+        opening: built.plan,
+        owns,
+        sink: early,
+      });
+    } catch (e) {
+      return { ok: false, failed: e instanceof Error ? e.message : String(e) };
+    }
+    const state: State = {
+      session,
+      ledger: ledgerToJson(openLedger(session, built.snapshot)),
+      first: built.plan.kind === "first_message" ? built.plan.block : null,
+      stableFrom: built.stableFrom,
+      drift: NO_DRIFT,
+    };
+    await save(conversation, state);
+    ready = sink(conversation, session);
+    for (const e of pending.splice(0)) ready.record(e);
+    return { ok: true, state };
+  }
+
+  async function ensure(
+    conversation: string,
+    trigger?: string,
+  ): Promise<State> {
+    const st = await load(conversation);
+    if (st) return st;
+    const opened = await openSession(conversation, "new", {
+      warm: false,
+      ...(trigger ? { trigger } : {}),
+    });
+    if (!opened.ok)
+      throw new Error(
+        `could not open a session: ${typeof opened.failed === "string" ? opened.failed : JSON.stringify(opened.failed)}`,
+      );
+    return opened.state;
+  }
+
+  async function recycleNow(
+    conversation: string,
+    st: State,
+    reason: RecycleReason,
+    warm: boolean,
+    decision: Decision,
+  ): Promise<IdleResult> {
+    const observed = host.observed(st.session);
+    const opened = await openSession(conversation, "recycle", {
+      warm,
+      previous: st.session,
+      observed,
+    });
+    if (!opened.ok) {
+      const ledger = markRecycleFailed(
+        markRecycle(ledgerFromJson(st.ledger), reason, now()),
+        now(),
+      );
+      await save(conversation, { ...st, ledger: ledgerToJson(ledger) });
+      return {
+        decision,
+        outcome: "failed",
+        session: st.session,
+        failed: opened.failed,
+      };
+    }
+    await host.close(st.session).catch(() => {});
+    return { decision, outcome: "done", session: opened.state.session };
+  }
+
+  async function apply(
+    conversation: string,
+    st: State,
+    decision: Decision,
+  ): Promise<IdleResult> {
+    const ledger = ledgerFromJson(st.ledger);
+    switch (decision.action) {
+      case "none":
+      case "wait":
+        return { decision, outcome: "none", session: st.session };
+      case "compact": {
+        if (!host.compact)
+          return { decision, outcome: "unsupported", session: st.session };
+        await save(conversation, {
+          ...st,
+          ledger: ledgerToJson(markCompactAsked(ledger)),
+        });
+        const session = st.session;
+        // Outside the conversation's lock: the compaction reports back through the sink.
+        queueMicrotask(() => void host.compact?.(session).catch(() => {}));
+        return { decision, outcome: "done", session };
+      }
+      case "refresh": {
+        if (!host.resume)
+          return recycleNow(conversation, st, "drift", true, decision);
+        const built = await buildOpening(
+          conversation,
+          undefined,
+          host.observed(st.session),
+          true,
+        );
+        if (!built.ok)
+          return {
+            decision,
+            outcome: "failed",
+            session: st.session,
+            failed: built.failed,
+          };
+        try {
+          await host.resume({
+            conversation,
+            session: st.session,
+            opening: built.plan,
+            owns,
+            sink: sink(conversation, st.session),
+          });
+        } catch (e) {
+          return {
+            decision,
+            outcome: "failed",
+            session: st.session,
+            failed: String(e),
+          };
+        }
+        await save(conversation, {
+          ...st,
+          ledger: ledgerToJson(
+            recordResume(ledger, host.surface, built.snapshot),
+          ),
+          first: built.plan.kind === "first_message" ? built.plan.block : null,
+          stableFrom: built.stableFrom,
+          drift: NO_DRIFT,
+        });
+        return { decision, outcome: "done", session: st.session };
+      }
+      case "recycle":
+        return recycleNow(
+          conversation,
+          st,
+          decision.reason,
+          decision.warm,
+          decision,
+        );
+    }
+  }
+
+  return {
+    open: (conversation, o) =>
+      lock(
+        conversation,
+        async () => (await ensure(conversation, o?.trigger)).session,
+      ),
+
+    send: (conversation, message) =>
+      lock(conversation, async () => {
+        const recorded = (await store.get(
+          key.turn(conversation, message.id),
+        )) as (TurnRecord & { session: string }) | undefined;
+        if (recorded) {
+          const st = await ensure(conversation);
+          await host.send({
+            conversation,
+            session: st.session,
+            messageId: message.id,
+            text: recorded.text,
+          });
+          return {
+            session: st.session,
+            text: recorded.text,
+            replayed: true,
+            packed: null,
+            failed: [],
+          };
+        }
+        const st = await ensure(conversation, message.id);
+        const ledger = ledgerFromJson(st.ledger);
+        const at = now();
+        const observed = host.observed(st.session);
+        const budget = budgetFor(host.surface, observed, options.shares);
+        const g = await gather(sources, { conversation, now: at });
+
+        // The current stable context; a failed source keeps what the session opened with.
+        const failed = new Set(g.failed.map((f) => f.source));
+        const current = new Map(stableSnapshot(g.blocks));
+        for (const [id, text] of ledger.opening.active)
+          if (failed.has(st.stableFrom[id] ?? "")) current.set(id, text);
+        const delta = stableDelta(
+          ledger.opening.active,
+          current as StableSnapshot,
+          options.rates,
+        );
+        const db = deltaBlock(delta, {
+          budget: budget.turnCap,
+          ...(options.rates ? { rates: options.rates } : {}),
+        });
+
+        const h = held(ledger);
+        const blocks: Block[] = [...g.blocks];
+        if (db) blocks.push(db.block);
+        const packed = packTurn(blocks, {
+          budget: Math.max(
+            0,
+            Math.min(budget.turnCap, budget.turnTotal - ledger.used.tokens),
+          ),
+          held: h,
+          resolvable: fetchable(g.from),
+          ...(options.renderer ? { renderer: options.renderer } : {}),
+          ...(options.rates ? { rates: options.rates } : {}),
+        });
+
+        // An opening that went with the first message goes again once the context lost it.
+        const parts: string[] = [];
+        const deliveredBlocks: DeliveredBlock[] = [];
+        if (st.first && !h.once.has(onceKey(st.first))) {
+          parts.push(st.first.text);
+          deliveredBlocks.push(delivered(st.first, "full"));
+        }
+        if (packed.text) parts.push(packed.text);
+        deliveredBlocks.push(...packed.delivered);
+        parts.push(message.text);
+        const text = parts.join(sep);
+
+        const record: TurnRecord & { session: string } = {
+          messageId: message.id,
+          at,
+          text,
+          blocks: deliveredBlocks,
+          session: st.session,
+        };
+        await store.put(key.turn(conversation, message.id), record);
+        const deltaDeferred =
+          db !== null && packed.omitted.some((o) => o.id === db.block.id);
+        const next = recordTurn(ledger, {
+          messageId: message.id,
+          at,
+          delivered: deliveredBlocks,
+          tokens: packed.tokens,
+          resolvable: false,
+          ...(db && !deltaDeferred ? { deltaComplete: db.complete } : {}),
+        });
+        await save(conversation, {
+          ...st,
+          ledger: ledgerToJson(next),
+          drift: delta,
+        });
+        await host.send({
+          conversation,
+          session: st.session,
+          messageId: message.id,
+          text,
+        });
+        return {
+          session: st.session,
+          text,
+          replayed: false,
+          packed,
+          failed: g.failed,
+        };
+      }),
+
+    idle: (conversation, e) =>
+      lock(conversation, async () => {
+        const st = await load(conversation);
+        const event: LifecycleEvent =
+          e.kind === "tick"
+            ? { kind: "tick", at: now() }
+            : { kind: "turn_end", at: now(), queued: e.queued };
+        if (!st)
+          return {
+            decision: { action: "none" },
+            outcome: "none",
+            session: null,
+          };
+        const observed = host.observed(st.session);
+        const decision = decide({
+          event,
+          ledger: ledgerFromJson(st.ledger),
+          surface: host.surface,
+          budget: budgetFor(host.surface, observed, options.shares),
+          drift: st.drift,
+          observed,
+          ...(options.policy ? { policy: options.policy } : {}),
+        });
+        return apply(conversation, st, decision);
+      }),
+
+    recycle: (conversation, reason) =>
+      lock(conversation, async () => {
+        const st = await load(conversation);
+        const decision: Decision = { action: "recycle", reason, warm: true };
+        if (!st) {
+          const opened = await openSession(conversation, "new", {
+            warm: false,
+          });
+          return opened.ok
+            ? { decision, outcome: "done", session: opened.state.session }
+            : {
+                decision,
+                outcome: "failed",
+                session: null,
+                failed: opened.failed,
+              };
+        }
+        return recycleNow(conversation, st, reason, true, decision);
+      }),
+
+    record: (conversation, event) =>
+      lock(`trace/${conversation}`, async () => {
+        const st = await load(conversation);
+        await applyRecord(conversation, st?.session ?? "", event);
+      }),
+
+    compacted: (conversation) =>
+      lock(conversation, async () => {
+        const st = await load(conversation);
+        if (!st) return;
+        await save(conversation, {
+          ...st,
+          ledger: ledgerToJson(recordCompaction(ledgerFromJson(st.ledger))),
+        });
+      }),
+
+    resolve: async (ref) => {
+      for (const s of sources) {
+        if (!s.resolve) continue;
+        const text = await s.resolve(ref);
+        if (text !== null) return text;
+      }
+      return null;
+    },
+
+    session: async (c) => (await load(c))?.session ?? null,
+    ledger: async (c) => {
+      const st = await load(c);
+      return st ? ledgerFromJson(st.ledger) : null;
+    },
+    trace: async (c) =>
+      traces.get(c) ??
+      ((await store.get(key.trace(c))) as Trace | undefined) ??
+      null,
+  };
+}
