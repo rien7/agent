@@ -23,12 +23,12 @@ An LLM agent's context is finite and gets lost (sessions end, compact, switch mo
 ## Packages
 
 ```
-@rien7/context   core: refs (done), blocks + delivery (stable | turn | once), pack, token estimate,
+@rien7/agent-context   core: refs (done), blocks + delivery (stable | turn | once), pack, token estimate,
                  handoff brief schema; shell: per-session delivery ledger; references registry; recall
-@rien7/memory    core: lines, lineage, links, guard (done); catalog, budget, health, upkeep
+@rien7/agent-memory    core: lines, lineage, links, guard (done); catalog, budget, health, upkeep
                  (plan / verify / advance with applied | nothing | failed), schedule decide;
                  shell: createMemory(ports) implementing context's ContextSource
-@rien7/replica   pure sync state machine with spaces, quotas, staging; IO shell; testkit
+@rien7/agent-replica   pure sync state machine with spaces, quotas, staging; IO shell; testkit
 ```
 
 ## Open

@@ -1,13 +1,10 @@
 {
-  "name": "@rien7/memory",
+  "name": "@rien7/agent-context",
   "version": "0.0.0",
   "private": true,
   "type": "module",
   "license": "MIT",
   "exports": {
     "./core": "./src/core/index.ts"
-  },
-  "dependencies": {
-    "@rien7/context": "workspace:*"
   }
 }
