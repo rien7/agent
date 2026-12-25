@@ -10,8 +10,8 @@ Discussed and built in this order; each depends only on the ones above it.
 | --- | --- | --- | --- |
 | 1 | blocks + delivery | The unit of context and how each unit is delivered | done (`core/blocks`) |
 | 2 | budget + pack | Budgets from the window; which blocks go out at which level | done (`core/budget`, `core/pack`, `core/render`) |
-| 3 | surface | What a runtime can do, by presence, filled from an oar session | next |
-| 4 | ledger + lifecycle | What the session's context still holds; when to recycle | |
+| 3 | surface | What a runtime can do, by presence, filled from oar declarations | done (`core/surface`, `/oar`) |
+| 4 | ledger + lifecycle | What the session's context still holds; when to refresh or recycle | next |
 | 5 | brief | The handoff written before a session is retired | |
 | 6 | references + recall | Resolve refs to cards; search old conversation after compaction (over `@rien7/agent-index`) | |
 
@@ -23,7 +23,9 @@ Discussed and built in this order; each depends only on the ones above it.
 4. **Lower levels, never cut text.** A block has up to three levels: full text, a one-line `summary` (≤ 80 tokens), or a count shared with the other blocks of its source. With a `ref` the full text is one tool call away, so lowering loses nothing; the model never sees half a list it could take for the whole. Without a resolve tool, lowered blocks are reported as not retrievable.
 5. **Budgets are shares of the context window** (`deriveContextBudget`), calibrated later from measured `TurnRecord` sizes.
 6. **What the context still holds is not re-sent.** A once key already delivered, or a turn block whose content is unchanged since its last delivery, is skipped, as long as the message carrying it is still in context (piece 4 voids entries whose carrier was compacted away, so they go out again).
-7. **Tools are never text.** Tool definitions go through the runtime's tool registration (piece 3), not into context blocks.
+7. **Tools are never text.** Tool definitions go through the runtime's tool registration (piece 3), not into context blocks. The tool set is fixed when a session opens; changes the runtime cannot take wait for the next open.
+8. **Refresh before recycle.** Resuming with the current opening clears stable drift without losing the conversation or writing a brief, where the runtime applies it (at once, or at the next compaction). A new session is only for what refresh cannot fix: no refresh, `turnTotal` spent, too many compactions, cold idle.
+9. **The surface declares, the host acts.** Surface functions say what to do (open with this option, refresh, recycle, defer a tool change); the host does it. Per-turn context needs no capability: it is joined to the user's text, so the runtime's own transcript holds it verbatim.
 
 ## Budgets
 
@@ -50,6 +52,28 @@ A turn packs within `min(turnCap, turnTotal − used)`.
 `packStable(blocks, options)` builds the opening context; `packTurn(blocks, { …options, held })` the context of one message. The pools never lend to each other. Over budget, lowest priority first: blocks become their summary, then counts grouped by source, then leave (a once block is deferred to the next turn, anything else dropped); then blocks are raised back, highest priority first, while they fit. Sizes are measured on the rendered text. The result reports `placed` (with levels), `omitted` (level, ref, retrievable), `unchanged`, `already`, `problems` (malformed blocks are left out), and `delivered`, the ledger entries for the `TurnRecord`. Count-level and summary-level blocks count as delivered: their text is a ref away. When the runtime cannot resolve refs, the ledger treats them as not held.
 
 The stable delta keeps full priority; if it ever does not fit, removed and changed lines go first and the session recycles after the turn.
+
+## Surface
+
+`Surface { opening?: { mode: replace | append, refresh?: immediate | next_compaction }, toolChanges?: full | additions | none, manualCompaction?, compactionEvents?, window? }`. Unknown is treated conservatively: no refresh, tools fixed.
+
+- `planOpening`: the stable text as a session option, or, without one, a once block (`opening@hash`) for the first message, re-sent after compaction like any once block.
+- `driftRemedy`: `refresh` (immediate), `refresh_at_compaction` (supply the current opening on every resume; it takes effect at the next compaction), or `recycle`.
+- `OpeningState` (`opened`, `resumed`, `compacted`): which opening the model holds; stable deltas are measured against `active`, and a `pending` opening becomes active when a compaction completes.
+- `planTools`: tool changes that apply now and those that wait.
+- `windowOf` / `budgetFor`: the reported window, else the declared one, else 128k.
+
+`@rien7/agent-context/oar` (oar is an optional peer dependency): `surfaceFromOar({ runtime, declaration, prefer })` reads `refusedSessionOptions`, `resumedSessionOptions`, `mcpToolsListChanged` and `manualCompaction`, never runtime names; `openingOptions(plan)`, `composeInput(context, text)`, `onCompaction(session, listener)` (completed only), `observe(session)` (context usage), `hostTools(tools, context)` (this repo's tool definitions as oar host tools for `serveMcpTools`).
+
+Measured in oar 0.159.1 (pinned by `test/oar.test.ts`):
+
+| Runtime | append on resume | replace on resume | tool list changes | manual compaction |
+| --- | --- | --- | --- | --- |
+| claude | next compaction | next compaction | additions | supported |
+| codex | next compaction | immediate | none | supported |
+| pi | immediate | immediate | full | supported |
+
+No runtime declares `compactionEvents` yet (unmeasured); refresh at compaction is still safe without it, since until a compaction is seen deltas keep going out and drift past the threshold recycles.
 
 ## From alma
 
