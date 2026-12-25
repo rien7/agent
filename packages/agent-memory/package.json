@@ -5,7 +5,10 @@
   "type": "module",
   "license": "MIT",
   "exports": {
-    "./core": "./src/core/index.ts"
+    ".": "./src/index.ts",
+    "./core": "./src/core/index.ts",
+    "./fs": "./src/fs.ts",
+    "./testkit": "./src/testkit/index.ts"
   },
   "dependencies": {
     "@rien7/agent-context": "workspace:*"

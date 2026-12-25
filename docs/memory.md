@@ -11,11 +11,11 @@ An LLM agent's context is finite and gets lost (sessions end, compact, switch mo
 1. **Notes are free Markdown.** No mandated in-text format: no source citations, no `confirmed:` lines, no log lines. The only conventions are an entry note (`MEMORY.md`, highlights the agent curates) and a `notes/` directory. Measured on a production agent, models followed in-text formats poorly (37% of lines cited a source; a structured log file was 15/18 free text; self-reported upkeep stats did not match the diffs), and the rules cost ~2.8k characters of system prompt plus ~430 per turn.
 2. **Metadata is kept by the system**, per line, beside the text (`LineMeta`): origin (which turn or job wrote it, on whose behalf), author, `derivedFrom`, event-time anchors (when the source message was sent, not when the note was saved), `confirmedAt`, verdict. It comes from the attribution every write carries, diffed by line identity.
 3. **Line identity** is the hash of normalised text (list markers, heading marks, emphasis, punctuation and whitespace removed). Whole-file rewrites and moves keep identities; a new line similar to a removed one records `derivedFrom`.
-4. **The agent edits freely** with its runtime's own file tools; no memory-specific tool. Code guards the failure modes instead of prompt rules:
+4. **The agent edits freely**, through either access mode: a **file view** (the memory materialised as a directory, edited with the runtime's own file tools, captured at turn end) or a **tool view** (`memory_list/read/write/edit/delete/search`, `edit` being exact string replacement). Both go through one `apply`. Code guards the failure modes instead of prompt rules:
    - one write removing more than **30%** of content characters (moves and edits excluded) is held;
    - an unattended job may not change owner-written lines (a turn may: the owner is present);
-   - only `.md`, file count and size quotas.
-   Upkeep jobs run as transactions on a staged copy: verify + guard, then one push, else roll back.
+   - only keys of the layout (entry note, `notes/**.md`), file count and size quotas.
+   Upkeep jobs run on a staged copy: verify + guard, then one commit, else nothing lands.
 5. **References** are `domain:noun/id`, or **short** `alias:<last 10 hex digits of the UUID>` written as Markdown links `[label](m:2d3e4f5a6b)`. Short refs resolve only inside a host-chosen scope and are rejected when ambiguous. Bare short refs are not recognised. Writing references is optional; the system reads them for backlinks and as extra evidence.
 6. **Structure stays out of everyday context.** Per-line metadata is never injected; only aggregated health findings are. The only structured exchange with the model is an upkeep job's report, which addresses lines by job-local handles (`L1…Ln`) and is optional (an unparsable report means "nothing confirmed").
 7. **One source of truth.** Retrieval indexes (FTS, vectors) are derived and rebuildable; nothing writes facts anywhere but the notes.
@@ -31,6 +31,19 @@ An LLM agent's context is finite and gets lost (sessions end, compact, switch mo
 @rien7/agent-replica   pure sync state machine with spaces, quotas, staging; IO shell; testkit
 ```
 
+## Storage
+
+`MemoryStore` is a provider-independent contract in the spirit of oar: documents with versions, compare-and-swap writes that carry an attribution, soft deletion. Capabilities are expressed by presence (`commit`, `history`, `changes`, `search`, `meta`, `state`); callers read the member, never the backend's name. Revisions are the record stream; blame, line metadata and the catalog are projections over it. Every backend passes `@rien7/agent-memory/testkit`.
+
+| Backend | commit (atomic) | history | changes | search | meta | state |
+| --- | --- | --- | --- | --- | --- | --- |
+| `createMemoryStore` | yes | yes | yes | yes | yes | yes |
+| `createSqliteStore` (bun:sqlite or node:sqlite, injected) | yes (transaction) | yes | yes (seq cursor) | yes | yes | yes |
+| `createFsStore` (`/fs`: files + state dir; external edits become revisions) | no (ordered writes, rollback) | yes | no | no | yes | yes |
+| Center (`memory_file.*`, lives in agent-center) | planned | yes | yes | yes | planned | planned |
+
+`openMemory({ store })` returns a `MemorySpace`: `apply` (guard → lineage → commit), `blame`, `catalog`, `findings`, and upkeep (`plan`, `stage` → `finish`, `fail`, `recover`, checkpoint kept in `state`). `memoryTools(space)` / `stageTools(stage)` are the tool view; `createFileView(space, dir)` (`/fs`) is the file view, where the store wins a conflict and the discarded local text is returned to the host.
+
 ## Upkeep and schedule
 
 - **Budget**: one root (tokens at session start, default 4000) splits into entry note 60%, catalog 30%, findings 10%; health thresholds use the same numbers.
@@ -42,4 +55,5 @@ An LLM agent's context is finite and gets lost (sessions end, compact, switch mo
 ## Open
 
 - Upkeep levels: `hint` (idle-edge nudge with findings) by default, `job` optional.
-- Replica: spaces and journal levels; "unknown" vs "empty" state.
+- Rebuild line metadata from `history` when a store has documents but no metadata (today such lines start as `system/unattributed`).
+- Runtime binding for context goes through a capability surface filled from oar's `Session`; no per-runtime packages.
