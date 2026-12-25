@@ -23,13 +23,21 @@ An LLM agent's context is finite and gets lost (sessions end, compact, switch mo
 ## Packages
 
 ```
-@rien7/agent-context   core: refs (done), blocks + delivery (stable | turn | once), pack, token estimate,
+@rien7/agent-context   core: refs, token estimate (done); blocks + delivery (stable | turn | once), pack,
                  handoff brief schema; shell: per-session delivery ledger; references registry; recall
-@rien7/agent-memory    core: lines, lineage, links, guard (done); catalog, budget, health, upkeep
-                 (plan / verify / advance with applied | nothing | failed), schedule decide;
-                 shell: createMemory(ports) implementing context's ContextSource
+@rien7/agent-memory    core (done): lines, lineage, links, guard, catalog, budget, health,
+                 upkeep (plan / verify / advance with applied | nothing | failed), schedule decide;
+                 shell (next): createMemory(ports) implementing context's ContextSource
 @rien7/agent-replica   pure sync state machine with spaces, quotas, staging; IO shell; testkit
 ```
+
+## Upkeep and schedule
+
+- **Budget**: one root (tokens at session start, default 4000) splits into entry note 60%, catalog 30%, findings 10%; health thresholds use the same numbers.
+- **Catalog** replaces hand-kept index links: every `notes/*.md` with title and last change; other files in the space are strays.
+- **Health** findings are recomputed, never stored, each with a stable `key` (hint cooldown) and `weight` (order under a short budget): entry over budget, note too large, stray file, exact/near duplicates among notes (the entry note may repeat a note), repeats of a shared space, unsourced lines, stale notes (neither changed nor confirmed for 90 days).
+- **Job**: `plan` takes evidence after the checkpoint cursors (system-written text excluded; stops at the first item over budget so each conversation's prefix is contiguous; one item always taken) and the oldest unchecked agent lines with job-local handles. `verify` runs the guard in job mode, carries lineage with the job's evidence as provenance, applies the report, computes stats from the diff, and warns (not fails) when the entry note is still over budget. `advance` merges cursors monotonically on `applied` / `nothing`; `failed` keeps them and counts toward the local day. `begin` / `recover` record a job interrupted by a restart as failed.
+- **Schedule** (`decide`, pure): `idle` → hint when findings exist, suppressed for 24 h unless findings are new or the entry note grew 25%; `tick` (job level) → daily at a local time, catching up a missed slot later the same day, after 30 quiet minutes, retrying failures after 15 minutes and at most 3 per day; `recycle` → job before a session recycle when work is pending; `manual` → always (unless busy or running).
 
 ## Open
 
