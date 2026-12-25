@@ -52,6 +52,7 @@ import {
   type Gathered,
   gather,
   held,
+  type ImageInput,
   type Ledger,
   type LedgerJson,
   type LifecycleEvent,
@@ -126,12 +127,13 @@ export interface ContextHost {
   open(request: OpenRequest): Promise<string>;
   /** Resume a session with a new opening (a refresh). Absent: refreshes become recycles. */
   resume?(request: OpenRequest & { session: string }): Promise<void>;
-  /** Start a turn with this exact text. */
+  /** Start a turn with this exact text (and images). */
   send(request: {
     conversation: string;
     session: string;
     messageId: string;
     text: string;
+    images?: readonly ImageInput[];
   }): Promise<void>;
   /** Ask for a compaction. Absent: never asked. */
   compact?(session: string): Promise<void>;
@@ -204,9 +206,10 @@ export interface IdleResult {
 export interface ContextEngine {
   /** Open the conversation's session if it has none. */
   open(conversation: string, options?: { trigger?: string }): Promise<string>;
+  /** Send a message; `images` go with it as the runtime's image input. The same id replays the recorded text and images. */
   send(
     conversation: string,
-    message: { id: string; text: string },
+    message: { id: string; text: string; images?: readonly ImageInput[] },
   ): Promise<SendResult>;
   /** An idle point: a turn ended (`queued`: input waits), or a periodic tick. */
   idle(
@@ -593,6 +596,7 @@ export function createContext(options: ContextOptions): ContextEngine {
             session: st.session,
             messageId: message.id,
             text: recorded.text,
+            ...(recorded.images?.length ? { images: recorded.images } : {}),
           });
           return {
             session: st.session,
@@ -650,10 +654,14 @@ export function createContext(options: ContextOptions): ContextEngine {
         parts.push(message.text);
         const text = parts.join(sep);
 
+        const images = message.images?.length
+          ? message.images.map((i) => ({ ...i }))
+          : undefined;
         const record: TurnRecord & { session: string } = {
           messageId: message.id,
           at,
           text,
+          ...(images ? { images } : {}),
           blocks: deliveredBlocks,
           session: st.session,
         };
@@ -678,6 +686,7 @@ export function createContext(options: ContextOptions): ContextEngine {
           session: st.session,
           messageId: message.id,
           text,
+          ...(images ? { images } : {}),
         });
         return {
           session: st.session,

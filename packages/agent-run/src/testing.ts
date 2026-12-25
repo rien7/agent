@@ -8,6 +8,8 @@ import type { Driver, DriverEvent } from "./driver.ts";
 export interface ScriptedDriver extends Driver {
   emit(event: DriverEvent): void;
   steered: string[];
+  /** Images steered in with each text, by index. */
+  steeredImages: (readonly { path: string; mediaType?: string }[])[];
   aborts: number;
   closes: number;
   binds: number;
@@ -21,6 +23,7 @@ export function scriptedDriver(): ScriptedDriver {
   const listeners = new Set<(e: DriverEvent) => void>();
   const d: ScriptedDriver = {
     steered: [],
+    steeredImages: [],
     aborts: 0,
     closes: 0,
     binds: 0,
@@ -36,9 +39,10 @@ export function scriptedDriver(): ScriptedDriver {
       listeners.add(l);
       return () => listeners.delete(l);
     },
-    async steer(text) {
+    async steer(text, images) {
       if (!d.canSteer) return false;
       d.steered.push(text);
+      d.steeredImages.push(images ?? []);
       return true;
     },
     async abort() {

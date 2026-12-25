@@ -142,6 +142,19 @@ describe("engine: opening and turns", () => {
     expect((await engine.ledger("c"))?.turns).toBe(1);
   });
 
+  test("images go with the message and with its replay", async () => {
+    const { engine, host } = setup();
+    const img = { path: "/tmp/a.png", mediaType: "image/png" };
+    await engine.send("c", { id: "m1", text: "看", images: [img] });
+    await engine.send("c", { id: "m1", text: "看" });
+    await engine.send("c", { id: "m2", text: "no image" });
+    expect(host.sends.map((s) => s.images ?? null)).toEqual([
+      [img],
+      [img],
+      null,
+    ]);
+  });
+
   test("after a compaction what the context held goes again", async () => {
     const { engine, host, say } = setup();
     await say("m1", "a");

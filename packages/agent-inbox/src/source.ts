@@ -36,6 +36,8 @@ export interface InboxSourceOptions {
   recent?: number;
   /** Characters of those; default 2000. */
   recentChars?: number;
+  /** Streams whose unread entries the turn's own text carries (a chat): no unread block for them, the read ones still repeat. */
+  inline?: (conversation: string) => readonly string[];
   /** The tool names the text points at; default `inboxText()` (no prefix). */
   text?: InboxText;
   id?: string;
@@ -56,6 +58,7 @@ export function inboxSource(options: InboxSourceOptions): InboxSource {
     async blocks(scope: ContextScope): Promise<Block[]> {
       const reader = options.reader(scope.conversation);
       const focus = [...(options.focus?.(scope.conversation) ?? [])];
+      const inline = new Set(options.inline?.(scope.conversation) ?? []);
       const blocks: Block[] = [];
       const marks: { stream: string; through: number }[] = [];
       for (const [i, stream] of focus.entries()) {
@@ -82,6 +85,7 @@ export function inboxSource(options: InboxSourceOptions): InboxSource {
             });
           }
         }
+        if (inline.has(stream)) continue;
         const page = await options.inbox.read(reader, stream, {
           peek: true,
           maxChars: options.maxChars ?? 6000,

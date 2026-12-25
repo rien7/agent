@@ -80,8 +80,9 @@ inbox.on(listener)   // appended { entry, stream, behind } | synced | sync_faile
   - `inboxText(prefix)` gives what hosts say about the inbox (a turn's text, the reminder, notices, "more" lines) naming the tools under the same prefix; `inboxToolNames(prefix)` gives the names.
   - A held post fails `held`, with the newer entries and a proposal id to `resend`.
   - A post within a turn is keyed by turn, stream and text.
-- **Context** (`@rien7/agent-context`): `inboxSource({ inbox, reader, focus, recent?, text? })` puts each focused stream's unread entries in full, then one line per other inbox item. It reads only. `commit(conversation)` marks what it showed as seen once the turn has started.
+- **Context** (`@rien7/agent-context`): `inboxSource({ inbox, reader, focus, inline?, recent?, text? })` puts each focused stream's unread entries in full, then one line per other inbox item. It reads only. `commit(conversation)` marks what it showed as seen once the turn has started.
   - Before a focused stream's unread entries, its last `recent` (default 6) entries already read go out as a `once` block keyed by the stream. A new session, or a compaction that voids what the context held, sends them again; otherwise they go once. This is how a recycled agent still knows what "the second one" refers to, without the model having to notice it is missing context.
+  - `inline` streams carry their unread entries in the turn's own text (a chat, `inboxText().chat(entries)`): no unread block for them.
   - Farther back: `inbox_read({ before })` for one stream, recall (`context_search` / `context_read` over `inboxArchive`) across streams.
 - **Recall:** `inboxArchive(inbox, { reader, streams })` is a `ConversationArchive` over the record, with refs `inbox:entry/<id>`.
 - **Channels** (`/channels`):

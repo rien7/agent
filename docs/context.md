@@ -109,7 +109,7 @@ The trace (`core/trace`) is recorded from the runtime's events as they happen: t
 | Call | Does |
 | --- | --- |
 | `open(conversation)` / the first `send` | asks every source for an opening; packs stable + opening blocks; opens through the host with the owned capabilities and a sink for the session's events |
-| `send(conversation, { id, text })` | asks the sources; packs turn and once blocks the context does not hold, plus the stable delta; prepends them; records the exact text with the message (a retry sends it again verbatim); sends |
+| `send(conversation, { id, text, images? })` | asks the sources; packs turn and once blocks the context does not hold, plus the stable delta; prepends them; records the exact text (and image paths) with the message (a retry sends both again verbatim); sends, images as the runtime's image input |
 | `idle(conversation, turn_end \| tick)` | `decide`; compacts, refreshes (resume with the current opening) or recycles. A recycle builds the new opening first and keeps the old session when any source fails or the open fails |
 | `recycle(conversation, switch \| restart)` | the host needs a new session now (model or runtime changed, cannot resume) |
 | `record` / `compacted` | the runtime's events; the oar host feeds them through the sink, and late events of a replaced session are ignored |
