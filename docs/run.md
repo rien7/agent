@@ -48,6 +48,31 @@ The numbers are defaults, carried over from agent-center and Raft; each is an op
 - **Bursts** end sooner: `quietMs` 300, `maxWaitMs` 2000, unless `wake` sets them.
 - Other streams (a task's reports, say) are still woken for, and named in the turn's text after the chat's messages.
 
+## Crew
+
+`@rien7/agent-run/crew`: a lead agent hands work to workers that run on their own, so it keeps talking while they work. It is built from the inbox and runs; it stores nothing else.
+
+- **A task is a stream** (`kind: "task"`): the lead, its worker, and the crew (a `system` member). Nobody else is in it, so a worker reaches people only through the lead. The lead's messages there are the worker's instructions.
+- **A worker is another agent** with its own run, in chat mode on the task stream: the brief and later instructions are its turns' text, steered in while it works. The host builds its runtime side (`spawn({ task, conversation, scope }) → { engine, driver, source?, store?, close? }`); its context conversation is `task:<id>`. `workerSource()` tells it its task and how to report (stable).
+- **Reports** (`task_report`):
+
+  | Report | Entry | Wakes the lead |
+  | --- | --- | --- |
+  | `progress` | event | no: it shows in the lead's task list |
+  | `question` | message | yes |
+  | `done` (the complete result) | message | yes |
+  | `failed` | message | yes |
+
+  Reports wake the lead (`taskClassify`) but do not wait on it (`taskAwaits`). Whether to tell the person, and what, is the lead's call. An open question stays in the lead's task list (`leadSource()`, `[question, …] · asks: …`) until the lead answers it with `task_send`.
+- **The lead's tools:** `task_start({ title, brief })`, `task_send({ task, text })`, `task_stop({ task, reason? })` and `task_list({ all? })`. A task's whole exchange reads with `inbox_read` on its ref.
+- **Lifecycle:**
+  - At most `max` workers (default 3) run at once; the rest queue.
+  - Done, failed and stopped tasks release their worker.
+  - A worker whose turn ends without a report is reminded once; if it still has not reported, or its turn failed for good, the crew fails the task (an event by `crew`).
+  - `start()` picks up unfinished tasks after a restart. A worker with nothing to wake it is told the task was interrupted.
+
+Wiring: create the inbox with `awaits: taskAwaits()`, give the lead's run `wake: { classify: taskClassify() }`, its tools `crew.leadTools()`, its context `crew.leadSource()`, and each worker `crew.workerTools()` with `crew.workerSource()`.
+
 ## API
 
 ```ts
