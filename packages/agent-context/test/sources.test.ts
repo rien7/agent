@@ -6,43 +6,11 @@ import {
   type Trace,
   type TraceEvent,
 } from "../src/core/index.ts";
-import {
-  type ConversationMessage,
-  conversationSource,
-  owed,
-  traceSource,
-} from "../src/sources/index.ts";
+import { traceSource } from "../src/sources/index.ts";
 import { scriptedResolver, scriptedSource } from "../src/testing.ts";
 import { sourceContract } from "../src/testkit.ts";
 
 const now = "2026-12-25T12:00:00.000Z";
-const msg = (
-  id: string,
-  from: ConversationMessage["from"],
-  outcome?: ConversationMessage["outcome"],
-): ConversationMessage => ({
-  id,
-  ref: `chat:message/${id}`,
-  from,
-  at: now,
-  text: `text ${id}`,
-  ...(outcome ? { outcome } : {}),
-});
-
-const messages = [
-  msg("1", "person", "completed"),
-  msg("2", "agent"),
-  msg("3", "person", "failed"),
-  msg("4", "person", "completed"),
-  msg("5", "person", "running"),
-  msg("6", "system"),
-  msg("7", "person"),
-];
-const log = {
-  tail: async (_: string, limit: number) => messages.slice(-limit),
-  get: async (ref: string) => messages.find((m) => m.ref === ref)?.text ?? null,
-};
-
 const opening = (
   o: Partial<NonNullable<ContextScope["opening"]>> = {},
 ): ContextScope => ({
@@ -51,51 +19,6 @@ const opening = (
   opening: { reason: "recycle", warm: true, previous: "s1", ...o },
 });
 const turn: ContextScope = { conversation: "c", now };
-
-describe("conversation source", () => {
-  test("owed: a person's messages after the agent's last one whose turn did not complete", () => {
-    expect([...owed(messages)]).toEqual([
-      ["3", "failed"],
-      ["5", "interrupted"],
-      ["7", "unanswered"],
-    ]);
-    expect(owed([msg("a", "person", "stopped")]).get("a")).toBe("stopped");
-    expect(owed([msg("a", "person"), msg("b", "agent")]).size).toBe(0);
-  });
-
-  test("opening blocks only; the trigger is left out; owed ones rank first", async () => {
-    const source = conversationSource({ log, limit: 4 });
-    expect(await source.blocks(turn)).toEqual([]);
-    const blocks = await source.blocks(opening({ trigger: "7" }));
-    expect(blocks.map((b) => b.ref)).toEqual([
-      "chat:message/3",
-      "chat:message/4",
-      "chat:message/5",
-      "chat:message/6",
-    ]);
-    expect(blocks.map((b) => b.attrs?.state ?? null)).toEqual([
-      "failed",
-      null,
-      "interrupted",
-      null,
-    ]);
-    expect(
-      blocks.every((b) => b.delivery === "opening" && b.standing === "record"),
-    ).toBe(true);
-    const [a, b] = [blocks[0]?.priority ?? 0, blocks[3]?.priority ?? 0];
-    expect(a).toBeGreaterThan(b);
-  });
-
-  test("a long message gets a one-line summary", async () => {
-    const long = {
-      ...msg("x", "person"),
-      text: `${"word ".repeat(400)}\nsecond`,
-    };
-    const source = conversationSource({ log: { tail: async () => [long] } });
-    const [b] = await source.blocks(opening());
-    expect(b?.summary?.endsWith("…")).toBe(true);
-  });
-});
 
 describe("trace source", () => {
   const at = "2026-12-25T11:30:00.000Z";
@@ -159,13 +82,7 @@ describe("trace source", () => {
 });
 
 describe("source contract", () => {
-  const scopes = [turn, opening(), opening({ warm: false, trigger: "7" })];
-  describe("conversation", () => {
-    sourceContract(test, () => ({
-      source: conversationSource({ log }),
-      scopes,
-    }));
-  });
+  const scopes = [turn, opening(), opening({ warm: false, trigger: "m" })];
   describe("trace", () => {
     const trace = openTrace("c", "s1");
     sourceContract(test, () => ({

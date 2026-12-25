@@ -113,6 +113,18 @@ export function storeContract(
       ["two", "three"],
       "range",
     );
+    eq(
+      (await inbox.history("s1", { before: 4, limit: 2 })).map((e) => e.text),
+      ["two", "three"],
+      "back: the newest before",
+    );
+    eq(
+      (await inbox.earlier("a", "s1", { before: 3, limit: 1 })).entries.map(
+        (e) => e.text,
+      ),
+      ["two"],
+      "earlier",
+    );
     eq((await inbox.get("id2"))?.text, "two", "by id");
     const dup = await inbox.append(
       "s1",

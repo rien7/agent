@@ -67,17 +67,22 @@ inbox.append(stream, { author, kind?, body, mentions?, replyTo?, target?, key? }
 inbox.get(id) / history(stream, { after?, before?, limit })   // the stream view, edits folded
 inbox.list(reader)                                            // the inbox view
 inbox.read(reader, stream, { limit?, maxChars?, peek? })      // a page after `seen`
+inbox.earlier(reader, stream, { before?, limit?, maxChars? }) // a page back from `seen`; moves nothing
 inbox.seen / tell / done(reader, stream, …) / cursor(reader, stream)
 inbox.sync(channels, { limit? })
 inbox.on(listener)   // appended { entry, stream, behind } | synced | sync_failed
 ```
 
 - **Stores:** `createMemoryStore()`, `createSqliteStore({ db })` (`bun:sqlite` or `node:sqlite`) and `createPgStore({ client })` (PGlite, node-postgres, Bun.sql). Every rule lives above the store port, and every backend passes `storeContract` (`/testkit`).
-- **Tools** (`@rien7/agent-tools`): `inboxTools(inbox)` gives `inbox_check`, `inbox_read`, `message_post` and `inbox_done`, with scope `{ reader, stream?, turn? }`.
+- **Tools** (`@rien7/agent-tools`): `inboxTools(inbox, { prefix? })` gives `inbox_check`, `inbox_read`, `message_post` and `inbox_done`, with scope `{ reader, stream?, turn? }`.
   - The scope's stream is the default target.
+  - `inbox_read({ before })` pages back through history (newest that fit, oldest first) and marks nothing read.
+  - `inboxText(prefix)` gives what hosts say about the inbox (a turn's text, the reminder, notices, "more" lines) naming the tools under the same prefix; `inboxToolNames(prefix)` gives the names.
   - A held post fails `held`, with the newer entries and a proposal id to `resend`.
   - A post within a turn is keyed by turn, stream and text.
-- **Context** (`@rien7/agent-context`): `inboxSource({ inbox, reader, focus })` puts each focused stream's unread entries in full, then one line per other inbox item. It reads only. `commit(conversation)` marks what it showed as seen once the turn has started.
+- **Context** (`@rien7/agent-context`): `inboxSource({ inbox, reader, focus, recent?, text? })` puts each focused stream's unread entries in full, then one line per other inbox item. It reads only. `commit(conversation)` marks what it showed as seen once the turn has started.
+  - Before a focused stream's unread entries, its last `recent` (default 6) entries already read go out as a `once` block keyed by the stream. A new session, or a compaction that voids what the context held, sends them again; otherwise they go once. This is how a recycled agent still knows what "the second one" refers to, without the model having to notice it is missing context.
+  - Farther back: `inbox_read({ before })` for one stream, recall (`context_search` / `context_read` over `inboxArchive`) across streams.
 - **Recall:** `inboxArchive(inbox, { reader, streams })` is a `ConversationArchive` over the record, with refs `inbox:entry/<id>`.
 - **Channels** (`/channels`):
   - `Channel { id, limits, send, edit?, retract?, typing? }`, `ChannelError` and `splitText`;

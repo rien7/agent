@@ -2,6 +2,14 @@
 
 What the model sees each turn, and how it gets into any runtime. Same rules as the memory package: pure core, capabilities by presence, no product copy, constraints in code.
 
+## Terms
+
+"Conversation" means three things across the packages; they are kept apart:
+
+- **context conversation** (`engine.send(conversation, …)`, `ContextScope.conversation`): one agent's continuous context, the ledger and records of the sessions that carried it. A run has exactly one.
+- **stream** (`@rien7/agent-inbox`): a record of entries people and agents share (a chat, a job, a group). One context conversation reads many streams.
+- **archived conversation** (`ConversationArchive`, `conversationCorpus`): what recall searches and resolves, by id. Over the inbox (`inboxArchive`), one archived conversation is one stream.
+
 ## Pieces
 
 Discussed and built in this order; each depends only on the ones above it.
@@ -88,7 +96,7 @@ A block may carry `standing` (`live` state read now, the agent's `own` earlier n
 | Source | Package | Gives |
 | --- | --- | --- |
 | `memorySource(space)` | `@rien7/agent-memory` | stable: the entry note (ref `memory:doc/<key>`), the notes catalog (`- key: title`, no times so edits elsewhere are not drift); every note resolves |
-| `conversationSource({ log })` | `/sources` | opening: the last messages (`record`); a person's message after the agent's last one whose turn did not complete is marked `state` failed / stopped / interrupted / unanswered and kept first; the trigger is left out |
+| `inboxSource({ inbox, reader, focus })` | `@rien7/agent-inbox` | turn: each focused stream's unread entries (`record`), one line per other inbox item; once per session (so again after a compaction): the focused stream's last read entries |
 | `traceSource({ read })` | `/sources` | opening, on a recycle: the replaced session's last actions (`record`, failed ones `!`); when warm, the open steps of its todo list if written within 2 h (`own`) and its last words of its last turns (`own`) |
 | the host's own | the host | e.g. its work items, open questions, running workers, as `live` blocks |
 
