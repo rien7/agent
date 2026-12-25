@@ -52,6 +52,20 @@
         "@rien7/agent-tools": "workspace:*",
       },
     },
+    "packages/agent-run": {
+      "name": "@rien7/agent-run",
+      "version": "0.0.0",
+      "dependencies": {
+        "@rien7/agent-context": "workspace:*",
+        "@rien7/agent-inbox": "workspace:*",
+      },
+      "peerDependencies": {
+        "@botiverse/oar": ">=0.159.0",
+      },
+      "optionalPeers": [
+        "@botiverse/oar",
+      ],
+    },
     "packages/agent-tools": {
       "name": "@rien7/agent-tools",
       "version": "0.0.0",
@@ -197,6 +211,8 @@
     "@rien7/agent-index": ["@rien7/agent-index@workspace:packages/agent-index"],
 
     "@rien7/agent-memory": ["@rien7/agent-memory@workspace:packages/agent-memory"],
+
+    "@rien7/agent-run": ["@rien7/agent-run@workspace:packages/agent-run"],
 
     "@rien7/agent-tools": ["@rien7/agent-tools@workspace:packages/agent-tools"],
 

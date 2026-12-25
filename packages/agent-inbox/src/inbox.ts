@@ -133,8 +133,18 @@ export interface InboxItem {
   waitingSince?: string;
   mentionsYou: boolean;
   newestAt: string | null;
+  /** The stream's last seq. */
+  seq: number;
+  /** The reader's `seen` there. */
+  seen: number;
   /** The newest entry by someone else: a preview, not a read. */
-  latest?: { author: Member; text: string; at: string };
+  latest?: {
+    author: Member;
+    kind: EntryKind;
+    text: string;
+    at: string;
+    data?: Record<string, unknown>;
+  };
 }
 
 export interface Page {
@@ -391,6 +401,8 @@ export function createInbox(options: InboxOptions): Inbox {
       waiting: waitingOn.length,
       mentionsYou: recent.some((e) => e.mentions?.includes(reader)),
       newestAt: st.lastAt,
+      seq: st.seq,
+      seen: c.seen,
     };
     if (st.title !== undefined) it.title = st.title;
     const since = waitingOn[0]?.at;
@@ -398,8 +410,10 @@ export function createInbox(options: InboxOptions): Inbox {
     if (latest)
       it.latest = {
         author: latest.author,
+        kind: latest.kind,
         text: preview(latest.body.text),
         at: latest.at,
+        ...(latest.body.data ? { data: latest.body.data } : {}),
       };
     return it;
   }
