@@ -11,8 +11,8 @@ Discussed and built in this order; each depends only on the ones above it.
 | 1 | blocks + delivery | The unit of context and how each unit is delivered | done (`core/blocks`) |
 | 2 | budget + pack | Budgets from the window; which blocks go out at which level | done (`core/budget`, `core/pack`, `core/render`) |
 | 3 | surface | What a runtime can do, by presence, filled from oar declarations | done (`core/surface`, `/oar`) |
-| 4 | ledger + lifecycle | What the session's context still holds; when to refresh or recycle | next |
-| 5 | brief | The handoff written before a session is retired | |
+| 4 | ledger + lifecycle | What the session's context still holds; when to refresh or recycle | done (`core/ledger`, `core/lifecycle`) |
+| 5 | brief | The handoff written before a session is retired | next |
 | 6 | references + recall | Resolve refs to cards; search old conversation after compaction (over `@rien7/agent-index`) | |
 
 ## Decisions
@@ -33,10 +33,10 @@ Discussed and built in this order; each depends only on the ones above it.
 | --- | --- | --- | --- |
 | `stable` | 10% of window | 12.8k | The opening context |
 | `turnCap` | 1.2% of window | 1.5k | One turn's turn + once blocks |
-| `turnTotal` | 12% of window | 15k | A session's turn + once blocks; when spent, recycle |
+| `turnTotal` | 12% of window | 15k | Turn + once tokens of one epoch (reset by compaction); when spent, recycle at the next idle point. A trigger, not a budget |
 | `drift` | 50% of `turnCap` | 0.77k | Stable drift that calls for a recycle; the delta still fits one turn |
 
-A turn packs within `min(turnCap, turnTotal − used)`.
+A turn always packs within `turnCap`; `turnTotal` never starves a turn.
 
 ## What goes where
 
@@ -75,11 +75,34 @@ Measured in oar 0.159.1 (pinned by `test/oar.test.ts`):
 
 No runtime declares `compactionEvents` yet (unmeasured); refresh at compaction is still safe without it, since until a compaction is seen deltas keep going out and drift past the threshold recycles.
 
+## Ledger
+
+One per session, persisted as JSON (`ledgerToJson` / `ledgerFromJson`) in the host's state store.
+
+- `held(ledger)` for packing: this epoch's once keys and latest turn deliveries the model has in full or can fetch. Lowered blocks the model cannot fetch are not held, so their full text goes out when it fits.
+- `recordTurn`: the turn's `Packed.delivered` and tokens; a message already recorded (a retry) changes nothing. `deltaComplete: false` makes a recycle due.
+- `recordCompaction`: a completed compaction starts a new epoch and voids every delivery, since the runtime does not say which messages survive; a pending opening becomes active; turn tokens reset; compactions count up.
+- `recordResume`: the opening supplied on a resume or refresh (`OpeningState`).
+- `deltaBlock(stableDelta(ledger.opening.active, current), { budget })`: the cumulative stable change as a once block in a neutral diff (`@ id`, `- line`, `+ line`), removed lines first; keyed by the whole delta, so a further change sends a new cumulative block.
+
+## Lifecycle
+
+`decide({ event, ledger, surface, budget, drift, observed })` → `none`, `refresh`, `recycle(reason)`, or `wait(due)` when input is queued. Decisions are acted on only at an idle point (a turn ended with nothing queued, or a tick while nothing runs); the brief is written in the background and input arriving meanwhile waits for the new session.
+
+| Due | When |
+| --- | --- |
+| a marked recycle | e.g. `drift_overflow`: a delta did not fit a turn |
+| `compactions` | completed compactions ≥ 3 |
+| `turn_total` | this epoch's turn tokens ≥ `turnTotal` |
+| `refresh` | drift ≥ `budget.drift` and the opening applies at once on resume |
+| `drift` | drift ≥ `budget.drift` otherwise (refresh only at compaction, or not at all) |
+| `cold` | on a tick: idle ≥ 60 min and context ≥ 50% of the window (the cache is gone; recycle instead of recomputing) |
+
 ## From alma
 
 Taken: per-turn context stored and replayed verbatim, first record wins; once state that survives compaction; volatile facts kept out of the opening context, time per turn; tools only through the API, loaded on demand; window-relative budgets. Not taken: memory re-sent whole on every edit; uncapped persona and memory files; ephemeral, unstored context; recall results injected every turn.
 
 ## Open
 
-- Compactions before a recycle (proposed 3); cold idle (agent-center uses 60 min with a large context).
-- The brief: written by a separate call before recycling (proposed), validated and retried, or by the session's last turn.
+- The brief (piece 5): written by a separate call before recycling (proposed), validated and retried.
+- Calibrating token rates from measured usage (`observe`): record first, adjust later.
