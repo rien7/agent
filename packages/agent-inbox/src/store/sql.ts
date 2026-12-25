@@ -4,6 +4,7 @@
  * text); the dialect only changes placeholders, locking and the DDL types.
  */
 
+import type { SqlValue } from "@rien7/agent-index";
 import type {
   Cursor,
   Delivery,
@@ -15,7 +16,6 @@ import type {
 } from "../types.ts";
 import type { InboxTx } from "./types.ts";
 
-export type SqlValue = string | number | null;
 export type Exec = (
   sql: string,
   params?: SqlValue[],

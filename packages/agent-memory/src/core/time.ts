@@ -37,10 +37,3 @@ export function localTime(at: Date, timeZone: string): LocalTime {
     minutes: Number(parts.hour) * 60 + Number(parts.minute),
   };
 }
-
-/** "HH:MM" → minutes since midnight. */
-export function parseClock(clock: string): number {
-  const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(clock);
-  if (!m) throw new RangeError(`not a HH:MM time: ${clock}`);
-  return Number(m[1]) * 60 + Number(m[2]);
-}

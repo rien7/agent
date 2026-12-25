@@ -5,6 +5,7 @@
  * database file by using different `space` names.
  */
 
+import type { SqlDatabase } from "@rien7/agent-index";
 import type { Attribution, LineMeta } from "../core/lineage.ts";
 import type {
   CommitResult,
@@ -15,18 +16,6 @@ import type {
   WriteOp,
   WriteResult,
 } from "./types.ts";
-
-/** The subset of bun:sqlite / node:sqlite this store uses. */
-export interface SqlDatabase {
-  exec(sql: string): unknown;
-  prepare(sql: string): SqlStatement;
-}
-export interface SqlStatement {
-  run(...params: SqlValue[]): unknown;
-  get(...params: SqlValue[]): unknown;
-  all(...params: SqlValue[]): unknown[];
-}
-export type SqlValue = string | number | null;
 
 export interface SqliteStoreOptions {
   db: SqlDatabase;
