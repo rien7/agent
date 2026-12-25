@@ -3,9 +3,12 @@ import {
   createInbox,
   createMemoryStore,
   type InboxItem,
+  type InboxTool,
   inboxSource,
+  inboxTools,
   type Stream,
 } from "@rien7/agent-inbox";
+import { invoke } from "@rien7/agent-tools";
 import {
   createRun,
   decide,
@@ -150,6 +153,7 @@ function setup(
   opts: {
     failSend?: () => boolean;
     store?: ReturnType<typeof memoryRunStore>;
+    chat?: boolean;
   } = {},
 ) {
   let n = 0;
@@ -158,17 +162,30 @@ function setup(
     id: () => `e${++n}`,
   });
   const driver = scriptedDriver();
-  const sends: { id: string; text: string; shown: string }[] = [];
+  const sends: {
+    id: string;
+    text: string;
+    shown: string;
+    images?: readonly { path: string; mediaType?: string }[];
+  }[] = [];
   const idles: string[] = [];
   let run: ReturnType<typeof createRun>;
   const source = inboxSource({
     inbox,
     reader: () => "a",
     focus: () => run.focus(),
+    ...(opts.chat ? { inline: () => ["s1"] } : {}),
   });
   const engine = {
     open: async () => undefined,
-    send: async (conversation: string, m: { id: string; text: string }) => {
+    send: async (
+      conversation: string,
+      m: {
+        id: string;
+        text: string;
+        images?: readonly { path: string; mediaType?: string }[];
+      },
+    ) => {
       if (opts.failSend?.()) throw new Error("rejected");
       const blocks = await source.blocks({
         conversation,
@@ -194,6 +211,7 @@ function setup(
     watchdogMs: 80,
     graceMs: 30,
     tickMs: 0,
+    ...(opts.chat ? { chat: "s1" } : {}),
   });
   run.on((e) => events.push(e));
   const say = (text: string) =>
@@ -409,5 +427,124 @@ describe("run", () => {
         .filter((e) => e.kind === "background")
         .map((e) => (e as { state: string }).state),
     ).toEqual(["started", "preempted", "ended"]);
+  });
+});
+
+describe("chat mode", () => {
+  test("the texts are the turn's own text, images with them; two sends, no reminder", async () => {
+    const { inbox, driver, run, sends, ends } = setup({ chat: true });
+    await inbox.saveStream(S1);
+    await run.start();
+    await inbox.append(
+      "s1",
+      {
+        author: "p",
+        body: {
+          text: "看看这张",
+          attachments: [
+            { name: "a.png", uri: "/tmp/a.png", mediaType: "image/png" },
+            { name: "b.pdf", uri: "/tmp/b.pdf", mediaType: "application/pdf" },
+          ],
+        },
+      },
+      { basis: null },
+    );
+    await inbox.append(
+      "s1",
+      { author: "p", body: { text: "是哪里" } },
+      { basis: null },
+    );
+    await until(() => run.current()?.state === "active", "active");
+    expect(sends).toHaveLength(1);
+    const lines = sends[0]?.text.split("\n") ?? [];
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatch(/^\[2\d{3}-.*\] 看看这张 \[a\.png, b\.pdf\]$/);
+    expect(lines[1]).toContain("是哪里");
+    expect(sends[0]?.text).not.toContain("inbox:stream/s1");
+    expect(sends[0]?.images).toEqual([
+      { path: "/tmp/a.png", mediaType: "image/png" },
+    ]);
+    // The unread block is not repeated in the context.
+    expect(sends[0]?.shown).not.toContain("是哪里");
+    expect((await inbox.cursor("a", "s1")).seen).toBe(2);
+
+    const [, , post] = inboxTools(inbox);
+    const scope = run.scope();
+    expect(scope).toMatchObject({ stream: "s1" });
+    for (const text of ["稍等，我查一下", "是青岛"])
+      expect(
+        (
+          await invoke(
+            post as InboxTool,
+            { text },
+            { scope: scope ?? { reader: "a" } },
+          )
+        ).result,
+      ).toMatchObject({ ok: true });
+    driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => ends().length === 1, "end");
+    expect(ends()[0]).toMatchObject({ end: { posted: ["s1"] }, next: null });
+    const h = await inbox.history("s1", { limit: 10 });
+    expect(h.map((e) => e.text)).toEqual([
+      "看看这张",
+      "是哪里",
+      "稍等，我查一下",
+      "是青岛",
+    ]);
+  });
+
+  test("a text during a turn is steered in as it is and marked read; without steer it waits", async () => {
+    const { inbox, driver, run, sends, say, ends } = setup({ chat: true });
+    await inbox.saveStream(S1);
+    await run.start();
+    await say("一");
+    await until(() => run.current()?.state === "active", "active");
+    await say("二");
+    await until(() => driver.steered.length === 1, "steered");
+    expect(driver.steered[0]).toMatch(/\] 二$/);
+    await until(async () => (await inbox.cursor("a", "s1")).seen === 2, "read");
+
+    driver.canSteer = false;
+    await say("三");
+    await sleep(40);
+    expect((await inbox.cursor("a", "s1")).seen).toBe(2);
+    // The held check still guards a reply written before "三" was seen.
+    const [, , post] = inboxTools(inbox);
+    const held = await invoke(
+      post as InboxTool,
+      { text: "好" },
+      { scope: run.scope() ?? { reader: "a" } },
+    );
+    expect(held.result).toMatchObject({ ok: false, error: { code: "held" } });
+    await inbox.done("a", "s1");
+    driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => ends().length === 1, "end");
+    expect(sends).toHaveLength(1);
+  });
+
+  test("bursts end sooner by default", async () => {
+    const inbox = createInbox({ store: createMemoryStore() });
+    const driver = scriptedDriver();
+    const at: number[] = [];
+    const run = createRun({
+      reader: "a",
+      conversation: "c",
+      inbox,
+      driver,
+      chat: "s1",
+      tickMs: 0,
+      engine: { send: async () => void at.push(Date.now()) },
+    });
+    await inbox.saveStream(S1);
+    await run.start();
+    const t0 = Date.now();
+    await inbox.append(
+      "s1",
+      { author: "p", body: { text: "hi" } },
+      { basis: null },
+    );
+    await until(() => at.length === 1, "turn", 1_500);
+    expect((at[0] ?? 0) - t0).toBeLessThan(1_000);
+    await run.close();
   });
 });

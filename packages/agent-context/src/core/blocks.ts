@@ -97,10 +97,18 @@ export interface DeliveredBlock {
  * The context attached to one user message. `text` is exactly what was sent
  * and is replayed verbatim; the first record of a message wins on retry.
  */
+/** An image file sent with a message: a path on the machine the runtime runs on. */
+export interface ImageInput {
+  path: string;
+  mediaType?: string;
+}
+
 export interface TurnRecord {
   messageId: string;
   at: string;
   text: string;
+  /** Images sent with it (paths, never bytes). */
+  images?: ImageInput[];
   blocks: DeliveredBlock[];
 }
 

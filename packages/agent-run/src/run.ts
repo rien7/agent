@@ -23,10 +23,12 @@
  */
 
 import {
+  type Attachment,
   type Inbox,
   type InboxItem,
   type InboxText,
   inboxText,
+  type ViewEntry,
 } from "@rien7/agent-inbox";
 import type { Driver, DriverEvent } from "./driver.ts";
 import {
@@ -46,11 +48,17 @@ import {
 } from "./wake.ts";
 
 /** What the run needs from the context engine (`@rien7/agent-context`). */
+/** An image for the runtime: a path on its machine. */
+export interface RunImage {
+  path: string;
+  mediaType?: string;
+}
+
 export interface RunEngine {
   open?(conversation: string): Promise<unknown>;
   send(
     conversation: string,
-    message: { id: string; text: string },
+    message: { id: string; text: string; images?: readonly RunImage[] },
   ): Promise<unknown>;
   idle?(
     conversation: string,
@@ -164,6 +172,18 @@ export interface RunOptions {
   text?: (turn: Turn) => string;
   /** What the run says about the inbox (turn text, notices, the default reminder): pass `inboxText(prefix)` when the tools have a prefix. */
   words?: InboxText;
+  /**
+   * Chat mode: the stream the agent is texted in. Its new messages are the
+   * turn's own text (give the inbox source `inline: () => [chat]`), images
+   * go with them, messages sent during a turn are steered in as they are,
+   * the tools' default target is this stream, and bursts end sooner
+   * (`quietMs` 300, `maxWaitMs` 2000 unless `wake` says otherwise).
+   */
+  chat?: string;
+  /** An attachment as an image for the runtime; null: not one. Default: an image media type whose uri is an absolute path. */
+  image?: (
+    attachment: Attachment,
+  ) => RunImage | null | Promise<RunImage | null>;
   /** The runtime asks something during a turn: the host answers it (an approval card, say). */
   onApproval?: (
     request: { requestId: string; type: string },
@@ -203,9 +223,20 @@ export interface Run {
 
 type Timer = ReturnType<typeof setTimeout>;
 
+const defaultImage = (a: Attachment): RunImage | null =>
+  a.mediaType?.startsWith("image/") && a.uri.startsWith("/")
+    ? { path: a.uri, mediaType: a.mediaType }
+    : null;
+
 export function createRun(options: RunOptions): Run {
   const { reader, conversation, inbox, engine, driver } = options;
-  const policy: WakePolicy = { ...defaultWakePolicy, ...options.wake };
+  const chat = options.chat;
+  const policy: WakePolicy = {
+    ...defaultWakePolicy,
+    ...(chat ? { quietMs: 300, maxWaitMs: 2_000 } : {}),
+    ...options.wake,
+  };
+  const toImage = options.image ?? defaultImage;
   const words = options.words ?? inboxText();
   const policies = options.policies ?? [
     answerReminder({ text: words }),
@@ -368,12 +399,30 @@ export function createRun(options: RunOptions): Run {
     }
     await save();
     const id = turn.id;
+    // Chat mode: the chat's new messages are the turn's text (a resend replays the record).
+    let said: { text: string; images: RunImage[]; through: number } | null =
+      null;
+    if (chat && t.attempt === 1 && !t.note && t.focus.includes(chat))
+      said = await heard().catch((e) => {
+        report(e);
+        return null;
+      });
+    const others = t.focus.filter((s) => s !== chat);
+    const text =
+      t.note ??
+      options.text?.(t) ??
+      (said
+        ? others.length > 0
+          ? `${said.text}\n\n${words.turn(others)}`
+          : said.text
+        : words.turn(t.focus));
     try {
       if (engine.open) await engine.open(conversation);
       await driver.bind();
       await engine.send(conversation, {
         id,
-        text: t.note ?? options.text?.(t) ?? words.turn(t.focus),
+        text,
+        ...(said?.images.length ? { images: said.images } : {}),
       });
       await driver.bind();
     } catch (e) {
@@ -390,8 +439,15 @@ export function createRun(options: RunOptions): Run {
     turn.state = "active";
     try {
       await options.source?.commit(conversation);
+      if (chat && said) await inbox.seen(reader, chat, said.through);
     } catch (e) {
       report(e);
+    }
+    // Messages that came while the turn was starting are steered in like later ones.
+    if (chat) {
+      notices.add(chat);
+      if (!timers.notice)
+        arm("notice", noticeMs, () => void notify().catch(report));
     }
     await save();
     emit({ kind: "turn_started", turn: { ...turn } });
@@ -512,11 +568,44 @@ export function createRun(options: RunOptions): Run {
     pump();
   }
 
+  /** The chat's unread messages as text and images, not yet marked read. */
+  async function heard() {
+    if (!chat) return null;
+    const page = await inbox.read(reader, chat, {
+      peek: true,
+      limit: 50,
+      maxChars: 16_000,
+    });
+    const entries = page.entries.filter(
+      (e: ViewEntry) => e.author.id !== reader,
+    );
+    if (entries.length === 0) return null;
+    const images: RunImage[] = [];
+    for (const e of entries)
+      for (const a of e.attachments ?? []) {
+        const img = await toImage(a);
+        if (img) images.push(img);
+      }
+    return { text: words.chat(entries), images, through: page.through };
+  }
+
   async function notify() {
     const t = turn;
     if (!t || t.state !== "active") return;
     const streams = [...notices];
     notices.clear();
+    if (chat && streams.includes(chat)) {
+      streams.splice(streams.indexOf(chat), 1);
+      const said = await heard();
+      if (said && turn?.id === t.id) {
+        const steered = await driver
+          .steer(said.text, said.images)
+          .catch(() => false);
+        if (steered) await inbox.seen(reader, chat, said.through);
+        emit({ kind: "notice", turn: { ...t }, streams: [chat], steered });
+      }
+    }
+    if (streams.length === 0) return;
     const items = (await inbox.list(reader)).filter(
       (i) => streams.includes(i.stream) && i.untold > 0,
     );
@@ -672,7 +761,7 @@ export function createRun(options: RunOptions): Run {
 
     scope() {
       if (!turn) return null;
-      const stream = turn.focus[0];
+      const stream = chat ?? turn.focus[0];
       return stream === undefined
         ? { reader, turn: turn.id }
         : { reader, stream, turn: turn.id };
