@@ -6,9 +6,10 @@
   "license": "MIT",
   "exports": {
     ".": "./src/index.ts",
+    "./crew": "./src/crew.ts",
     "./oar": "./src/oar.ts",
-    "./testkit": "./src/testkit.ts",
-    "./testing": "./src/testing.ts"
+    "./testing": "./src/testing.ts",
+    "./testkit": "./src/testkit.ts"
   },
   "dependencies": {
     "@rien7/agent-context": "workspace:*",
