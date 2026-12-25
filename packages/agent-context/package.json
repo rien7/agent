@@ -21,6 +21,7 @@
     }
   },
   "dependencies": {
-    "@rien7/agent-index": "workspace:*"
+    "@rien7/agent-index": "workspace:*",
+    "@rien7/agent-tools": "workspace:*"
   }
 }

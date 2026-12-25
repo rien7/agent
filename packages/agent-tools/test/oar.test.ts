@@ -1,0 +1,81 @@
+import { expect, test } from "bun:test";
+import { serveMcpTools } from "@botiverse/oar/mcp";
+import { defineTool, ok, s } from "../src/index.ts";
+import { serveTools } from "../src/oar.ts";
+
+test("served over oar's MCP server: list, call, refuse invalid input, change tools", async () => {
+  const echo = defineTool({
+    name: "echo",
+    description: "Echo.",
+    input: s.object({ text: s.string() }),
+    effect: "read",
+    run: ({ text }, ctx: { scope: { a: string } }) =>
+      ok(`${ctx.scope.a}:${text}`),
+  });
+  const served = await serveTools({
+    name: "test",
+    tools: [echo],
+    scope: { a: "x" },
+    serve: serveMcpTools,
+  });
+  try {
+    const { url, headers } = served.server as {
+      url: string;
+      headers: Record<string, string>;
+    };
+    let sid: string | undefined;
+    const rpc = async (method: string, params?: unknown, id?: number) => {
+      const r = await fetch(url, {
+        method: "POST",
+        headers: {
+          ...headers,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          ...(sid ? { "mcp-session-id": sid } : {}),
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          method,
+          ...(params ? { params } : {}),
+          ...(id ? { id } : {}),
+        }),
+      });
+      sid ??= r.headers.get("mcp-session-id") ?? undefined;
+      const text = await r.text();
+      return id
+        ? JSON.parse(
+            text.startsWith("{") ? text : (text.split("data: ")[1] ?? "{}"),
+          )
+        : null;
+    };
+    await rpc(
+      "initialize",
+      {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "t", version: "1" },
+      },
+      1,
+    );
+    await rpc("notifications/initialized");
+    const list = await rpc("tools/list", {}, 2);
+    expect(list.result.tools[0]).toMatchObject({
+      name: "echo",
+      annotations: { readOnlyHint: true },
+      inputSchema: { additionalProperties: false },
+    });
+    expect(
+      (await rpc("tools/call", { name: "echo", arguments: { text: "hi" } }, 3))
+        .result,
+    ).toEqual({ content: [{ type: "text", text: "x:hi" }] });
+    const bad = (
+      await rpc("tools/call", { name: "echo", arguments: { text: 1 } }, 4)
+    ).result;
+    expect(bad.isError).toBe(true);
+    expect(JSON.parse(bad.content[0].text).error.code).toBe("invalid_input");
+    served.setTools([]);
+    expect((await rpc("tools/list", {}, 5)).result.tools).toEqual([]);
+  } finally {
+    await served.close();
+  }
+});

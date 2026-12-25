@@ -10,11 +10,21 @@
  * - `context_read`: the messages around one.
  *
  * The engine builds these when it has resolvers or recall; their presence is
- * what makes lowered blocks retrievable. Tool text describes mechanisms only.
+ * what makes lowered blocks retrievable. They are `@rien7/agent-tools`
+ * definitions with scope `{ conversation }`; bind them with
+ * `@rien7/agent-tools/oar`. Tool text describes mechanisms only.
  */
 
 import type { SearchIndex } from "@rien7/agent-index";
 import { terms } from "@rien7/agent-index";
+import {
+  defineTool,
+  fail,
+  ok,
+  s,
+  type Tool,
+  type ToolContext,
+} from "@rien7/agent-tools";
 import {
   type Card,
   pageText,
@@ -104,20 +114,6 @@ export interface Recall {
   source?: string;
 }
 
-/** A tool in the shape this repo's packages export (see `hostTools` in `/oar`). */
-export interface ContextTool {
-  name: string;
-  description: string;
-  inputSchema: Record<string, unknown>;
-  call(
-    args: Record<string, unknown>,
-    context: { conversation: string },
-  ): Promise<
-    | { ok: true; value: unknown }
-    | { ok: false; error: string; detail?: unknown }
-  >;
-}
-
 export interface ToolBudgets {
   /** Tokens of a resolved card's text; default 2000. */
   card: number;
@@ -139,11 +135,6 @@ export const defaultToolBudgets: ToolBudgets = {
   around: 10,
 };
 
-const int = (v: unknown, d: number, max: number) =>
-  typeof v === "number" && Number.isInteger(v) && v >= 0 ? Math.min(v, max) : d;
-const str = (v: unknown) =>
-  typeof v === "string" && v.trim() !== "" ? v.trim() : undefined;
-
 /** The part of a text around its first matching term, within `budget` tokens. */
 export function snippet(text: string, query: string, budget: number): string {
   if (estimateTokens(text) <= budget) return text;
@@ -159,6 +150,15 @@ export function snippet(text: string, query: string, budget: number): string {
   return `${start > 0 ? "…" : ""}${text.slice(start, end)}${end < text.length ? "…" : ""}`;
 }
 
+/** Who is asking: the binding supplies the conversation per call. */
+export interface ContextScope {
+  conversation: string;
+}
+
+export type ContextTool = Tool<ContextScope>;
+
+const text = (what: string) => s.string({ min: 1 }).describe(what);
+
 export function contextTools(input: {
   registry: Registry | null;
   recall: Recall | null;
@@ -171,34 +171,48 @@ export function contextTools(input: {
   const { registry, recall } = input;
 
   if (registry)
-    tools.push({
-      name: `${prefix}resolve`,
-      description:
-        "Fetch the record a reference points at (a `ref` attribute in the context, or a link target in a note or message). Long records come in pages: pass `more` back as `cursor`.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          ref: { type: "string", description: "A full or short reference." },
-          cursor: { type: "string" },
+    tools.push(
+      defineTool({
+        name: `${prefix}resolve`,
+        description:
+          "Fetch the record a reference points at (a `ref` attribute in the context, or a link target in a note or message). Long records come in pages: pass `more` back as `cursor`.",
+        input: s.object({
+          ref: text("A full or short reference."),
+          cursor: s.string().optional(),
+        }),
+        effect: "read",
+        idempotent: true,
+        run: async (args, ctx: ToolContext<ContextScope>) => {
+          const cursor = args.cursor?.trim();
+          const r = await registry.resolve(args.ref, {
+            scope: { conversation: ctx.scope.conversation },
+            budget: b.card,
+            ...(cursor ? { cursor } : {}),
+          });
+          if (r.ok) return ok(r.card);
+          if (r.error === "ambiguous")
+            return fail(
+              "conflict",
+              "the short reference matches several records",
+              {
+                retry: "fix_input",
+                details: { reason: r.error, candidates: r.candidates },
+              },
+            );
+          if (r.error === "not_found")
+            return fail("not_found", "no record has this reference", {
+              details: { reason: r.error },
+            });
+          return fail(
+            "invalid_input",
+            r.error === "not_a_ref"
+              ? "not a reference"
+              : "no resolver owns this reference's kind",
+            { details: { reason: r.error } },
+          );
         },
-        required: ["ref"],
-        additionalProperties: false,
-      },
-      async call(args, ctx) {
-        const ref = str(args.ref);
-        if (!ref) return { ok: false, error: "ref_required" };
-        const cursor = str(args.cursor);
-        const r = await registry.resolve(ref, {
-          scope: { conversation: ctx.conversation },
-          budget: b.card,
-          ...(cursor ? { cursor } : {}),
-        });
-        if (r.ok) return { ok: true, value: r.card };
-        return r.error === "ambiguous"
-          ? { ok: false, error: r.error, detail: { candidates: r.candidates } }
-          : { ok: false, error: r.error };
-      },
-    });
+      }),
+    );
 
   if (recall) {
     const source = recall.source ?? "conversation";
@@ -212,85 +226,78 @@ export function contextTools(input: {
         ...(page.more === undefined ? {} : { cut: true }),
       };
     };
-    tools.push({
-      name: `${prefix}search`,
-      description:
-        "Search earlier messages by words, including those no longer in the context. Every word must occur. `scope` is this conversation (default) or all conversations; `since`/`until` bound the time (ISO). Hits give a ref and the matching part; read around one with the read tool.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          query: { type: "string" },
-          scope: { type: "string", enum: ["conversation", "all"] },
-          since: { type: "string" },
-          until: { type: "string" },
-          sort: { type: "string", enum: ["relevance", "time"] },
-          limit: { type: "integer", minimum: 1, maximum: b.hits },
+    tools.push(
+      defineTool({
+        name: `${prefix}search`,
+        description:
+          "Search earlier messages by words, including those no longer in the context. Every word must occur. `scope` is this conversation (default) or all conversations; `since`/`until` bound the time (ISO). Hits give a ref and the matching part; read around one with the read tool.",
+        input: s.object({
+          query: text("Words that must all occur."),
+          scope: s.enum(["conversation", "all"]).optional(),
+          since: s.string().optional(),
+          until: s.string().optional(),
+          sort: s.enum(["relevance", "time"]).optional(),
+          limit: s.integer({ min: 1, max: b.hits }).optional(),
+        }),
+        effect: "read",
+        idempotent: true,
+        run: async (args, ctx: ToolContext<ContextScope>) => {
+          const query = args.query.trim();
+          if (!query)
+            return fail("invalid_input", "query is blank", {
+              issues: [{ path: "query", message: "blank" }],
+            });
+          const all = args.scope === "all";
+          const since = args.since?.trim();
+          const until = args.until?.trim();
+          const hits = await recall.index.search({
+            text: query,
+            sources: [source],
+            ...(all ? {} : { keys: [ctx.scope.conversation] }),
+            ...(since ? { since } : {}),
+            ...(until ? { until } : {}),
+            sort: args.sort === "time" ? "time" : "relevance",
+            limit: args.limit ?? Math.min(10, b.hits),
+          });
+          return ok(
+            hits.map((h) => ({
+              ref: typeof h.attrs?.ref === "string" ? h.attrs.ref : null,
+              ...(all ? { conversation: h.key } : {}),
+              from: h.attrs?.from ?? null,
+              at: h.at ?? null,
+              text: snippet(h.text, query, b.snippet),
+            })),
+          );
         },
-        required: ["query"],
-        additionalProperties: false,
-      },
-      async call(args, ctx) {
-        const query = str(args.query);
-        if (!query) return { ok: false, error: "query_required" };
-        const all = args.scope === "all";
-        const since = str(args.since);
-        const until = str(args.until);
-        const hits = await recall.index.search({
-          text: query,
-          sources: [source],
-          ...(all ? {} : { keys: [ctx.conversation] }),
-          ...(since ? { since } : {}),
-          ...(until ? { until } : {}),
-          sort: args.sort === "time" ? "time" : "relevance",
-          limit: Math.max(1, int(args.limit, 10, b.hits)),
-        });
-        return {
-          ok: true,
-          value: hits.map((h) => ({
-            ref: typeof h.attrs?.ref === "string" ? h.attrs.ref : null,
-            ...(all ? { conversation: h.key } : {}),
-            from: h.attrs?.from ?? null,
-            at: h.at ?? null,
-            text: snippet(h.text, query, b.snippet),
-          })),
-        };
-      },
-    });
-    tools.push({
-      name: `${prefix}read`,
-      description:
-        "Read the messages around one, by its ref: `before` and `after` messages on each side (default 3).",
-      inputSchema: {
-        type: "object",
-        properties: {
-          ref: { type: "string" },
-          before: { type: "integer", minimum: 0, maximum: b.around },
-          after: { type: "integer", minimum: 0, maximum: b.around },
-        },
-        required: ["ref"],
-        additionalProperties: false,
-      },
-      async call(args) {
-        const ref = str(args.ref);
-        if (!ref) return { ok: false, error: "ref_required" };
-        const m = await recall.archive.get(ref);
-        if (!m) return { ok: false, error: "not_found" };
-        const around = await messagesAround(
-          recall.archive,
-          m.conversation,
-          m.id,
-          int(args.before, 3, b.around),
-          int(args.after, 3, b.around),
-        );
-        return {
-          ok: true,
-          value: {
+      }),
+      defineTool({
+        name: `${prefix}read`,
+        description:
+          "Read the messages around one, by its ref: `before` and `after` messages on each side (default 3).",
+        input: s.object({
+          ref: text("A message ref."),
+          before: s.integer({ min: 0, max: b.around }).optional(),
+          after: s.integer({ min: 0, max: b.around }).optional(),
+        }),
+        effect: "read",
+        idempotent: true,
+        run: async (args) => {
+          const m = await recall.archive.get(args.ref.trim());
+          if (!m) return fail("not_found", "no message has this ref");
+          const around = await messagesAround(
+            recall.archive,
+            m.conversation,
+            m.id,
+            args.before ?? Math.min(3, b.around),
+            args.after ?? Math.min(3, b.around),
+          );
+          return ok({
             conversation: m.conversation,
             messages: around.map((x) => line(x, b.message)),
-          },
-        };
-      },
-    });
+          });
+        },
+      }),
+    );
   }
   return tools;
 }

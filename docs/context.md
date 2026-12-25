@@ -67,7 +67,7 @@ The stable delta keeps full priority; if it ever does not fit, removed and chang
 - `planTools`: tool changes that apply now and those that wait.
 - `windowOf` / `budgetFor`: the reported window, else the declared one, else 128k.
 
-`@rien7/agent-context/oar` (oar is an optional peer dependency): `surfaceFromOar({ runtime, declaration, prefer })` reads `refusedSessionOptions`, `resumedSessionOptions`, `mcpToolsListChanged` and `manualCompaction`, never runtime names; `openingOptions(plan)`, `composeInput(context, text)`, `onCompaction(session, listener)` (completed only), `observe(session)` (context usage), `hostTools(tools, context)` (this repo's tool definitions as oar host tools for `serveMcpTools`).
+`@rien7/agent-context/oar` (oar is an optional peer dependency): `surfaceFromOar({ runtime, declaration, prefer })` reads `refusedSessionOptions`, `resumedSessionOptions`, `mcpToolsListChanged` and `manualCompaction`, never runtime names; `openingOptions(plan)`, `composeInput(context, text)`, `onCompaction(session, listener)` (completed only), `observe(session)` (context usage). Tools bind through `@rien7/agent-tools/oar`.
 
 Measured in oar 0.159.1 (pinned by `test/oar.test.ts`):
 
@@ -123,7 +123,7 @@ A reference is `domain:noun/id`. In a link target the id may be a path (`[旅行
 
 The host's `ConversationArchive { versions, messages, get, around?, find? }` (read-only, one agent's conversations) also feeds `conversationCorpus`: one search document per conversation, one chunk per message (`from`, `ref`), synced into a `SearchIndex` at every idle point.
 
-With `resolvers` or `recall`, the engine has `tools` (absent otherwise); the host registers them with every session (`hostTools`). Their presence makes lowered blocks whose ref has a resolver retrievable, so the ledger holds them; with `aliases`, such refs are shown short.
+With `resolvers` or `recall`, the engine has `tools` (absent otherwise); the host registers them with every session (`toHostTools` from `@rien7/agent-tools/oar`, scope `{ conversation }`). Their presence makes lowered blocks whose ref has a resolver retrievable, so the ledger holds them; with `aliases`, such refs are shown short.
 
 | Tool | Does |
 | --- | --- |
