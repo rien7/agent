@@ -1,0 +1,823 @@
+/**
+ * The inbox: a shared record of streams, each reader's positions in them,
+ * and the record's sync with outside channels.
+ *
+ * - Unread: entries after the reader's `seen` written by someone else.
+ * - Waiting on you: unread entries `awaits` says expect the reader (by
+ *   default: a message in a two-party stream, or one that mentions you).
+ *   Only unread counts; whether the reader answered is not inferred.
+ * - The inbox (`list`): streams with something unread, or not yet done when
+ *   they settle by `done`; waiting ones first, longest wait first, then the
+ *   newest activity first.
+ * - Held: an append carries the author's `seen` as its basis; when someone
+ *   else spoke after it, nothing is written and the newer entries are given
+ *   back (and are then seen). Events never hold.
+ * - Reading is contiguous: a page starts after `seen` and moves it.
+ * - Idempotent: an inbound (channel, chat, externalId) is taken once; an
+ *   append with a key already used returns that entry, or `conflict` when
+ *   the content differs.
+ * - Membership is permission: only members read a stream or write to it.
+ *
+ * Writes go through one store transaction each; events are emitted after
+ * the transaction commits.
+ */
+
+import {
+  type Channel,
+  ChannelError,
+  type ChannelTarget,
+  type OutPart,
+  splitText,
+} from "./channels.ts";
+import { project, type ViewEntry, view } from "./project.ts";
+import type { InboxStore, InboxTx } from "./store/types.ts";
+import {
+  type Binding,
+  type Cursor,
+  type Delivery,
+  type Entry,
+  type EntryBody,
+  type EntryKind,
+  type Member,
+  ref,
+  type Stream,
+  type StreamState,
+} from "./types.ts";
+
+/** Whether `entry` expects an answer from `reader`. */
+export type Awaits = (entry: Entry, stream: Stream, reader: string) => boolean;
+
+export const defaultAwaits: Awaits = (entry, stream, reader) =>
+  entry.kind === "message" &&
+  entry.author.id !== reader &&
+  (stream.members.filter((m) => m.kind !== "system").length <= 2 ||
+    (entry.mentions ?? []).includes(reader));
+
+export type InboxErrorCode =
+  | "not_found"
+  | "not_member"
+  | "conflict"
+  | "invalid";
+
+export class InboxError extends Error {
+  readonly code: InboxErrorCode;
+  constructor(code: InboxErrorCode, message: string) {
+    super(message);
+    this.name = "InboxError";
+    this.code = code;
+  }
+}
+
+export interface IngestInput {
+  channel: string;
+  chat: string;
+  thread?: string;
+  externalId: string;
+  author: Member;
+  kind?: "message" | "event" | "edit" | "retract";
+  body: EntryBody;
+  /** When it was written there; default now. */
+  at?: string;
+  mentions?: string[];
+  /** The channel's id of the message this answers. */
+  replyTo?: string;
+  /** `edit` / `retract`: the channel's id of the message it changes. */
+  target?: string;
+}
+
+export type IngestResult =
+  | { status: "added"; entry: Entry }
+  | { status: "duplicate"; entry: Entry | null }
+  /** No stream for the chat (`route` declined), or an edit of something unknown. */
+  | { status: "ignored"; reason: "unrouted" | "unknown_target" };
+
+export interface AppendInput {
+  /** A member of the stream. */
+  author: string;
+  kind?: EntryKind;
+  body: EntryBody;
+  mentions?: string[];
+  replyTo?: number;
+  target?: number;
+  /** Idempotency key, unique per stream. */
+  key?: string;
+}
+
+export interface AppendOptions {
+  /**
+   * The position the author spoke from; default the author's `seen`. Null:
+   * no check (the author decided to speak regardless).
+   */
+  basis?: number | null;
+}
+
+export type AppendResult =
+  | { status: "added"; entry: Entry }
+  /** The key was used before with the same content. */
+  | { status: "duplicate"; entry: Entry }
+  /** Others spoke after the basis: nothing was written; these are now seen. */
+  | { status: "held"; entries: ViewEntry[] };
+
+export interface InboxItem {
+  stream: string;
+  ref: string;
+  kind: string;
+  title?: string;
+  settle: "read" | "done";
+  unread: number;
+  /** Unread entries the reader was not yet told about. */
+  untold: number;
+  /** Unread entries waiting on the reader. */
+  waiting: number;
+  /** When the oldest of them was written. */
+  waitingSince?: string;
+  mentionsYou: boolean;
+  newestAt: string | null;
+  /** The newest entry by someone else: a preview, not a read. */
+  latest?: { author: Member; text: string; at: string };
+}
+
+export interface Page {
+  stream: string;
+  entries: ViewEntry[];
+  /** The last seq in the page (the position it moves `seen` to). */
+  through: number;
+  /** Entries by others still unread after the page. */
+  remaining: number;
+}
+
+export interface ReadOptions {
+  /** Most entries; default 20. */
+  limit?: number;
+  /** Most characters of text; default 8000. A longer entry comes alone, cut. */
+  maxChars?: number;
+  /** Do not move `seen` (the caller commits it with `seen` once delivered). */
+  peek?: boolean;
+}
+
+export interface SyncResult {
+  sent: number;
+  retried: number;
+  failed: number;
+}
+
+export type InboxEvent =
+  | {
+      kind: "appended";
+      entry: Entry;
+      stream: StreamState;
+      /** Members other than the author whose `seen` is now behind. */
+      behind: string[];
+    }
+  | { kind: "synced"; delivery: Delivery }
+  | { kind: "sync_failed"; delivery: Delivery };
+
+type Appended = Extract<InboxEvent, { kind: "appended" }>;
+
+export interface InboxOptions {
+  store: InboxStore;
+  awaits?: Awaits;
+  /** A stream for an inbound chat that has none; null: ignore it. */
+  route?: (input: IngestInput) => Stream | null | Promise<Stream | null>;
+  now?: () => string;
+  /** New entry ids; default random. */
+  id?: () => string;
+  /** Waits between sync attempts (ms); the last repeats. Default 5 s, 30 s, 2 min, 10 min. */
+  backoff?: readonly number[];
+  /** Attempts before a delivery fails; default 8. */
+  maxAttempts?: number;
+}
+
+export interface Inbox {
+  saveStream(stream: Stream): Promise<void>;
+  stream(id: string): Promise<StreamState | null>;
+  ingest(input: IngestInput): Promise<IngestResult>;
+  append(
+    stream: string,
+    input: AppendInput,
+    options?: AppendOptions,
+  ): Promise<AppendResult>;
+  /** An entry by id, as seen in its stream. */
+  get(id: string): Promise<(ViewEntry & { stream: string }) | null>;
+  /** The stream as people browse it: oldest first, edits folded in. */
+  history(
+    stream: string,
+    options: { after?: number; before?: number; limit: number },
+  ): Promise<ViewEntry[]>;
+  list(reader: string): Promise<InboxItem[]>;
+  read(reader: string, stream: string, options?: ReadOptions): Promise<Page>;
+  cursor(reader: string, stream: string): Promise<Cursor>;
+  /** Move `seen` (and `told`) forward; never back. */
+  seen(reader: string, stream: string, upTo: number): Promise<void>;
+  /** Move `told` forward. */
+  tell(reader: string, stream: string, upTo: number): Promise<void>;
+  /** Mark the stream done (and read) up to its last entry. */
+  done(reader: string, stream: string): Promise<void>;
+  /** Send what is due to the channels given (others' deliveries wait). */
+  sync(
+    channels: readonly Channel[],
+    options?: { limit?: number },
+  ): Promise<SyncResult>;
+  on(listener: (event: InboxEvent) => void): () => void;
+}
+
+const EDIT_SCAN = 1000;
+
+const randomId = () =>
+  `e${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+
+const sameBody = (a: EntryBody, b: EntryBody) =>
+  JSON.stringify(a) === JSON.stringify(b);
+
+export function createInbox(options: InboxOptions): Inbox {
+  const { store } = options;
+  const awaits = options.awaits ?? defaultAwaits;
+  const now = options.now ?? (() => new Date().toISOString());
+  const newId = options.id ?? randomId;
+  const backoff = options.backoff ?? [5_000, 30_000, 120_000, 600_000];
+  const maxAttempts = options.maxAttempts ?? 8;
+  const listeners = new Set<(e: InboxEvent) => void>();
+
+  const emit = (events: InboxEvent[]) => {
+    for (const e of events) for (const l of listeners) l(e);
+  };
+
+  const zero = (reader: string, stream: string): Cursor => ({
+    reader,
+    stream,
+    seen: 0,
+    told: 0,
+    done: 0,
+  });
+
+  async function member(tx: InboxTx, id: string, who: string) {
+    const st = await tx.stream(id);
+    if (!st) throw new InboxError("not_found", `no stream ${id}`);
+    if (!st.members.some((m) => m.id === who))
+      throw new InboxError("not_member", `${who} is not a member of ${id}`);
+    return st;
+  }
+
+  /** Insert at the next seq; deliveries to every binding but `from`; the author's cursor follows when it was current. */
+  async function write(
+    tx: InboxTx,
+    st: StreamState,
+    entry: Omit<Entry, "seq" | "stream">,
+    from: Binding | null,
+  ): Promise<Appended> {
+    const prev = st.seq;
+    const full: Entry = { ...entry, stream: st.id, seq: prev + 1 };
+    await tx.insert(full);
+    if (full.kind !== "event")
+      for (const b of st.bindings) {
+        if (
+          from &&
+          b.channel === from.channel &&
+          b.chat === from.chat &&
+          (b.thread ?? null) === (from.thread ?? null)
+        )
+          continue;
+        const d: Delivery = {
+          stream: st.id,
+          seq: full.seq,
+          channel: b.channel,
+          chat: b.chat,
+          state: "pending",
+          externalIds: [],
+          attempts: 0,
+          nextAt: full.at,
+        };
+        if (b.thread !== undefined) d.thread = b.thread;
+        await tx.addDelivery(d);
+      }
+    const c =
+      (await tx.cursor(full.author.id, st.id)) ?? zero(full.author.id, st.id);
+    if (c.seen >= prev)
+      await tx.saveCursor({
+        ...c,
+        seen: full.seq,
+        told: Math.max(c.told, full.seq),
+      });
+    const behind: string[] = [];
+    for (const m of st.members) {
+      if (m.id === full.author.id) continue;
+      const mc = await tx.cursor(m.id, st.id);
+      if ((mc?.seen ?? 0) < full.seq) behind.push(m.id);
+    }
+    return {
+      kind: "appended",
+      entry: full,
+      stream: { ...st, seq: full.seq, lastAt: full.at },
+      behind,
+    };
+  }
+
+  async function bump(
+    reader: string,
+    stream: string,
+    f: (c: Cursor, seq: number) => Cursor,
+  ) {
+    await store.transaction(async (tx) => {
+      const st = await member(tx, stream, reader);
+      const c = (await tx.cursor(reader, stream)) ?? zero(reader, stream);
+      await tx.saveCursor(f(c, st.seq));
+    });
+  }
+
+  async function readPage(
+    tx: InboxTx,
+    reader: string,
+    stream: string,
+    opts: ReadOptions,
+  ): Promise<Page> {
+    await member(tx, stream, reader);
+    const limit = opts.limit ?? 20;
+    const maxChars = opts.maxChars ?? 8000;
+    const c = (await tx.cursor(reader, stream)) ?? zero(reader, stream);
+    const raw = await tx.entries(stream, { after: c.seen, limit });
+    const taken: Entry[] = [];
+    let chars = 0;
+    for (const e of raw) {
+      const n = e.body.text.length;
+      if (taken.length > 0 && chars + n > maxChars) break;
+      taken.push(e);
+      chars += n;
+    }
+    const entries = project(taken);
+    const first = entries[0];
+    if (taken.length === 1 && first && first.text.length > maxChars) {
+      first.text = first.text.slice(0, maxChars);
+      first.cut = true;
+    }
+    const through = taken.at(-1)?.seq ?? c.seen;
+    const remaining = await tx.count(stream, through, reader);
+    if (!opts.peek && through > c.seen)
+      await tx.saveCursor({
+        ...c,
+        seen: through,
+        told: Math.max(c.told, through),
+      });
+    return { stream, entries, through, remaining };
+  }
+
+  async function item(
+    tx: InboxTx,
+    reader: string,
+    id: string,
+  ): Promise<InboxItem | null> {
+    const st = await tx.stream(id);
+    if (!st) return null;
+    const c = (await tx.cursor(reader, id)) ?? zero(reader, id);
+    const settle = st.settle ?? "read";
+    const unread = await tx.count(id, c.seen, reader);
+    const open = settle === "done" && (await tx.count(id, c.done, reader)) > 0;
+    if (unread === 0 && !open) return null;
+    const recent = (await tx.entries(id, { after: c.seen, limit: 200 })).filter(
+      (e) => e.author.id !== reader,
+    );
+    const waitingOn = recent.filter((e) => awaits(e, st, reader));
+    let latest = recent.at(-1);
+    if (!latest)
+      latest = (
+        await tx.entries(id, { after: c.done, limit: 50, desc: true })
+      ).find((e) => e.author.id !== reader);
+    const it: InboxItem = {
+      stream: id,
+      ref: ref.stream(id),
+      kind: st.kind,
+      settle,
+      unread,
+      untold: await tx.count(id, Math.max(c.told, c.seen), reader),
+      waiting: waitingOn.length,
+      mentionsYou: recent.some((e) => e.mentions?.includes(reader)),
+      newestAt: st.lastAt,
+    };
+    if (st.title !== undefined) it.title = st.title;
+    const since = waitingOn[0]?.at;
+    if (since) it.waitingSince = since;
+    if (latest)
+      it.latest = {
+        author: latest.author,
+        text: preview(latest.body.text),
+        at: latest.at,
+      };
+    return it;
+  }
+
+  async function sendOne(
+    d: Delivery,
+    channel: Channel,
+  ): Promise<"sent" | "retried" | "failed" | "waiting"> {
+    const prep = await store.transaction(async (tx) => {
+      if (await tx.pendingBefore(d.stream, d.channel, d.chat, d.seq))
+        return null;
+      const entry = await tx.entry(d.stream, d.seq);
+      if (!entry) return { entry: null, reply: undefined, targets: [] };
+      const chatRefs = async (seq: number) =>
+        (await tx.externalsOf(d.stream, seq)).filter(
+          (r) => r.channel === d.channel && r.chat === d.chat,
+        );
+      const reply =
+        entry.replyTo === undefined
+          ? undefined
+          : (await chatRefs(entry.replyTo))[0]?.externalId;
+      const targets =
+        entry.target === undefined
+          ? []
+          : (await chatRefs(entry.target)).map((r) => r.externalId);
+      return { entry, reply, targets };
+    });
+    if (prep === null) return "waiting";
+    const target: ChannelTarget = { chat: d.chat };
+    if (d.thread !== undefined) target.thread = d.thread;
+    const settleDone = async (patch: Partial<Delivery>) => {
+      const next: Delivery = { ...d, ...patch };
+      await store.transaction((tx) => tx.saveDelivery(next));
+      return next;
+    };
+    const fail = async (reason: string) => {
+      const next = await settleDone({ state: "failed", reason });
+      emit([{ kind: "sync_failed", delivery: next }]);
+      return "failed" as const;
+    };
+    const { entry } = prep;
+    if (!entry) return fail("no_entry");
+    try {
+      if (entry.kind === "edit" || entry.kind === "retract") {
+        if (prep.targets.length === 0) return fail("no_target");
+        if (entry.kind === "edit") {
+          if (!channel.edit) return fail("unsupported");
+          const parts = splitText(entry.body.text, channel.limits.maxChars).map(
+            (text): OutPart => ({ text }),
+          );
+          await channel.edit(target, prep.targets, parts);
+        } else {
+          if (!channel.retract) return fail("unsupported");
+          await channel.retract(target, prep.targets);
+        }
+        const next = await settleDone({
+          state: "done",
+          externalIds: prep.targets,
+          attempts: d.attempts + 1,
+        });
+        emit([{ kind: "synced", delivery: next }]);
+        return "sent";
+      }
+      const texts = splitText(entry.body.text, channel.limits.maxChars);
+      const ids = [...d.externalIds];
+      for (let i = ids.length; i < texts.length; i++) {
+        const part: OutPart = { text: texts[i] as string };
+        if (i === 0 && entry.body.attachments?.length)
+          part.attachments = entry.body.attachments;
+        if (i === 0 && prep.reply !== undefined) part.replyTo = prep.reply;
+        const { externalId } = await channel.send(target, part, {
+          key: `${entry.id}:${i}`,
+        });
+        ids.push(externalId);
+        const progress: Delivery = { ...d, externalIds: [...ids] };
+        await store.transaction(async (tx) => {
+          await tx.saveDelivery(progress);
+          await tx.addExternal({
+            channel: d.channel,
+            chat: d.chat,
+            externalId,
+            stream: d.stream,
+            seq: d.seq,
+          });
+        });
+        d = progress;
+      }
+      const next = await settleDone({
+        state: "done",
+        attempts: d.attempts + 1,
+      });
+      emit([{ kind: "synced", delivery: next }]);
+      return "sent";
+    } catch (e) {
+      const attempts = d.attempts + 1;
+      const retryable = e instanceof ChannelError ? e.retryable : true;
+      const reason = e instanceof Error ? e.message : String(e);
+      if (!retryable || attempts >= maxAttempts) {
+        d = { ...d, attempts };
+        return fail(reason);
+      }
+      const wait =
+        (e instanceof ChannelError ? e.retryAfterMs : undefined) ??
+        backoff[Math.min(attempts - 1, backoff.length - 1)] ??
+        60_000;
+      await settleDone({
+        attempts,
+        reason,
+        nextAt: new Date(Date.parse(now()) + wait).toISOString(),
+      });
+      return "retried";
+    }
+  }
+
+  return {
+    async saveStream(stream) {
+      await store.transaction((tx) => tx.saveStream(stream));
+    },
+
+    stream: (id) => store.transaction((tx) => tx.stream(id)),
+
+    async ingest(input) {
+      const routed =
+        (await store.transaction((tx) =>
+          tx.bound(input.channel, input.chat, input.thread ?? null),
+        )) === null && options.route
+          ? await options.route(input)
+          : null;
+      const events: InboxEvent[] = [];
+      const result = await store.transaction(
+        async (tx): Promise<IngestResult> => {
+          const seen = await tx.external(
+            input.channel,
+            input.chat,
+            input.externalId,
+          );
+          if (seen)
+            return {
+              status: "duplicate",
+              entry: await tx.entry(seen.stream, seen.seq),
+            };
+          let id = await tx.bound(
+            input.channel,
+            input.chat,
+            input.thread ?? null,
+          );
+          if (id === null && routed) {
+            const binding: Binding = {
+              channel: input.channel,
+              chat: input.chat,
+            };
+            if (input.thread !== undefined) binding.thread = input.thread;
+            const has = routed.bindings.some(
+              (b) =>
+                b.channel === binding.channel &&
+                b.chat === binding.chat &&
+                (b.thread ?? null) === (binding.thread ?? null),
+            );
+            await tx.saveStream(
+              has
+                ? routed
+                : { ...routed, bindings: [...routed.bindings, binding] },
+            );
+            id = routed.id;
+          }
+          if (id === null) return { status: "ignored", reason: "unrouted" };
+          let st = await tx.lock(id);
+          if (!st) return { status: "ignored", reason: "unrouted" };
+          if (!st.members.some((m) => m.id === input.author.id)) {
+            const next = { ...st, members: [...st.members, input.author] };
+            await tx.saveStream(next);
+            st = next;
+          }
+          const local = async (externalId: string | undefined) => {
+            if (externalId === undefined) return undefined;
+            const r = await tx.external(input.channel, input.chat, externalId);
+            return r && r.stream === id ? r.seq : undefined;
+          };
+          const kind = input.kind ?? "message";
+          const target = await local(input.target);
+          if ((kind === "edit" || kind === "retract") && target === undefined)
+            return { status: "ignored", reason: "unknown_target" };
+          const replyTo = await local(input.replyTo);
+          const entry: Omit<Entry, "seq" | "stream"> = {
+            id: newId(),
+            author: input.author,
+            at: input.at ?? now(),
+            kind,
+            body: input.body,
+          };
+          if (input.mentions?.length) entry.mentions = input.mentions;
+          if (replyTo !== undefined) entry.replyTo = replyTo;
+          if (target !== undefined) entry.target = target;
+          const from: Binding = { channel: input.channel, chat: input.chat };
+          if (input.thread !== undefined) from.thread = input.thread;
+          const ev = await write(tx, st, entry, from);
+          await tx.addExternal({
+            channel: input.channel,
+            chat: input.chat,
+            externalId: input.externalId,
+            stream: st.id,
+            seq: st.seq + 1,
+          });
+          events.push(ev);
+          return { status: "added", entry: ev.entry };
+        },
+      );
+      emit(events);
+      return result;
+    },
+
+    async append(stream, input, opts = {}) {
+      const events: InboxEvent[] = [];
+      const result = await store.transaction(
+        async (tx): Promise<AppendResult> => {
+          const st = await tx.lock(stream);
+          if (!st) throw new InboxError("not_found", `no stream ${stream}`);
+          const author = st.members.find((m) => m.id === input.author);
+          if (!author)
+            throw new InboxError(
+              "not_member",
+              `${input.author} is not a member of ${stream}`,
+            );
+          if (input.key !== undefined) {
+            const prior = await tx.byKey(stream, input.key);
+            if (prior) {
+              if (
+                prior.author.id === input.author &&
+                sameBody(prior.body, input.body)
+              )
+                return { status: "duplicate", entry: prior };
+              throw new InboxError(
+                "conflict",
+                `key ${input.key} was used for other content`,
+              );
+            }
+          }
+          const kind = input.kind ?? "message";
+          for (const [name, seq] of [
+            ["replyTo", input.replyTo],
+            ["target", input.target],
+          ] as const)
+            if (seq !== undefined && (seq < 1 || seq > st.seq))
+              throw new InboxError(
+                "invalid",
+                `${name} ${seq} is not in ${stream}`,
+              );
+          if (
+            (kind === "edit" || kind === "retract") &&
+            input.target === undefined
+          )
+            throw new InboxError("invalid", `${kind} needs a target`);
+          const cursor =
+            (await tx.cursor(input.author, stream)) ??
+            zero(input.author, stream);
+          const basis = opts.basis === undefined ? cursor.seen : opts.basis;
+          if (basis !== null && kind !== "event") {
+            const newer = (
+              await tx.entries(stream, { after: basis, limit: 200 })
+            ).filter((e) => e.author.id !== input.author && e.kind !== "event");
+            if (newer.length > 0) {
+              const shown = await tx.entries(stream, {
+                after: Math.min(basis, cursor.seen),
+                limit: 200,
+              });
+              const through = shown.at(-1)?.seq ?? cursor.seen;
+              if (through > cursor.seen)
+                await tx.saveCursor({
+                  ...cursor,
+                  seen: through,
+                  told: Math.max(cursor.told, through),
+                });
+              return {
+                status: "held",
+                entries: project(shown).filter(
+                  (e) => e.author.id !== input.author,
+                ),
+              };
+            }
+          }
+          const entry: Omit<Entry, "seq" | "stream"> = {
+            id: newId(),
+            author,
+            at: now(),
+            kind,
+            body: input.body,
+          };
+          if (input.mentions?.length) entry.mentions = input.mentions;
+          if (input.replyTo !== undefined) entry.replyTo = input.replyTo;
+          if (input.target !== undefined) entry.target = input.target;
+          if (input.key !== undefined) entry.key = input.key;
+          const ev = await write(tx, st, entry, null);
+          events.push(ev);
+          return { status: "added", entry: ev.entry };
+        },
+      );
+      emit(events);
+      return result;
+    },
+
+    get: (id) =>
+      store.transaction(async (tx) => {
+        const e = await tx.byId(id);
+        if (!e) return null;
+        const later: Entry[] = [e];
+        let after = e.seq;
+        for (let scanned = 0; scanned < EDIT_SCAN; ) {
+          const batch = await tx.entries(e.stream, { after, limit: 200 });
+          if (batch.length === 0) break;
+          for (const x of batch) if (x.target === e.seq) later.push(x);
+          after = batch.at(-1)?.seq ?? after;
+          scanned += batch.length;
+        }
+        const v = project(later)[0] ?? view(e);
+        return { ...v, stream: e.stream };
+      }),
+
+    history: (stream, opts) =>
+      store.transaction(async (tx) => {
+        const span = await tx.entries(stream, {
+          limit: opts.limit,
+          ...(opts.after === undefined ? {} : { after: opts.after }),
+          ...(opts.before === undefined ? {} : { before: opts.before }),
+        });
+        const last = span.at(-1)?.seq;
+        if (last === undefined) return [];
+        const first = span[0]?.seq ?? last;
+        const changes: Entry[] = [];
+        let after = last;
+        for (let scanned = 0; scanned < EDIT_SCAN; ) {
+          const batch = await tx.entries(stream, { after, limit: 200 });
+          if (batch.length === 0) break;
+          for (const x of batch)
+            if (x.target !== undefined && x.target >= first && x.target <= last)
+              changes.push(x);
+          after = batch.at(-1)?.seq ?? after;
+          scanned += batch.length;
+        }
+        const out = project([...span, ...changes]);
+        return out.filter((v) => v.seq <= last);
+      }),
+
+    list: (reader) =>
+      store.transaction(async (tx) => {
+        const items: InboxItem[] = [];
+        for (const id of await tx.streamsOf(reader)) {
+          const it = await item(tx, reader, id);
+          if (it) items.push(it);
+        }
+        return items.sort((a, b) => {
+          if (a.waiting > 0 !== b.waiting > 0) return a.waiting > 0 ? -1 : 1;
+          if (a.waiting > 0 && a.waitingSince !== b.waitingSince)
+            return (a.waitingSince ?? "") < (b.waitingSince ?? "") ? -1 : 1;
+          return (b.newestAt ?? "").localeCompare(a.newestAt ?? "");
+        });
+      }),
+
+    read: (reader, stream, opts = {}) =>
+      store.transaction((tx) => readPage(tx, reader, stream, opts)),
+
+    cursor: (reader, stream) =>
+      store.transaction(
+        async (tx) => (await tx.cursor(reader, stream)) ?? zero(reader, stream),
+      ),
+
+    seen: (reader, stream, upTo) =>
+      bump(reader, stream, (c, seq) => {
+        const to = Math.min(upTo, seq);
+        return to > c.seen ? { ...c, seen: to, told: Math.max(c.told, to) } : c;
+      }),
+
+    tell: (reader, stream, upTo) =>
+      bump(reader, stream, (c, seq) => ({
+        ...c,
+        told: Math.max(c.told, Math.min(upTo, seq)),
+      })),
+
+    done: (reader, stream) =>
+      bump(reader, stream, (c, seq) => ({
+        ...c,
+        seen: Math.max(c.seen, seq),
+        told: Math.max(c.told, seq),
+        done: Math.max(c.done, seq),
+      })),
+
+    async sync(channels, opts = {}) {
+      const byId = new Map(channels.map((c) => [c.id, c]));
+      // Per chat, oldest first: an earlier entry is sent before a later one.
+      const due = (
+        await store.transaction((tx) => tx.due(now(), opts.limit ?? 50))
+      ).sort((a, b) =>
+        a.stream === b.stream ? a.seq - b.seq : a.stream < b.stream ? -1 : 1,
+      );
+      const out: SyncResult = { sent: 0, retried: 0, failed: 0 };
+      const stalled = new Set<string>();
+      for (const d of due) {
+        const channel = byId.get(d.channel);
+        const chatKey = JSON.stringify([d.stream, d.channel, d.chat]);
+        if (!channel || stalled.has(chatKey)) continue;
+        const r = await sendOne(d, channel);
+        if (r === "sent") out.sent++;
+        else if (r === "failed") out.failed++;
+        else if (r === "retried") {
+          out.retried++;
+          stalled.add(chatKey);
+        }
+      }
+      return out;
+    },
+
+    on(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+}
+
+function preview(text: string, max = 80): string {
+  const line = text.replace(/\s+/g, " ").trim();
+  return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+}

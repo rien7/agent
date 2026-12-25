@@ -30,6 +30,15 @@
         "@botiverse/oar",
       ],
     },
+    "packages/agent-inbox": {
+      "name": "@rien7/agent-inbox",
+      "version": "0.0.0",
+      "dependencies": {
+        "@rien7/agent-context": "workspace:*",
+        "@rien7/agent-index": "workspace:*",
+        "@rien7/agent-tools": "workspace:*",
+      },
+    },
     "packages/agent-index": {
       "name": "@rien7/agent-index",
       "version": "0.0.0",
@@ -182,6 +191,8 @@
     "@protobufjs/utf8": ["@protobufjs/utf8@1.1.2", "", {}, "sha512-b1UQwcEZ4yCnMCD8DAL1VlbvBJE9/IX4FTIp7BG1xYpf29SLazLSrqUkj4w7Y5y7cCVP6E5tcqqcI0xemPkHug=="],
 
     "@rien7/agent-context": ["@rien7/agent-context@workspace:packages/agent-context"],
+
+    "@rien7/agent-inbox": ["@rien7/agent-inbox@workspace:packages/agent-inbox"],
 
     "@rien7/agent-index": ["@rien7/agent-index@workspace:packages/agent-index"],
 
