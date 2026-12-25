@@ -1,19 +1,32 @@
 /**
- * The memory as a context source (`@rien7/agent-context`): the entry note
- * and the catalog of notes go into every session's stable context, and every
- * note resolves by ref, so the catalog loses nothing when it is lowered.
+ * The memory for the context engine (`@rien7/agent-context`):
+ * - `memorySource`: the entry note and the catalog of notes in every
+ *   session's stable context;
+ * - `memoryResolver`: `memory:note/<key>` resolves to the note's card, so
+ *   the catalog and links in notes lose nothing when lowered.
  *
- * - `memory.entry`: the entry note's text, ref `memory:doc/<key>`.
+ * - `memory.entry`: the entry note's text, ref `memory:note/<key>`.
  * - `memory.catalog`: one line per note, `- <key>: <title>`, newest change
  *   first. Change times are left out so an edit elsewhere is not drift.
  */
 
-import type { Block, ContextSource } from "@rien7/agent-context/core";
+import {
+  type Aliases,
+  type Block,
+  type Card,
+  type ContextSource,
+  extractRefs,
+  pageText,
+  type Resolver,
+} from "@rien7/agent-context/core";
+import { noteTitle } from "./core/catalog.ts";
 import type { MemorySpace } from "./space.ts";
+
+export const MEMORY_REF_KIND = "memory:note";
 
 export interface MemorySourceOptions {
   id?: string;
-  /** Ref kind for documents; default `memory:doc`. */
+  /** Ref kind for notes; default `memory:note`. */
   kind?: string;
 }
 
@@ -22,9 +35,8 @@ export function memorySource(
   options: MemorySourceOptions = {},
 ): ContextSource {
   const id = options.id ?? "memory";
-  const kind = options.kind ?? "memory:doc";
+  const kind = options.kind ?? MEMORY_REF_KIND;
   const layout = space.policy.layout;
-  const refOf = (key: string) => `${kind}/${key}`;
   return {
     id,
     async blocks() {
@@ -38,7 +50,7 @@ export function memorySource(
           delivery: "stable",
           text: entry,
           priority: 100,
-          ref: refOf(layout.entry),
+          ref: `${kind}/${layout.entry}`,
         });
       const { entries } = await space.catalog();
       if (entries.length > 0)
@@ -52,10 +64,39 @@ export function memorySource(
         });
       return out;
     },
-    async resolve(ref) {
-      if (!ref.startsWith(`${kind}/`)) return null;
-      const key = ref.slice(kind.length + 1);
-      return (await space.load()).snapshot.get(key) ?? null;
+  };
+}
+
+/** Notes by ref: title, last change, the text paged, and the refs the note links to. */
+export function memoryResolver(
+  space: MemorySpace,
+  options: { kind?: string; aliases?: Aliases; id?: string } = {},
+): Resolver {
+  const kind = options.kind ?? MEMORY_REF_KIND;
+  return {
+    id: options.id ?? "memory",
+    kinds: [kind],
+    async resolve(ref, { budget, cursor }) {
+      const { snapshot, docs } = await space.load();
+      const text = snapshot.get(ref.id);
+      if (text === undefined) return null;
+      const page = pageText(text, budget, cursor);
+      const refs = [
+        ...new Set(
+          extractRefs(text, options.aliases ?? {}).map((f) => f.ref.text),
+        ),
+      ];
+      const card: Card = {
+        ref: ref.text,
+        kind: ref.kind,
+        title: noteTitle(ref.id, text),
+        text: page.text,
+      };
+      const at = docs.get(ref.id)?.updatedAt;
+      if (at) card.at = at;
+      if (page.more !== undefined) card.more = page.more;
+      if (refs.length > 0) card.refs = refs;
+      return card;
     },
   };
 }

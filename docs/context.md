@@ -13,7 +13,7 @@ Discussed and built in this order; each depends only on the ones above it.
 | 3 | surface | What a runtime can do, by presence, filled from oar declarations | done (`core/surface`, `/oar`) |
 | 4 | ledger + lifecycle | What the session's context still holds; when to refresh or recycle | done (`core/ledger`, `core/lifecycle`) |
 | 5 | sources + engine | Where context comes from; the pieces run together, a recycled session opening from the same sources | done (`core/source`, `core/plan`, `core/trace`, engine, `/sources`, `/oar` host, `/testkit`, `/testing`) |
-| 6 | references + recall | Resolve refs to cards; search old conversation after compaction (over `@rien7/agent-index`) | next |
+| 6 | references + recall | Resolve refs to cards; search old conversation after compaction (over `@rien7/agent-index`) | done (`core/card`, `recall`, conversation resolver + corpus, `memoryResolver`) |
 
 ## Decisions
 
@@ -109,6 +109,30 @@ The trace (`core/trace`) is recorded from the runtime's events as they happen: t
 
 Ports: `ContextHost { surface, open, resume?, send, compact?, close, observed }` (`oarHost` in `/oar`), `ContextStore { get, put }` (JSON; `memoryContextStore`). Operations on one conversation run one at a time. Without an opening option the opening goes with the first message and again after each compaction.
 
+## References and recall
+
+A reference is `domain:noun/id`. In a link target the id may be a path (`[旅行](memory:note/notes/trips.md)`: segments joined by `/`, `.` inside a segment, no `.`/`..` segments, no trailing dot); bare references in text are never paths, so a sentence's full stop is not taken in.
+
+`Resolver { id, kinds, resolve(ref, { scope, budget, cursor }), find? }` owns ref kinds and turns a full reference into a `Card` (text paged within a budget with `pageText`, `more` cursor, `title`, `at`, `attrs`, the `refs` it mentions). With `find` it resolves short references (`alias:` + the id's last 10 hex digits) within a scope; several matches are reported as `ambiguous` with the candidates, never guessed. Unknown records are `null`. Every resolver passes `resolverContract`.
+
+| Resolver | Package | Kinds |
+| --- | --- | --- |
+| `conversationResolver({ archive, kinds })` | `/sources` | the host's message kind: text, `from`, `at`, conversation |
+| `memoryResolver(space)` | `@rien7/agent-memory` | `memory:note`: title, last change, text, links |
+| `scriptedResolver` | `/testing` | fixed records |
+
+The host's `ConversationArchive { versions, messages, get, around?, find? }` (read-only, one agent's conversations) also feeds `conversationCorpus`: one search document per conversation, one chunk per message (`from`, `ref`), synced into a `SearchIndex` at every idle point.
+
+With `resolvers` or `recall`, the engine has `tools` (absent otherwise); the host registers them with every session (`hostTools`). Their presence makes lowered blocks whose ref has a resolver retrievable, so the ledger holds them; with `aliases`, such refs are shown short.
+
+| Tool | Does |
+| --- | --- |
+| `context_resolve(ref, cursor?)` | a full or short reference to its card, page by page |
+| `context_search(query, scope?, since?, until?, sort?, limit?)` | earlier messages by words (all must occur), in this conversation (default) or all; a ref and the matching part per hit |
+| `context_read(ref, before?, after?)` | the messages around one (default 3 each side) |
+
+Nothing announces them after a compaction or a recycle; their descriptions say what they reach.
+
 ## Ledger
 
 One per session, persisted as JSON (`ledgerToJson` / `ledgerFromJson`) in the host's state store.
@@ -140,7 +164,7 @@ Taken: per-turn context stored and replayed verbatim, first record wins; once st
 
 ## Open
 
-- References and recall (piece 6): a resolve tool over `engine.resolve`, a conversation corpus over `@rien7/agent-index`.
+- Recall over the trace (past tool calls) and backlinks on cards (who mentions this record) are not built.
 - Memory lines the agent wrote in this session (and epoch) need not come back in the delta: lineage knows the writer, the memory source does not use it yet.
 - Opening priorities across sources (memory vs. conversation vs. trace vs. the host's) are set per source; calibrate on real openings.
 - `refresh_at_compaction` runtimes: the engine does not yet resume with the current opening ahead of a compaction, so their drift recycles.
