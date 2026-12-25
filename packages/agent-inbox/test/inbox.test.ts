@@ -1,0 +1,536 @@
+import { Database } from "bun:sqlite";
+import { describe, expect, test } from "bun:test";
+import { PGlite } from "@electric-sql/pglite";
+import { invoke } from "@rien7/agent-tools";
+import { splitText } from "../src/channels.ts";
+import {
+  createInbox,
+  createMemoryStore,
+  createPgStore,
+  createSqliteStore,
+  type InboxEvent,
+  type InboxTool,
+  inboxArchive,
+  inboxSource,
+  inboxTools,
+  type Stream,
+} from "../src/index.ts";
+import { ChannelError, scriptedChannel } from "../src/testing.ts";
+import { storeContract } from "../src/testkit.ts";
+
+const pglite = new PGlite();
+let pgN = 0;
+
+describe.each([
+  ["memory", async () => createMemoryStore()],
+  ["sqlite", async () => createSqliteStore({ db: new Database(":memory:") })],
+  ["pg", async () => createPgStore({ client: pglite, prefix: `i${pgN++}_` })],
+] as const)("store contract: %s", (_name, make) => {
+  storeContract((name, fn) => test(name, fn), make);
+});
+
+const P = { id: "p", kind: "person" as const, name: "P" };
+const B = { id: "b", kind: "agent" as const, name: "B" };
+const W = { id: "w", kind: "agent" as const, name: "W" };
+
+const S1: Stream = {
+  id: "s1",
+  kind: "chat",
+  members: [P, { id: "a", kind: "agent" }],
+  bindings: [{ channel: "tg", chat: "123" }],
+};
+const S2: Stream = {
+  id: "s2",
+  kind: "job",
+  title: "report",
+  members: [{ id: "a", kind: "agent" }, W],
+  bindings: [],
+};
+const S3: Stream = {
+  id: "s3",
+  kind: "group",
+  members: [P, { id: "a", kind: "agent" }, B],
+  bindings: [{ channel: "fs", chat: "g9" }],
+};
+
+function setup(opts: { route?: boolean } = {}) {
+  let n = 0;
+  let t = Date.parse("2026-12-25T10:00:00.000Z");
+  const clock = {
+    advance: (ms: number) => {
+      t += ms;
+    },
+  };
+  const events: InboxEvent[] = [];
+  const inbox = createInbox({
+    store: createMemoryStore(),
+    id: () => `id${++n}`,
+    now: () => new Date(t).toISOString(),
+    ...(opts.route
+      ? {
+          route: (input) => ({
+            id: `chat-${input.chat}`,
+            kind: "chat",
+            members: [{ id: "a", kind: "agent" as const }],
+            bindings: [],
+          }),
+        }
+      : {}),
+  });
+  inbox.on((e) => events.push(e));
+  const tg = (externalId: string, text: string, extra: object = {}) => {
+    clock.advance(1000);
+    return inbox.ingest({
+      channel: "tg",
+      chat: "123",
+      externalId,
+      author: P,
+      body: { text },
+      at: new Date(t).toISOString(),
+      ...extra,
+    });
+  };
+  return { inbox, events, clock, tg };
+}
+
+describe("record and attention", () => {
+  test("a burst arrives, is listed waiting, read in a page, then answered", async () => {
+    const { inbox, tg, events } = setup();
+    await inbox.saveStream(S1);
+    await tg("501", "下周去海边");
+    await tg("502", "订青岛的酒店");
+    await tg("503", "三晚就行");
+    expect((await tg("502", "订青岛的酒店")).status).toBe("duplicate");
+
+    const [item] = await inbox.list("a");
+    expect(item).toMatchObject({
+      stream: "s1",
+      unread: 3,
+      untold: 3,
+      waiting: 3,
+      waitingSince: "2026-12-25T10:00:01.000Z",
+      latest: { text: "三晚就行" },
+    });
+    expect(events.filter((e) => e.kind === "appended").at(-1)).toMatchObject({
+      behind: ["a"],
+    });
+
+    const peek = await inbox.read("a", "s1", { peek: true });
+    expect(peek.entries.map((e) => e.seq)).toEqual([1, 2, 3]);
+    expect((await inbox.cursor("a", "s1")).seen).toBe(0);
+    await inbox.seen("a", "s1", peek.through);
+    expect(await inbox.list("a")).toEqual([]);
+
+    // A fourth arrives mid-turn: told, not read.
+    await tg("504", "预算一晚 500 以内");
+    await inbox.tell("a", "s1", 4);
+    expect((await inbox.list("a"))[0]).toMatchObject({ unread: 1, untold: 0 });
+
+    // Speaking without reading it is held; the held entries are now seen.
+    const held = await inbox.append("s1", {
+      author: "a",
+      body: { text: "订好了 680/晚" },
+    });
+    expect(held.status).toBe("held");
+    if (held.status === "held")
+      expect(held.entries.map((e) => e.text)).toEqual(["预算一晚 500 以内"]);
+    expect((await inbox.cursor("a", "s1")).seen).toBe(4);
+    const posted = await inbox.append("s1", {
+      author: "a",
+      body: { text: "换了一家，460/晚" },
+    });
+    expect(posted).toMatchObject({ status: "added", entry: { seq: 5 } });
+    expect((await inbox.cursor("a", "s1")).seen).toBe(5);
+    // In a two-party stream the agent's message now waits on the person.
+    expect((await inbox.list("p"))[0]).toMatchObject({ unread: 1, waiting: 1 });
+  });
+
+  test("events never hold and are not waiting; a job stream is one line", async () => {
+    const { inbox } = setup();
+    await inbox.saveStream(S2);
+    for (const text of ["进度 30%", "进度 60%", "完成：报告已生成"])
+      await inbox.append("s2", { author: "w", kind: "event", body: { text } });
+    const [item] = await inbox.list("a");
+    expect(item).toMatchObject({
+      stream: "s2",
+      unread: 3,
+      waiting: 0,
+      title: "report",
+    });
+    expect(item?.latest?.text).toBe("完成：报告已生成");
+    expect(
+      (await inbox.append("s2", { author: "a", body: { text: "收到" } }))
+        .status,
+    ).toBe("added");
+  });
+
+  test("a group: one record, a cursor each; waiting only on mentions; any new speech holds", async () => {
+    const { inbox } = setup();
+    await inbox.saveStream(S3);
+    const fs = (
+      externalId: string,
+      author: typeof P,
+      text: string,
+      mentions?: string[],
+    ) =>
+      inbox.ingest({
+        channel: "fs",
+        chat: "g9",
+        externalId,
+        author,
+        body: { text },
+        ...(mentions ? { mentions } : {}),
+      });
+    await fs("m1", P, "今天下雨吗");
+    await inbox.append(
+      "s3",
+      { author: "b", body: { text: "下午有阵雨" } },
+      { basis: null },
+    );
+    await fs("m3", P, "@A 帮我订周五的票", ["a"]);
+    expect((await inbox.list("a"))[0]).toMatchObject({
+      unread: 3,
+      waiting: 1,
+      mentionsYou: true,
+    });
+    // B spoke without reading (basis null): its position did not move.
+    expect((await inbox.list("b"))[0]).toMatchObject({ unread: 2, waiting: 0 });
+    await inbox.read("a", "s3");
+    // B has not read P's mention yet: its own post is held first.
+    expect(
+      (await inbox.append("s3", { author: "b", body: { text: "我来订吧" } }))
+        .status,
+    ).toBe("held");
+    expect(
+      (await inbox.append("s3", { author: "b", body: { text: "我来订吧" } }))
+        .status,
+    ).toBe("added");
+    expect(
+      (await inbox.append("s3", { author: "a", body: { text: "好的我订" } }))
+        .status,
+    ).toBe("held");
+  });
+
+  test("membership is permission", async () => {
+    const { inbox } = setup();
+    await inbox.saveStream(S2);
+    await expect(inbox.read("p", "s2")).rejects.toMatchObject({
+      code: "not_member",
+    });
+    await expect(
+      inbox.append("s2", { author: "p", body: { text: "x" } }),
+    ).rejects.toMatchObject({ code: "not_member" });
+    await expect(inbox.read("a", "nope")).rejects.toMatchObject({
+      code: "not_found",
+    });
+  });
+
+  test("edits and retractions are new entries; reads fold them in", async () => {
+    const { inbox, tg } = setup();
+    await inbox.saveStream(S1);
+    await tg("501", "订青岛的酒店");
+    await tg("502", "三晚");
+    await inbox.read("a", "s1");
+    await tg("503", "订厦门的酒店", { kind: "edit", target: "501" });
+    await tg("504", "", { kind: "retract", target: "502" });
+    // The reader saw the originals: the changes are what is new.
+    const page = await inbox.read("a", "s1");
+    expect(page.entries.map((e) => [e.kind, e.target, e.text])).toEqual([
+      ["edit", 1, "订厦门的酒店"],
+      ["retract", 2, ""],
+    ]);
+    // Browsing folds them into the originals.
+    const h = await inbox.history("s1", { limit: 10 });
+    expect(
+      h.map((e) => [e.seq, e.text, e.edited ?? false, e.retracted ?? false]),
+    ).toEqual([
+      [1, "订厦门的酒店", true, false],
+      [2, "", false, true],
+    ]);
+    expect((await inbox.get("id1"))?.text).toBe("订厦门的酒店");
+  });
+
+  test("settle by done: stays until done, comes back with new activity", async () => {
+    const { inbox } = setup();
+    await inbox.saveStream({
+      ...S2,
+      id: "r1",
+      kind: "reminder",
+      settle: "done",
+    });
+    await inbox.append("r1", {
+      author: "w",
+      kind: "event",
+      body: { text: "到点了" },
+    });
+    await inbox.read("a", "r1");
+    expect((await inbox.list("a"))[0]).toMatchObject({
+      stream: "r1",
+      unread: 0,
+    });
+    await inbox.done("a", "r1");
+    expect(await inbox.list("a")).toEqual([]);
+    await inbox.append("r1", {
+      author: "w",
+      kind: "event",
+      body: { text: "又到点了" },
+    });
+    expect((await inbox.list("a"))[0]).toMatchObject({
+      stream: "r1",
+      unread: 1,
+    });
+  });
+
+  test("order: waiting first (longest first), then newest activity", async () => {
+    const { inbox, clock } = setup();
+    await inbox.saveStream(S2);
+    await inbox.saveStream(S3);
+    await inbox.saveStream(S1);
+    await inbox.append("s3", {
+      author: "p",
+      body: { text: "@A 一" },
+      mentions: ["a"],
+    });
+    clock.advance(1000);
+    await inbox.append("s1", { author: "p", body: { text: "二" } });
+    clock.advance(1000);
+    await inbox.append("s2", {
+      author: "w",
+      kind: "event",
+      body: { text: "三" },
+    });
+    expect((await inbox.list("a")).map((i) => i.stream)).toEqual([
+      "s3",
+      "s1",
+      "s2",
+    ]);
+  });
+
+  test("an unbound chat is routed to a new stream, or ignored", async () => {
+    const routed = setup({ route: true });
+    const r = await routed.inbox.ingest({
+      channel: "tg",
+      chat: "777",
+      externalId: "1",
+      author: P,
+      body: { text: "你好" },
+    });
+    expect(r.status).toBe("added");
+    const st = await routed.inbox.stream("chat-777");
+    expect(st?.bindings).toEqual([{ channel: "tg", chat: "777" }]);
+    expect(st?.members.map((m) => m.id)).toEqual(["a", "p"]);
+    const plain = setup();
+    expect(
+      await plain.inbox.ingest({
+        channel: "tg",
+        chat: "777",
+        externalId: "1",
+        author: P,
+        body: { text: "你好" },
+      }),
+    ).toEqual({ status: "ignored", reason: "unrouted" });
+  });
+
+  test("a page is bounded; a long entry comes alone, cut", async () => {
+    const { inbox } = setup();
+    await inbox.saveStream(S1);
+    await inbox.append("s1", { author: "p", body: { text: "x".repeat(50) } });
+    await inbox.append("s1", { author: "p", body: { text: "short" } });
+    const page = await inbox.read("a", "s1", { maxChars: 20 });
+    expect(page.entries).toHaveLength(1);
+    expect(page.entries[0]).toMatchObject({ cut: true, text: "x".repeat(20) });
+    expect(page.remaining).toBe(1);
+  });
+});
+
+describe("sync", () => {
+  test("parts in order, a retry resumes after the parts sent, then done", async () => {
+    const { inbox, clock, events } = setup();
+    await inbox.saveStream(S1);
+    await inbox.ingest({
+      channel: "tg",
+      chat: "123",
+      externalId: "501",
+      author: P,
+      body: { text: "q" },
+    });
+    await inbox.read("a", "s1");
+    const tg = scriptedChannel({
+      id: "tg",
+      maxChars: 12,
+      failSend: (n) =>
+        n === 1
+          ? new ChannelError("429", { retryable: true, retryAfterMs: 30_000 })
+          : undefined,
+    });
+    await inbox.append("s1", {
+      author: "a",
+      body: { text: "第一段内容。\n\n第二段内容。" },
+      replyTo: 1,
+    });
+    await inbox.append("s1", { author: "a", body: { text: "之后一条" } });
+    // The inbound message is not sent back where it came from.
+    expect(await inbox.sync([tg])).toEqual({ sent: 0, retried: 1, failed: 0 });
+    expect(tg.sent.map((s) => [s.part.text, s.part.replyTo])).toEqual([
+      ["第一段内容。", "501"],
+    ]);
+    // Nothing is due yet; the later entry waits behind the earlier one.
+    expect(await inbox.sync([tg])).toEqual({ sent: 0, retried: 0, failed: 0 });
+    clock.advance(30_000);
+    expect(await inbox.sync([tg])).toEqual({ sent: 2, retried: 0, failed: 0 });
+    expect(tg.sent.map((s) => s.part.text)).toEqual([
+      "第一段内容。",
+      "第二段内容。",
+      "之后一条",
+    ]);
+    expect(events.filter((e) => e.kind === "synced")).toHaveLength(2);
+  });
+
+  test("edits and retractions use the channel's ids; unsupported fails", async () => {
+    const { inbox } = setup();
+    await inbox.saveStream(S1);
+    const tg = scriptedChannel({ id: "tg", edit: true });
+    await inbox.append("s1", { author: "a", body: { text: "原文" } });
+    await inbox.sync([tg]);
+    await inbox.append("s1", {
+      author: "a",
+      kind: "edit",
+      target: 1,
+      body: { text: "改后" },
+    });
+    await inbox.append("s1", {
+      author: "a",
+      kind: "retract",
+      target: 1,
+      body: { text: "" },
+    });
+    expect(await inbox.sync([tg])).toEqual({ sent: 1, retried: 0, failed: 1 });
+    expect(tg.edited).toEqual([
+      {
+        target: { chat: "123" },
+        externalIds: ["9001"],
+        parts: [{ text: "改后" }],
+      },
+    ]);
+  });
+
+  test("a permanent failure fails at once", async () => {
+    const { inbox, events } = setup();
+    await inbox.saveStream(S1);
+    const tg = scriptedChannel({
+      id: "tg",
+      failSend: () => new ChannelError("chat gone", { retryable: false }),
+    });
+    await inbox.append("s1", { author: "a", body: { text: "hi" } });
+    expect(await inbox.sync([tg])).toEqual({ sent: 0, retried: 0, failed: 1 });
+    expect(events.at(-1)).toMatchObject({
+      kind: "sync_failed",
+      delivery: { state: "failed", reason: "chat gone" },
+    });
+  });
+
+  test("splitText prefers paragraph, line, sentence, space", () => {
+    expect(splitText("aaaa\n\nbbbb", 8)).toEqual(["aaaa", "bbbb"]);
+    expect(splitText("一句话。二句话。", 5)).toEqual(["一句话。", "二句话。"]);
+    expect(splitText("xxxxxxxxxx", 4)).toEqual(["xxxx", "xxxx", "xx"]);
+    expect(splitText("", 4)).toEqual([""]);
+  });
+});
+
+describe("tools, source, archive", () => {
+  const call = (tool: InboxTool | undefined, args: object, stream = "s1") => {
+    if (!tool) throw new Error("no tool");
+    return invoke(tool, args, { scope: { reader: "a", stream, turn: "t1" } });
+  };
+
+  test("check, read, post (held → resend), done", async () => {
+    const { inbox, tg } = setup();
+    await inbox.saveStream(S1);
+    const [check, read, post, done] = inboxTools(inbox);
+    await tg("501", "订酒店");
+    const listed = await call(check, {});
+    expect(listed.text).toContain("inbox:stream/s1 [chat] 1 unread");
+    expect(listed.text).toContain("(preview, not read)");
+    expect((await call(read, {})).text).toContain("#1 ");
+    await tg("502", "预算 500");
+    const held = await call(post, { text: "订好了" });
+    expect(held.result).toMatchObject({ ok: false, error: { code: "held" } });
+    const proposal = (
+      held.result as {
+        error: { details: { proposal: string; entries: string[] } };
+      }
+    ).error.details;
+    expect(proposal.entries[0]).toContain("预算 500");
+    const sent = await call(post, { resend: proposal.proposal });
+    expect(sent.result).toMatchObject({ ok: true, value: { seq: 3 } });
+    // The same call again writes nothing new.
+    expect((await call(post, { text: "订好了" })).result).toMatchObject({
+      ok: true,
+      value: { seq: 3, duplicate: true },
+    });
+    expect(
+      (await call(read, { target: "inbox:stream/s2" })).result,
+    ).toMatchObject({
+      ok: false,
+      error: { code: "not_found" },
+    });
+    expect((await call(done, {})).result).toMatchObject({ ok: true });
+  });
+
+  test("the source shows focused streams in full and the rest as lines; commit marks seen", async () => {
+    const { inbox, tg } = setup();
+    await inbox.saveStream(S1);
+    await inbox.saveStream(S2);
+    await tg("501", "订酒店");
+    await inbox.append("s2", {
+      author: "w",
+      kind: "event",
+      body: { text: "完成" },
+    });
+    const source = inboxSource({
+      inbox,
+      reader: () => "a",
+      focus: () => ["s1"],
+    });
+    const blocks = await source.blocks({
+      conversation: "a-main",
+      now: "2026-12-25T11:00:00.000Z",
+    });
+    expect(blocks.map((b) => b.id)).toEqual(["inbox.focus.0", "inbox.list"]);
+    expect(blocks[0]?.text).toContain("订酒店");
+    expect(blocks[1]?.text).toContain("inbox:stream/s2 [job: report] 1 unread");
+    expect((await inbox.cursor("a", "s1")).seen).toBe(0);
+    await source.commit("a-main");
+    expect((await inbox.cursor("a", "s1")).seen).toBe(1);
+  });
+
+  test("the archive is the record", async () => {
+    const { inbox, tg } = setup();
+    await inbox.saveStream(S1);
+    await inbox.saveStream(S2);
+    await tg("501", "订青岛");
+    await tg("502", "订厦门", { kind: "edit", target: "501" });
+    await inbox.read("a", "s1");
+    await inbox.append("s1", { author: "a", body: { text: "好" } });
+    const archive = inboxArchive(inbox, {
+      reader: "a",
+      streams: async () => ["s1", "s2"],
+    });
+    expect(await archive.versions()).toEqual(
+      new Map([
+        ["s1", 3],
+        ["s2", 0],
+      ]),
+    );
+    expect((await archive.messages("s1")).map((m) => [m.from, m.text])).toEqual(
+      [
+        ["person", "订厦门"],
+        ["agent", "好"],
+      ],
+    );
+    expect(await archive.get("inbox:entry/id1")).toMatchObject({
+      conversation: "s1",
+      text: "订厦门",
+    });
+  });
+});

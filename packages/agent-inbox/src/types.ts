@@ -1,0 +1,136 @@
+/**
+ * The record: streams (where things are said or happen) and their entries
+ * (append-only). Readers' positions (`Cursor`) and the record's ties to
+ * outside channels (`ExternalRef`, `Delivery`) are the only state that
+ * changes.
+ *
+ * Pure: no IO.
+ */
+
+export type AuthorKind = "person" | "agent" | "system";
+
+export interface Member {
+  id: string;
+  kind: AuthorKind;
+  name?: string;
+}
+
+/** Where a stream meets an outside channel: one chat (and thread) of it. */
+export interface Binding {
+  channel: string;
+  chat: string;
+  thread?: string;
+}
+
+/**
+ * Where things are said or happen: a direct chat, a group, a thread, or one
+ * object (a job, a rule, a reminder). `kind` is the product's word.
+ *
+ * `settle`: when the stream leaves a reader's inbox. `read` (default): once
+ * nothing is unread. `done`: only once marked done; new activity brings it
+ * back.
+ */
+export interface Stream {
+  id: string;
+  kind: string;
+  title?: string;
+  /** The stream this one hangs off (a thread's channel, a job's conversation). */
+  parent?: string;
+  members: Member[];
+  bindings: Binding[];
+  settle?: "read" | "done";
+}
+
+/** A stream with its position: the last seq and when it was written. */
+export interface StreamState extends Stream {
+  seq: number;
+  lastAt: string | null;
+}
+
+export interface Attachment {
+  name: string;
+  /** Where the bytes are (a URL, a path, a blob key: the host's). */
+  uri: string;
+  mediaType?: string;
+  size?: number;
+}
+
+export interface EntryBody {
+  text: string;
+  attachments?: Attachment[];
+  /** References the text points at (`domain:noun/id`). */
+  refs?: string[];
+  /** Structured payload of an event, for the host. */
+  data?: Record<string, unknown>;
+}
+
+/**
+ * - `message`: said by someone.
+ * - `event`: something happened (a job's progress, a rule fired).
+ * - `edit`: a new text for `target`.
+ * - `retract`: `target` was taken back.
+ */
+export type EntryKind = "message" | "event" | "edit" | "retract";
+
+export interface Entry {
+  stream: string;
+  seq: number;
+  /** Unique across the inbox. */
+  id: string;
+  author: Member;
+  at: string;
+  kind: EntryKind;
+  body: EntryBody;
+  /** Member ids the entry names. */
+  mentions?: string[];
+  /** The seq it answers, in the same stream. */
+  replyTo?: number;
+  /** `edit` / `retract`: the seq it changes. */
+  target?: number;
+  /** The writer's idempotency key (unique per stream). */
+  key?: string;
+}
+
+/**
+ * A reader's positions in one stream: `seen` (content given to it, up to),
+ * `told` (told that there is more, up to), `done` (where it marked the
+ * stream done).
+ */
+export interface Cursor {
+  reader: string;
+  stream: string;
+  seen: number;
+  told: number;
+  done: number;
+}
+
+/** An entry's id in an outside channel; unique per (channel, chat). */
+export interface ExternalRef {
+  channel: string;
+  chat: string;
+  externalId: string;
+  stream: string;
+  seq: number;
+}
+
+export type DeliveryState = "pending" | "done" | "failed";
+
+/** Sending one entry to one binding: its progress, part by part. */
+export interface Delivery {
+  stream: string;
+  seq: number;
+  channel: string;
+  chat: string;
+  thread?: string;
+  state: DeliveryState;
+  /** The channel's ids of the parts sent so far (an edit: of the target's). */
+  externalIds: string[];
+  attempts: number;
+  nextAt: string;
+  reason?: string;
+}
+
+export const ref = {
+  stream: (id: string) => `inbox:stream/${id}`,
+  entry: (id: string) => `inbox:entry/${id}`,
+};
