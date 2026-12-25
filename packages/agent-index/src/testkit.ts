@@ -7,9 +7,19 @@ import type { SearchIndex } from "./types.ts";
 
 type Register = (name: string, fn: () => Promise<void>) => void;
 
+/** JSON with object keys sorted: attribute order is not part of the contract. */
+const canon = (v: unknown): string =>
+  JSON.stringify(v, (_, x) =>
+    x && typeof x === "object" && !Array.isArray(x)
+      ? Object.fromEntries(
+          Object.entries(x).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+        )
+      : x,
+  );
+
 function eq(actual: unknown, expected: unknown, what: string) {
-  const a = JSON.stringify(actual);
-  const e = JSON.stringify(expected);
+  const a = canon(actual);
+  const e = canon(expected);
   if (a !== e) throw new Error(`${what}: expected ${e}, got ${a}`);
 }
 
@@ -43,7 +53,7 @@ export function indexContract(
           {
             id: "3",
             text: "Runs on Tuesdays",
-            attrs: { author: "agent", pinned: true },
+            attrs: { pinned: true, author: "agent", n: 2 },
           },
         ],
       },
@@ -171,6 +181,12 @@ export function indexContract(
       ["a.md#3"],
       "bool attr",
     );
+    const attr = async (attrs: Record<string, string | number | boolean>) =>
+      ids(await index.search({ text: "ues", attrs, limit: 10 }));
+    eq(await attr({ n: 2 }), ["a.md#3"], "number attr");
+    eq(await attr({ n: "2" }), [], "a string is not a number");
+    eq(await attr({ pinned: 1 }), [], "true is not 1");
+    eq(await attr({ n: true }), [], "a number is not true");
     eq(
       ids(
         await index.search({ text: "tea", attrs: { author: null }, limit: 10 }),
@@ -276,6 +292,11 @@ export function indexContract(
     await index.state.set("x", { cursor: 7, keys: ["a"] });
     await index.state.set("y", 1);
     eq(await index.state.get("x"), { cursor: 7, keys: ["a"] }, "x");
+    eq(
+      Object.keys((await index.state.get("x")) as object),
+      ["cursor", "keys"],
+      "key order kept",
+    );
     eq(await index.state.get("y"), 1, "y");
   });
 }
