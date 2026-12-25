@@ -41,6 +41,7 @@ An LLM agent's context is finite and gets lost (sessions end, compact, switch mo
 | --- | --- | --- | --- | --- | --- | --- |
 | `createMemoryStore` | yes | yes | yes | yes | yes | yes |
 | `createSqliteStore` (bun:sqlite or node:sqlite, injected) | yes (transaction) | yes | yes (seq cursor) | yes | yes | yes |
+| `createPgStore` (PGlite, node-postgres via `fromNodePg`, Bun.sql via `fromBunSql`) | yes (transaction; writers of a space serialised by a row lock) | yes | yes (seq cursor, one snapshot) | yes | yes | yes |
 | `createFsStore` (`/fs`: files + state dir; external edits become revisions) | no (ordered writes, rollback) | yes | no | no | yes | yes |
 
 `openMemory({ store })` returns a `MemorySpace`: `apply` (guard → lineage → commit), `blame`, `catalog`, `findings`, and upkeep (`plan`, `stage` → `finish`, `fail`, `recover`, checkpoint kept in `state`). `memoryTools(space)` / `stageTools(stage)` are the tool view; `createFileView(space, dir)` (`/fs`) is the file view, where the store wins a conflict and the discarded local text is returned to the host.
@@ -53,6 +54,9 @@ Retrieval indexes are derived: nothing lives only in an index, and dropping one 
 | --- | --- | --- |
 | `createMemoryIndex` | linear scan | term count / √length |
 | `createSqliteIndex` (injected bun:sqlite or node:sqlite) | FTS5 trigram for terms ≥ 3 characters, `instr` for shorter ones | BM25 |
+| `createPgIndex` (`/pg`; same clients as the PG store) | `LIKE '%term%'`; `trigram: true` adds `pg_trgm` and a GIN index | same as in memory, in SQL |
+
+PG clients are one small interface (`query` plus `transaction`, in `@rien7/agent-index/pg`): PGlite fits it as is, `fromNodePg(pool)` and `fromBunSql(sql)` adapt the others. Both PG backends take a table `prefix`, send only text parameters (JSON as `$n::text::jsonb`) and read JSON back as text, so driver type parsing never matters; opaque JSON (state, line metadata, attributions) is stored as text so it round-trips byte for byte. Tests run the contracts on PGlite, and on node-postgres and Bun.sql over the wire through pglite-socket.
 
 A `Corpus` lists its documents with versions and loads chunks on demand; `syncIndex(index, corpus)` re-reads only documents whose version changed and removes the gone ones, so it can run before every search. `memoryCorpus(space)` makes one document per live note and one chunk per distinct line (id = line id; attrs `line`, `author`, `origin`; `at` = when the line was written). `memoryTools(space, { index })` searches through it and returns lines with author and time; without an index it falls back to the store's own `search`. A conversation corpus (messages after compaction, searchable by text and resolvable by ref) belongs with the context package and uses the same index.
 

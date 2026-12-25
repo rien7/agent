@@ -152,9 +152,20 @@ export function createSqliteIndex({
         if (v === null) {
           where.push("json_extract(c.attrs, ?) IS NULL");
           params.push(path);
+        } else if (typeof v === "boolean") {
+          // json_extract turns true into 1; compare the JSON type instead.
+          where.push("json_type(c.attrs, ?) = ?");
+          params.push(path, v ? "true" : "false");
+        } else if (typeof v === "number") {
+          where.push(
+            "json_type(c.attrs, ?) IN ('integer', 'real') AND json_extract(c.attrs, ?) = ?",
+          );
+          params.push(path, path, v);
         } else {
-          where.push("json_extract(c.attrs, ?) = ?");
-          params.push(path, typeof v === "boolean" ? (v ? 1 : 0) : v);
+          where.push(
+            "json_type(c.attrs, ?) = 'text' AND json_extract(c.attrs, ?) = ?",
+          );
+          params.push(path, path, v);
         }
       }
       if (query.since !== undefined || query.until !== undefined)
