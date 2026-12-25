@@ -220,6 +220,8 @@ export interface InboxOptions {
 export interface Inbox {
   saveStream(stream: Stream): Promise<void>;
   stream(id: string): Promise<StreamState | null>;
+  /** Every stream `member` is in. */
+  streams(member: string): Promise<StreamState[]>;
   ingest(input: IngestInput): Promise<IngestResult>;
   append(
     stream: string,
@@ -582,6 +584,16 @@ export function createInbox(options: InboxOptions): Inbox {
     },
 
     stream: (id) => store.transaction((tx) => tx.stream(id)),
+
+    streams: (member) =>
+      store.transaction(async (tx) => {
+        const out: StreamState[] = [];
+        for (const id of await tx.streamsOf(member)) {
+          const st = await tx.stream(id);
+          if (st) out.push(st);
+        }
+        return out;
+      }),
 
     async ingest(input) {
       const routed =

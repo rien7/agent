@@ -57,8 +57,8 @@ export type InferShape<Sh extends Shape> = Simplify<
   }
 >;
 
-export interface ObjectSchema<T> extends Schema<T> {
-  readonly shape: Shape;
+export interface ObjectSchema<T, Sh extends Shape = Shape> extends Schema<T> {
+  readonly shape: Sh;
 }
 
 const at = (path: string, key: string | number) =>
@@ -208,7 +208,7 @@ function array<I extends Schema<any, boolean>>(
   });
 }
 
-function object<Sh extends Shape>(shape: Sh): ObjectSchema<InferShape<Sh>> {
+function object<Sh extends Shape>(shape: Sh): ObjectSchema<InferShape<Sh>, Sh> {
   const base = make<InferShape<Sh>>({
     json: () => {
       const required = Object.keys(shape).filter((k) => !shape[k]?.isOptional);

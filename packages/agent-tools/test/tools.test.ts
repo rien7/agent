@@ -467,3 +467,26 @@ describe("tool contract", () => {
     invalid: [{}, { query: "x", limit: 51 }],
   }));
 });
+
+describe("types", () => {
+  test("a tool's input is typed from its schema", async () => {
+    const t = defineTool({
+      name: "typed",
+      description: "typed input",
+      input: s.object({ title: s.string(), n: s.integer().optional() }),
+      effect: "read",
+      run: (input) => {
+        const title: string = input.title;
+        const n: number | undefined = input.n;
+        // @ts-expect-error: not in the schema
+        void input.other;
+        return ok({ title, n });
+      },
+    });
+    expect(
+      (await invoke(t, { title: "a" }, { scope: {} })).result,
+    ).toMatchObject({
+      ok: true,
+    });
+  });
+});
