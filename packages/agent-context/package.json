@@ -5,6 +5,15 @@
   "type": "module",
   "license": "MIT",
   "exports": {
-    "./core": "./src/core/index.ts"
+    "./core": "./src/core/index.ts",
+    "./oar": "./src/oar.ts"
+  },
+  "peerDependencies": {
+    "@botiverse/oar": ">=0.159.0"
+  },
+  "peerDependenciesMeta": {
+    "@botiverse/oar": {
+      "optional": true
+    }
   }
 }
