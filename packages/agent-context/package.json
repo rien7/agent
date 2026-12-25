@@ -5,8 +5,12 @@
   "type": "module",
   "license": "MIT",
   "exports": {
+    ".": "./src/engine.ts",
     "./core": "./src/core/index.ts",
-    "./oar": "./src/oar.ts"
+    "./sources": "./src/sources/index.ts",
+    "./oar": "./src/oar.ts",
+    "./testkit": "./src/testkit.ts",
+    "./testing": "./src/testing.ts"
   },
   "peerDependencies": {
     "@botiverse/oar": ">=0.159.0"

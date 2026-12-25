@@ -57,6 +57,8 @@ export interface Observed {
   window?: number | null;
   /** Tokens in context at the end of the last turn. */
   tokens?: number | null;
+  /** The prompt-cache retention the runtime reported writing at, when it reports one. */
+  cacheTtl?: "5m" | "1h" | null;
 }
 
 /** The window to budget with: reported, else declared, else the default. */
@@ -99,7 +101,7 @@ export function planOpening(surface: Surface, stableText: string): OpeningPlan {
  * - `refresh`: resume with the current opening; it applies at once.
  * - `refresh_at_compaction`: resume with the current opening every time; it
  *   applies at the next compaction, which then resets the drift.
- * - `recycle`: only a new session (with a brief) clears it.
+ * - `recycle`: only a new session clears it.
  */
 export type DriftRemedy = "refresh" | "refresh_at_compaction" | "recycle";
 

@@ -54,7 +54,11 @@ export type RecycleReason =
   | "drift_overflow"
   | "turn_total"
   | "compactions"
-  | "cold";
+  | "cold"
+  /** The host restarted and cannot resume the session. */
+  | "restart"
+  /** The host changed what the session runs on (model, runtime). */
+  | "switch";
 
 export interface Ledger {
   session: string;
@@ -70,6 +74,10 @@ export interface Ledger {
   lastTurnAt: string | null;
   /** A recycle that is due at the next idle point. */
   recycle: { reason: RecycleReason; since: string } | null;
+  /** The epoch in which a compaction was last asked for: asked once per epoch. */
+  compactAsked: number | null;
+  /** When the last recycle could not complete (a source failed, the open failed). */
+  recycleFailed: string | null;
 }
 
 const RECENT_MESSAGES = 256;
@@ -85,6 +93,8 @@ export function openLedger(session: string, stable: StableSnapshot): Ledger {
     turns: 0,
     lastTurnAt: null,
     recycle: null,
+    compactAsked: null,
+    recycleFailed: null,
   };
 }
 
@@ -107,7 +117,7 @@ export interface TurnInput {
   delivered: readonly DeliveredBlock[];
   /** `Packed.tokens`. */
   tokens: number;
-  /** Whether the model could fetch refs this turn (`PackOptions.resolvable`). */
+  /** Whether the model could fetch refs this turn; packing also marks each delivered block it knows to be retrievable. */
   resolvable: boolean;
   /** False when this turn's stable delta did not fit whole: recycle at the next idle point. */
   deltaComplete?: boolean;
@@ -124,7 +134,9 @@ export function recordTurn(ledger: Ledger, input: TurnInput): Ledger {
       hash: d.hash,
       level: d.level,
       retrievable:
-        d.level === "full" || (input.resolvable && d.ref !== undefined),
+        d.level === "full" ||
+        d.retrievable === true ||
+        (input.resolvable && d.ref !== undefined),
       epoch: ledger.epoch,
       messageId: input.messageId,
     }),
@@ -186,6 +198,16 @@ export function markRecycle(
     : { ...ledger, recycle: { reason, since: at } };
 }
 
+/** A compaction was asked for in this epoch. */
+export function markCompactAsked(ledger: Ledger): Ledger {
+  return { ...ledger, compactAsked: ledger.epoch };
+}
+
+/** A recycle could not complete; the session goes on and recycles are held back for a while. */
+export function markRecycleFailed(ledger: Ledger, at: string): Ledger {
+  return { ...ledger, recycleFailed: at };
+}
+
 /**
  * The cumulative stable change as one once block, removed lines before
  * added ones, within `budget` tokens. The format is a neutral diff (`@ id`,
@@ -234,7 +256,7 @@ export function deltaBlock(
   };
 }
 
-interface LedgerJson extends Omit<Ledger, "opening"> {
+export interface LedgerJson extends Omit<Ledger, "opening"> {
   opening: { active: [string, string][]; pending: [string, string][] | null };
 }
 
@@ -252,6 +274,8 @@ export function ledgerFromJson(json: unknown): Ledger {
   const j = json as LedgerJson;
   return {
     ...j,
+    compactAsked: j.compactAsked ?? null,
+    recycleFailed: j.recycleFailed ?? null,
     opening: {
       active: new Map(j.opening.active),
       pending: j.opening.pending ? new Map(j.opening.pending) : null,
