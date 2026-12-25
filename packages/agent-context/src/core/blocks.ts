@@ -10,11 +10,18 @@
  *   re-sent as a whole: `stableDelta` says what changed, the host delivers
  *   that as a `once` block, and a lifecycle policy recycles the session when
  *   accumulated drift is large.
- * - `turn`: recomputed every turn and sent with that turn's user message.
- *   What was sent is recorded with the message (`TurnRecord`) and replayed
- *   verbatim, never recomputed, so replays and forks see what the model saw.
+ * - `turn`: recomputed every turn and sent with that turn's user message,
+ *   unless the same content is still in the session's context. What was sent
+ *   is recorded with the message (`TurnRecord`) and replayed verbatim, never
+ *   recomputed, so replays and forks see what the model saw.
  * - `once`: sent at most once per session per `onceKey` (a notice, a stable
  *   delta). The ledger remembers which keys a session has had.
+ *
+ * Every block has up to three levels (`Level`): its full text, a one-line
+ * summary, or a count shared with the other blocks of its source. Packing
+ * lowers levels instead of cutting text, so the model never sees half a
+ * list it might take for the whole; with a `ref` the rest is one tool call
+ * away.
  *
  * Pure: no IO.
  */
@@ -27,37 +34,51 @@ import {
 
 export type Delivery = "stable" | "turn" | "once";
 
+/**
+ * How much of a block was delivered. `summary` and `count` are lossless for
+ * the model only when the full text is retrievable by `ref`.
+ */
+export type Level = "full" | "summary" | "count";
+
 export interface Block {
   /** Unique within one collection and stable across turns: "memory.entry". */
   id: string;
-  /** The producer, for the ledger and diagnostics. */
+  /** The producer, for the ledger and diagnostics; count-level blocks are grouped by it. */
   source: string;
   delivery: Delivery;
   text: string;
-  /** Kept first when over budget; default 0. */
+  /** Kept at full level first when over budget; default 0. */
   priority?: number;
-  /** "lines": may be cut to a prefix of whole lines; "whole" (default): kept or dropped. */
-  shrink?: "lines" | "whole";
-  /** References the text mentions (`domain:noun/id`), for resolution and backlinks. */
+  /** One line saying what the full text is, for when it does not fit. Bounded (`checkBlocks`). */
+  summary?: string;
+  /** Where the full text can be fetched (`domain:noun/id`), so summaries and counts lose nothing. */
+  ref?: string;
+  /** References the text mentions, for resolution and backlinks. */
   refs?: readonly string[];
   /** `once` only: identifies the occurrence. Default: id plus content hash. */
   key?: string;
 }
 
-/** What a turn or once block looked like when it was sent; stored with the message. */
+/** What the ledger keeps about one delivered turn or once block. */
 export interface DeliveredBlock {
   id: string;
   source: string;
   delivery: "turn" | "once";
-  text: string;
+  level: Level;
+  /** Hash of the full text, whatever the level. */
   hash: string;
   key?: string;
+  ref?: string;
 }
 
-/** The context delivered with one user message; replayed verbatim. */
+/**
+ * The context attached to one user message. `text` is exactly what was sent
+ * and is replayed verbatim; the first record of a message wins on retry.
+ */
 export interface TurnRecord {
-  turn: string;
+  messageId: string;
   at: string;
+  text: string;
   blocks: DeliveredBlock[];
 }
 
@@ -79,10 +100,18 @@ export function contentHash(text: string): string {
 export type BlockProblem =
   | { kind: "invalid_id"; id: string }
   | { kind: "duplicate_id"; id: string }
-  | { kind: "key_without_once"; id: string };
+  | { kind: "key_without_once"; id: string }
+  | { kind: "summary_too_long"; id: string; tokens: number }
+  | { kind: "multiline_summary"; id: string };
+
+/** Summaries are one line of at most this many estimated tokens. */
+export const SUMMARY_MAX_TOKENS = 80;
 
 /** Problems in a collection; an empty list means it can be packed. */
-export function checkBlocks(blocks: readonly Block[]): BlockProblem[] {
+export function checkBlocks(
+  blocks: readonly Block[],
+  rates: TokenRates = defaultTokenRates,
+): BlockProblem[] {
   const problems: BlockProblem[] = [];
   const seen = new Set<string>();
   for (const b of blocks) {
@@ -91,6 +120,13 @@ export function checkBlocks(blocks: readonly Block[]): BlockProblem[] {
     seen.add(b.id);
     if (b.key !== undefined && b.delivery !== "once")
       problems.push({ kind: "key_without_once", id: b.id });
+    if (b.summary !== undefined) {
+      if (b.summary.includes("\n"))
+        problems.push({ kind: "multiline_summary", id: b.id });
+      const tokens = estimateTokens(b.summary, rates);
+      if (tokens > SUMMARY_MAX_TOKENS)
+        problems.push({ kind: "summary_too_long", id: b.id, tokens });
+    }
   }
   return problems;
 }
@@ -99,17 +135,18 @@ export function onceKey(block: Block): string {
   return block.key ?? `${block.id}@${contentHash(block.text)}`;
 }
 
-export function delivered(block: Block): DeliveredBlock {
+export function delivered(block: Block, level: Level): DeliveredBlock {
   if (block.delivery === "stable")
     throw new Error(`stable block ${block.id} is not delivered per turn`);
   const out: DeliveredBlock = {
     id: block.id,
     source: block.source,
     delivery: block.delivery,
-    text: block.text,
+    level,
     hash: contentHash(block.text),
   };
   if (block.delivery === "once") out.key = onceKey(block);
+  if (block.ref !== undefined) out.ref = block.ref;
   return out;
 }
 
