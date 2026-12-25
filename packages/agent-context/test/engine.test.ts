@@ -1,0 +1,323 @@
+import { describe, expect, test } from "bun:test";
+import type { Block, ContextScope, Surface } from "../src/core/index.ts";
+import {
+  type ContextEngine,
+  type ContextOptions,
+  createContext,
+  memoryContextStore,
+} from "../src/engine.ts";
+import {
+  type ConversationMessage,
+  conversationSource,
+  traceSource,
+} from "../src/sources/index.ts";
+import { scriptedHost, scriptedSource } from "../src/testing.ts";
+
+const settle = async () => {
+  for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+};
+
+function setup(
+  surface: Surface = {
+    opening: { mode: "append", refresh: "next_compaction" },
+    manualCompaction: true,
+    window: 128_000,
+  },
+  extra: Partial<ContextOptions> = {},
+) {
+  let clock = Date.parse("2026-12-25T10:00:00.000Z");
+  const state = { memory: "- likes tea", memoryFails: false, tick: "t0" };
+  const messages: ConversationMessage[] = [];
+  const host = scriptedHost(surface);
+  const store = memoryContextStore();
+  const memory = scriptedSource("memory", {
+    blocks: () => {
+      if (state.memoryFails) throw new Error("memory offline");
+      return [
+        {
+          id: "memory.index",
+          source: "memory",
+          delivery: "stable",
+          text: state.memory,
+        },
+      ];
+    },
+  });
+  const now = scriptedSource("clock", {
+    blocks: (scope: ContextScope): Block[] =>
+      scope.opening
+        ? []
+        : [
+            {
+              id: "clock.now",
+              source: "clock",
+              delivery: "turn",
+              text: state.tick,
+            },
+          ],
+  });
+  let engine: ContextEngine;
+  engine = createContext({
+    host,
+    store,
+    owns: { memory: true, schedule: true },
+    sources: [
+      memory,
+      now,
+      conversationSource({ log: { tail: async (_, n) => messages.slice(-n) } }),
+      traceSource({ read: (c) => engine.trace(c) }),
+    ],
+    now: () => new Date(clock).toISOString(),
+    ...extra,
+  });
+  const say = async (id: string, text: string) => {
+    messages.push({
+      id,
+      ref: `chat:message/${id}`,
+      from: "person",
+      at: new Date(clock).toISOString(),
+      text,
+    });
+    const r = await engine.send("c", { id, text });
+    messages.push({
+      id: `${id}r`,
+      ref: `chat:message/${id}r`,
+      from: "agent",
+      at: new Date(clock).toISOString(),
+      text: `re ${text}`,
+    });
+    const last = messages[messages.length - 2] as ConversationMessage;
+    last.outcome = "completed";
+    return r;
+  };
+  return {
+    host,
+    store,
+    engine,
+    state,
+    messages,
+    say,
+    advance: (ms: number) => {
+      clock += ms;
+    },
+  };
+}
+
+describe("engine: opening and turns", () => {
+  test("the first message opens a session from the sources; owned capabilities go to the host", async () => {
+    const { host, say } = setup();
+    const r = await say("m1", "hello");
+    expect(host.opens.length).toBe(1);
+    const open = host.opens[0];
+    expect(open?.owns).toEqual({ memory: true, schedule: true });
+    expect(open?.opening).toEqual({
+      kind: "option",
+      mode: "append",
+      text: '<context id="memory.index" source="memory">\n- likes tea\n</context>',
+    });
+    expect(r.text).toBe(
+      '<context id="clock.now" source="clock">\nt0\n</context>\n\nhello',
+    );
+    expect(host.sends).toEqual([
+      { conversation: "c", session: "s1", messageId: "m1", text: r.text },
+    ]);
+  });
+
+  test("unchanged turn blocks are not re-sent; a stable change goes once as a delta", async () => {
+    const { say, state, engine } = setup();
+    await say("m1", "a");
+    const second = await say("m2", "b");
+    expect(second.text).toBe("b");
+    expect(second.packed?.unchanged).toEqual(["clock.now"]);
+    state.memory = "- likes tea\n- lives by the sea";
+    const third = await say("m3", "c");
+    expect(third.text).toContain("@ memory.index\n+ - lives by the sea");
+    expect((await say("m4", "d")).text).toBe("d");
+    const ledger = await engine.ledger("c");
+    expect(ledger?.turns).toBe(4);
+  });
+
+  test("a retried message is sent again verbatim", async () => {
+    const { engine, host, state } = setup();
+    const a = await engine.send("c", { id: "m1", text: "hi" });
+    state.tick = "t1";
+    const b = await engine.send("c", { id: "m1", text: "hi" });
+    expect(b.replayed).toBe(true);
+    expect(b.text).toBe(a.text);
+    expect(host.sends.map((s) => s.text)).toEqual([a.text, a.text]);
+    expect((await engine.ledger("c"))?.turns).toBe(1);
+  });
+
+  test("after a compaction what the context held goes again", async () => {
+    const { engine, host, say } = setup();
+    await say("m1", "a");
+    host.sink("s1").compacted();
+    await settle();
+    expect((await engine.ledger("c"))?.epoch).toBe(1);
+    expect((await say("m2", "b")).text).toContain("clock.now");
+  });
+
+  test("without an opening option the opening goes with the first message, and after a compaction", async () => {
+    const { host, say } = setup({ window: 128_000 });
+    expect(host.opens.length).toBe(0);
+    const first = await say("m1", "a");
+    expect(host.opens[0]?.opening.kind).toBe("first_message");
+    expect(first.text.startsWith('<context id="memory.index"')).toBe(true);
+    expect((await say("m2", "b")).text).toBe("b");
+    host.sink("s1").compacted();
+    await settle();
+    expect(
+      (await say("m3", "c")).text.startsWith('<context id="memory.index"'),
+    ).toBe(true);
+  });
+});
+
+describe("engine: lifecycle", () => {
+  test("a large context is compacted once per epoch", async () => {
+    const { engine, host, say } = setup();
+    await say("m1", "a");
+    host.usage.set("s1", { window: 128_000, tokens: 90_000 });
+    expect(
+      (await engine.idle("c", { kind: "turn_end", queued: true })).decision,
+    ).toEqual({ action: "wait", due: "compact" });
+    const r = await engine.idle("c", { kind: "turn_end", queued: false });
+    expect(r.decision).toEqual({ action: "compact" });
+    await settle();
+    expect(host.compactions).toEqual(["s1"]);
+    expect(
+      (await engine.idle("c", { kind: "turn_end", queued: false })).decision,
+    ).toEqual({ action: "none" });
+  });
+
+  test("a recycle opens a new session carrying where the work was", async () => {
+    const { engine, host, say, messages } = setup();
+    await say("m1", "build it");
+    const sink = host.sink("s1");
+    const at = "2026-12-25T10:00:00.000Z";
+    sink.record({
+      kind: "tool_started",
+      at,
+      callId: "p",
+      tool: "TodoWrite",
+      input: JSON.stringify({
+        todos: [
+          { content: "write code", status: "completed" },
+          { content: "run tests", status: "in_progress" },
+        ],
+      }),
+    });
+    sink.record({ kind: "tool_ended", at, callId: "p", failed: false });
+    sink.record({
+      kind: "tool_started",
+      at,
+      callId: "b",
+      tool: "Bash",
+      input: '{"command":"bun test"}',
+    });
+    sink.record({ kind: "tool_ended", at, callId: "b", failed: true });
+    sink.record({ kind: "text", at, text: "tests fail in pack" });
+    sink.record({ kind: "turn_ended", at });
+    for (let i = 0; i < 3; i++) sink.compacted();
+    // A person wrote while the turn failed.
+    messages.push({
+      id: "m2",
+      ref: "chat:message/m2",
+      from: "person",
+      at,
+      text: "any news?",
+      outcome: "failed",
+    });
+    await settle();
+
+    const r = await engine.idle("c", { kind: "turn_end", queued: false });
+    expect(r.decision).toEqual({
+      action: "recycle",
+      reason: "compactions",
+      warm: true,
+    });
+    expect(r.outcome).toBe("done");
+    expect(r.session).toBe("s2");
+    expect(host.closed).toEqual(["s1"]);
+    const opening = host.opens[1]?.opening;
+    const text = opening?.kind === "option" ? opening.text : "";
+    expect(text).toContain('<context id="memory.index"');
+    expect(text).toContain(
+      '<context id="trace.plan" source="trace" standing="own" at="2026-12-25T10:00:00.000Z" open="1/2">\n[~] run tests',
+    );
+    expect(text).toContain("! 10:00:00 Bash bun test");
+    expect(text).toContain("tests fail in pack");
+    expect(text).toContain(
+      'from="person" at="2026-12-25T10:00:00.000Z" state="failed">\nany news?',
+    );
+
+    // The old session's late events are ignored; the new one starts clean.
+    sink.compacted();
+    await settle();
+    const ledger = await engine.ledger("c");
+    expect(ledger?.session).toBe("s2");
+    expect(ledger?.used.compactions).toBe(0);
+  });
+
+  test("a recycle whose opening cannot be built keeps the session and is held back", async () => {
+    const { engine, host, say, state, advance } = setup();
+    await say("m1", "a");
+    for (let i = 0; i < 3; i++) host.sink("s1").compacted();
+    await settle();
+    state.memoryFails = true;
+    const r = await engine.idle("c", { kind: "turn_end", queued: false });
+    expect(r.outcome).toBe("failed");
+    expect(r.session).toBe("s1");
+    expect(r.failed).toEqual([{ source: "memory", error: "memory offline" }]);
+    state.memoryFails = false;
+    advance(60 * 60_000);
+    expect((await engine.idle("c", { kind: "tick" })).decision).toEqual({
+      action: "none",
+    });
+    // The host's own request is not held back.
+    expect((await engine.recycle("c", "switch")).outcome).toBe("done");
+    expect(host.opens.length).toBe(2);
+  });
+
+  test("a failed open keeps the session too", async () => {
+    const { engine, host, say } = setup();
+    await say("m1", "a");
+    host.failNextOpen("no runtime");
+    const r = await engine.recycle("c", "switch");
+    expect(r).toMatchObject({
+      outcome: "failed",
+      session: "s1",
+      failed: "no runtime",
+    });
+    expect((await engine.ledger("c"))?.recycleFailed).not.toBeNull();
+  });
+
+  test("drift is refreshed where the runtime applies a new opening at once", async () => {
+    const { engine, host, say, state } = setup({
+      opening: { mode: "append", refresh: "immediate" },
+      window: 128_000,
+    });
+    await say("m1", "a");
+    state.memory = Array.from(
+      { length: 80 },
+      (_, i) => `- 第${i}条：一段足够长的中文记忆内容`,
+    ).join("\n");
+    await say("m2", "b");
+    const r = await engine.idle("c", { kind: "turn_end", queued: false });
+    expect(r.decision).toEqual({ action: "refresh" });
+    expect(host.resumes.length).toBe(1);
+    expect(host.resumes[0]?.session).toBe("s1");
+    expect(
+      (await engine.idle("c", { kind: "turn_end", queued: false })).decision,
+    ).toEqual({ action: "none" });
+    expect((await say("m3", "c")).text).toBe("c");
+  });
+
+  test("a failed source at a turn keeps its stable content out of the delta", async () => {
+    const { say, state } = setup();
+    await say("m1", "a");
+    state.memoryFails = true;
+    const r = await say("m2", "b");
+    expect(r.failed).toEqual([{ source: "memory", error: "memory offline" }]);
+    expect(r.text).toBe("b");
+  });
+});

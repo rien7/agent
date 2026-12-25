@@ -5,6 +5,8 @@ import {
   contentHash,
   delivered,
   onceKey,
+  packStable,
+  packTurn,
   stableDelta,
   stableSnapshot,
 } from "../src/core/index.ts";
@@ -127,5 +129,40 @@ describe("stableDelta", () => {
     ).driftTokens;
     const en = stableDelta(base, new Map([["x", "lives in town"]])).driftTokens;
     expect(zh).toBeGreaterThan(en);
+  });
+});
+
+describe("standing and attributes", () => {
+  test("attribute names are lowercase words and not the renderer's own", () => {
+    const b = (attrs: Record<string, string>) => ({
+      id: "a",
+      source: "s",
+      delivery: "opening" as const,
+      text: "t",
+      attrs,
+    });
+    expect(checkBlocks([b({ at: "x", state: "failed" })])).toEqual([]);
+    expect(checkBlocks([b({ Bad: "x" })])).toEqual([
+      { kind: "invalid_attr", id: "a", attr: "Bad" },
+    ]);
+    expect(checkBlocks([b({ ref: "x" })])).toEqual([
+      { kind: "invalid_attr", id: "a", attr: "ref" },
+    ]);
+  });
+
+  test("opening blocks are packed into the opening, never into a turn", () => {
+    const block = {
+      id: "a",
+      source: "s",
+      delivery: "opening" as const,
+      text: "t",
+      standing: "own" as const,
+      attrs: { at: "1<2" },
+    };
+    expect(packStable([block], { budget: 100, resolvable: false }).text).toBe(
+      '<context id="a" source="s" standing="own" at="1&lt;2">\nt\n</context>',
+    );
+    expect(packTurn([block], { budget: 100, resolvable: false }).text).toBe("");
+    expect(() => delivered(block, "full")).toThrow();
   });
 });

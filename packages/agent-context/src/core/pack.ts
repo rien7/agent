@@ -41,8 +41,12 @@ import {
 export interface PackOptions {
   /** Tokens available: for a turn, min(turnCap, what is left of turnTotal). */
   budget: number;
-  /** The model can fetch a `ref` (a resolve tool is registered); otherwise lowered blocks are lossy. */
-  resolvable: boolean;
+  /**
+   * The model can fetch a block's `ref` (a resolve tool is registered and
+   * serves it); otherwise lowered blocks are lossy. A function decides per
+   * block, for hosts where only some sources resolve.
+   */
+  resolvable: boolean | ((block: Block) => boolean);
   renderer?: Renderer;
   rates?: TokenRates;
 }
@@ -90,12 +94,13 @@ interface Item {
   state: State;
 }
 
+/** A session's opening: stable and opening blocks. */
 export function packStable(
   blocks: readonly Block[],
   options: PackOptions,
 ): Packed {
   return pack(
-    blocks.filter((b) => b.delivery === "stable"),
+    blocks.filter((b) => b.delivery === "stable" || b.delivery === "opening"),
     options,
     null,
   );
@@ -106,7 +111,7 @@ export function packTurn(
   options: PackOptions & { held?: Held },
 ): Packed {
   return pack(
-    blocks.filter((b) => b.delivery !== "stable"),
+    blocks.filter((b) => b.delivery === "turn" || b.delivery === "once"),
     options,
     options.held ?? { once: new Set(), turn: new Map() },
   );
@@ -118,6 +123,10 @@ function pack(
   held: Held | null,
 ): Packed {
   const renderer = options.renderer ?? defaultRenderer;
+  const canFetch =
+    typeof options.resolvable === "function"
+      ? options.resolvable
+      : () => options.resolvable as boolean;
   const rates = options.rates ?? defaultTokenRates;
   const problems = checkBlocks(input, rates);
   const malformed = new Set(
@@ -231,7 +240,7 @@ function pack(
             ? "deferred"
             : "dropped"
           : it.state,
-      retrievable: options.resolvable && it.block.ref !== undefined,
+      retrievable: it.block.ref !== undefined && canFetch(it.block),
     };
     if (it.block.ref !== undefined) o.ref = it.block.ref;
     omitted.push(o);
@@ -244,8 +253,17 @@ function pack(
     unchanged,
     already,
     delivered: placed
-      .filter((p) => p.block.delivery !== "stable")
-      .map((p) => delivered(p.block, p.level)),
+      .filter((p) => p.block.delivery === "turn" || p.block.delivery === "once")
+      .map((p) => {
+        const d = delivered(p.block, p.level);
+        if (
+          p.level !== "full" &&
+          p.block.ref !== undefined &&
+          canFetch(p.block)
+        )
+          d.retrievable = true;
+        return d;
+      }),
     problems,
   };
 }

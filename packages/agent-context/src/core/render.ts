@@ -6,12 +6,12 @@
  * Pure: no IO.
  */
 
-import type { Block } from "./blocks.ts";
+import type { Block, Delivery } from "./blocks.ts";
 
 /** Count-level blocks of one source, shown as a single line. */
 export interface Group {
   source: string;
-  delivery: "stable" | "turn" | "once";
+  delivery: Delivery;
   ids: string[];
   refs: string[];
 }
@@ -31,8 +31,13 @@ const attr = (v: string) =>
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;");
 
-const open = (b: Block, extra = "") =>
-  `<context id="${attr(b.id)}" source="${attr(b.source)}"${b.ref ? ` ref="${attr(b.ref)}"` : ""}${extra}>`;
+const open = (b: Block, extra = "") => {
+  let a = `id="${attr(b.id)}" source="${attr(b.source)}"`;
+  if (b.ref) a += ` ref="${attr(b.ref)}"`;
+  if (b.standing) a += ` standing="${b.standing}"`;
+  for (const [k, v] of Object.entries(b.attrs ?? {})) a += ` ${k}="${attr(v)}"`;
+  return `<context ${a}${extra}>`;
+};
 
 export const defaultRenderer: Renderer = {
   full: (b) => `${open(b)}\n${b.text}\n</context>`,
