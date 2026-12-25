@@ -1,0 +1,20 @@
+{
+  "name": "@rien7/agent-tools",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts",
+    "./oar": "./src/oar.ts",
+    "./testkit": "./src/testkit.ts"
+  },
+  "peerDependencies": {
+    "@botiverse/oar": ">=0.159.0"
+  },
+  "peerDependenciesMeta": {
+    "@botiverse/oar": {
+      "optional": true
+    }
+  }
+}

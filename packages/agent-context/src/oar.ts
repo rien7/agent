@@ -1,7 +1,7 @@
 /**
  * oar binding: a `Surface` from an oar runtime's declarations, the session
  * options for an opening plan, a session's compactions and context usage as
- * plain callbacks, and tool definitions as oar host tools.
+ * plain callbacks. Tools bind through `@rien7/agent-tools/oar`.
  *
  * Types only come from oar (an optional peer dependency); every function
  * takes the few members it reads, so tests and other hosts can pass plain
@@ -16,8 +16,6 @@ import type {
   AvailableInstallation,
   ContextUsage,
   Event,
-  HostTool,
-  HostToolResult,
   RawEvent,
   Runtime,
   Session,
@@ -117,55 +115,6 @@ export function observe(session: {
     window: usage?.contextWindow ?? null,
     tokens: usage?.tokens ?? null,
   };
-}
-
-/** A tool definition in the shape this repo's packages export (`@rien7/agent-memory` tools, say). */
-export interface ToolLike<C> {
-  name: string;
-  description: string;
-  inputSchema: Record<string, unknown>;
-  call(
-    args: Record<string, unknown>,
-    context: C,
-  ): Promise<
-    | { ok: true; value: unknown }
-    | { ok: false; error: string; detail?: unknown }
-  >;
-}
-
-/**
- * Tool definitions as oar host tools for `serveMcpTools`. `context` gives the
- * per-call context (the turn's attribution, say). Results are JSON text; a
- * failed result is an error the model sees.
- */
-export function hostTools<C>(
-  tools: readonly ToolLike<C>[],
-  context: () => C,
-): HostTool[] {
-  return tools.map((tool) => ({
-    name: tool.name,
-    description: tool.description,
-    inputSchema: tool.inputSchema,
-    handler: async (input): Promise<HostToolResult> => {
-      const result = await tool.call({ ...input }, context());
-      if (result.ok)
-        return typeof result.value === "string"
-          ? result.value
-          : JSON.stringify(result.value);
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify({
-              error: result.error,
-              ...(result.detail === undefined ? {} : { detail: result.detail }),
-            }),
-          },
-        ],
-        isError: true,
-      };
-    },
-  }));
 }
 
 /**

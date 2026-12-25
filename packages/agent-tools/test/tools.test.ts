@@ -1,0 +1,469 @@
+import { describe, expect, test } from "bun:test";
+import { z } from "zod";
+import {
+  type CallInfo,
+  defineTool,
+  denyNames,
+  fail,
+  fromStandard,
+  holdWhen,
+  invoke,
+  MASK,
+  ok,
+  onlyEffects,
+  redact,
+  resultText,
+  s,
+  type ToolEvent,
+  ToolFailure,
+  toolCatalog,
+} from "../src/index.ts";
+import { annotations, toHostTools } from "../src/oar.ts";
+import { toolContract } from "../src/testkit.ts";
+
+type Scope = { agent: string; script?: boolean };
+const scope: Scope = { agent: "a1" };
+
+const search = defineTool({
+  name: "notes_search",
+  title: "搜索笔记",
+  description: "Search notes by words.",
+  input: s.object({
+    query: s.string({ min: 1 }).describe("words"),
+    limit: s.integer({ min: 1, max: 50 }).optional(),
+    filters: s
+      .object({ tags: s.array(s.string(), { max: 5 }).optional() })
+      .optional(),
+    token: s.string().secret().optional(),
+  }),
+  effect: "read",
+  idempotent: true,
+  run: ({ query, limit }, ctx: { scope: Scope }) =>
+    ok({ query, limit: limit ?? 10, agent: ctx.scope.agent }),
+});
+
+describe("schema", () => {
+  test("JSON Schema out, strict checks in, issues by path", () => {
+    expect(search.input.json()).toEqual({
+      type: "object",
+      properties: {
+        query: { type: "string", minLength: 1, description: "words" },
+        limit: { type: "integer", minimum: 1, maximum: 50 },
+        filters: {
+          type: "object",
+          properties: {
+            tags: { type: "array", items: { type: "string" }, maxItems: 5 },
+          },
+          additionalProperties: false,
+        },
+        token: { type: "string" },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    });
+    expect(search.input.check({ query: "a", limit: 3 })).toEqual({
+      ok: true,
+      value: { query: "a", limit: 3 },
+    });
+    expect(
+      search.input.check({
+        query: "",
+        limit: "3",
+        extra: 1,
+        filters: { tags: [1] },
+      }),
+    ).toEqual({
+      ok: false,
+      issues: [
+        { path: "extra", message: "unknown field" },
+        { path: "query", message: "at least 1 characters" },
+        { path: "limit", message: "expected a number, got string" },
+        { path: "filters.tags[0]", message: "expected a string, got number" },
+      ],
+    });
+    expect(s.enum(["a", "b"]).nullable().check(null)).toEqual({
+      ok: true,
+      value: null,
+    });
+    expect(s.integer().check(1.5)).toMatchObject({ ok: false });
+  });
+
+  test("fromStandard: a zod schema validates and prints the same way", () => {
+    const input = fromStandard(
+      z.strictObject({
+        name: z.string().min(1),
+        n: z.number().int().optional(),
+      }),
+    );
+    expect(input.json()).toMatchObject({
+      type: "object",
+      required: ["name"],
+      additionalProperties: false,
+    });
+    expect(input.check({ name: "x" })).toEqual({
+      ok: true,
+      value: { name: "x" },
+    });
+    const r = input.check({ name: "", n: 1.5 });
+    expect(r.ok).toBe(false);
+    expect(!r.ok && r.issues.map((i) => i.path).sort()).toEqual(["n", "name"]);
+    expect(() => fromStandard(z.string())).toThrow();
+  });
+
+  test("secrets are masked, with token-shaped strings anywhere", () => {
+    expect(
+      redact(search.input, {
+        query: "use sk-abcdefghijklmnop1234 now",
+        token: "x",
+        filters: { tags: ["a"] },
+      }),
+    ).toEqual({
+      query: `use ${MASK} now`,
+      token: MASK,
+      filters: { tags: ["a"] },
+    });
+    const nested = s.object({
+      items: s.array(s.object({ key: s.string().secret() })),
+    });
+    expect(redact(nested, { items: [{ key: "k1" }, { key: "k2" }] })).toEqual({
+      items: [{ key: MASK }, { key: MASK }],
+    });
+  });
+
+  test("definitions are checked", () => {
+    const base = {
+      description: "x",
+      input: s.object({}),
+      effect: "read" as const,
+      run: () => ok(1),
+    };
+    expect(() => defineTool({ ...base, name: "bad name" })).toThrow();
+    expect(() =>
+      defineTool({ ...base, name: "x", description: " " }),
+    ).toThrow();
+    expect(() =>
+      defineTool({ ...base, name: "x", description: "y".repeat(2001) }),
+    ).toThrow();
+  });
+});
+
+describe("calls", () => {
+  test("a valid call runs with the scope; events are masked", async () => {
+    const events: ToolEvent[] = [];
+    const r = await invoke(
+      search,
+      { query: "海边", token: "secret" },
+      { scope, onEvent: (e) => events.push(e), callId: "c1" },
+    );
+    expect(r.result).toEqual({
+      ok: true,
+      value: { query: "海边", limit: 10, agent: "a1" },
+    });
+    expect(r.text).toBe('{"query":"海边","limit":10,"agent":"a1"}');
+    expect(events[0]).toMatchObject({
+      kind: "started",
+      id: "c1",
+      tool: "notes_search",
+      title: "搜索笔记",
+      input: { query: "海边", token: MASK },
+    });
+    expect(events[1]).toMatchObject({ kind: "ended", id: "c1", outcome: "ok" });
+  });
+
+  test("errors are values: invalid input, thrown failures, crashes, timeouts, too large", async () => {
+    const invalid = await invoke(search, { limit: 0 }, { scope });
+    expect(invalid.result).toMatchObject({
+      ok: false,
+      error: { code: "invalid_input", retry: "fix_input" },
+    });
+    expect(JSON.parse(invalid.text).error.issues).toHaveLength(2);
+
+    const mk = (run: () => unknown, extra = {}) =>
+      defineTool({
+        name: "t",
+        description: "d",
+        input: s.object({}),
+        effect: "write",
+        run: run as never,
+        ...extra,
+      });
+    expect(
+      (
+        await invoke(
+          mk(() => {
+            throw new ToolFailure("conflict", "changed meanwhile");
+          }),
+          {},
+          { scope },
+        )
+      ).result,
+    ).toEqual({
+      ok: false,
+      error: {
+        code: "conflict",
+        message: "changed meanwhile",
+        retry: "fix_input",
+      },
+    });
+    expect(
+      (
+        await invoke(
+          mk(() => {
+            throw new Error("boom");
+          }),
+          {},
+          { scope },
+        )
+      ).result,
+    ).toMatchObject({
+      ok: false,
+      error: { code: "internal", message: "boom", retry: "never" },
+    });
+    const slow = mk(() => new Promise((r) => setTimeout(() => r(ok(1)), 200)), {
+      timeoutMs: 10,
+    });
+    expect((await invoke(slow, {}, { scope })).result).toMatchObject({
+      ok: false,
+      error: { code: "timeout", retry: "later" },
+    });
+    const big = mk(() => ok("x".repeat(50)), { maxChars: 10 });
+    expect((await invoke(big, {}, { scope })).result).toMatchObject({
+      ok: false,
+      error: { code: "too_large", details: { chars: 50, max: 10 } },
+    });
+    const ac = new AbortController();
+    const p = invoke(slow, {}, { scope, signal: ac.signal });
+    ac.abort();
+    expect((await p).result).toMatchObject({
+      ok: false,
+      error: { code: "cancelled" },
+    });
+    expect(resultText(fail("not_found", "x"))).toBe(
+      '{"error":{"code":"not_found","message":"x","retry":"fix_input"}}',
+    );
+  });
+
+  test("policies: deny by name, effects in scripts, holds answered by the host", async () => {
+    const write = defineTool({
+      name: "notes_write",
+      description: "d",
+      input: s.object({}),
+      effect: "write",
+      run: () => ok("done"),
+    });
+    const send = defineTool({
+      name: "mail_send",
+      description: "d",
+      input: s.object({}),
+      effect: "write",
+      external: true,
+      run: () => ok("sent"),
+    });
+    const policies = [
+      denyNames<Scope>([{ match: /^admin_/, reason: "not for agents" }]),
+      onlyEffects<Scope>({
+        effects: ["read"],
+        when: (sc) => sc.script === true,
+        reason: "scripts only read",
+      }),
+      holdWhen<Scope>({
+        match: (t) => t.external === true,
+        reason: "sending needs the owner's yes",
+      }),
+    ];
+    const admin = defineTool({
+      name: "admin_reset",
+      description: "d",
+      input: s.object({}),
+      effect: "destructive",
+      run: () => ok(1),
+    });
+    expect((await invoke(admin, {}, { scope, policies })).result).toMatchObject(
+      { ok: false, error: { code: "denied", message: "not for agents" } },
+    );
+    expect(
+      (
+        await invoke(
+          write,
+          {},
+          { scope: { agent: "a", script: true }, policies },
+        )
+      ).result,
+    ).toMatchObject({ ok: false, error: { code: "denied" } });
+    expect((await invoke(write, {}, { scope, policies })).result).toEqual({
+      ok: true,
+      value: "done",
+    });
+    expect((await invoke(send, {}, { scope, policies })).result).toMatchObject({
+      ok: false,
+      error: { code: "held", retry: "later" },
+    });
+    const asked: CallInfo[] = [];
+    const yes = await invoke(
+      send,
+      {},
+      {
+        scope,
+        policies,
+        ask: async (r) => {
+          asked.push(r.call);
+          return "allow";
+        },
+      },
+    );
+    expect(yes.result).toEqual({ ok: true, value: "sent" });
+    expect(asked.map((c) => c.tool)).toEqual(["mail_send"]);
+    expect(
+      (await invoke(send, {}, { scope, policies, ask: async () => "deny" }))
+        .result,
+    ).toMatchObject({ ok: false, error: { code: "denied" } });
+    expect(
+      (await invoke(send, {}, { scope, policies, ask: async () => "pending" }))
+        .result,
+    ).toMatchObject({ ok: false, error: { code: "held" } });
+  });
+});
+
+describe("catalog", () => {
+  const tools = Array.from({ length: 30 }, (_, i) =>
+    defineTool({
+      name: `domain${i}_item_list`,
+      title: i === 7 ? "列出账单" : `列表 ${i}`,
+      description:
+        i === 7
+          ? "List ledger entries. Filters by month."
+          : `List things of kind ${i}.`,
+      input: s.object({ month: s.string().optional() }),
+      effect: "read",
+      run: () => ok(i),
+    }),
+  );
+  const secretWrite = defineTool({
+    name: "admin_wipe",
+    description: "Wipe.",
+    input: s.object({}),
+    effect: "destructive",
+    run: () => ok("wiped"),
+  });
+  const catalog = toolCatalog<Scope>({
+    always: [search as never],
+    discover: [...tools, secretWrite] as never,
+  });
+  const [, searchTool, describeTool, callTool] = catalog.tools();
+
+  test("search ranks and carries schemas within budget; describe; call goes through the pipeline", async () => {
+    expect(catalog.tools().map((t) => t.name)).toEqual([
+      "notes_search",
+      "tools_search",
+      "tool_describe",
+      "tool_call",
+    ]);
+    const found = await invoke(
+      searchTool as never,
+      { query: "账单" },
+      { scope },
+    );
+    const value = (
+      found.result as {
+        value: { tools: { name: string }[]; schemas: Record<string, unknown> };
+      }
+    ).value;
+    expect(value.tools[0]?.name).toBe("domain7_item_list");
+    expect(Object.keys(value.schemas)).toContain("domain7_item_list");
+    const all = await invoke(searchTool as never, {}, { scope });
+    expect(
+      (all.result as { value: { tools: unknown[] } }).value.tools.length,
+    ).toBe(25);
+    expect(
+      (
+        await invoke(
+          describeTool as never,
+          { name: "domain7_item_list" },
+          { scope },
+        )
+      ).result,
+    ).toMatchObject({
+      ok: true,
+      value: {
+        name: "domain7_item_list",
+        summary: "List ledger entries.",
+        inputSchema: { type: "object" },
+      },
+    });
+    const events: ToolEvent[] = [];
+    const policies = [denyNames<Scope>([{ match: /^admin_/, reason: "no" }])];
+    const r = await invoke(
+      callTool as never,
+      { name: "domain7_item_list", input: { month: "2026-12" } },
+      { scope, policies, onEvent: (e) => events.push(e) },
+    );
+    expect(r.result).toEqual({ ok: true, value: 7 });
+    expect(
+      events
+        .filter((e) => e.kind === "started")
+        .map((e) => [e.tool, e.parent ?? null]),
+    ).toEqual([
+      ["tool_call", null],
+      ["domain7_item_list", events[0]?.id ?? null],
+    ]);
+    expect(
+      (
+        await invoke(
+          callTool as never,
+          { name: "admin_wipe" },
+          { scope, policies },
+        )
+      ).result,
+    ).toMatchObject({ ok: false, error: { code: "denied" } });
+    expect(
+      (
+        await invoke(
+          callTool as never,
+          { name: "domain7_item_list", input: { month: 1 } },
+          { scope },
+        )
+      ).result,
+    ).toMatchObject({
+      ok: false,
+      error: { code: "invalid_input" },
+    });
+    expect(
+      (await invoke(callTool as never, { name: "nope" }, { scope })).result,
+    ).toMatchObject({ ok: false, error: { code: "not_found" } });
+  });
+});
+
+describe("oar binding", () => {
+  test("host tools: annotations from effects, results as text, errors as isError, no scope is denied", async () => {
+    expect(annotations(search as never)).toEqual({
+      title: "搜索笔记",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    });
+    let current: Scope | null = scope;
+    const [host] = toHostTools([search], { scope: () => current });
+    const signal = new AbortController().signal;
+    expect(await host?.handler({ query: "a" }, { signal })).toBe(
+      '{"query":"a","limit":10,"agent":"a1"}',
+    );
+    expect(await host?.handler({}, { signal })).toMatchObject({
+      isError: true,
+    });
+    current = null;
+    expect(await host?.handler({ query: "a" }, { signal })).toMatchObject({
+      isError: true,
+      content: [{ type: "text", text: expect.stringContaining("denied") }],
+    });
+  });
+});
+
+describe("tool contract", () => {
+  toolContract(test, () => ({
+    tool: search,
+    scope,
+    valid: [{ query: "x" }, { query: "y", limit: 50 }],
+    invalid: [{}, { query: "x", limit: 51 }],
+  }));
+});

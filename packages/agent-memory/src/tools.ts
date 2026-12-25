@@ -3,28 +3,33 @@
  * the host prefers tools). The same definitions work on the live space and
  * on an upkeep job's staged copy.
  *
- * Definitions carry a JSON Schema and a handler; descriptions are short and
- * mechanical, and hosts are expected to replace them with their own copy.
+ * Tools are `@rien7/agent-tools` definitions: schemas checked before the
+ * handler, errors with codes (the old reason in `details.reason`), the
+ * attribution from the call's scope. Descriptions are short and mechanical.
  * `edit` is an exact string replacement, the way runtimes' own Edit tools
  * work, so models already know how to use it.
  */
 
 import { type SearchIndex, syncIndex } from "@rien7/agent-index";
+import {
+  defineTool,
+  fail,
+  ok,
+  s,
+  type Tool,
+  type ToolResult,
+} from "@rien7/agent-tools";
 import { defaultLayout, type Layout } from "./core/catalog.ts";
 import type { Attribution } from "./core/lineage.ts";
 import { memoryCorpus } from "./index-corpus.ts";
 import { inLayout, type MemorySpace, type Stage } from "./space.ts";
 
-export interface ToolDef<A = Record<string, unknown>> {
-  name: string;
-  description: string;
-  inputSchema: Record<string, unknown>;
-  call(args: A, ctx: { attribution: Attribution }): Promise<ToolResult>;
+/** Who a write is attributed to: the binding supplies it per call. */
+export interface MemoryScope {
+  attribution: Attribution;
 }
 
-export type ToolResult =
-  | { ok: true; value: unknown }
-  | { ok: false; error: string; detail?: unknown };
+export type MemoryTool = Tool<MemoryScope>;
 
 /** What the tools need from wherever the documents are. */
 interface Access {
@@ -39,111 +44,118 @@ interface Access {
   search?(q: string, limit: number): Promise<unknown[]>;
 }
 
-const str = { type: "string" } as const;
-const schema = (properties: Record<string, unknown>, required: string[]) => ({
-  type: "object",
-  properties,
-  required,
-  additionalProperties: false,
-});
+const keyField = s
+  .string({ min: 1 })
+  .describe("Document key, e.g. MEMORY.md or notes/<name>.md");
 
-function build(access: Access, prefix: string): ToolDef[] {
-  const tools: ToolDef[] = [
-    {
+function build(access: Access, prefix: string): MemoryTool[] {
+  const tools: MemoryTool[] = [
+    defineTool({
       name: `${prefix}list`,
       description: "List memory documents.",
-      inputSchema: schema({}, []),
-      call: async () => ({ ok: true, value: await access.keys() }),
-    },
-    {
+      input: s.object({}),
+      effect: "read",
+      idempotent: true,
+      run: async () => ok(await access.keys()),
+    }),
+    defineTool({
       name: `${prefix}read`,
       description: "Read one memory document.",
-      inputSchema: schema({ key: str }, ["key"]),
-      call: async (args) => {
-        const doc = await access.get(String(args.key));
+      input: s.object({ key: keyField }),
+      effect: "read",
+      idempotent: true,
+      run: async ({ key }) => {
+        const doc = await access.get(key);
         return doc
-          ? { ok: true, value: { key: args.key, ...doc } }
-          : { ok: false, error: "not_found" };
+          ? ok({ key, ...doc })
+          : fail("not_found", `no document ${key}`);
       },
-    },
-    {
+    }),
+    defineTool({
       name: `${prefix}write`,
       description:
         "Create or replace a memory document. Pass the version you read to avoid overwriting a newer one.",
-      inputSchema: schema(
-        { key: str, content: str, version: { type: "integer", minimum: 0 } },
-        ["key", "content"],
-      ),
-      call: async (args, { attribution }) =>
-        access.put(
-          String(args.key),
-          String(args.content),
-          attribution,
-          typeof args.version === "number" ? args.version : undefined,
-        ),
-    },
-    {
+      input: s.object({
+        key: keyField,
+        content: s.string(),
+        version: s.integer({ min: 0 }).optional(),
+      }),
+      effect: "write",
+      run: ({ key, content, version }, ctx: { scope: MemoryScope }) =>
+        access.put(key, content, ctx.scope.attribution, version),
+    }),
+    defineTool({
       name: `${prefix}edit`,
       description:
         "Replace an exact string in a memory document. It must occur once unless all is true.",
-      inputSchema: schema(
-        { key: str, old: str, new: str, all: { type: "boolean" } },
-        ["key", "old", "new"],
-      ),
-      call: async (args, { attribution }) => {
-        const key = String(args.key);
-        const doc = await access.get(key);
-        if (!doc) return { ok: false, error: "not_found" };
-        const old = String(args.old);
-        if (old === "") return { ok: false, error: "empty_old" };
-        const count = doc.content.split(old).length - 1;
-        if (count === 0) return { ok: false, error: "old_not_found" };
+      input: s.object({
+        key: keyField,
+        old: s.string({ min: 1 }),
+        new: s.string(),
+        all: s.boolean().optional(),
+      }),
+      effect: "write",
+      run: async (args, ctx: { scope: MemoryScope }) => {
+        const doc = await access.get(args.key);
+        if (!doc) return fail("not_found", `no document ${args.key}`);
+        const count = doc.content.split(args.old).length - 1;
+        if (count === 0)
+          return fail("not_found", "the old text does not occur", {
+            retry: "fix_input",
+            details: { reason: "old_not_found" },
+          });
         if (count > 1 && args.all !== true)
-          return { ok: false, error: "old_not_unique", detail: { count } };
+          return fail(
+            "conflict",
+            `the old text occurs ${count} times; make it unique or pass all`,
+            {
+              details: { reason: "old_not_unique", count },
+            },
+          );
         const next =
           args.all === true
-            ? doc.content.split(old).join(String(args.new))
-            : doc.content.replace(old, () => String(args.new));
-        return access.put(key, next, attribution, doc.version);
+            ? doc.content.split(args.old).join(args.new)
+            : doc.content.replace(args.old, () => args.new);
+        return access.put(args.key, next, ctx.scope.attribution, doc.version);
       },
-    },
-    {
+    }),
+    defineTool({
       name: `${prefix}delete`,
       description: "Delete a memory document (recoverable).",
-      inputSchema: schema(
-        { key: str, version: { type: "integer", minimum: 1 } },
-        ["key"],
-      ),
-      call: async (args, { attribution }) =>
-        access.put(
-          String(args.key),
-          null,
-          attribution,
-          typeof args.version === "number" ? args.version : undefined,
-        ),
-    },
+      input: s.object({
+        key: keyField,
+        version: s.integer({ min: 1 }).optional(),
+      }),
+      effect: "destructive",
+      run: ({ key, version }, ctx: { scope: MemoryScope }) =>
+        access.put(key, null, ctx.scope.attribution, version),
+    }),
   ];
   if (access.search) {
     const search = access.search;
-    tools.push({
-      name: `${prefix}search`,
-      description:
-        "Search memory lines. Every space-separated term must occur in the line.",
-      inputSchema: schema(
-        { q: str, limit: { type: "integer", minimum: 1, maximum: 100 } },
-        ["q"],
-      ),
-      call: async (args) => ({
-        ok: true,
-        value: await search(
-          String(args.q),
-          typeof args.limit === "number" ? args.limit : 20,
-        ),
+    tools.push(
+      defineTool({
+        name: `${prefix}search`,
+        description:
+          "Search memory lines. Every space-separated term must occur in the line.",
+        input: s.object({
+          q: s.string({ min: 1 }),
+          limit: s.integer({ min: 1, max: 100 }).optional(),
+        }),
+        effect: "read",
+        idempotent: true,
+        run: async ({ q, limit }) => ok(await search(q, limit ?? 20)),
       }),
-    });
+    );
   }
   return tools;
 }
+
+const outside = (key: string) =>
+  fail("invalid_input", `${key} is outside the memory layout`, {
+    issues: [{ path: "key", message: "outside the memory layout" }],
+    details: { reason: "outside_layout", key },
+  });
 
 /**
  * Tools over the live memory: every write goes through `space.apply`.
@@ -155,7 +167,7 @@ function build(access: Access, prefix: string): ToolDef[] {
 export function memoryTools(
   space: MemorySpace,
   options: { prefix?: string; index?: SearchIndex; source?: string } = {},
-): ToolDef[] {
+): MemoryTool[] {
   const layout = space.policy.layout;
   const index = options.index;
   const corpus = index
@@ -193,28 +205,27 @@ export function memoryTools(
           : null;
       },
       put: async (key, content, attribution, base) => {
-        if (!inLayout(key, layout))
-          return { ok: false, error: "outside_layout", detail: { key } };
+        if (!inLayout(key, layout)) return outside(key);
         const r = await space.write(
           key,
           content,
           attribution,
           base === undefined ? {} : { bases: new Map([[key, base]]) },
         );
-        if (r.ok)
-          return {
-            ok: true,
-            value: { key, version: r.docs[0]?.version ?? null },
-          };
+        if (r.ok) return ok({ key, version: r.docs[0]?.version ?? null });
         if (r.reason === "guard")
-          return { ok: false, error: "held", detail: r.violations };
+          return fail("held", "the change was held by the memory guard", {
+            details: { violations: r.violations },
+          });
         if (r.reason === "conflict")
-          return {
-            ok: false,
-            error: "conflict",
-            detail: { current: r.current?.version ?? null },
-          };
-        return { ok: false, error: "rejected", detail: r.detail };
+          return fail(
+            "conflict",
+            "the document changed since it was read; read it again",
+            {
+              details: { current: r.current?.version ?? null },
+            },
+          );
+        return fail("denied", "the change was rejected", { details: r.detail });
       },
       ...(search ? { search } : {}),
     },
@@ -226,7 +237,7 @@ export function memoryTools(
 export function stageTools(
   stage: Stage,
   options: { layout?: Layout; prefix?: string } = {},
-): ToolDef[] {
+): MemoryTool[] {
   const layout = options.layout ?? defaultLayout;
   return build(
     {
@@ -236,13 +247,12 @@ export function stageTools(
         return content === undefined ? null : { content };
       },
       put: async (key, content) => {
-        if (!inLayout(key, layout))
-          return { ok: false, error: "outside_layout", detail: { key } };
+        if (!inLayout(key, layout)) return outside(key);
         if (content === null) {
           if (!stage.files.delete(key))
-            return { ok: false, error: "not_found" };
+            return fail("not_found", `no document ${key}`);
         } else stage.files.set(key, content);
-        return { ok: true, value: { key } };
+        return ok({ key });
       },
       search: async (q, limit) => {
         const needle = q.toLowerCase();

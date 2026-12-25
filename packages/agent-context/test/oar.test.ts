@@ -16,7 +16,6 @@ import {
 } from "../src/engine.ts";
 import {
   composeInput,
-  hostTools,
   oarHost,
   observe,
   onCompaction,
@@ -163,43 +162,6 @@ describe("events and tools", () => {
     emit({ kind: "text_delta" } as unknown as Event);
     off();
     expect(got).toEqual([{ compactionId: "c1" }, {}]);
-  });
-
-  test("hostTools: JSON results, failures as errors, per-call context", async () => {
-    const calls: unknown[] = [];
-    const [ok, bad] = hostTools(
-      [
-        {
-          name: "a",
-          description: "A",
-          inputSchema: { type: "object" },
-          call: async (args, ctx: { turn: string }) => {
-            calls.push([args, ctx]);
-            return { ok: true, value: { n: 1 } };
-          },
-        },
-        {
-          name: "b",
-          description: "B",
-          inputSchema: { type: "object" },
-          call: async () => ({
-            ok: false,
-            error: "not_found",
-            detail: { key: "x" },
-          }),
-        },
-      ],
-      () => ({ turn: "t1" }),
-    );
-    const signal = new AbortController().signal;
-    expect(await ok?.handler({ q: 1 }, { signal })).toBe('{"n":1}');
-    expect(calls).toEqual([[{ q: 1 }, { turn: "t1" }]]);
-    expect(await bad?.handler({}, { signal })).toEqual({
-      content: [
-        { type: "text", text: '{"error":"not_found","detail":{"key":"x"}}' },
-      ],
-      isError: true,
-    });
   });
 });
 

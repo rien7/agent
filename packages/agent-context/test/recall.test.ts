@@ -1,7 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { createMemoryIndex, syncIndex } from "@rien7/agent-index";
+import { invoke } from "@rien7/agent-tools";
 import { extractRefs, pageText, parseRef } from "../src/core/index.ts";
-import { contextTools, resolverRegistry, snippet } from "../src/recall.ts";
+import {
+  type ContextTool,
+  contextTools,
+  resolverRegistry,
+  snippet,
+} from "../src/recall.ts";
 import {
   type ConversationArchive,
   type ConversationMessage,
@@ -218,16 +224,18 @@ describe("conversations", () => {
       (typeof tools)[0],
       (typeof tools)[0],
     ];
-    const ctx = { conversation: "b" };
+    const call = async (tool: ContextTool, args: Record<string, unknown>) =>
+      (await invoke(tool, args, { scope: { conversation: "b" } })).result;
 
-    expect(await search.call({ query: "青岛" }, ctx)).toEqual({
+    expect(await call(search, { query: "青岛" })).toEqual({
       ok: true,
       value: [],
     });
-    const all = await search.call(
-      { query: "青岛", scope: "all", sort: "time" },
-      ctx,
-    );
+    const all = await call(search, {
+      query: "青岛",
+      scope: "all",
+      sort: "time",
+    });
     expect(all).toEqual({
       ok: true,
       value: [
@@ -247,10 +255,11 @@ describe("conversations", () => {
         },
       ],
     });
-    const around = await read.call(
-      { ref: `chat:message/${id(2)}`, before: 1, after: 1 },
-      ctx,
-    );
+    const around = await call(read, {
+      ref: `chat:message/${id(2)}`,
+      before: 1,
+      after: 1,
+    });
     expect(
       around.ok &&
         (around.value as { messages: { text: string }[] }).messages.map(
@@ -261,25 +270,29 @@ describe("conversations", () => {
       "好的，青岛三晚",
       "顺便看一下天气",
     ]);
-    expect(await resolve.call({ ref: "m:0000000004" }, ctx)).toMatchObject({
+    expect(await call(resolve, { ref: "m:0000000004" })).toMatchObject({
       ok: true,
       value: { text: "整理账单", attrs: { conversation: "b" } },
     });
-    expect(await resolve.call({}, ctx)).toEqual({
+    expect(await call(resolve, {})).toMatchObject({
       ok: false,
-      error: "ref_required",
+      error: { code: "invalid_input", issues: [{ path: "ref" }] },
     });
-    expect(await read.call({ ref: "chat:message/none" }, ctx)).toEqual({
+    expect(await call(resolve, { ref: "m:9999999999" })).toMatchObject({
       ok: false,
-      error: "not_found",
+      error: { code: "not_found" },
+    });
+    expect(await call(read, { ref: "chat:message/none" })).toMatchObject({
+      ok: false,
+      error: { code: "not_found" },
     });
 
     // A new message is found after the next sync.
     a.data.get("b")?.push(message("b", 6, "person", "青岛的发票也算进去"));
     await syncIndex(index, conversationCorpus(a));
     expect(
-      ((await search.call({ query: "青岛" }, ctx)) as { value: unknown[] })
-        .value.length,
+      ((await call(search, { query: "青岛" })) as { value: unknown[] }).value
+        .length,
     ).toBe(1);
   });
 });
