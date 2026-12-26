@@ -9,6 +9,13 @@
  *   since what the reader saw: the newer entries come with the error, and
  *   the text is kept as a proposal to resend unchanged.
  * - `inbox_done`: mark a stream done (and read).
+ * - `attachment_open` (with `files.open`): an entry's attachment as a file
+ *   the agent can read.
+ *
+ * Files are the host's: `files.attach` turns what the agent names (a path
+ * it wrote, a URL) into an attachment it may send, or refuses it;
+ * `files.open` brings an attachment to a local path. Without them,
+ * `message_post` takes no files and `attachment_open` is not offered.
  *
  * A post with a turn gets a key from the turn, stream and text, so a
  * repeated call writes once.
@@ -30,6 +37,7 @@ import {
   type Page,
 } from "./inbox.ts";
 import type { ViewEntry } from "./project.ts";
+import type { Attachment } from "./types.ts";
 
 export interface InboxScope {
   reader: string;
@@ -40,11 +48,20 @@ export interface InboxScope {
 
 export type InboxTool = Tool<InboxScope>;
 
+/** Where files come from and go: the host's (see the header). */
+export interface InboxFiles {
+  /** What the agent names to send, as an attachment; null: not sendable (outside what it may send, missing). */
+  attach?(file: string, reader: string): Promise<Attachment | null>;
+  /** An attachment as a local path the agent can read; null: not available. */
+  open?(attachment: Attachment, reader: string): Promise<string | null>;
+}
+
 export interface InboxToolsOptions {
   /** Tool name prefix; default none. */
   prefix?: string;
   /** Characters per read page; default 8000. */
   pageChars?: number;
+  files?: InboxFiles;
 }
 
 const STREAM_PREFIX = "inbox:stream/";
@@ -56,6 +73,7 @@ export function inboxToolNames(prefix = "") {
     read: `${prefix}inbox_read`,
     post: `${prefix}message_post`,
     done: `${prefix}inbox_done`,
+    open: `${prefix}attachment_open`,
   };
 }
 
@@ -215,9 +233,16 @@ export function inboxTools(
 ): InboxTool[] {
   const names = inboxToolNames(options.prefix);
   const pageChars = options.pageChars ?? 8000;
+  const files = options.files;
   const proposals = new Map<
     string,
-    { stream: string; reader: string; text: string; replyTo?: number }
+    {
+      stream: string;
+      reader: string;
+      text: string;
+      replyTo?: number;
+      attachments?: Attachment[];
+    }
   >();
   const now = () => new Date().toISOString();
 
@@ -297,6 +322,14 @@ export function inboxTools(
           .string()
           .describe("A held proposal's id: send it as it was.")
           .optional(),
+        ...(files?.attach
+          ? {
+              files: s
+                .array(s.string(), { max: 10 })
+                .describe("Files to send with it: paths you wrote, or URLs.")
+                .optional(),
+            }
+          : {}),
       }),
       effect: "write",
       external: true,
@@ -314,7 +347,20 @@ export function inboxTools(
         const stream = proposal?.stream ?? streamOf(input.target, ctx.scope);
         if (!stream) return noTarget();
         const text = (proposal?.text ?? input.text ?? "").trim();
-        if (!text)
+        let attachments = proposal?.attachments;
+        const named = (input as { files?: string[] }).files ?? [];
+        if (!proposal && named.length > 0 && files?.attach) {
+          attachments = [];
+          for (const [i, f] of named.entries()) {
+            const a = await files.attach(f, reader);
+            if (!a)
+              return fail("invalid_input", `cannot send ${f}`, {
+                issues: [{ path: `files.${i}`, message: "not sendable" }],
+              });
+            attachments.push(a);
+          }
+        }
+        if (!text && !attachments?.length)
           return fail("invalid_input", "text is empty", {
             issues: [{ path: "text", message: "required" }],
           });
@@ -322,11 +368,13 @@ export function inboxTools(
         const key =
           ctx.scope.turn === undefined
             ? undefined
-            : hashKey(`${ctx.scope.turn}\u0000${stream}\u0000${text}`);
+            : hashKey(
+                `${ctx.scope.turn}\u0000${stream}\u0000${text}${(attachments ?? []).map((a) => `\u0000${a.uri}`).join("")}`,
+              );
         try {
           const r = await inbox.append(stream, {
             author: reader,
-            body: { text },
+            body: { text, ...(attachments?.length ? { attachments } : {}) },
             ...(replyTo === undefined ? {} : { replyTo }),
             ...(key === undefined ? {} : { key }),
           });
@@ -337,6 +385,7 @@ export function inboxTools(
               reader,
               text,
               ...(replyTo === undefined ? {} : { replyTo }),
+              ...(attachments?.length ? { attachments } : {}),
             });
             if (proposals.size > 200)
               proposals.delete(proposals.keys().next().value as string);
@@ -389,5 +438,63 @@ export function inboxTools(
         }
       },
     }),
+    ...(files?.open ? [openTool(inbox, names.open, files.open)] : []),
   ];
+}
+
+function openTool(
+  inbox: Inbox,
+  name: string,
+  open: NonNullable<InboxFiles["open"]>,
+): InboxTool {
+  return defineTool({
+    name,
+    description:
+      "Get an entry's attached file as a local path you can read. Default target: the stream this turn is about; without `name`, every file of the entry.",
+    input: s.object({
+      seq: s.integer({ min: 1 }).describe("The entry's #seq."),
+      name: s.string().describe("The file's name, as listed.").optional(),
+      target: s
+        .string()
+        .describe("A stream ref (inbox:stream/<id>).")
+        .optional(),
+    }),
+    effect: "read",
+    idempotent: true,
+    run: async (input, ctx) => {
+      const reader = ctx.scope.reader;
+      const stream = streamOf(input.target, ctx.scope);
+      if (!stream) return noTarget();
+      const st = await inbox.stream(stream);
+      if (!st) return fail("not_found", `no stream ${stream}`);
+      if (!st.members.some((m) => m.id === reader))
+        return fail("denied", "not a member of this stream");
+      const [entry] = await inbox.history(stream, {
+        after: input.seq - 1,
+        limit: 1,
+      });
+      if (!entry || entry.seq !== input.seq)
+        return fail("not_found", `no entry #${input.seq}`);
+      const all = entry.attachments ?? [];
+      const picked =
+        input.name === undefined
+          ? all
+          : all.filter((a) => a.name === input.name);
+      if (picked.length === 0)
+        return fail(
+          "not_found",
+          input.name === undefined
+            ? `#${input.seq} has no files`
+            : `#${input.seq} has no file ${input.name}`,
+          { retry: "fix_input" },
+        );
+      const out: { name: string; path: string | null }[] = [];
+      for (const a of picked)
+        out.push({ name: a.name, path: await open(a, reader) });
+      const lines = out.map((f) => `${f.name}: ${f.path ?? "not available"}`);
+      if (out.every((f) => f.path === null))
+        return fail("unavailable", lines.join("\n"));
+      return ok(out, lines.join("\n"));
+    },
+  });
 }
