@@ -7,14 +7,10 @@ import {
   type Stream,
 } from "@rien7/agent-inbox";
 import { defineTool, ok, s } from "@rien7/agent-tools";
-import {
-  type AgentPlugin,
-  createAgent,
-  crew,
-  kvReminderStore,
-  memory,
-  reminders,
-} from "../src/index.ts";
+import { type AgentPlugin, createAgent } from "../src/index.ts";
+import { crew } from "../src/plugins/crew.ts";
+import { memory } from "../src/plugins/memory.ts";
+import { kvReminderStore, reminders } from "../src/plugins/reminders.ts";
 import { scriptedAdapter } from "../src/testing.ts";
 
 const until = async (

@@ -2,10 +2,15 @@
  * The kit's ports: how a runtime is attached, and what a plugin adds.
  *
  * An agent is a member of inbox streams with one run. Everything else is a
- * plugin or an adapter: what it remembers, what it can do, who it hands work
- * to, which runtime it runs on, where state is kept. Nothing here knows a
- * product shape (one chat, a team, a crew): that is which streams exist and
- * which plugins are installed.
+ * capability or an adapter: what it remembers, what it can do, who it hands
+ * work to, which runtime it runs on, where state is kept. Nothing here knows
+ * a product shape (one chat, a team, a crew): that is which streams exist
+ * and which capabilities are given.
+ *
+ * Capabilities (`Capabilities`: tools, MCP servers, context sources…) come
+ * from the host directly (`createAgent({ tools, … })`, a crew profile) or
+ * from plugins. A plugin is a named bundle of them with code of its own
+ * (`setup(ctx)`, hooks, lifecycle); a tool or a source needs no plugin.
  */
 
 import type {
@@ -21,7 +26,13 @@ import type {
   InboxFiles,
   InboxItem,
 } from "@rien7/agent-inbox";
-import type { Driver, RunEvent, TurnPolicy, WakeClass } from "@rien7/agent-run";
+import type {
+  Driver,
+  RunEvent,
+  Screen,
+  TurnPolicy,
+  WakeClass,
+} from "@rien7/agent-run";
 import type {
   AskAnswer,
   CallInfo,
@@ -31,7 +42,6 @@ import type {
   ToolPolicy,
 } from "@rien7/agent-tools";
 import type { Agent, AgentOptions, KitOptions } from "./agent.ts";
-import type { Journal } from "./journal.ts";
 
 /** The one scope every plugin's tools are derived from: the turn running now. */
 export interface TurnScope {
@@ -58,6 +68,10 @@ export interface ToolSet<S = unknown> {
   /** Default `always`. */
   exposure?: "always" | "discover";
 }
+
+/** A tool set, or one tool on the turn's own scope. */
+// biome-ignore lint/suspicious/noExplicitAny: a set of any scope type
+export type ToolEntry = ToolSet<any> | Tool<TurnScope>;
 
 export function toolSet<S>(
   tools: readonly Tool<S>[] | (() => readonly Tool<S>[]),
@@ -284,12 +298,21 @@ export type SpawnOptions = Omit<AgentOptions, keyof KitOptions> & {
   approve?: Approve;
 };
 
-/** What a plugin adds. Every part is optional. */
-export interface PluginParts {
+/** What a host, a profile or a plugin gives an agent. Every part is optional. */
+export interface Capabilities {
+  /** Tool sets, or single tools on the turn's scope. */
+  tools?: readonly ToolEntry[];
+  /** MCP servers for the runtime to attach (their tools are the runtime's, outside tool policies). */
+  mcp?: readonly McpServerSpec[];
+  /** Runtime-native tools to disable. */
+  deny?: readonly string[];
   sources?: readonly ContextSource[];
-  tools?: readonly ToolSet[];
   /** Refs these resolve become readable through recall. */
   resolvers?: readonly Resolver[];
+}
+
+/** What a plugin adds: capabilities, and hooks only code can give. */
+export interface PluginParts extends Capabilities {
   /** Capabilities the host takes from the runtime. */
   owns?: Ownership;
   /** Wake an inbox item as this class; undefined: ask the next plugin, then the default. */
@@ -298,10 +321,8 @@ export interface PluginParts {
   turnPolicies?: readonly TurnPolicy[];
   /** Tool policies, over every kit tool of the agent, after the host's. */
   toolPolicies?: readonly ToolPolicy<TurnScope>[];
-  /** MCP servers for the runtime to attach (their tools are the runtime's, outside tool policies). */
-  mcp?: readonly McpServerSpec[];
-  /** Runtime-native tools to disable. */
-  deny?: readonly string[];
+  /** Decides what `classify` marks `screen` (the run's `screen`); one per agent. */
+  screen?: Screen;
   observe?: Observers;
   start?(): Promise<void>;
   close?(): Promise<void>;
@@ -329,8 +350,10 @@ export interface AssembleSpec {
   focus?(): readonly string[];
   /** A stream whose new messages are the turns' own text. */
   chat?: string;
-  /** The inbox tools (with `ask_person`, unless `ask: false`); false: none; default: all, unprefixed. */
-  inboxTools?: false | { prefix?: string; ask?: false };
+  /** The host's own capabilities, before the plugins'. */
+  own?: Capabilities;
+  /** The inbox tools; false: none; default: all, unprefixed. */
+  inboxTools?: false | { prefix?: string };
   /** Files the agent sends and opens (`message_post` files, `attachment_open`); absent: none. */
   files?: InboxFiles;
   /** Recall over the agent's streams and plugins' resolvers; default true. */
@@ -339,8 +362,6 @@ export interface AssembleSpec {
   trace?: boolean;
   /** Receipts for writes, so a resumed turn does not do them again; default true. */
   receipts?: boolean;
-  /** The journal of recent turns; default the last 50. */
-  journal?: false | { keep?: number };
   /** Tool policies for this participant, after the kit's (a profile's, say). */
   toolPolicies?: readonly ToolPolicy<TurnScope>[];
   /** Where `ctx.background` goes; absent: run at once. */
@@ -359,13 +380,13 @@ export interface Assembled {
   turnPolicies: readonly TurnPolicy[];
   /** Call any of its tools, discoverable ones too, as the current turn. */
   call(name: string, input: unknown): Promise<CallOutcome>;
+  /** A plugin's screen, if one gave it. */
+  screen?: Screen;
   /** The runtime's own requests, as far as it can tell and answer them. */
   answer?(requestId: string, decision: RuntimeDecision): Promise<void>;
   describe?(requestId: string): Promise<RuntimeAsk | null>;
   answerQuestion?(requestId: string, answer: QuestionAnswer): Promise<void>;
-  /** Its recent turns. */
-  journal?: Journal;
-  /** Tell the plugins' run observers (and the journal). */
+  /** Tell the plugins' run observers. */
   observeRun(event: RunEvent): void;
   start(): Promise<void>;
   close(): Promise<void>;
