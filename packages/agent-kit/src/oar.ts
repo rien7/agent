@@ -5,13 +5,17 @@
  * them (scope, policies, approval, events).
  *
  * Plugins' MCP servers go into `mcpServers`, their denied tools into
- * `disallowedTools`. With an `approve`, sessions open with `approvals` and
+ * `disallowedTools`. With `skills: { root }`, the agent's skills are
+ * written under `<cwd>/<root>` (where the runtime finds skills itself)
+ * before each session opens and each turn starts, when they changed;
+ * conversations sharing a cwd share that folder. With an `approve`, sessions open with `approvals` and
  * `userQuestions` set to `"host"` (unless the session options set them or
  * the runtime refuses them); requests are read off the session's records
  * (`describe`) and answered through `Session.answerApproval` and
  * `answerQuestion`.
  */
 
+import { resolve } from "node:path";
 import type {
   AvailableInstallation,
   McpServer,
@@ -30,6 +34,8 @@ import type { ContextEngine } from "@rien7/agent-context";
 import { oarHost } from "@rien7/agent-context/oar";
 import { oarDriver } from "@rien7/agent-run/oar";
 import { hostTool } from "@rien7/agent-tools/oar";
+import { type SkillDoc, type SkillSource, skillsHash } from "./skills.ts";
+import { type WriteSkillsResult, writeSkills } from "./skills-fs.ts";
 import type {
   Attached,
   AttachMeta,
@@ -51,13 +57,39 @@ export interface OarAdapterOptions {
   serverName?: string;
   prefer?: "replace" | "append";
   window?: number;
+  /**
+   * Where this runtime finds skills itself, relative to a session's cwd
+   * (`.claude/skills`, `.agents/skills`…: the host knows its runtime).
+   * Absent: the kit lists skills in the opening and gives `skill_read`.
+   */
+  skills?: {
+    root: string;
+    /** What a write did, or why it failed. */
+    onWrite?: (
+      dir: string,
+      result: WriteSkillsResult | { error: unknown },
+    ) => void;
+  };
 }
 
 export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
   const served = new Map<string, ServedMcpTools>();
   const metas = new Map<string, AttachMeta | undefined>();
   const wanted = new Map<string, RuntimeWants>();
-  const host = oarHost({
+  const place = o.skills ? skillPlacer(o.skills) : null;
+  const dirOf = (conversation: string) => {
+    if (!o.skills) return null;
+    const meta = metas.get(conversation);
+    const over = meta?.session as Partial<SessionOptions> | undefined;
+    const cwd = over?.cwd ?? o.sessionOptions(conversation, meta).cwd;
+    return resolve(cwd, o.skills.root);
+  };
+  const placeFor = async (conversation: string) => {
+    const dir = dirOf(conversation);
+    const skills = wanted.get(conversation)?.skills;
+    if (place && dir) await place(dir, conversation, skills ?? null);
+  };
+  const inner = oarHost({
     runtime: o.runtime,
     installation: o.installation,
     declaration: o.declaration,
@@ -93,12 +125,32 @@ export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
       };
     },
   });
+  // Skills go in before the runtime looks: at open, resume, and each turn.
+  const host: typeof inner = {
+    ...inner,
+    open: async (r) => {
+      await placeFor(r.conversation);
+      return inner.open(r);
+    },
+    ...(inner.resume
+      ? {
+          resume: async (r) => {
+            await placeFor(r.conversation);
+            return inner.resume?.(r);
+          },
+        }
+      : {}),
+    send: async (r) => {
+      await placeFor(r.conversation);
+      return inner.send(r);
+    },
+  };
   const hostTools = (tools: readonly BoundTool[]): HostTool[] =>
     tools.map((b) =>
       hostTool(b.tool, (input, { signal }) => b.call(input, { signal })),
     );
   return {
-    carries: { mcp: true, deny: true },
+    carries: { mcp: true, deny: true, ...(o.skills ? { skills: true } : {}) },
     attach(conversation, meta, wants): Attached {
       metas.set(conversation, meta);
       if (wants) wanted.set(conversation, wants);
@@ -195,8 +247,10 @@ export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
           if (session) await host.close(session).catch(() => undefined);
           await served.get(conversation)?.close();
           served.delete(conversation);
+          const dir = dirOf(conversation);
           metas.delete(conversation);
           wanted.delete(conversation);
+          if (place && dir) await place(dir, conversation, null);
         },
       };
     },
@@ -217,3 +271,42 @@ const toMcp = (m: McpServerSpec): McpServer =>
         ...(m.args ? { args: m.args } : {}),
         ...(m.env ? { env: m.env } : {}),
       };
+
+/**
+ * Keeps each skills folder holding the union of what the conversations
+ * using it want; writes only when that changed.
+ */
+function skillPlacer(o: NonNullable<OarAdapterOptions["skills"]>) {
+  const users = new Map<string, Map<string, SkillSource>>();
+  const last = new Map<string, string>();
+  let chain: Promise<unknown> = Promise.resolve();
+  return (dir: string, conversation: string, skills: SkillSource | null) => {
+    const run = chain.then(async () => {
+      const u = users.get(dir) ?? new Map<string, SkillSource>();
+      users.set(dir, u);
+      if (skills) u.set(conversation, skills);
+      else u.delete(conversation);
+      try {
+        const metas = (
+          await Promise.all([...u.values()].map((s) => s.list()))
+        ).flat();
+        const hash = skillsHash(metas);
+        if (last.get(dir) === hash) return;
+        const docs = new Map<string, SkillDoc>();
+        for (const s of u.values())
+          for (const m of await s.list()) {
+            if (docs.has(m.name)) continue;
+            const d = await s.read(m.name);
+            if (d) docs.set(d.name, d);
+          }
+        const result = await writeSkills(dir, [...docs.values()]);
+        last.set(dir, hash);
+        o.onWrite?.(dir, result);
+      } catch (error) {
+        o.onWrite?.(dir, { error });
+      }
+    });
+    chain = run.catch(() => undefined);
+    return run;
+  };
+}
