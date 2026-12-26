@@ -9,6 +9,7 @@ import {
   createContext,
   memoryContextStore,
   type Ownership,
+  readTrace,
 } from "@rien7/agent-context";
 import type { ContextSource, Resolver } from "@rien7/agent-context/core";
 import {
@@ -114,6 +115,17 @@ function kvOf(kit: KitOptions, namespace: string): KeyValue {
   return kv;
 }
 
+/** Where the kit keeps a conversation's context; null: nowhere shared (each engine's own memory). */
+function contextStoreOf(
+  kit: KitOptions,
+  conversation: string,
+): ContextStore | null {
+  return (
+    kit.contextStore?.(conversation) ??
+    (kit.store ? prefixKv(kit.store, `ctx/${conversation}/`) : null)
+  );
+}
+
 /** A set's tool on the turn's scope: the set's own scope is derived inside, so every call meets the same pipeline. */
 function scoped(
   // biome-ignore lint/suspicious/noExplicitAny: a set of any scope type
@@ -196,6 +208,10 @@ export async function assemble(
       turn: spec.turn,
       kv: (name) =>
         kvOf(kit, `${spec.agent}/${p.name}${name ? `/${name}` : ""}`),
+      trace: async (c) => {
+        const store = contextStoreOf(kit, c);
+        return store ? readTrace(store, c) : null;
+      },
       background: (name, task) => background(`${p.name}:${name}`, task),
       toolsChanged: () => refresh(),
       signal: closing.signal,
@@ -278,8 +294,7 @@ export async function assemble(
     host: attached.host,
     store:
       spec.contextStore ??
-      kit.contextStore?.(spec.conversation) ??
-      (kit.store ? prefixKv(kit.store, `ctx/${spec.conversation}/`) : null) ??
+      contextStoreOf(kit, spec.conversation) ??
       memoryContextStore(),
     sources,
     owns,

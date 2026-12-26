@@ -255,6 +255,16 @@ const key = {
   trace: (c: string) => `context/${c}/trace`,
 };
 
+/** A conversation's trace as the engine stored it, without an engine (a finished worker's, say); null: none. */
+export async function readTrace(
+  store: ContextStore,
+  conversation: string,
+): Promise<Trace | null> {
+  return (
+    ((await store.get(key.trace(conversation))) as Trace | undefined) ?? null
+  );
+}
+
 export function createContext(options: ContextOptions): ContextEngine {
   const { host, store, sources } = options;
   const owns = options.owns ?? {};
