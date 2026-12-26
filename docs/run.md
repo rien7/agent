@@ -38,6 +38,17 @@
 
 The numbers are defaults, carried over from agent-center and Raft; each is an option.
 
+## Screening
+
+Entries not addressed to the agent (outside events, a group's other talk) can be screened before they cost a turn. `wake.classify` returns `screen` for such an item, and the run's `screen(items, signal)` gives one verdict per stream: `wake`, `skip` or `{ laterMs }`. Without a `screen` option, these items never wake the agent.
+- **Gathered.** A stream's screen items wait `screenWindowMs` (default 30 s) from when they were first seen, and are screened together, in one call. Quiet hours and `autoPerHour` hold them too, because a screened-in wake is an `auto` wake.
+- **`skip` marks them read for the reader.** `seen` moves past them, so they never pile up as unread. They stay in the record: `inbox_read before=` pages back through them, and recall finds them.
+- **Told once.** The stream's next turn, whatever woke it, gets one note with how many entries were let pass, up to which `#seq` and how to page back, plus the last `screenContext` of them (default 3).
+- **Failures.** A screen that fails or takes longer than `screenTimeoutMs` (default 10 s) gives `screenOnError` (default `skip`). The run emits `screened` with each stream's verdict and the error, and the kit's journal keeps these (`journal.screens()`).
+- **Never screened:** a direct chat, a mention, a reply to the agent's own entry. Those wake as before, because `classify` sees `waiting`.
+
+`judgeScreen` in the kit makes a screen from a judge (`judge.md`).
+
 ## Chat mode
 
 `createRun({ chat: streamId })` is for an agent people text, like messaging a contact. The person texts; the agent answers with as many messages as it wants (`message_post`, one call per message), at the moments it chooses, or with none. Its own output text is not sent: it is its thinking.

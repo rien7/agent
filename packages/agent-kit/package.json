@@ -14,6 +14,7 @@
     "@rien7/agent-context": "workspace:*",
     "@rien7/agent-inbox": "workspace:*",
     "@rien7/agent-index": "workspace:*",
+    "@rien7/agent-judge": "workspace:*",
     "@rien7/agent-memory": "workspace:*",
     "@rien7/agent-run": "workspace:*",
     "@rien7/agent-tools": "workspace:*"

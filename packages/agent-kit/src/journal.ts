@@ -55,9 +55,17 @@ export interface TurnJournal {
   dropped?: number;
 }
 
+/** One screening between turns: what each stream was let through as. */
+export interface ScreenRecord {
+  at: string;
+  results: Extract<RunEvent, { kind: "screened" }>["results"];
+}
+
 export interface Journal {
   /** Newest first. */
   list(o?: { limit?: number }): Promise<TurnJournal[]>;
+  /** Screenings, newest first (the last `keep` of them). */
+  screens(o?: { limit?: number }): Promise<ScreenRecord[]>;
   get(turn: string): Promise<TurnJournal | null>;
   run(event: RunEvent): void;
   tool(event: ToolEvent, turn: TurnScope | null): void;
@@ -114,6 +122,12 @@ export function createJournal(
       await chain;
       return get(turn);
     },
+    async screens(q = {}) {
+      await chain;
+      const all =
+        ((await kv.get("screens")) as ScreenRecord[] | undefined) ?? [];
+      return all.reverse().slice(0, q.limit ?? keep);
+    },
     run(e) {
       const at = now();
       switch (e.kind) {
@@ -152,6 +166,14 @@ export function createJournal(
             requestId: e.requestId,
             type: e.type,
           });
+        case "screened":
+          later(async () => {
+            const all =
+              ((await kv.get("screens")) as ScreenRecord[] | undefined) ?? [];
+            all.push({ at, results: e.results });
+            await kv.put("screens", all.slice(-keep));
+          });
+          return;
         case "stalled":
           return step(e.turn.id, { at, kind: "stalled" });
         case "recovered":
