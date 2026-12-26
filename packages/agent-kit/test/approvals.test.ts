@@ -13,11 +13,11 @@ import {
   askActions,
   asksIn,
   createAgent,
-  crew,
   type InboxApproveOptions,
   inboxApprove,
 } from "../src/index.ts";
 import { oarAdapter } from "../src/oar.ts";
+import { crew } from "../src/plugins/crew.ts";
 import { scriptedAdapter } from "../src/testing.ts";
 
 const until = async (
@@ -82,7 +82,7 @@ async function rig(
     runtime,
     chat: "chat",
     plugins: [files],
-    tools: { policies: o.policies ?? [confirmWrites] },
+    calls: { policies: o.policies ?? [confirmWrites] },
     approve: approvals.approve,
     ...fast,
   });

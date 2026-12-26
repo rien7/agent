@@ -26,15 +26,17 @@ import {
   taskWaiting,
 } from "@rien7/agent-run/crew";
 import type { ToolPolicy } from "@rien7/agent-tools";
+import { capabilitiesOf, mergeCapabilities } from "../agent.ts";
 import type {
   AgentPlugin,
   Approve,
   AttachMeta,
+  Capabilities,
   RuntimeAdapter,
   TurnScope,
 } from "../types.ts";
 
-export interface WorkerProfile {
+export interface WorkerProfile extends Capabilities {
   /** What it is good for: shown to the lead with the start tool. */
   description: string;
   /** Its runtime; default the agent's. */
@@ -61,8 +63,8 @@ export type WorkerApprovals = "owner" | "deny";
 export interface CrewPluginOptions {
   /** Workers at once; default 3. */
   max?: number;
-  /** What every worker gets on top of reporting. */
-  worker?: {
+  /** What every worker gets on top of reporting (tools, MCP servers… given directly, or plugins). */
+  worker?: Capabilities & {
     plugins?: readonly AgentPlugin[];
     /** Recall over its task; default false. */
     recall?: boolean;
@@ -229,6 +231,10 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
               task: { id: task.id, title: task.title },
               ...(task.profile === undefined ? {} : { profile: task.profile }),
             },
+            ...mergeCapabilities(
+              capabilitiesOf(options.worker ?? {}),
+              capabilitiesOf(profile ?? {}),
+            ),
             plugins: [
               {
                 name: "crew-worker",

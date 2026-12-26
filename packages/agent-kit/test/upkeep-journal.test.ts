@@ -5,12 +5,9 @@ import {
   type Stream,
 } from "@rien7/agent-inbox";
 import { createMemoryStore, openMemory } from "@rien7/agent-memory";
-import {
-  type AgentPlugin,
-  createAgent,
-  memory,
-  memoryStreamOf,
-} from "../src/index.ts";
+import { type AgentPlugin, createAgent } from "../src/index.ts";
+import { journal } from "../src/plugins/journal.ts";
+import { memory, memoryStreamOf } from "../src/plugins/memory.ts";
 import { scriptedAdapter } from "../src/testing.ts";
 
 const until = async (
@@ -43,12 +40,13 @@ async function rig(plugins: AgentPlugin[] = []) {
   const inbox = createInbox({ store: createInboxStore() });
   await inbox.saveStream(CHAT);
   const runtime = scriptedAdapter();
+  const j = journal();
   const agent = await createAgent({
     id: "a",
     inbox,
     runtime,
     chat: "chat",
-    plugins,
+    plugins: [...plugins, j],
     ...fast,
   });
   await agent.start();
@@ -60,7 +58,7 @@ async function rig(plugins: AgentPlugin[] = []) {
   };
   const say = (text: string) =>
     inbox.append("chat", { author: "p", body: { text } }, { basis: null });
-  return { inbox, agent, c, turns, end, say };
+  return { inbox, agent, c, turns, end, say, j };
 }
 
 describe("journal", () => {
@@ -74,7 +72,7 @@ describe("journal", () => {
       tokens: { input: 120, output: 8 },
     });
     await r.end();
-    const [j] = (await r.agent.journal?.list()) ?? [];
+    const [j] = await r.j.list();
     expect(j).toMatchObject({
       reason: "person",
       focus: ["chat"],
@@ -85,7 +83,7 @@ describe("journal", () => {
       steps: [{ kind: "tool", tool: "message_post", outcome: "ok" }],
     });
     expect(typeof j?.ms).toBe("number");
-    expect(await r.agent.journal?.get(j?.turn as string)).toEqual(j ?? null);
+    expect(await r.j.get(j?.turn as string)).toEqual(j ?? null);
     await r.agent.close();
   });
 });

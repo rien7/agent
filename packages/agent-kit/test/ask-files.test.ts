@@ -16,6 +16,7 @@ import {
   fileCache,
   localFiles,
 } from "../src/index.ts";
+import { asks } from "../src/plugins/asks.ts";
 import { scriptedAdapter } from "../src/testing.ts";
 
 const until = async (
@@ -55,6 +56,7 @@ async function rig(o: { stream?: Stream; files?: InboxFiles } = {}) {
     id: "a",
     inbox,
     runtime,
+    plugins: [asks()],
     ...(o.stream ? {} : { chat: "chat" }),
     ...(o.files ? { files: o.files } : {}),
     ...fast,
@@ -78,6 +80,7 @@ describe("ask_person", () => {
         id: "a",
         inbox,
         runtime: scriptedAdapter(),
+        plugins: [asks()],
         chat: "chat",
         ...fast,
       });

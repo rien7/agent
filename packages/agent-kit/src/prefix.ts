@@ -6,7 +6,7 @@
  */
 
 import { renamed, type Tool } from "@rien7/agent-tools";
-import type { AgentPlugin, ToolSet } from "./types.ts";
+import type { AgentPlugin, ToolEntry } from "./types.ts";
 
 export function withPrefix<P extends AgentPlugin>(
   plugin: P,
@@ -15,7 +15,8 @@ export function withPrefix<P extends AgentPlugin>(
   // biome-ignore lint/suspicious/noExplicitAny: a set of any scope type
   const all = (tools: readonly Tool<any>[]) =>
     tools.map((t) => renamed(t, `${prefix}${t.name}`));
-  const rename = (set: ToolSet): ToolSet => {
+  const rename = (set: ToolEntry): ToolEntry => {
+    if ("run" in set) return renamed(set, `${prefix}${set.name}`);
     const { tools } = set;
     return {
       ...set,

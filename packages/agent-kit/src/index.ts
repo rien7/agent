@@ -1,16 +1,15 @@
+/**
+ * The kit: assembling agents, the call path, approvals, stores. Plugins are
+ * their own entry points: `/crew`, `/memory`, `/reminders`, `/journal`,
+ * `/asks`, `/screen`.
+ */
 export * from "./agent.ts";
 export * from "./approvals.ts";
-export * from "./ask-person.ts";
 export * from "./asks.ts";
 export * from "./async.ts";
 export * from "./files.ts";
-export * from "./journal.ts";
-export * from "./plugins/crew.ts";
-export * from "./plugins/memory.ts";
-export * from "./plugins/reminders.ts";
 export * from "./post.ts";
 export * from "./prefix.ts";
 export * from "./receipts.ts";
-export * from "./screen.ts";
 export * from "./stores.ts";
 export * from "./types.ts";

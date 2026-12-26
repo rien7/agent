@@ -6,7 +6,9 @@ import {
 } from "@rien7/agent-inbox";
 import { JudgeError } from "@rien7/agent-judge";
 import { p, scriptedJudge } from "@rien7/agent-judge/testing";
-import { createAgent, judgeScreen, memoryKv } from "../src/index.ts";
+import { createAgent, memoryKv } from "../src/index.ts";
+import { journal } from "../src/plugins/journal.ts";
+import { judgeScreen, screen } from "../src/plugins/screen.ts";
 import { scriptedAdapter } from "../src/testing.ts";
 
 const until = async (
@@ -44,25 +46,21 @@ describe("judgeScreen", () => {
     });
     const judged: string[] = [];
     const runtime = scriptedAdapter();
+    const j = journal();
     const agent = await createAgent({
       id: "a",
       inbox,
       runtime,
-      wake: {
-        quietMs: 5,
-        maxWaitMs: 20,
-        screenWindowMs: 10,
-        classify: (i) => (i.waiting > 0 ? "person" : "screen"),
-      },
-      run: {
-        noticeMs: 5,
-        tickMs: 0,
-        screen: judgeScreen({
+      wake: { quietMs: 5, maxWaitMs: 20, screenWindowMs: 10 },
+      run: { noticeMs: 5, tickMs: 0 },
+      plugins: [
+        screen({
           judge,
           instructions: "Production incidents matter.",
           onJudged: (_s, x) => judged.push(String(x.verdict)),
         }),
-      },
+        j,
+      ],
     });
     await agent.start();
     const turns = () =>
@@ -91,7 +89,7 @@ describe("judgeScreen", () => {
     expect(runtime.conversations.get("agent:a")?.sent()[0]).toContain(
       "1 entries up to #1",
     );
-    const screens = (await agent.journal?.screens()) ?? [];
+    const screens = await j.screens();
     expect(screens.map((s) => s.results[0]?.verdict)).toEqual(["wake", "skip"]);
     await agent.close();
   });
