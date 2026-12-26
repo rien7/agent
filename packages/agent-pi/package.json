@@ -1,0 +1,25 @@
+{
+  "name": "@rien7/agent-pi",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@rien7/agent-context": "workspace:*",
+    "@rien7/agent-kit": "workspace:*",
+    "@rien7/agent-run": "workspace:*",
+    "@rien7/agent-tools": "workspace:*"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-agent-core": ">=1.9.1",
+    "@earendil-works/pi-ai": ">=1.9.1"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-agent-core": "1.9.1",
+    "@earendil-works/pi-ai": "1.9.1",
+    "@rien7/agent-inbox": "workspace:*"
+  }
+}

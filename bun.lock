@@ -113,6 +113,25 @@
         "@botiverse/oar": ">=0.159.0",
       },
     },
+    "packages/agent-pi": {
+      "name": "@rien7/agent-pi",
+      "version": "0.0.0",
+      "dependencies": {
+        "@rien7/agent-context": "workspace:*",
+        "@rien7/agent-kit": "workspace:*",
+        "@rien7/agent-run": "workspace:*",
+        "@rien7/agent-tools": "workspace:*",
+      },
+      "devDependencies": {
+        "@earendil-works/pi-agent-core": "1.9.1",
+        "@earendil-works/pi-ai": "1.9.1",
+        "@rien7/agent-inbox": "workspace:*",
+      },
+      "peerDependencies": {
+        "@earendil-works/pi-agent-core": ">=1.9.1",
+        "@earendil-works/pi-ai": ">=1.9.1",
+      },
+    },
     "packages/agent-run": {
       "name": "@rien7/agent-run",
       "version": "0.0.0",
@@ -267,6 +286,8 @@
     "@rien7/agent-memory": ["@rien7/agent-memory@workspace:packages/agent-memory"],
 
     "@rien7/agent-oar": ["@rien7/agent-oar@workspace:packages/agent-oar"],
+
+    "@rien7/agent-pi": ["@rien7/agent-pi@workspace:packages/agent-pi"],
 
     "@rien7/agent-run": ["@rien7/agent-run@workspace:packages/agent-run"],
 
