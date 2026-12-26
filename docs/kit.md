@@ -34,7 +34,7 @@ A `BoundTool` is `{ tool, call(input, { signal?, callId? }) }` with all of that 
 | Two plugins with the same names | `withPrefix(plugin, "gh_")`; a plugin's own `prefix` option is better when it has one (its texts name its tools) |
 | Names | unique across the agent; a clash throws at assembly |
 
-**Outside the call path.** MCP servers a plugin brings (`mcp`) and the runtime's own tools (`deny` disables them by name) are the runtime's: kit policies do not see their calls. The adapter must say it `carries` them, or assembly throws. The runtime's permission requests go to the same `approve` (`kind: "runtime"`), and so do its questions (`kind: "question"`). The adapter `describe`s what a request asks, or returns null when it serves the request itself, and it answers through `answer` / `answerQuestion`. A runtime or question request carries `answer(...)` and a `signal`, which aborts when the runtime stops waiting. `pending` leaves a request open for later, including `agent.answer(requestId, decision)`. With an `approve`, oar sessions open with `approvals` and `userQuestions` set to `"host"`, unless the session options set them or the runtime refuses them.
+**Outside the call path.** MCP servers handed to the runtime (`mcp`) and the runtime's own tools (`deny` disables them by name) are the runtime's: kit policies do not see their calls. The adapter must say it `carries` them, or assembly throws. The runtime's permission requests go to the same `approve` (`kind: "runtime"`), and so do its questions (`kind: "question"`). The adapter `describe`s what a request asks, or returns null when it serves the request itself, and it answers through `answer` / `answerQuestion`. A runtime or question request carries `answer(...)` and a `signal`, which aborts when the runtime stops waiting. `pending` leaves a request open for later, including `agent.answer(requestId, decision)`. With an `approve`, oar sessions open with `approvals` and `userQuestions` set to `"host"`, unless the session options set them or the runtime refuses them.
 
 ## Receipts
 
@@ -180,6 +180,24 @@ How they reach the runtime is the adapter's:
 - **Otherwise**, the kit puts a catalog in the opening (one line per skill, at most 16,000 characters) and adds `skill_read({ name, file? })`. An edited skill changes the catalog, which the context engine handles as drift.
 
 `crew` gives the lead its instructions and the `crew-delegation` skill; `memory` gives `memory-notes`. Each takes `instructions` and `skill` (`false` for none, or a replacement).
+
+## External plugins
+
+Plugins come from two places: code (`AgentPlugin`, the kit's own `crew`, `memory`…) and directories. `@rien7/agent-kit/external` loads a directory in the common layout:
+
+```
+plugin.json              (or .claude-plugin/plugin.json, .codex-plugin/plugin.json): { name, description?, version? }
+skills/<name>/SKILL.md   and the files beside it
+.mcp.json                { "mcpServers": { <server>: { command, args?, env? } | { url, headers? } } }
+INSTRUCTIONS.md
+```
+
+- `loadPlugin(dir, { env?, effects?, timeoutMs?, onSkip? })` gives an `AgentPlugin` named by the manifest. `loadPlugins(dir)` loads every folder with a manifest under `dir`. The manifest can point elsewhere: `skills` (a path or paths), `mcpServers` (a path or the servers themselves), `instructions` (a path). These paths stay inside the plugin.
+- Skills and tools are named `<plugin>-<name>`. The skills and instructions are read when used, so an edit shows.
+- In server specs `${PLUGIN_ROOT}` (and `${CLAUDE_PLUGIN_ROOT}`) is the plugin's directory. `${VAR}` and `${VAR:-default}` come from `env` (default the process's). A missing value fails at load. Of the URL transports, only streamable HTTP is supported.
+- **The kit serves a plugin's MCP tools itself.** At assembly it connects to each server as a client and turns each tool into a kit tool, so policies, approvals, receipts and the journal apply to them. A tool's effect comes from the server's annotations: `readOnlyHint` → read, `destructiveHint` → destructive, anything else → write. `effects: { <server>: { <tool>: effect } }` overrides them. `idempotentHint` is kept, and a tool is `external` unless the server says `openWorldHint: false`. The server checks the input; the kit only checks that it is an object. A server's error result reaches the model as `internal` / `fix_input`; a broken connection is `unavailable`. Each agent connects on its own, and the tools are listed once, at connection.
+- `mcpPlugin(name, servers)` does the same for servers given in code (tools named `<server>-<tool>`). `connectMcp(spec, { prefix?, effects?, only?, cwd? })` is the connection under both.
+- This needs `@modelcontextprotocol/sdk` (an optional peer). To hand a server to the runtime instead, outside the call path, use `mcp`.
 
 ## Persistence
 
