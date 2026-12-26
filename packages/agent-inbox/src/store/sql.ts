@@ -395,7 +395,9 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
     async savePosition(name, rev) {
       await q(
         `INSERT INTO ${p}consumer (name, rev) VALUES (?, ?)
-         ON CONFLICT (name) DO UPDATE SET rev = excluded.rev`,
+         ON CONFLICT (name) DO UPDATE SET rev = ${
+           dialect === "pg" ? "GREATEST" : "MAX"
+         }(${p}consumer.rev, excluded.rev)`,
         [name, rev],
       );
     },
