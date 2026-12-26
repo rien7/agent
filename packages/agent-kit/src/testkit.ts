@@ -5,12 +5,16 @@
  *
  * Every kit store passes it (`memoryKv`, `sqliteKv`, `pgKv`, or a host's
  * own): JSON values by key, copies out, `undefined` deletes.
- * `skillStoreContract` for skill stores.
+ * `skillStoreContract` for skill stores; `runtimeAdapterContract` for
+ * runtime adapters.
  */
 
+import { createInbox, createMemoryStore } from "@rien7/agent-inbox";
+import { defineTool, denyNames, ok, s } from "@rien7/agent-tools";
+import { createAgent } from "./agent.ts";
 import { SkillConflict, type SkillStore } from "./skills.ts";
 import { prefixKv } from "./stores.ts";
-import type { KeyValue } from "./types.ts";
+import type { KeyValue, RuntimeAdapter } from "./types.ts";
 
 type Register = (name: string, fn: () => Promise<void>) => void;
 
@@ -152,5 +156,162 @@ export function skillStoreContract(
       if (!refused) throw new Error(`took ${JSON.stringify(bad.name)}`);
     }
     eq(await store.list(), [], "nothing written");
+  });
+}
+
+/**
+ * What a runtime adapter's contract needs: the adapter, over a model that
+ * runs until aborted when the turn's text has "wait" and answers otherwise,
+ * and a way to call a tool as that runtime's model would (through what the
+ * adapter gave the runtime: an MCP server, in-process tools…).
+ */
+export interface RuntimeAdapterFixture {
+  adapter: RuntimeAdapter;
+  callTool(
+    conversation: string,
+    name: string,
+    input: Record<string, unknown>,
+  ): Promise<{ text: string; isError: boolean }>;
+  close?(): Promise<void>;
+}
+
+const waitFor = async (
+  cond: () => boolean | Promise<boolean>,
+  what: string,
+  ms = 3_000,
+) => {
+  const end = Date.now() + ms;
+  while (!(await cond())) {
+    if (Date.now() > end) throw new Error(`timed out: ${what}`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+};
+
+/** An agent on the fixture's adapter, in a chat with a person. */
+async function adapterRig(
+  f: RuntimeAdapterFixture,
+  extra: Partial<Parameters<typeof createAgent>[0]> = {},
+) {
+  const inbox = createInbox({ store: createMemoryStore() });
+  await inbox.saveStream({
+    id: "chat",
+    kind: "chat",
+    members: [
+      { id: "p", kind: "person" },
+      { id: "a", kind: "agent" },
+    ],
+    bindings: [],
+  });
+  const agent = await createAgent({
+    id: "a",
+    inbox,
+    runtime: f.adapter,
+    chat: "chat",
+    turnPolicies: [],
+    wake: { quietMs: 5, maxWaitMs: 20 },
+    run: { noticeMs: 5, tickMs: 0 },
+    ...extra,
+  });
+  await agent.start();
+  const say = (text: string) =>
+    inbox.append("chat", { author: "p", body: { text } }, { basis: null });
+  return { inbox, agent, say };
+}
+
+export function runtimeAdapterContract(
+  test: Register,
+  make: () => Promise<RuntimeAdapterFixture>,
+) {
+  test("a message runs a turn to its end", async () => {
+    const f = await make();
+    const r = await adapterRig(f);
+    try {
+      const ends: string[] = [];
+      r.agent.run.on((e) => {
+        if (e.kind === "turn_ended") ends.push(e.end.outcome);
+      });
+      await r.say("hello");
+      await waitFor(() => ends.length === 1, "turn ended");
+      eq(ends, ["completed"], "outcome");
+      await waitFor(() => r.agent.run.current() === null, "idle");
+    } finally {
+      await r.agent.close();
+      await f.close?.();
+    }
+  });
+
+  test("the kit's tools reach the runtime and run through the kit's policies; a stop ends the turn", async () => {
+    const f = await make();
+    let ran = 0;
+    const probe = defineTool({
+      name: "probe",
+      description: "Answers with its text.",
+      input: s.object({ text: s.string() }),
+      effect: "read",
+      run: ({ text }) => {
+        ran++;
+        return ok({ text }, `probe:${text}`);
+      },
+    });
+    const blocked = defineTool({
+      name: "blocked",
+      description: "Never allowed here.",
+      input: s.object({}),
+      effect: "write",
+      run: () => {
+        ran += 100;
+        return ok(null);
+      },
+    });
+    const r = await adapterRig(f, {
+      tools: [probe, blocked],
+      calls: {
+        policies: [denyNames([{ match: /^blocked$/, reason: "not here" }])],
+      },
+    });
+    try {
+      await r.say("wait");
+      await waitFor(() => r.agent.run.current()?.state === "active", "turn");
+      const c = r.agent.conversation;
+      const okCall = await f.callTool(c, "probe", { text: "x" });
+      eq(
+        [okCall.isError, okCall.text.includes("probe:x")],
+        [false, true],
+        "probe",
+      );
+      const denied = await f.callTool(c, "blocked", {});
+      eq(denied.isError, true, "blocked is refused");
+      const bad = await f.callTool(c, "probe", {});
+      eq(bad.isError, true, "invalid input is refused");
+      eq(ran, 1, "only the allowed call ran");
+      await r.agent.run.stop();
+      await waitFor(() => r.agent.run.current() === null, "stopped");
+    } finally {
+      await r.agent.close();
+      await f.close?.();
+    }
+  });
+
+  test("what the adapter does not carry fails assembly", async () => {
+    const f = await make();
+    try {
+      const carries = f.adapter.carries ?? {};
+      const wants = [
+        ...(carries.mcp ? [] : [{ mcp: [{ name: "x", command: "x" }] }]),
+        ...(carries.deny ? [] : [{ deny: ["X"] }]),
+      ];
+      for (const w of wants) {
+        let failed = false;
+        try {
+          const r = await adapterRig(f, w);
+          await r.agent.close();
+        } catch {
+          failed = true;
+        }
+        eq(failed, true, `assembly with ${Object.keys(w)[0]}`);
+      }
+    } finally {
+      await f.close?.();
+    }
   });
 }
