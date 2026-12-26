@@ -276,6 +276,143 @@ export function storeContract(
     );
     eq(await store.transaction((tx) => tx.stream("s1")), null, "rolled back");
   });
+
+  register("the change log: rev across streams, head, positions", async () => {
+    const store = await make();
+    const inbox = createInbox({ store });
+    await inbox.saveStream(pair);
+    await inbox.saveStream({ ...pair, id: "s2", bindings: [] });
+    eq(await inbox.head(), 0, "empty head");
+    await inbox.append("s1", { author: "p", body: { text: "a" } });
+    await inbox.append("s2", { author: "p", body: { text: "b" } });
+    await inbox.append(
+      "s1",
+      { author: "a", body: { text: "c" } },
+      { basis: null },
+    );
+    const all = await inbox.changes();
+    eq(
+      all.entries.map((e) => [e.stream, e.seq, e.rev, e.body.text]),
+      [
+        ["s1", 1, 1, "a"],
+        ["s2", 1, 2, "b"],
+        ["s1", 2, 3, "c"],
+      ],
+      "rev order across streams",
+    );
+    eq(all.through, 3, "through");
+    const page = await inbox.changes({ after: 1, limit: 1 });
+    eq(
+      page.entries.map((e) => e.rev),
+      [2],
+      "after and limit",
+    );
+    eq(page.through, 2, "page through");
+    eq(
+      (await inbox.changes({ after: 3 })).through,
+      3,
+      "empty page keeps after",
+    );
+    eq(await inbox.head(), 3, "head");
+    eq((await inbox.get(all.entries[0]?.id ?? ""))?.seq, 1, "get still works");
+    await rejects(
+      store.transaction(async (tx) => {
+        await tx.nextRev();
+        throw new Error("boom");
+      }),
+      "throws",
+    );
+    eq(await inbox.head(), 3, "a rolled-back rev is not taken");
+    await store.transaction(async (tx) => {
+      eq(await tx.position("c"), null, "no position");
+      await tx.savePosition("c", 2);
+      await tx.savePosition("c", 3);
+      eq(await tx.position("c"), 3, "position saved");
+    });
+  });
+
+  register(
+    "consume: from its position, at least once, across restarts",
+    async () => {
+      const store = await make();
+      const first = createInbox({ store });
+      await first.saveStream(pair);
+      await first.append("s1", { author: "p", body: { text: "before" } });
+      const got: string[] = [];
+      const c1 = first.consume("c", (e) => {
+        got.push(e.body.text);
+      });
+      await c1.ready;
+      eq(got, [], "a new consumer starts now");
+      await first.append("s1", { author: "p", body: { text: "one" } });
+      await c1.ready;
+      await until(() => got.length === 1, "live entry");
+      c1.close();
+      // Written while no consumer ran: the next one starts where it stopped.
+      await first.append("s1", { author: "p", body: { text: "two" } });
+      const second = createInbox({ store });
+      let fail = true;
+      const errors: boolean[] = [];
+      const c2 = second.consume(
+        "c",
+        (e) => {
+          if (e.body.text === "two" && fail) {
+            fail = false;
+            throw new Error("not yet");
+          }
+          got.push(e.body.text);
+        },
+        { onError: (_e, _entry, skipped) => errors.push(skipped), everyMs: 5 },
+      );
+      await c2.ready;
+      eq(errors, [false], "a failure is retried, not skipped");
+      await until(() => got.length === 2, "retried");
+      eq(got, ["one", "two"], "caught up in order");
+      c2.close();
+      const all: string[] = [];
+      const c3 = second.consume(
+        "all",
+        (e) => {
+          all.push(e.body.text);
+        },
+        { from: "start" },
+      );
+      await c3.ready;
+      eq(all, ["before", "one", "two"], "from start");
+      c3.close();
+      const stuck: boolean[] = [];
+      const c4 = second.consume(
+        "stuck",
+        () => {
+          throw new Error("never");
+        },
+        {
+          from: "start",
+          maxFailures: 2,
+          everyMs: 5,
+          onError: (_e, _x, s) => stuck.push(s),
+        },
+      );
+      await c4.ready;
+      eq(stuck, [false], "a failure stops the drain");
+      await until(() => stuck.length === 6, "skips");
+      c4.close();
+      eq(stuck, [false, true, false, true, false, true], "skipped after 2");
+      eq(
+        await store.transaction((tx) => tx.position("stuck")),
+        3,
+        "skipped entries are passed",
+      );
+    },
+  );
+}
+
+async function until(cond: () => boolean, what: string): Promise<void> {
+  for (let i = 0; i < 200; i++) {
+    if (cond()) return;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  throw new Error(`timed out: ${what}`);
 }
 
 export interface ChannelFixture {

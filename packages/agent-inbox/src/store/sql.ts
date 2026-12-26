@@ -44,7 +44,10 @@ export function schema(p: string): string[] {
       stream TEXT NOT NULL, seq INTEGER NOT NULL, id TEXT NOT NULL UNIQUE,
       author TEXT NOT NULL, author_id TEXT NOT NULL, at TEXT NOT NULL, kind TEXT NOT NULL,
       body TEXT NOT NULL, mentions TEXT, reply_to INTEGER, target INTEGER, key TEXT,
-      PRIMARY KEY (stream, seq))`,
+      rev INTEGER NOT NULL UNIQUE, PRIMARY KEY (stream, seq))`,
+    `CREATE TABLE IF NOT EXISTS ${p}rev (id INTEGER PRIMARY KEY, rev INTEGER NOT NULL)`,
+    `INSERT INTO ${p}rev (id, rev) VALUES (1, 0) ON CONFLICT (id) DO NOTHING`,
+    `CREATE TABLE IF NOT EXISTS ${p}consumer (name TEXT PRIMARY KEY, rev INTEGER NOT NULL)`,
     `CREATE UNIQUE INDEX IF NOT EXISTS ${p}entry_key ON ${p}entry (stream, key) WHERE key IS NOT NULL`,
     `CREATE TABLE IF NOT EXISTS ${p}external (
       channel TEXT NOT NULL, chat TEXT NOT NULL, external_id TEXT NOT NULL,
@@ -90,6 +93,7 @@ function toEntry(r: Record<string, unknown>): Entry {
   const e: Entry = {
     stream: str(r.stream),
     seq: num(r.seq),
+    rev: num(r.rev),
     id: str(r.id),
     author: json(r.author),
     at: str(r.at),
@@ -133,7 +137,7 @@ const toExternal = (r: Record<string, unknown>): ExternalRef => ({
 });
 
 const ENTRY_COLS =
-  "stream, seq, id, author, author_id, at, kind, body, mentions, reply_to, target, key";
+  "stream, seq, id, author, author_id, at, kind, body, mentions, reply_to, target, key, rev";
 
 export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
   const one = async (sql: string, params: SqlValue[]) =>
@@ -202,7 +206,7 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
       if (!st) throw new Error(`no stream ${e.stream}`);
       if (e.seq !== num(st.seq) + 1) throw new Error("seq out of order");
       await q(
-        `INSERT INTO ${p}entry (${ENTRY_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO ${p}entry (${ENTRY_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           e.stream,
           e.seq,
@@ -216,6 +220,7 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
           e.replyTo ?? null,
           e.target ?? null,
           e.key ?? null,
+          e.rev,
         ],
       );
       await q(`UPDATE ${p}stream SET seq = ?, last_at = ? WHERE id = ?`, [
@@ -223,6 +228,23 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
         e.at,
         e.stream,
       ]);
+    },
+    async nextRev() {
+      // The row lock (Postgres) or the write lock (SQLite) is held to commit.
+      await q(`UPDATE ${p}rev SET rev = rev + 1 WHERE id = 1`);
+      const r = await one(`SELECT rev FROM ${p}rev WHERE id = 1`, []);
+      return r ? num(r.rev) : 1;
+    },
+    async changes(after, limit) {
+      const rows = await q(
+        `SELECT ${ENTRY_COLS} FROM ${p}entry WHERE rev > ? ORDER BY rev LIMIT ?`,
+        [after, limit],
+      );
+      return rows.map(toEntry);
+    },
+    async head() {
+      const r = await one(`SELECT rev FROM ${p}rev WHERE id = 1`, []);
+      return r ? num(r.rev) : 0;
     },
     async entries(stream, qy) {
       const params: SqlValue[] = [stream, qy.after ?? 0];
@@ -362,6 +384,19 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
         `INSERT INTO ${p}cursor (reader, stream, seen, told, done) VALUES (?, ?, ?, ?, ?)
          ON CONFLICT (reader, stream) DO UPDATE SET seen = excluded.seen, told = excluded.told, done = excluded.done`,
         [c.reader, c.stream, c.seen, c.told, c.done],
+      );
+    },
+    async position(name) {
+      const r = await one(`SELECT rev FROM ${p}consumer WHERE name = ?`, [
+        name,
+      ]);
+      return r ? num(r.rev) : null;
+    },
+    async savePosition(name, rev) {
+      await q(
+        `INSERT INTO ${p}consumer (name, rev) VALUES (?, ?)
+         ON CONFLICT (name) DO UPDATE SET rev = excluded.rev`,
+        [name, rev],
       );
     },
   };

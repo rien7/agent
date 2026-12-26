@@ -141,7 +141,9 @@ export function askPersonTool(
 
 /**
  * Show the outcome on `agent`'s asks as they are answered: an edit by the
- * agent. Returns the unsubscribe.
+ * agent. Replies are read by an inbox consumer (`asks/<agent>`), so one
+ * given while no process ran is shown when the next starts. Returns the
+ * unsubscribe.
  */
 export function watchAgentAsks(
   inbox: Inbox,
@@ -172,11 +174,10 @@ export function watchAgentAsks(
       { basis: null },
     );
   };
-  return inbox.on((ev) => {
-    if (ev.kind !== "appended") return;
-    const e = ev.entry;
+  const replies = inbox.consume(`asks/${agent}`, async (e) => {
     if (e.kind !== "message" || e.replyTo === undefined) return;
     if (e.author.kind !== "person") return;
-    void onReply(ev.stream.id, e).catch(() => undefined);
+    await onReply(e.stream, e);
   });
+  return () => replies.close();
 }
