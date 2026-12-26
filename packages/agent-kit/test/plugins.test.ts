@@ -283,7 +283,12 @@ describe("plugin services", () => {
         reminders(),
       ],
     });
-    expect([...spaces.keys()]).toEqual(["a/x", "a/x/more", "a/reminders"]);
+    expect([...spaces.keys()]).toEqual([
+      "a/x",
+      "a/x/more",
+      "a/reminders",
+      "a/receipts",
+    ]);
     await r.turn();
     await r.agent.call("remind", {
       at: new Date(Date.now() + 3_600_000).toISOString(),

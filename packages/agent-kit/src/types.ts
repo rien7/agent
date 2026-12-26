@@ -327,6 +327,8 @@ export interface AssembleSpec {
   recall?: boolean;
   /** The runtime trace as opening context; default true. */
   trace?: boolean;
+  /** Receipts for writes, so a resumed turn does not do them again; default true. */
+  receipts?: boolean;
   /** Tool policies for this participant, after the kit's (a profile's, say). */
   toolPolicies?: readonly ToolPolicy<TurnScope>[];
   /** Where `ctx.background` goes; absent: run at once. */
