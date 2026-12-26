@@ -57,6 +57,13 @@ import {
   toolCatalog,
 } from "@rien7/agent-tools";
 import { createReceipts, hasReceipts, type Receipts } from "./receipts.ts";
+import {
+  combineSkills,
+  inlineSkills,
+  type SkillInput,
+  type SkillSource,
+} from "./skills.ts";
+import { skillReadTool, skillsCatalogSource } from "./skills-context.ts";
 import { prefixKv } from "./stores.ts";
 import type {
   AgentPlugin,
@@ -66,6 +73,7 @@ import type {
   AttachMeta,
   BoundTool,
   Capabilities,
+  Instructions,
   KeyValue,
   PluginContext,
   PluginParts,
@@ -73,6 +81,7 @@ import type {
   RuntimeAdapter,
   RuntimeDecision,
   RuntimeWants,
+  SkillEntry,
   ToolEntry,
   ToolSet,
   TurnScope,
@@ -191,6 +200,10 @@ export async function assemble(
   const now = kit.now ?? (() => new Date());
   const plugins = spec.plugins ?? [];
   const installed = new Set(plugins.map((p) => p.name));
+  if (installed.size < plugins.length || (spec.own && installed.has("host")))
+    throw new Error(
+      `two plugins are named ${plugins.find((p, i) => plugins.findIndex((q) => q.name === p.name) !== i || (spec.own && p.name === "host"))?.name}`,
+    );
   for (const p of plugins)
     for (const r of p.requires ?? [])
       if (!installed.has(r))
@@ -204,7 +217,10 @@ export async function assemble(
       void task(closing.signal).catch(() => undefined);
     });
   const parts: PluginParts[] = spec.own ? [spec.own] : [];
+  /** Who gave each part: `host`, or the plugin's name. */
+  const givers: string[] = spec.own ? ["host"] : [];
   for (const p of plugins) {
+    givers.push(p.name);
     const ctx: PluginContext = {
       agent: spec.agent,
       conversation: spec.conversation,
@@ -236,10 +252,18 @@ export async function assemble(
 
   // What the runtime itself must do.
   const runtime = spec.runtime ?? kit.runtime;
+  const skillSources = parts.flatMap((p) =>
+    p.skills?.length ? [{ source: skillsOf(p.skills) }] : [],
+  );
+  const skills = skillSources.length ? combineSkills(skillSources) : null;
+  // Two skills with one name fail here, not in a turn.
+  if (skills) await skills.list();
+  const nativeSkills = skills !== null && runtime.carries?.skills === true;
   const wants: RuntimeWants = {
     mcp: parts.flatMap((p) => p.mcp ?? []),
     deny: [...new Set(parts.flatMap((p) => p.deny ?? []))],
     ...(kit.approve ? { host: { approvals: true, questions: true } } : {}),
+    ...(nativeSkills && skills ? { skills } : {}),
   };
   if (wants.mcp.length && !runtime.carries?.mcp)
     throw new Error(
@@ -286,8 +310,15 @@ export async function assemble(
           agent: spec.agent,
           now,
         });
+  const said = parts.flatMap((p, i) =>
+    p.instructions === undefined
+      ? []
+      : [{ by: givers[i] ?? "plugin", text: p.instructions }],
+  );
   const sources: ContextSource[] = [
+    ...(said.length ? [instructionsSource(said)] : []),
     inboxCtx,
+    ...(skills && !nativeSkills ? [skillsCatalogSource(skills)] : []),
     ...parts.flatMap((p) => p.sources ?? []),
     ...(receipts ? [receipts.source(spec.turn)] : []),
   ];
@@ -325,6 +356,8 @@ export async function assemble(
     });
   }
   for (const p of parts) sets.push(...(p.tools ?? []).map(setOf));
+  if (skills && !nativeSkills)
+    sets.push({ tools: [skillReadTool(skills)], scope: () => ({}) });
   if (theEngine.tools)
     sets.push({
       tools: theEngine.tools,
@@ -483,6 +516,40 @@ const imageOf =
     const path = await open(a, reader).catch(() => null);
     return path ? { path, mediaType: a.mediaType } : null;
   };
+
+/** A part's skills as one source: skills written in place, and sources. */
+function skillsOf(entries: readonly SkillEntry[]): SkillSource {
+  const inline = entries.filter((e): e is SkillInput => !("list" in e));
+  const sources = entries.filter((e): e is SkillSource => "list" in e);
+  return combineSkills([
+    ...(inline.length ? [{ source: inlineSkills(inline) }] : []),
+    ...sources.map((source) => ({ source })),
+  ]);
+}
+
+/** The givers' instructions, first in every session's opening, one block each. */
+function instructionsSource(
+  said: readonly { by: string; text: Instructions }[],
+): ContextSource {
+  return {
+    id: "instructions",
+    async blocks() {
+      const out = [];
+      for (const [i, s] of said.entries()) {
+        const text = typeof s.text === "string" ? s.text : await s.text();
+        if (text.trim())
+          out.push({
+            id: `instructions.${s.by}`,
+            source: "instructions",
+            delivery: "stable" as const,
+            priority: 1000 - i,
+            text,
+          });
+      }
+      return out;
+    },
+  };
+}
 
 /** A single tool runs on the turn's own scope. */
 const setOf = (e: ToolEntry): ToolSet =>
@@ -730,6 +797,8 @@ export async function createAgent(o: AgentOptions): Promise<Agent> {
 /** The capabilities among some options (an agent's, a profile's). */
 export function capabilitiesOf(o: Capabilities): Capabilities {
   return {
+    ...(o.instructions === undefined ? {} : { instructions: o.instructions }),
+    ...(o.skills ? { skills: o.skills } : {}),
     ...(o.tools ? { tools: o.tools } : {}),
     ...(o.mcp ? { mcp: o.mcp } : {}),
     ...(o.deny ? { deny: o.deny } : {}),
@@ -742,15 +811,29 @@ export function capabilitiesOf(o: Capabilities): Capabilities {
 export function mergeCapabilities(
   ...all: readonly (Capabilities | undefined)[]
 ): Capabilities {
-  const out: Capabilities = {};
+  const out: Record<string, unknown[]> = {};
+  const said: Instructions[] = [];
   for (const c of all) {
     if (!c) continue;
-    for (const k of ["tools", "mcp", "deny", "sources", "resolvers"] as const)
-      if (c[k])
-        (out as Record<string, unknown[]>)[k] = [
-          ...((out as Record<string, unknown[]>)[k] ?? []),
-          ...(c[k] as readonly unknown[]),
-        ];
+    if (c.instructions !== undefined) said.push(c.instructions);
+    for (const k of LISTS)
+      if (c[k]) out[k] = [...(out[k] ?? []), ...(c[k] as readonly unknown[])];
   }
-  return out;
+  const merged = out as Capabilities;
+  if (said.length === 1) merged.instructions = said[0] as Instructions;
+  else if (said.length > 1)
+    merged.instructions = async () =>
+      (await Promise.all(said.map((x) => (typeof x === "string" ? x : x()))))
+        .filter((t) => t.trim())
+        .join("\n\n");
+  return merged;
 }
+
+const LISTS = [
+  "skills",
+  "tools",
+  "mcp",
+  "deny",
+  "sources",
+  "resolvers",
+] as const;

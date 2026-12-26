@@ -42,6 +42,7 @@ import type {
   ToolPolicy,
 } from "@rien7/agent-tools";
 import type { Agent, AgentOptions, KitOptions } from "./agent.ts";
+import type { SkillInput, SkillSource } from "./skills.ts";
 
 /** The one scope every plugin's tools are derived from: the turn running now. */
 export interface TurnScope {
@@ -115,6 +116,8 @@ export interface RuntimeWants {
   deny: readonly string[];
   /** The host answers the runtime's permission requests and questions (there is an `approve`). */
   host?: { approvals: true; questions: true };
+  /** The agent's skills, for an adapter that `carries.skills` (else the kit lists them in the opening). */
+  skills?: SkillSource;
 }
 
 /** A runtime's answer to one of its own permission requests. */
@@ -153,7 +156,7 @@ export interface RuntimeAdapter {
     wants?: RuntimeWants,
   ): Attached | Promise<Attached>;
   /** What it can do with `wants`; a plugin wanting what is absent fails assembly instead of running without it. */
-  carries?: { mcp?: true; deny?: true };
+  carries?: { mcp?: true; deny?: true; skills?: true };
 }
 
 /** A question a runtime asks the person (its own question tool). */
@@ -298,8 +301,21 @@ export type SpawnOptions = Omit<AgentOptions, keyof KitOptions> & {
   approve?: Approve;
 };
 
+/** A skill source, or one skill written in place. */
+export type SkillEntry = SkillSource | SkillInput;
+
+/**
+ * Text every session of the agent starts with (stable context, before
+ * anything else): what the host or a plugin says about how things work.
+ * Mechanisms, not scenarios; the longer how-to belongs in a skill.
+ */
+export type Instructions = string | (() => string | Promise<string>);
+
 /** What a host, a profile or a plugin gives an agent. Every part is optional. */
 export interface Capabilities {
+  instructions?: Instructions;
+  /** Skills: read when the agent does what one describes; they grant nothing. */
+  skills?: readonly SkillEntry[];
   /** Tool sets, or single tools on the turn's scope. */
   tools?: readonly ToolEntry[];
   /** MCP servers for the runtime to attach (their tools are the runtime's, outside tool policies). */
