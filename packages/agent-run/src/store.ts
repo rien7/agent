@@ -1,11 +1,19 @@
 /**
- * What a run keeps across restarts: the turn in flight, and its wake memory.
+ * What a run keeps across restarts: the turn in flight, its wake memory, and
+ * the runtime's background work (running, or ended and owed a turn).
  * Everything else (what was read, what was said) is in the inbox already.
  */
 
 import type { WakeState } from "./wake.ts";
 
-export type TurnReason = "person" | "auto" | "follow_up" | "retry" | "recover";
+/** `runtime`: for the agent's own background work (begun by the runtime, or owed to it). */
+export type TurnReason =
+  | "person"
+  | "auto"
+  | "follow_up"
+  | "retry"
+  | "recover"
+  | "runtime";
 
 export interface Turn {
   id: string;
@@ -20,11 +28,24 @@ export interface Turn {
   note?: string;
   /** The turn this one follows up. */
   parent?: string;
+  /** Begun by the runtime itself, not sent: there is nothing to resend. */
+  native?: true;
+}
+
+/** Background work of the runtime's that ended or was lost. */
+export interface TaskEnd {
+  taskId: string;
+  status: "completed" | "failed" | "stopped" | "lost";
+  summary?: string;
 }
 
 export interface RunRecord {
   turn: Turn | null;
   wake: WakeState;
+  /** The runtime's background work still running (lost if the run restarts). */
+  tasks?: Record<string, { startedAt: number; type?: string; title?: string }>;
+  /** Work that ended since the last turn began: a turn is owed for it. */
+  owed?: { since: number; ended: TaskEnd[] };
 }
 
 export interface RunStore {
