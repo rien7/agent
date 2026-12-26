@@ -144,6 +144,7 @@ export interface ContextHost {
 
 export interface ContextStore {
   get(key: string): Promise<unknown>;
+  /** `undefined` removes the key. */
   put(key: string, value: unknown): Promise<void>;
 }
 
@@ -155,7 +156,8 @@ export function memoryContextStore(): ContextStore & {
     data,
     get: async (k) => structuredClone(data.get(k)),
     put: async (k, v) => {
-      data.set(k, structuredClone(v));
+      if (v === undefined) data.delete(k);
+      else data.set(k, structuredClone(v));
     },
   };
 }
@@ -184,6 +186,8 @@ export interface ContextOptions {
   now?: () => string;
   /** Between the context and the user's text. */
   separator?: string;
+  /** Turn records kept per conversation (to replay a resend); older ones are removed. Default 20. */
+  keepTurns?: number;
 }
 
 export interface SendResult {
@@ -252,6 +256,7 @@ const NO_DRIFT: StableDelta = { changes: [], driftTokens: 0 };
 const key = {
   state: (c: string) => `context/${c}`,
   turn: (c: string, m: string) => `context/${c}/turn/${m}`,
+  turns: (c: string) => `context/${c}/turns`,
   trace: (c: string) => `context/${c}/trace`,
 };
 
@@ -270,6 +275,17 @@ export function createContext(options: ContextOptions): ContextEngine {
   const owns = options.owns ?? {};
   const now = options.now ?? (() => new Date().toISOString());
   const sep = options.separator ?? "\n\n";
+  const keepTurns = Math.max(1, options.keepTurns ?? 20);
+  /** Keep the newest `keepTurns` turn records of a conversation (called under its lock). */
+  const prune = async (conversation: string, id: string) => {
+    const list = (
+      ((await store.get(key.turns(conversation))) as string[] | undefined) ?? []
+    ).filter((x) => x !== id);
+    list.push(id);
+    for (const old of list.splice(0, Math.max(0, list.length - keepTurns)))
+      await store.put(key.turn(conversation, old), undefined);
+    await store.put(key.turns(conversation), list);
+  };
   const ids = new Set<string>();
   for (const s of sources) {
     if (ids.has(s.id)) throw new Error(`duplicate source id: ${s.id}`);
@@ -676,6 +692,7 @@ export function createContext(options: ContextOptions): ContextEngine {
           session: st.session,
         };
         await store.put(key.turn(conversation, message.id), record);
+        await prune(conversation, message.id);
         const deltaDeferred =
           db !== null && packed.omitted.some((o) => o.id === db.block.id);
         const next = recordTurn(ledger, {
