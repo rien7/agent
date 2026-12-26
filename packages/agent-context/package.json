@@ -8,17 +8,8 @@
     ".": "./src/engine.ts",
     "./core": "./src/core/index.ts",
     "./sources": "./src/sources/index.ts",
-    "./oar": "./src/oar.ts",
     "./testkit": "./src/testkit.ts",
     "./testing": "./src/testing.ts"
-  },
-  "peerDependencies": {
-    "@botiverse/oar": ">=0.159.0"
-  },
-  "peerDependenciesMeta": {
-    "@botiverse/oar": {
-      "optional": true
-    }
   },
   "dependencies": {
     "@rien7/agent-index": "workspace:*",

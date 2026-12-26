@@ -12,7 +12,7 @@
  * The engine builds these when it has resolvers or recall; their presence is
  * what makes lowered blocks retrievable. They are `@rien7/agent-tools`
  * definitions with scope `{ conversation }`; bind them with
- * `@rien7/agent-tools/oar`. Tool text describes mechanisms only.
+ * a runtime adapter (`toHostTools` in `@rien7/agent-oar`). Tool text describes mechanisms only.
  */
 
 import type { SearchIndex } from "@rien7/agent-index";

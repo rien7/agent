@@ -6,7 +6,7 @@
  *
  * The host supplies three ports:
  * - `ContextHost`: opens, resumes, prompts, compacts and closes sessions of
- *   its runtime (`@rien7/agent-context/oar` implements it for oar);
+ *   its runtime (`oarHost` in `@rien7/agent-oar` implements it for oar);
  * - `ContextSource`s: where context comes from;
  * - `ContextStore`: where the engine keeps its state (ledger, turn records,
  *   trace) as JSON.
@@ -241,7 +241,7 @@ export interface ContextEngine {
   ): Promise<Resolved>;
   /** Bring the recall index up to date (also run at every idle point). Null without recall. */
   sync(): Promise<SyncResult | null>;
-  /** Present when there are resolvers or recall: register them with every session (`toHostTools` in `@rien7/agent-tools/oar`, scope `{ conversation }`). */
+  /** Present when there are resolvers or recall: register them with every session (through the runtime adapter, scope `{ conversation }`). */
   readonly tools?: readonly ContextTool[];
   session(conversation: string): Promise<string | null>;
   ledger(conversation: string): Promise<Ledger | null>;

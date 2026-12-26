@@ -31,11 +31,6 @@ import {
   userQuestionOf,
 } from "@botiverse/oar/observe";
 import type { ContextEngine } from "@rien7/agent-context";
-import { oarHost } from "@rien7/agent-context/oar";
-import { oarDriver } from "@rien7/agent-run/oar";
-import { hostTool } from "@rien7/agent-tools/oar";
-import { type SkillDoc, type SkillSource, skillsHash } from "./skills.ts";
-import { type WriteSkillsResult, writeSkills } from "./skills-fs.ts";
 import type {
   Attached,
   AttachMeta,
@@ -43,7 +38,15 @@ import type {
   McpServerSpec,
   RuntimeAdapter,
   RuntimeWants,
-} from "./types.ts";
+} from "@rien7/agent-kit";
+import { type SkillDoc, type SkillSource, skillsHash } from "@rien7/agent-kit";
+import {
+  type WriteSkillsResult,
+  writeSkills,
+} from "@rien7/agent-kit/skills-fs";
+import { oarHost } from "./context.ts";
+import { oarDriver } from "./driver.ts";
+import { hostTool } from "./tools.ts";
 
 export interface OarAdapterOptions {
   runtime: Runtime;

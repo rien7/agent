@@ -1,7 +1,13 @@
 import { expect, test } from "bun:test";
 import { serveMcpTools } from "@botiverse/oar/mcp";
-import { defineTool, invoke, ok, renamed, s } from "../src/index.ts";
-import { hostResult, hostTool, serveTools } from "../src/oar.ts";
+import { defineTool, invoke, ok, renamed, s } from "@rien7/agent-tools";
+import {
+  annotations,
+  hostResult,
+  hostTool,
+  serveTools,
+  toHostTools,
+} from "../src/tools.ts";
 
 test("served over oar's MCP server: list, call, refuse invalid input, change tools", async () => {
   const echo = defineTool({
@@ -106,4 +112,44 @@ test("hostTool carries a bound call; image parts become MCP image content", asyn
   expect(hostResult({ result: ok(1), text: "1" })).toBe("1");
   expect(renamed(shot, "gh_shot").name).toBe("gh_shot");
   expect(() => renamed(shot, "bad name")).toThrow("invalid tool name");
+});
+
+type Scope = { agent: string; script?: boolean };
+const scope: Scope = { agent: "a1" };
+const search = defineTool({
+  name: "notes_search",
+  title: "搜索笔记",
+  description: "Search notes by words.",
+  input: s.object({
+    query: s.string({ min: 1 }).describe("words"),
+    limit: s.integer({ min: 1, max: 50 }).optional(),
+  }),
+  effect: "read",
+  idempotent: true,
+  run: ({ query, limit }, ctx: { scope: Scope }) =>
+    ok({ query, limit: limit ?? 10, agent: ctx.scope.agent }),
+});
+
+test("host tools: annotations from effects, results as text, errors as isError, no scope is denied", async () => {
+  expect(annotations(search as never)).toEqual({
+    title: "搜索笔记",
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  });
+  let current: Scope | null = scope;
+  const [host] = toHostTools([search], { scope: () => current });
+  const signal = new AbortController().signal;
+  expect(await host?.handler({ query: "a" }, { signal })).toBe(
+    '{"query":"a","limit":10,"agent":"a1"}',
+  );
+  expect(await host?.handler({}, { signal })).toMatchObject({
+    isError: true,
+  });
+  current = null;
+  expect(await host?.handler({ query: "a" }, { signal })).toMatchObject({
+    isError: true,
+    content: [{ type: "text", text: expect.stringContaining("denied") }],
+  });
 });
