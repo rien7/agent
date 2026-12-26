@@ -15,7 +15,8 @@
     "./oar": "./src/oar.ts",
     "./testing": "./src/testing.ts",
     "./testkit": "./src/testkit.ts",
-    "./skills-fs": "./src/skills-fs.ts"
+    "./skills-fs": "./src/skills-fs.ts",
+    "./external": "./src/external.ts"
   },
   "dependencies": {
     "@rien7/agent-context": "workspace:*",
@@ -27,7 +28,8 @@
   "peerDependencies": {
     "@botiverse/oar": ">=0.159.0",
     "@rien7/agent-judge": "*",
-    "@rien7/agent-memory": "*"
+    "@rien7/agent-memory": "*",
+    "@modelcontextprotocol/sdk": ">=1.32.0"
   },
   "peerDependenciesMeta": {
     "@botiverse/oar": {
@@ -38,9 +40,13 @@
     },
     "@rien7/agent-memory": {
       "optional": true
+    },
+    "@modelcontextprotocol/sdk": {
+      "optional": true
     }
   },
   "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@rien7/agent-judge": "workspace:*",
     "@rien7/agent-memory": "workspace:*"
   }
