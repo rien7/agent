@@ -27,7 +27,7 @@ The inbox is the list derived from positions. The outbox is the pending deliveri
    - `done` is where the reader marked the stream done. A stream with `settle: "done"`, such as a reminder, stays in the inbox until marked done, and new activity brings it back.
    - Reading is contiguous (a page starts after `seen`), so one number per stream is enough. Fetching an entry by ref does not move it.
 4. **Waiting on you is about unread only.**
-   - `awaits(entry, stream, reader, replied?)` decides which unread entries expect the reader. It is replaceable. By default: a message that mentions you, or, mentioning nobody, one in a two-party stream (system members do not count). A reply to a system member's entry is for that member and whoever that entry mentions.
+   - `awaits(entry, stream, reader, replied?)` decides which unread entries expect the reader. It is replaceable. By default: a message that mentions you, one that replies to your own entry, or, mentioning nobody, one in a two-party stream (system members do not count). A reply to a system member's entry is for that member and whoever that entry mentions.
    - Whether the reader answered is not inferred. A reminder to answer belongs to the run loop, as a policy at turn end.
 5. **The inbox is derived and ordered.**
    - `list(reader)` holds streams with something unread, or not yet done.
@@ -79,7 +79,7 @@ inbox.on(listener)   // appended { entry, stream, behind } | synced | sync_faile
 ```
 
 - **Stores:** `createMemoryStore()`, `createSqliteStore({ db })` (`bun:sqlite` or `node:sqlite`) and `createPgStore({ client })` (PGlite, node-postgres, Bun.sql). Every rule lives above the store port, and every backend passes `storeContract` (`/testkit`).
-- **Tools** (`@rien7/agent-tools`): `inboxTools(inbox, { prefix? })` gives `inbox_check`, `inbox_read`, `message_post` and `inbox_done`, with scope `{ reader, stream?, turn? }`.
+- **Tools** (`@rien7/agent-tools`): `inboxTools(inbox, { prefix?, files? })` gives `inbox_check`, `inbox_read`, `message_post` and `inbox_done`, with scope `{ reader, stream?, turn? }`. With `files.attach`, `message_post` takes `files`. With `files.open`, `attachment_open` gives an entry's files as local paths.
   - The scope's stream is the default target.
   - `inbox_read({ before })` pages back through history (newest that fit, oldest first) and marks nothing read.
   - `inboxText(prefix)` gives what hosts say about the inbox (a turn's text, the reminder, notices, "more" lines) naming the tools under the same prefix; `inboxToolNames(prefix)` gives the names.

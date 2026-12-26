@@ -45,7 +45,6 @@ import {
   type StreamState,
 } from "./types.ts";
 
-/** Whether `entry` expects an answer from `reader`. */
 /** Does `entry` expect `reader`? `replied`: the entry it replies to. */
 export type Awaits = (
   entry: Entry,
@@ -55,15 +54,16 @@ export type Awaits = (
 ) => boolean;
 
 /**
- * A message that mentions the reader, or, mentioning nobody, one in a
- * two-party stream. A reply to a system member's entry (a card it posted)
- * is for that member and whoever the entry mentions, unless the reply
- * mentions the reader.
+ * A message that mentions the reader, that replies to the reader's own
+ * entry, or, mentioning nobody, one in a two-party stream. A reply to a
+ * system member's entry (a card it posted) is for that member and whoever
+ * the entry mentions, unless the reply mentions the reader.
  */
 export const defaultAwaits: Awaits = (entry, stream, reader, replied) => {
   if (entry.kind !== "message" || entry.author.id === reader) return false;
   const mentioned = (entry.mentions ?? []).includes(reader);
   if (mentioned) return true;
+  if (replied?.author.id === reader) return true;
   if (replied?.author.kind === "system" && replied.author.id !== reader)
     return (replied.mentions ?? []).includes(reader);
   if (entry.mentions?.length) return false;
