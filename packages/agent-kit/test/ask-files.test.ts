@@ -70,6 +70,50 @@ async function rig(o: { stream?: Stream; files?: InboxFiles } = {}) {
 }
 
 describe("ask_person", () => {
+  test("an answer given while no process ran is shown once the next one starts", async () => {
+    const store = createMemoryStore();
+    const boot = async () => {
+      const inbox = createInbox({ store, actions: askActions });
+      const agent = await createAgent({
+        id: "a",
+        inbox,
+        runtime: scriptedAdapter(),
+        chat: "chat",
+        ...fast,
+      });
+      await agent.start();
+      return { inbox, agent };
+    };
+    const first = await boot();
+    await first.inbox.saveStream(room("chat", ["p"]));
+    await first.inbox.append(
+      "chat",
+      { author: "p", body: { text: "which one?" } },
+      { basis: null },
+    );
+    await until(() => first.agent.run.current()?.state === "active", "turn");
+    await first.agent.call("ask_person", {
+      question: "Which colour?",
+      options: ["Red", "Blue"],
+    });
+    await first.agent.close();
+    const [ask] = await asksIn(first.inbox, "chat");
+    await answerAsk(first.inbox, "chat", {
+      ask: ask?.ask as never,
+      seq: ask?.seq as number,
+      by: "p",
+      choice: "1",
+    });
+    expect((await asksIn(first.inbox, "chat"))[0]?.ask.done).toBeUndefined();
+    const second = await boot();
+    await until(
+      async () =>
+        (await asksIn(second.inbox, "chat"))[0]?.ask.done === "answered",
+      "marked after restart",
+    );
+    await second.agent.close();
+  });
+
   test("asks as the agent's message, returns at once; the reply wakes it and the ask shows the outcome", async () => {
     const r = await rig();
     await r.inbox.append(

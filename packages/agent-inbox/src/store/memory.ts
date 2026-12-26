@@ -19,6 +19,10 @@ interface State {
   externals: Map<string, ExternalRef>;
   deliveries: Delivery[];
   cursors: Map<string, Cursor>;
+  rev: number;
+  /** Every entry, in rev order: [stream, seq]. */
+  log: [string, number][];
+  positions: Map<string, number>;
 }
 
 const empty = (): State => ({
@@ -28,6 +32,9 @@ const empty = (): State => ({
   externals: new Map(),
   deliveries: [],
   cursors: new Map(),
+  rev: 0,
+  log: [],
+  positions: new Map(),
 });
 
 const copy = <T>(v: T): T => structuredClone(v);
@@ -80,8 +87,26 @@ export function createMemoryStore(): InboxStore {
       list.push(copy(entry));
       s.entries.set(entry.stream, list);
       s.ids.set(entry.id, [entry.stream, entry.seq]);
+      s.log.push([entry.stream, entry.seq]);
       st.seq = entry.seq;
       st.lastAt = entry.at;
+    },
+    async nextRev() {
+      s.rev += 1;
+      return s.rev;
+    },
+    async changes(after, limit) {
+      const out: Entry[] = [];
+      for (const [stream, seq] of s.log) {
+        const e = s.entries.get(stream)?.[seq - 1];
+        if (!e || e.rev <= after) continue;
+        out.push(copy(e));
+        if (out.length >= limit) break;
+      }
+      return out;
+    },
+    async head() {
+      return s.rev;
     },
     async entries(stream, q) {
       const after = q.after ?? 0;
@@ -171,6 +196,12 @@ export function createMemoryStore(): InboxStore {
     },
     async saveCursor(c) {
       s.cursors.set(JSON.stringify([c.reader, c.stream]), copy(c));
+    },
+    async position(name) {
+      return s.positions.get(name) ?? null;
+    },
+    async savePosition(name, rev) {
+      s.positions.set(name, rev);
     },
   });
 

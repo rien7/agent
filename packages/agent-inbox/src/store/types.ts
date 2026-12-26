@@ -5,7 +5,9 @@
  * `storeContract` (`/testkit`).
  *
  * Writers of one stream are serialised by `lock`, so the held check and the
- * seq it allocates hold across connections.
+ * seq it allocates hold across connections. `nextRev` serialises every
+ * writer until commit, so revs become visible in order: a reader of
+ * `changes` never sees rev n + 1 while rev n is still to come.
  */
 
 import type {
@@ -42,8 +44,14 @@ export interface InboxTx {
   /** Streams the member belongs to. */
   streamsOf(member: string): Promise<string[]>;
 
+  /** The next rev, held by this transaction until it ends. */
+  nextRev(): Promise<number>;
   /** Append; `entry.seq` must be the stream's seq + 1. Sets the stream's seq and lastAt. */
   insert(entry: Entry): Promise<void>;
+  /** Entries with rev greater than `after`, in rev order. */
+  changes(after: number, limit: number): Promise<Entry[]>;
+  /** The last rev written; 0 when nothing was. */
+  head(): Promise<number>;
   entries(stream: string, query: EntryQuery): Promise<Entry[]>;
   entry(stream: string, seq: number): Promise<Entry | null>;
   byId(id: string): Promise<Entry | null>;
@@ -75,6 +83,10 @@ export interface InboxTx {
 
   cursor(reader: string, stream: string): Promise<Cursor | null>;
   saveCursor(cursor: Cursor): Promise<void>;
+
+  /** A consumer's position: the last rev it handled. */
+  position(name: string): Promise<number | null>;
+  savePosition(name: string, rev: number): Promise<void>;
 }
 
 export interface InboxStore {
