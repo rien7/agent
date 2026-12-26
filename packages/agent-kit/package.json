@@ -14,7 +14,8 @@
     "./screen": "./src/plugins/screen.ts",
     "./oar": "./src/oar.ts",
     "./testing": "./src/testing.ts",
-    "./testkit": "./src/testkit.ts"
+    "./testkit": "./src/testkit.ts",
+    "./skills-fs": "./src/skills-fs.ts"
   },
   "dependencies": {
     "@rien7/agent-context": "workspace:*",
