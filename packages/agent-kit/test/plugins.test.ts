@@ -25,10 +25,10 @@ import {
   asyncTool,
   createAgent,
   type KeyValue,
-  reminders,
   withPrefix,
 } from "../src/index.ts";
 import { oarAdapter } from "../src/oar.ts";
+import { reminders } from "../src/plugins/reminders.ts";
 import { scriptedAdapter } from "../src/testing.ts";
 
 const until = async (
@@ -111,7 +111,7 @@ describe("one call path", () => {
     const events: [ToolEvent["kind"], string, string | undefined][] = [];
     const observed: string[] = [];
     const r = await rig({
-      tools: {
+      calls: {
         policies: [denyNames([{ match: /^danger$/, reason: "not here" }])],
         onEvent: (e, t) => events.push([e.kind, e.tool, t?.turn]),
       },
@@ -189,7 +189,7 @@ describe("one call path", () => {
       runtime: adapter,
       chat: "chat",
       ...fast,
-      tools: { policies: [denyNames([{ match: /^danger$/, reason: "no" }])] },
+      calls: { policies: [denyNames([{ match: /^danger$/, reason: "no" }])] },
       plugins: [
         plugin("p", {
           tools: [{ tools: [echo("danger")], scope: () => ({}) }],
@@ -210,7 +210,7 @@ describe("approval", () => {
   test("a held tool call and a runtime request go to one approve", async () => {
     const asked: ApprovalRequest[] = [];
     const r = await rig({
-      tools: {
+      calls: {
         policies: [
           holdWhen({
             match: (t) => t.effect === "write",
@@ -261,6 +261,54 @@ describe("approval", () => {
   });
 });
 
+describe("capabilities without a plugin", () => {
+  test("tools given to the agent directly: single tools on the turn's scope, sets on theirs, through the one call path", async () => {
+    const seen: unknown[] = [];
+    const scoped = defineTool({
+      name: "where",
+      description: "the scope",
+      input: s.object({}),
+      effect: "read",
+      run: (_i, c) => {
+        seen.push(c.scope);
+        return ok({});
+      },
+    }) as Tool<unknown>;
+    const events: string[] = [];
+    const r = await rig({
+      tools: [
+        echo("solo"),
+        { tools: [scoped], scope: (t) => ({ only: t.agent }) },
+      ],
+      calls: { onEvent: (e) => events.push(`${e.kind}:${e.tool}`) },
+    });
+    await r.turn();
+    const names = r.agent.tools().map((t) => t.tool.name);
+    expect(names).toEqual(expect.arrayContaining(["solo", "where"]));
+    expect((await r.agent.call("solo", { text: "x" })).text).toBe("solo:x");
+    await r.agent.call("where", {});
+    expect(seen).toEqual([{ only: "a" }]);
+    expect(events).toContain("started:solo");
+    await r.end();
+    await r.agent.close();
+  });
+
+  test("a name given twice fails; two screens fail", async () => {
+    await expect(
+      rig({
+        tools: [echo("x")],
+        plugins: [plugin("p", { tools: [echo("x")] })],
+      }),
+    ).rejects.toThrow("two tools are named x");
+    const scr = async () => ["skip" as const];
+    await expect(
+      rig({
+        plugins: [plugin("s1", { screen: scr }), plugin("s2", { screen: scr })],
+      }),
+    ).rejects.toThrow("two plugins give a screen");
+  });
+});
+
 describe("plugin services", () => {
   test("kv is namespaced by agent and plugin; reminders keep theirs there", async () => {
     const spaces = new Map<string, KeyValue>();
@@ -288,7 +336,6 @@ describe("plugin services", () => {
       "a/x/more",
       "a/reminders",
       "a/receipts",
-      "a/journal",
     ]);
     await r.turn();
     await r.agent.call("remind", {
@@ -414,7 +461,7 @@ describe("runtime wants", () => {
 describe("tool shapes", () => {
   test("discoverable sets sit behind the catalog; inner calls still meet the policies", async () => {
     const r = await rig({
-      tools: {
+      calls: {
         policies: [denyNames([{ match: /^hidden_b$/, reason: "no b" }])],
       },
       plugins: [

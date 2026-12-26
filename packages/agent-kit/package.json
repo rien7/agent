@@ -6,6 +6,12 @@
   "license": "MIT",
   "exports": {
     ".": "./src/index.ts",
+    "./crew": "./src/plugins/crew.ts",
+    "./memory": "./src/plugins/memory.ts",
+    "./reminders": "./src/plugins/reminders.ts",
+    "./journal": "./src/plugins/journal.ts",
+    "./asks": "./src/plugins/asks.ts",
+    "./screen": "./src/plugins/screen.ts",
     "./oar": "./src/oar.ts",
     "./testing": "./src/testing.ts",
     "./testkit": "./src/testkit.ts"
@@ -14,17 +20,27 @@
     "@rien7/agent-context": "workspace:*",
     "@rien7/agent-inbox": "workspace:*",
     "@rien7/agent-index": "workspace:*",
-    "@rien7/agent-judge": "workspace:*",
-    "@rien7/agent-memory": "workspace:*",
     "@rien7/agent-run": "workspace:*",
     "@rien7/agent-tools": "workspace:*"
   },
   "peerDependencies": {
-    "@botiverse/oar": ">=0.159.0"
+    "@botiverse/oar": ">=0.159.0",
+    "@rien7/agent-judge": "*",
+    "@rien7/agent-memory": "*"
   },
   "peerDependenciesMeta": {
     "@botiverse/oar": {
       "optional": true
+    },
+    "@rien7/agent-judge": {
+      "optional": true
+    },
+    "@rien7/agent-memory": {
+      "optional": true
     }
+  },
+  "devDependencies": {
+    "@rien7/agent-judge": "workspace:*",
+    "@rien7/agent-memory": "workspace:*"
   }
 }

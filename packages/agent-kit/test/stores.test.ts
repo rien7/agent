@@ -19,9 +19,9 @@ import {
   memoryKv,
   pgKv,
   prefixKv,
-  reminders,
   sqliteKv,
 } from "../src/index.ts";
+import { reminders } from "../src/plugins/reminders.ts";
 import { scriptedAdapter } from "../src/testing.ts";
 import { kvContract } from "../src/testkit.ts";
 

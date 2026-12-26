@@ -38,19 +38,20 @@ import type { Judge } from "@rien7/agent-judge";
 import {
   askActions,
   createAgent,
-  crew,
   fileCache,
   inboxApprove,
-  type Journal,
-  judgeScreen,
   localFiles,
-  memory,
   memoryKv,
   prefixKv,
-  reminders,
   sqliteKv,
 } from "@rien7/agent-kit";
+import { asks } from "@rien7/agent-kit/asks";
+import { crew } from "@rien7/agent-kit/crew";
+import { type JournalPlugin, journal } from "@rien7/agent-kit/journal";
+import { memory } from "@rien7/agent-kit/memory";
 import { oarAdapter } from "@rien7/agent-kit/oar";
+import { reminders } from "@rien7/agent-kit/reminders";
+import { screen } from "@rien7/agent-kit/screen";
 import type { MemoryStore } from "@rien7/agent-memory";
 import type { Run } from "@rien7/agent-run";
 import type { Crew } from "@rien7/agent-run/crew";
@@ -91,7 +92,7 @@ export interface PersonalAgent {
   run: Run;
   crew: Crew;
   engine: ContextEngine;
-  journal: Journal | undefined;
+  journal: Pick<JournalPlugin, "list" | "get" | "screens">;
   chat: string;
   call(name: string, input: unknown): Promise<CallOutcome>;
   toolNames: string[];
@@ -130,13 +131,7 @@ export async function createPersonalAgent(
   await approvals.ready;
 
   const team = crew(o.maxWorkers ? { max: o.maxWorkers } : {});
-  const screen = o.screen
-    ? judgeScreen({
-        judge: o.screen.judge,
-        instructions: o.screen.instructions,
-        store: prefixKv(store, "screen/"),
-      })
-    : undefined;
+  const turns = journal();
   const agent = await createAgent({
     id,
     conversation: "lead",
@@ -152,23 +147,9 @@ export async function createPersonalAgent(
           },
         }
       : {}),
-    ...(screen
-      ? {
-          run: { screen },
-          // What waits on the agent wakes it; other activity in a group is screened.
-          wake: {
-            ...(o.screen?.windowMs === undefined
-              ? {}
-              : { screenWindowMs: o.screen.windowMs }),
-            classify: (item) =>
-              item.waiting > 0
-                ? "person"
-                : item.kind === "group"
-                  ? "screen"
-                  : "never",
-          },
-        }
-      : {}),
+    ...(o.screen?.windowMs === undefined
+      ? {}
+      : { wake: { screenWindowMs: o.screen.windowMs } }),
     runtime: oarAdapter({
       runtime: o.runtime,
       installation: o.installation,
@@ -180,6 +161,18 @@ export async function createPersonalAgent(
       memory(o.memoryStore ? { store: o.memoryStore } : {}),
       reminders(),
       team,
+      asks(),
+      turns,
+      // Activity in a group nothing there waits on goes to the judge first.
+      ...(o.screen
+        ? [
+            screen({
+              judge: o.screen.judge,
+              instructions: o.screen.instructions,
+              when: (item) => item.kind === "group",
+            }),
+          ]
+        : []),
     ],
   });
 
@@ -188,7 +181,7 @@ export async function createPersonalAgent(
     run: agent.run,
     crew: team.crew(),
     engine: agent.engine,
-    journal: agent.journal,
+    journal: turns,
     chat: CHAT,
     call: agent.call,
     toolNames: agent.tools().map((t) => t.tool.name),

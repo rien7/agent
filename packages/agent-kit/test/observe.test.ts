@@ -10,10 +10,10 @@ import {
   answerAsk,
   asksIn,
   createAgent,
-  crew,
   inboxApprove,
   memoryKv,
 } from "../src/index.ts";
+import { crew } from "../src/plugins/crew.ts";
 import { scriptedAdapter } from "../src/testing.ts";
 
 const until = async (
