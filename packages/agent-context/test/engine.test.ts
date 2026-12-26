@@ -439,3 +439,55 @@ describe("engine: references and recall", () => {
     });
   });
 });
+
+describe("a recorded session this process does not hold", () => {
+  const surface: Surface = {
+    opening: { mode: "append", refresh: "next_compaction" },
+    window: 128_000,
+  };
+  /** A host that holds only what it opened or resumed: a process of its own. */
+  const processHost = (resume: boolean) => {
+    const host = scriptedHost(surface, { resume });
+    const held = new Set<string>();
+    const open = host.open;
+    host.open = async (r) => {
+      const id = await open(r);
+      held.add(id);
+      return id;
+    };
+    const again = host.resume;
+    if (again)
+      host.resume = async (r) => {
+        await again(r);
+        held.add(r.session);
+      };
+    host.holds = (id) => held.has(id);
+    return host;
+  };
+
+  test.each([
+    [true, "is resumed"],
+    [false, "is replaced by a new one"],
+  ] as const)("with resume %p it %s", async (resume) => {
+    const store = memoryContextStore();
+    const first = processHost(resume);
+    const a = createContext({ host: first, store, sources: [] });
+    await a.send("c", { id: "m1", text: "hello" });
+    const session = first.sends[0]?.session;
+    expect(session).toBeDefined();
+
+    // The next process: same store, a host that holds nothing yet.
+    const second = processHost(resume);
+    const b = createContext({ host: second, store, sources: [] });
+    await b.send("c", { id: "m2", text: "again" });
+    const sent = second.sends[0]?.session;
+    if (resume) {
+      expect(second.resumes.map((r) => r.session)).toEqual([session as string]);
+      expect(sent).toBe(session as string);
+    } else {
+      expect(second.opens).toHaveLength(1);
+      expect(sent).toBe(second.opens[0]?.session as string);
+    }
+    expect(await b.session("c")).toBe(sent as string);
+  });
+});

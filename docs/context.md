@@ -115,7 +115,7 @@ The trace (`core/trace`) is recorded from the runtime's events as they happen: t
 | `record` / `compacted` | the runtime's events; the oar host feeds them through the sink, and late events of a replaced session are ignored |
 | `resolve(ref)` | the first source that has it, for the host's resolve tool |
 
-Ports: `ContextHost { surface, open, resume?, send, compact?, close, observed }` (`oarHost` in `/oar`), `ContextStore { get, put }` (JSON; `put(key, undefined)` removes; `memoryContextStore`). Turn records exist to replay a resend, so only the newest `keepTurns` (default 20) per conversation are kept, and older ones are removed. Operations on one conversation run one at a time. Without an opening option the opening goes with the first message and again after each compaction.
+Ports: `ContextHost { surface, open, resume?, holds?, send, compact?, close, observed }` (`oarHost` in `/oar`), `ContextStore { get, put }` (JSON; `put(key, undefined)` removes; `memoryContextStore`). Turn records exist to replay a resend, so only the newest `keepTurns` (default 20) per conversation are kept, and older ones are removed. Operations on one conversation run one at a time. A host whose sessions live in its process says which it `holds` (`oarHost` does): a recorded session it does not hold, after a restart, is resumed with the current opening before it is used, and when that fails (or the host cannot resume) it is replaced by a new one, warm (a `restart` recycle). Without an opening option the opening goes with the first message and again after each compaction.
 
 ## References and recall
 
