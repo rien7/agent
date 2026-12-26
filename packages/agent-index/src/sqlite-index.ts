@@ -37,6 +37,8 @@ export function createSqliteIndex({
   /** Default: indexDefaults.sqlite.id. */
   id?: string;
 }): SearchIndex {
+  // Other processes may hold the write lock for a moment: wait, do not fail.
+  db.exec(`PRAGMA busy_timeout = ${indexDefaults.sqlite.busyTimeoutMs}`);
   db.exec(SCHEMA);
   const q = {
     docPut: db.prepare(
@@ -225,11 +227,9 @@ export function createSqliteIndex({
     },
     async clear(source) {
       tx(() => {
-        for (const r of db
-          .prepare("SELECT key FROM idx_doc WHERE source = ?")
-          .all(source) as { key: string }[]) {
-          drop(source, r.key);
-        }
+        db.prepare(
+          "DELETE FROM idx_fts WHERE rowid IN (SELECT rid FROM idx_chunk WHERE source = ?)",
+        ).run(source);
         db.prepare("DELETE FROM idx_chunk WHERE source = ?").run(source);
         db.prepare("DELETE FROM idx_doc WHERE source = ?").run(source);
         db.prepare("DELETE FROM idx_state WHERE source = ?").run(source);

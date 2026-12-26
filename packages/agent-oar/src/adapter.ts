@@ -292,14 +292,13 @@ function skillPlacer(o: NonNullable<OarAdapterOptions["skills"]>) {
       if (skills) u.set(conversation, skills);
       else u.delete(conversation);
       try {
-        const metas = (
-          await Promise.all([...u.values()].map((s) => s.list()))
-        ).flat();
-        const hash = skillsHash(metas);
+        const sources = [...u.values()];
+        const lists = await Promise.all(sources.map((s) => s.list()));
+        const hash = skillsHash(lists.flat());
         if (last.get(dir) === hash) return;
         const docs = new Map<string, SkillDoc>();
-        for (const s of u.values())
-          for (const m of await s.list()) {
+        for (const [i, s] of sources.entries())
+          for (const m of lists[i] ?? []) {
             if (docs.has(m.name)) continue;
             const d = await s.read(m.name);
             if (d) docs.set(d.name, d);

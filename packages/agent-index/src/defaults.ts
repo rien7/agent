@@ -9,6 +9,8 @@ export const indexDefaults = {
   sqlite: {
     /** The index's id. */
     id: "sqlite",
+    /** `PRAGMA busy_timeout` (ms): wait this long for another process's write lock. */
+    busyTimeoutMs: 5000,
   },
   /** `createPgIndex` (`PgIndexOptions`); its default id is `pg:<prefix>`. */
   pg: {

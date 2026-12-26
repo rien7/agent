@@ -3,7 +3,8 @@
  * `SKILL.md` and its files.
  *
  * - `dirSkills(dir)`: a source over such a directory (a host's, an outside
- *   plugin's `skills/`). Read again on every `list`, so edits show.
+ *   plugin's `skills/`). Edits show: each use looks at the files' sizes and
+ *   times, and reads again only a folder that changed.
  * - `writeSkills(dir, skills)`: puts skills where a runtime finds them
  *   itself. Only what it wrote is ever changed or removed: a manifest
  *   (`.agent-skills.json`) records it; a folder of someone else's with the
@@ -65,6 +66,24 @@ async function readSkill(folder: string): Promise<SkillDoc | null> {
   });
 }
 
+/** A folder's files as they stand (names, sizes, times): it changed if this did. */
+async function signatureOf(folder: string): Promise<string> {
+  const parts: string[] = [];
+  const walk = async (d: string) => {
+    for (const e of await readdir(d, { withFileTypes: true })) {
+      if (e.name.startsWith(".")) continue;
+      const path = join(d, e.name);
+      if (e.isDirectory()) await walk(path);
+      else if (e.isFile()) {
+        const s = await stat(path);
+        parts.push(`${relative(folder, path)}:${s.size}:${s.mtimeMs}`);
+      }
+    }
+  };
+  await walk(folder);
+  return parts.sort().join("\n");
+}
+
 /**
  * The skills under `dir` (each `<dir>/<folder>/SKILL.md`). A folder whose
  * skill does not parse or check is skipped and reported (`onSkip`).
@@ -73,21 +92,45 @@ export function dirSkills(
   dir: string,
   o: { onSkip?: (folder: string, reason: string) => void } = {},
 ): SkillSource {
+  /** Each folder as last read, by its signature. */
+  const cache = new Map<string, { sig: string; doc: SkillDoc | null }>();
+  /** Which folder each skill was in at the last `list`. */
+  let folders = new Map<string, string>();
+  /** A folder's skill, read again only when its files changed. */
+  const folderSkill = async (folder: string): Promise<SkillDoc | null> => {
+    const path = join(dir, folder);
+    const sig = await signatureOf(path);
+    const had = cache.get(folder);
+    if (had?.sig === sig) return had.doc;
+    const doc = await readSkill(path);
+    cache.set(folder, { sig, doc });
+    if (!doc) o.onSkip?.(folder, "no SKILL.md with a name and description");
+    return doc;
+  };
   const load = async () => {
     const out = new Map<string, SkillDoc>();
+    const where = new Map<string, string>();
     const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    const present = new Set<string>();
     for (const e of entries) {
       if (!e.isDirectory() || e.name.startsWith(".")) continue;
+      present.add(e.name);
       try {
-        const d = await readSkill(join(dir, e.name));
-        if (!d) o.onSkip?.(e.name, "no SKILL.md with a name and description");
-        else if (out.has(d.name))
+        const d = await folderSkill(e.name);
+        if (!d) continue;
+        if (out.has(d.name))
           o.onSkip?.(e.name, `another folder has skill ${d.name}`);
-        else out.set(d.name, d);
+        else {
+          out.set(d.name, d);
+          where.set(d.name, e.name);
+        }
       } catch (err) {
+        cache.delete(e.name);
         o.onSkip?.(e.name, err instanceof Error ? err.message : String(err));
       }
     }
+    for (const f of cache.keys()) if (!present.has(f)) cache.delete(f);
+    folders = where;
     return out;
   };
   return {
@@ -99,7 +142,15 @@ export function dirSkills(
           hash: d.hash,
         }),
       ),
-    read: async (name) => (await load()).get(name) ?? null,
+    async read(name) {
+      // Its own folder, if it is still that skill; else everything again.
+      const folder = folders.get(name);
+      if (folder) {
+        const d = await folderSkill(folder).catch(() => null);
+        if (d?.name === name) return d;
+      }
+      return (await load()).get(name) ?? null;
+    },
   };
 }
 
