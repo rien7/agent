@@ -25,6 +25,7 @@ import type {
   ToolEvent,
   ToolPolicy,
 } from "@rien7/agent-tools";
+import type { Agent, AgentOptions, KitOptions } from "./agent.ts";
 
 /** The one scope every plugin's tools are derived from: the turn running now. */
 export interface TurnScope {
@@ -185,9 +186,14 @@ export interface PluginContext {
   toolsChanged(): Promise<void>;
   /** Aborts when the agent closes. */
   signal: AbortSignal;
-  /** Build another participant on the same runtime (a worker, say). */
-  assemble(spec: AssembleSpec): Promise<Assembled>;
+  /** Another agent on the same kit (stores, runtime, policies, approve): a crew's worker, say. Not started. */
+  spawn(options: SpawnOptions): Promise<Agent>;
 }
+
+/** An agent's own options; the kit's come from the agent that spawns it (`runtime` may be its own). */
+export type SpawnOptions = Omit<AgentOptions, keyof KitOptions> & {
+  runtime?: RuntimeAdapter;
+};
 
 /** What a plugin adds. Every part is optional. */
 export interface PluginParts {
