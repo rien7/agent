@@ -266,6 +266,11 @@ const conversationOf = (task: string) => `task:${task}`;
  */
 export const taskWaiting = (id: string) => ({ task_waiting: { id } });
 export const taskResumed = (id: string) => ({ task_resumed: { id } });
+/** Data for an entry that stops the task (a person refused and stopped it from an ask elsewhere); `by` names who. */
+export const taskStopped = (by?: string) => ({
+  task: "cancelled",
+  ...(by ? { by } : {}),
+});
 
 const waitOf = (e: { data?: Record<string, unknown> }) =>
   (e.data?.task_waiting as { id?: string } | undefined)?.id;
@@ -397,6 +402,11 @@ export function createCrew(options: CrewOptions): Crew {
     const off = inbox.on((ev) => {
       if (ev.kind !== "appended" || ev.stream.id !== id) return;
       const body = ev.entry.body;
+      // Stopped from elsewhere (an ask's "deny and stop", a UI): the record says so.
+      if (reportOf(body) === "cancelled" && ev.entry.author.id !== lead) {
+        void halt(id).catch((err) => report(id, err));
+        return;
+      }
       const pending = waitOf(body);
       const settled = resumeOf(body);
       if (pending || settled) {
@@ -480,6 +490,17 @@ export function createCrew(options: CrewOptions): Crew {
         );
     }
     await changed(id);
+  }
+
+  /** Stop a task's live worker, after the record says it is stopped. */
+  async function halt(id: string) {
+    const qi = queue.indexOf(id);
+    if (qi >= 0) queue.splice(qi, 1);
+    const w = live.get(id);
+    if (w) {
+      await w.stop().catch((e) => report(id, e));
+      await retire(id);
+    } else await changed(id);
   }
 
   async function retire(id: string) {
@@ -636,11 +657,7 @@ export function createCrew(options: CrewOptions): Crew {
         },
         { basis: null },
       );
-      const w = live.get(id);
-      if (w) {
-        await w.stop().catch((e) => report(id, e));
-        await retire(id);
-      } else await changed(id);
+      await halt(id);
     },
 
     async timeline(task, o = {}) {
