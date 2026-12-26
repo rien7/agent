@@ -274,3 +274,23 @@ function duplicates(
   }
   return out.slice(0, policy.maxDuplicates);
 }
+
+/** One line for a finding, for a hint to the agent. */
+export function findingText(f: Finding): string {
+  switch (f.kind) {
+    case "entry_over_budget":
+      return `The entry note is ${f.tokens} tokens, over its ${f.budget}: move detail into notes.`;
+    case "note_too_large":
+      return `${f.path} is ${f.tokens} tokens, over ${f.budget}: split or shorten it.`;
+    case "stray_file":
+      return `${f.path} is outside the layout: move it under notes/ or remove it.`;
+    case "duplicate":
+      return `${f.exact ? "Repeated" : "Nearly repeated"} line in ${[...new Set(f.lines.map((l) => l.path))].join(", ")}: keep one.`;
+    case "duplicate_shared":
+      return `A line in ${f.path} repeats the shared space: remove it.`;
+    case "unsourced":
+      return `A line in ${f.path} has no source: confirm it or remove it.`;
+    case "stale":
+      return `${f.path} has not changed or been confirmed for ${f.days} days: check it is still true.`;
+  }
+}

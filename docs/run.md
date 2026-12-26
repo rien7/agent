@@ -74,7 +74,9 @@ The numbers are defaults, carried over from agent-center and Raft; each is an op
   - Not while it waits on a person: an entry with `taskWaiting(id)` as its data in the task stream makes the task `waiting` (no reminder, no failure, `[waiting, …]` in the lead's list) until one with `taskResumed(id)` arrives there. Whoever asks for the worker writes them (the kit's approvals do); the crew only reads them.
   - `start()` picks up unfinished tasks after a restart. A worker with nothing to wake it is told the task was interrupted.
 
-**Watching a task.** The task stream is its record, so a UI reads it without being a member (`history` asks for no reader; who may see a task is the host's rule, such as whoever sees its `origin`). `crew.timeline(task, { before?, limit? })` reads it as items `{ seq, at, kind, text, by }`: `brief`, `instruction` (the lead's later messages), `progress`, `question`, `done`, `failed`, `waiting` / `resumed`, `stopped`, `restarted`. Metadata and text only, no tool calls. A person stops a task with `crew.stop(task, reason, { by })`, which the timeline shows. There is no way for people to talk to a worker: what they want goes to the lead, in the origin, and the lead says it with `task_send`.
+**Reopening.** A message to a finished task (done, failed or stopped) reopens it. `task_send` to it, or `crew.send`, writes the message with `data.task: "reopened"`. The task queues again, and its worker comes back on the same conversation, so it picks up where it left off and reports as before.
+
+**Watching a task.** The task stream is its record, so a UI reads it without being a member (`history` asks for no reader; who may see a task is the host's rule, such as whoever sees its `origin`). `crew.timeline(task, { before?, limit? })` reads it as items `{ seq, at, kind, text, by }`: `brief`, `instruction` (the lead's later messages), `progress`, `question`, `done`, `failed`, `waiting` / `resumed`, `stopped`, `restarted`, `reopened`. Metadata and text only, no tool calls. A person stops a task with `crew.stop(task, reason, { by })`, which the timeline shows. There is no way for people to talk to a worker: what they want goes to the lead, in the origin, and the lead says it with `task_send`.
 
 Options:
 - `profiles` (name → description): the lead picks one at `task_start({ profile })`, and it is kept in the brief's data;
@@ -99,7 +101,8 @@ run.focus()        // for inboxSource({ focus: () => run.focus() })
 run.background(name, task) / current() / on(listener)
 ```
 
-- **Driver port:** `{ bind, events, steer(text, images?), abort, close }`. It reports `activity`, `turn_ended`, `approval`, `approval_answered` and `exited` for the root agent.
+- **Driver port:** `{ bind, events, steer(text, images?), abort, close }`. It reports `activity`, `turn_ended`, `approval`, `approval_answered`, `exited` and `usage` for the root agent. `usage` is a running total since the session was opened here, tagged with the `session`. oar's `total` is used where the runtime has one, because it covers sub-agents; otherwise the root's `tokens`.
+- **Usage and time.** The run takes each session's growth past its last total. It emits that as `usage` events (`turn: null` between turns), and sums it per turn into `TurnEnd.usage`. `TurnEnd.ms` is the time from the send to the end. `addUsage(a, b)` adds two counts.
   - `/oar` has `oarDriver({ engine, live, conversation })`. It follows the engine's current session, and on a new session it replays that session's retained events, so a turn that ended before the bind is not missed.
   - `/testkit` has `driverContract`; `/testing` has `scriptedDriver`.
 - **Words:** what the run says (a turn's text, notices, the default reminder) comes from `inboxText()` of `@rien7/agent-inbox`; pass `words: inboxText(prefix)` (and `answerReminder({ text })` in your own policies) when the tools have a prefix.

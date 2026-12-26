@@ -56,6 +56,7 @@ import {
   toolCatalog,
 } from "@rien7/agent-tools";
 import { askPersonTool, watchAgentAsks } from "./ask-person.ts";
+import { createJournal, type Journal } from "./journal.ts";
 import { createReceipts, hasReceipts, type Receipts } from "./receipts.ts";
 import { prefixKv } from "./stores.ts";
 import type {
@@ -360,8 +361,18 @@ export async function assemble(
           signal: r.signal,
         })
     : undefined;
+  const journal =
+    spec.journal === false
+      ? undefined
+      : createJournal(kvOf(kit, `${spec.agent}/journal`), {
+          ...(spec.journal?.keep === undefined
+            ? {}
+            : { keep: spec.journal.keep }),
+          now,
+        });
   const onEvent = (e: ToolEvent) => {
     const t = spec.turn();
+    if (journal) quiet(() => journal.tool(e, t));
     quiet(() => kit.tools?.onEvent?.(e, t));
     for (const o of toolObservers) quiet(() => o(e, t));
   };
@@ -461,7 +472,9 @@ export async function assemble(
     ...(answer ? { answer } : {}),
     ...(describe ? { describe } : {}),
     ...(answerQuestion ? { answerQuestion } : {}),
+    ...(journal ? { journal } : {}),
     observeRun: (e) => {
+      if (journal) quiet(() => journal.run(e));
       for (const o of runObservers) quiet(() => o(e));
     },
     async start() {
@@ -509,6 +522,8 @@ export interface AgentOptions extends KitOptions {
   trace?: boolean;
   /** Receipts for writes within a turn; default true. */
   receipts?: boolean;
+  /** Its recent turns, kept to go over (`agent.journal`); default the last 50. */
+  journal?: false | { keep?: number };
   runStore?: RunStore;
   wake?: Partial<WakePolicy>;
   /** Turn policies after the plugins' (which always come first); default: an answer reminder, transient retries. */
@@ -545,6 +560,8 @@ export interface Agent {
   tools(): readonly BoundTool[];
   /** Call any of its tools as the current turn (tests, or another binding): the same path as the runtime's. */
   call(name: string, input: unknown): Promise<CallOutcome>;
+  /** Its recent turns (absent with `journal: false`). */
+  journal?: Journal;
   /** Answer a runtime permission request `approve` left pending (when the runtime can). */
   answer(requestId: string, decision: RuntimeDecision): Promise<void>;
   start(): Promise<void>;
@@ -586,6 +603,7 @@ export async function createAgent(o: AgentOptions): Promise<Agent> {
     ...(o.recall === undefined ? {} : { recall: o.recall }),
     ...(o.trace === undefined ? {} : { trace: o.trace }),
     ...(o.receipts === undefined ? {} : { receipts: o.receipts }),
+    ...(o.journal === undefined ? {} : { journal: o.journal }),
   });
   const words = inboxText(
     o.inboxTools === false ? "" : (o.inboxTools?.prefix ?? ""),
@@ -707,6 +725,7 @@ export async function createAgent(o: AgentOptions): Promise<Agent> {
     engine: a.engine,
     tools: a.tools,
     call: a.call,
+    ...(a.journal ? { journal: a.journal } : {}),
     async start() {
       await a.start();
       await theRun.start();
