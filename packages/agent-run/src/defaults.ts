@@ -12,8 +12,8 @@ export const runDefaults = {
     tickMs: 10 * 60_000,
     /** Sends of a committed turn after restarts before giving up. */
     recoverAttempts: 2,
-    /** A screen taking longer fails. */
-    screenTimeoutMs: 10_000,
+    /** A screen taking longer is aborted; what it decided by then counts. Longer than one judge call with its retries (`judgeDefaults.http.deadlineMs`). */
+    screenTimeoutMs: 30_000,
     /** The verdict when the screen fails or times out (screened items are not addressed to the reader). */
     screenOnError: "skip",
     /** Screened-out entries shown at the next turn. */
@@ -46,7 +46,7 @@ export const runDefaults = {
     /** Turn failures that pass, so the turn is resent. */
     failures: ["rate_limited", "overloaded", "provider", "runtime_exited"],
     /** The wait before each resend; the last repeats. */
-    backoffMs: [30_000, 120_000, 300_000],
+    backoffMs: [30_000, 120_000],
     /** Most sends of one turn, the first included. */
     attempts: 3,
   },

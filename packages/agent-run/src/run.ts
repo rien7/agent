@@ -63,7 +63,13 @@ export interface ScreenItem {
 /** `wake`: a turn for it; `skip`: marked read for the reader, told at its next turn; `later`: screen again after this long. */
 export type ScreenVerdict = "wake" | "skip" | { laterMs: number };
 
-/** Decides, for `screen` items, whether they are worth a turn: one verdict per item, in order. */
+/**
+ * Decides, for `screen` items, whether they are worth a turn: one verdict
+ * per item, in order. When `signal` aborts (the run's `screenTimeoutMs`),
+ * return at once with what is decided: an item not decided yet can be
+ * `later`. A screen that does not return within the run's `graceMs` after
+ * the abort gets `screenOnError` for every item.
+ */
 export type Screen = (
   items: readonly ScreenItem[],
   signal: AbortSignal,
@@ -215,7 +221,7 @@ export type RunEvent =
         /** `skip`: the entries marked read. */
         from?: number;
         to?: number;
-        /** The screen failed or timed out: `verdict` is `screenOnError`. */
+        /** The screen failed, or timed out (then the items it had not decided are `later` or `screenOnError`). */
         error?: string;
       }[];
     }
@@ -555,18 +561,27 @@ export function createRun(options: RunOptions): Run {
     let timer: Timer | undefined;
     let verdicts: readonly ScreenVerdict[];
     let error: string | undefined;
+    const after = (ms: number) =>
+      new Promise<"late">((r) => {
+        timer = setTimeout(() => r("late"), ms);
+      });
     try {
-      verdicts = await Promise.race([
-        (screen as Screen)(batch, ctrl.signal),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () => reject(new Error("the screen timed out")),
-            options.screenTimeoutMs ?? runDefaults.run.screenTimeoutMs,
-          );
-        }),
+      const work = (screen as Screen)(batch, ctrl.signal);
+      let got = await Promise.race([
+        work,
+        after(options.screenTimeoutMs ?? runDefaults.run.screenTimeoutMs),
       ]);
-      if (verdicts.length !== batch.length)
+      clearTimeout(timer);
+      if (got === "late") {
+        // Timed out: what it has decided by now still counts.
+        error = "the screen timed out";
+        ctrl.abort();
+        got = await Promise.race([work, after(graceMs)]);
+        if (got === "late") throw new Error(error);
+      }
+      if (got.length !== batch.length)
         throw new Error("the screen gave a verdict per item");
+      verdicts = got;
     } catch (e) {
       ctrl.abort();
       error = e instanceof Error ? e.message : String(e);

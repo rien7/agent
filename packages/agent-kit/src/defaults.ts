@@ -56,6 +56,8 @@ export const kitDefaults = {
     retries: 3,
     /** How long each hold is. */
     retryMs: 60_000,
+    /** Judge calls at once within one screening. */
+    concurrency: 4,
   },
   /** `createJournal` and the `journal` plugin (`JournalPluginOptions`). */
   journal: {
