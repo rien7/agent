@@ -11,7 +11,9 @@ import type { CallOutcome } from "@rien7/agent-tools";
 import type {
   AttachMeta,
   BoundTool,
+  QuestionAnswer,
   RuntimeAdapter,
+  RuntimeAsk,
   RuntimeDecision,
   RuntimeWants,
 } from "./types.ts";
@@ -27,6 +29,10 @@ export interface ScriptedConversation {
   wants: RuntimeWants | undefined;
   /** Permission requests answered, in order. */
   answers: { requestId: string; decision: RuntimeDecision }[];
+  /** What a request asks (set before emitting it); absent: an approval with no details. */
+  requests: Map<string, RuntimeAsk | null>;
+  /** Questions answered, in order. */
+  replies: { requestId: string; answer: QuestionAnswer }[];
   closed: boolean;
   /** Texts sent to the runtime, in order. */
   sent(): string[];
@@ -62,6 +68,8 @@ export function scriptedAdapter(surface: Surface = SURFACE): ScriptedAdapter {
         meta,
         wants,
         answers: [],
+        requests: new Map(),
+        replies: [],
         closed: false,
         sent: () => host.sends.map((x) => x.text),
       };
@@ -73,8 +81,15 @@ export function scriptedAdapter(surface: Surface = SURFACE): ScriptedAdapter {
         setTools: async (tools) => {
           c.tools = tools;
         },
+        describe: async (id) =>
+          c.requests.has(id)
+            ? (c.requests.get(id) ?? null)
+            : { kind: "approval" },
         answer: async (requestId, decision) => {
           c.answers.push({ requestId, decision });
+        },
+        answerQuestion: async (requestId, answer) => {
+          c.replies.push({ requestId, answer });
         },
         close: async () => {
           c.closed = true;

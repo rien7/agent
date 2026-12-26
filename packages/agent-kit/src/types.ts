@@ -93,6 +93,8 @@ export interface RuntimeWants {
   mcp: readonly McpServerSpec[];
   /** Runtime-native tool names to disable, in the runtime's vocabulary. */
   deny: readonly string[];
+  /** The host answers the runtime's permission requests and questions (there is an `approve`). */
+  host?: { approvals: true; questions: true };
 }
 
 /** A runtime's answer to one of its own permission requests. */
@@ -106,8 +108,12 @@ export interface Attached {
   driver(engine: ContextEngine): Driver;
   /** The tools its sessions get (set once the engine's own tools are known; set again when they change). */
   setTools(tools: readonly BoundTool[]): Promise<void>;
+  /** What one of the runtime's own requests asks; null: nobody need be asked (the adapter serves it). */
+  describe?(requestId: string): Promise<RuntimeAsk | null>;
   /** Answer a permission request of the runtime's own (present when it can). */
   answer?(requestId: string, decision: RuntimeDecision): Promise<void>;
+  /** Answer a question of the runtime's own (present when it can). */
+  answerQuestion?(requestId: string, answer: QuestionAnswer): Promise<void>;
   /** Close its sessions and whatever serves its tools. */
   close(): Promise<void>;
 }
@@ -130,27 +136,91 @@ export interface RuntimeAdapter {
   carries?: { mcp?: true; deny?: true };
 }
 
-/** One approval for both kinds of hold: a kit tool's policy, or the runtime's own request. */
-export type ApprovalRequest =
-  | {
-      kind: "tool";
-      turn: TurnScope;
-      tool: Tool<unknown>;
-      call: CallInfo;
-      reason: string;
-      details?: unknown;
-      signal: AbortSignal;
-    }
-  | {
-      kind: "runtime";
-      agent: string;
-      turn: TurnScope | null;
-      requestId: string;
-      /** The runtime's kind of request. */
-      type: string;
-    };
+/** A question a runtime asks the person (its own question tool). */
+export interface RuntimeQuestion {
+  id: string;
+  question: string;
+  options?: readonly { label: string; description?: string }[];
+  multiSelect: boolean;
+  /** Free text is an answer too. */
+  allowOther: boolean;
+  secret: boolean;
+}
 
-/** `pending`: not now (a held tool call fails `held`; a runtime request stays open for `agent.answer`). */
+/** What a runtime's request asks, read off it by the adapter. */
+export type RuntimeAsk =
+  | { kind: "approval"; text?: string; tool?: string; input?: unknown }
+  | { kind: "question"; questions: readonly RuntimeQuestion[] };
+
+export type QuestionAnswer =
+  | {
+      answers: Readonly<
+        Record<string, { selected?: readonly string[]; text?: string }>
+      >;
+    }
+  | { declined: true; reason?: string };
+
+/**
+ * Where an approval is asked and for whom, when not the requester's own
+ * turn stream: a crew sets these for its workers (the task's origin, the
+ * profile as the grant's owner, the task as context).
+ */
+export interface ApprovalRouting {
+  /** The stream to ask in; default the turn's stream. */
+  where?: string;
+  /** Whom a lasting grant belongs to; default the agent. */
+  principal?: string;
+  /** Shown with the request (which task it is for). */
+  context?: string;
+}
+
+/**
+ * One approve for every hold: a kit tool's policy (`tool`), the runtime's
+ * permission request (`runtime`) and the runtime's question (`question`).
+ */
+export type ApprovalRequest = ApprovalRouting &
+  (
+    | {
+        kind: "tool";
+        agent: string;
+        turn: TurnScope;
+        tool: Tool<unknown>;
+        call: CallInfo;
+        reason: string;
+        details?: unknown;
+        signal: AbortSignal;
+      }
+    | {
+        kind: "runtime";
+        agent: string;
+        turn: TurnScope | null;
+        requestId: string;
+        /** The runtime's kind of request. */
+        type: string;
+        ask: Extract<RuntimeAsk, { kind: "approval" }>;
+        /** Aborts when the runtime no longer waits (answered, withdrawn, gone). */
+        signal: AbortSignal;
+        /** Answer later (after `pending`). */
+        answer(decision: RuntimeDecision): Promise<void>;
+      }
+    | {
+        kind: "question";
+        agent: string;
+        turn: TurnScope | null;
+        requestId: string;
+        type: string;
+        questions: readonly RuntimeQuestion[];
+        signal: AbortSignal;
+        answer(answer: QuestionAnswer): Promise<void>;
+      }
+  );
+
+/**
+ * `allow` / `deny` now, or `pending`: a held tool call fails `held` (the
+ * agent is woken when it is answered, and calls again); a runtime request
+ * stays open for `answer`. A question is answered only through `answer`
+ * (`deny` declines it).
+ */
 export type Approve = (request: ApprovalRequest) => Promise<AskAnswer>;
 
 /** A JSON key-value store (a `ContextStore` is one). */
@@ -186,6 +256,8 @@ export interface PluginContext {
   toolsChanged(): Promise<void>;
   /** Aborts when the agent closes. */
   signal: AbortSignal;
+  /** The kit's approve, if any (to route a spawned agent's). */
+  approve?: Approve;
   /** Another agent on the same kit (stores, runtime, policies, approve): a crew's worker, say. Not started. */
   spawn(options: SpawnOptions): Promise<Agent>;
 }
@@ -193,6 +265,8 @@ export interface PluginContext {
 /** An agent's own options; the kit's come from the agent that spawns it (`runtime` may be its own). */
 export type SpawnOptions = Omit<AgentOptions, keyof KitOptions> & {
   runtime?: RuntimeAdapter;
+  /** Its own approve (a crew routes its workers' to the person). */
+  approve?: Approve;
 };
 
 /** What a plugin adds. Every part is optional. */
@@ -264,8 +338,10 @@ export interface Assembled {
   turnPolicies: readonly TurnPolicy[];
   /** Call any of its tools, discoverable ones too, as the current turn. */
   call(name: string, input: unknown): Promise<CallOutcome>;
-  /** The runtime's permission requests, when it can answer them. */
+  /** The runtime's own requests, as far as it can tell and answer them. */
   answer?(requestId: string, decision: RuntimeDecision): Promise<void>;
+  describe?(requestId: string): Promise<RuntimeAsk | null>;
+  answerQuestion?(requestId: string, answer: QuestionAnswer): Promise<void>;
   /** Tell the plugins' run observers. */
   observeRun(event: RunEvent): void;
   start(): Promise<void>;

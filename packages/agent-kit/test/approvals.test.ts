@@ -1,0 +1,408 @@
+import { describe, expect, test } from "bun:test";
+import { scriptedRuntime } from "@botiverse/oar/testing";
+import {
+  answerAsk,
+  asksIn,
+  createInbox,
+  createMemoryStore,
+  type Inbox,
+  type Stream,
+} from "@rien7/agent-inbox";
+import { defineTool, holdWhen, ok, s } from "@rien7/agent-tools";
+import {
+  type AgentPlugin,
+  createAgent,
+  crew,
+  inboxApprove,
+} from "../src/index.ts";
+import { oarAdapter } from "../src/oar.ts";
+import { scriptedAdapter } from "../src/testing.ts";
+
+const until = async (
+  cond: () => boolean | Promise<boolean>,
+  what: string,
+  ms = 2_000,
+) => {
+  const end = Date.now() + ms;
+  while (!(await cond())) {
+    if (Date.now() > end) throw new Error(`timed out: ${what}`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+};
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const fast = {
+  wake: { quietMs: 5, maxWaitMs: 20 },
+  run: { noticeMs: 5, tickMs: 0 },
+};
+const chat = (agent: string): Stream => ({
+  id: "chat",
+  kind: "chat",
+  members: [
+    { id: "p", kind: "person" },
+    { id: agent, kind: "agent" },
+  ],
+  bindings: [],
+});
+const save = defineTool({
+  name: "save",
+  description: "Save a note.",
+  input: s.object({ text: s.string() }),
+  effect: "write",
+  run: ({ text }) => ok({ text }, `saved ${text}`),
+});
+const files: AgentPlugin = {
+  name: "files",
+  setup: () => ({ tools: [{ tools: [save], scope: () => ({}) }] }),
+};
+const confirmWrites = holdWhen({
+  match: (t) => t.name === "save",
+  reason: "writes are confirmed",
+});
+const openAsks = async (inbox: Inbox, stream = "chat") =>
+  (await asksIn(inbox, stream)).filter((a) => a.state === "open");
+
+async function rig() {
+  const inbox = createInbox({ store: createMemoryStore() });
+  await inbox.saveStream(chat("a"));
+  const approvals = inboxApprove({ inbox });
+  const runtime = scriptedAdapter();
+  const agent = await createAgent({
+    id: "a",
+    inbox,
+    runtime,
+    chat: "chat",
+    plugins: [files],
+    tools: { policies: [confirmWrites] },
+    approve: approvals.approve,
+    ...fast,
+  });
+  await agent.start();
+  const c = () => runtime.conversations.get("agent:a");
+  const turns = () => c()?.sent().length ?? 0;
+  const end = async () => {
+    c()?.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => agent.run.current() === null, "idle");
+  };
+  await inbox.append(
+    "chat",
+    { author: "p", body: { text: "save it" } },
+    { basis: null },
+  );
+  await until(() => agent.run.current()?.state === "active", "turn");
+  return { inbox, approvals, agent, c, turns, end };
+}
+
+describe("inboxApprove: held tool calls", () => {
+  test("held now; asked in the stream; the person's answer wakes the agent, whose retry goes through once", async () => {
+    const r = await rig();
+    expect((await r.agent.call("save", { text: "x" })).result).toMatchObject({
+      ok: false,
+      error: { code: "held" },
+    });
+    // Asking again before the answer: no second card.
+    await r.agent.call("save", { text: "x" });
+    const asks = await openAsks(r.inbox);
+    expect(asks).toHaveLength(1);
+    const ask = asks[0];
+    expect(ask?.ask).toMatchObject({ kind: "tool", for: "a" });
+    expect(ask?.ask.title).toContain("save");
+    expect(ask?.ask.title).toContain("writes are confirmed");
+    await r.agent.call("message_post", { text: "waiting for you" });
+    await r.end();
+
+    // Another agent cannot answer it.
+    await answerAsk(r.inbox, "chat", {
+      ask: ask?.ask as never,
+      askSeq: ask?.seq as number,
+      by: "a",
+      choice: "allow",
+    });
+    await sleep(30);
+    expect(await openAsks(r.inbox)).toHaveLength(1);
+
+    await answerAsk(r.inbox, "chat", {
+      ask: ask?.ask as never,
+      askSeq: ask?.seq as number,
+      by: "p",
+      choice: "allow",
+    });
+    await until(() => r.turns() === 2, "woken by the answer");
+    expect((await r.agent.call("save", { text: "x" })).text).toBe("saved x");
+    // Once only: the next call is asked again.
+    expect((await r.agent.call("save", { text: "x" })).result).toMatchObject({
+      ok: false,
+      error: { code: "held" },
+    });
+    await r.agent.close();
+    r.approvals.close();
+  });
+
+  test("always grants the tool; a typed reply answers too", async () => {
+    const r = await rig();
+    await r.agent.call("save", { text: "1" });
+    const [first] = await openAsks(r.inbox);
+    // A plain message replying to the card, with an option's label.
+    await r.inbox.append(
+      "chat",
+      {
+        author: "p",
+        body: { text: "always allow" },
+        replyTo: first?.seq as number,
+      },
+      { basis: null },
+    );
+    await until(async () => (await openAsks(r.inbox)).length === 0, "answered");
+    expect((await r.agent.call("save", { text: "1" })).text).toBe("saved 1");
+    expect((await r.agent.call("save", { text: "2" })).text).toBe("saved 2");
+    await r.agent.close();
+    r.approvals.close();
+  });
+
+  test("deny refuses the retry", async () => {
+    const r = await rig();
+    await r.agent.call("save", { text: "x" });
+    const [a] = await openAsks(r.inbox);
+    await answerAsk(r.inbox, "chat", {
+      ask: a?.ask as never,
+      askSeq: a?.seq as number,
+      by: "p",
+      choice: "deny",
+    });
+    await until(async () => (await openAsks(r.inbox)).length === 0, "answered");
+    expect((await r.agent.call("save", { text: "x" })).result).toMatchObject({
+      ok: false,
+      error: { code: "denied" },
+    });
+    await r.agent.close();
+    r.approvals.close();
+  });
+});
+
+describe("inboxApprove: the runtime's own requests", () => {
+  test("a permission request is asked and answered; one the runtime stops waiting on is closed", async () => {
+    const r = await rig();
+    const c = r.c();
+    c?.requests.set("q1", { kind: "approval", tool: "Bash", text: "run ls" });
+    c?.driver.emit({ kind: "approval", requestId: "q1", type: "permission" });
+    await until(async () => (await openAsks(r.inbox)).length === 1, "asked");
+    const [a] = await openAsks(r.inbox);
+    expect(a?.ask).toMatchObject({ kind: "approval", for: "a" });
+    expect(a?.ask.title).toContain("run ls");
+    await answerAsk(r.inbox, "chat", {
+      ask: a?.ask as never,
+      askSeq: a?.seq as number,
+      by: "p",
+      choice: "allow",
+    });
+    await until(() => c?.answers.length === 1, "answered");
+    expect(c?.answers[0]).toEqual({ requestId: "q1", decision: "allow" });
+    c?.driver.emit({ kind: "approval_answered", requestId: "q1" });
+
+    c?.driver.emit({ kind: "approval", requestId: "q2", type: "permission" });
+    await until(
+      async () => (await openAsks(r.inbox)).length === 1,
+      "asked again",
+    );
+    c?.driver.emit({ kind: "approval_answered", requestId: "q2" });
+    await until(async () => (await openAsks(r.inbox)).length === 0, "closed");
+    const states = await asksIn(r.inbox, "chat");
+    expect(states.map((x) => x.state)).toEqual(["answered", "closed"]);
+    // What the runtime serves itself is nobody's to answer.
+    c?.requests.set("q3", null);
+    c?.driver.emit({ kind: "approval", requestId: "q3", type: "fs/read" });
+    await sleep(30);
+    expect(await openAsks(r.inbox)).toHaveLength(0);
+    await r.agent.close();
+    r.approvals.close();
+  });
+
+  test("a question with options becomes a card; the choice goes back as its label", async () => {
+    const r = await rig();
+    const c = r.c();
+    c?.requests.set("u1", {
+      kind: "question",
+      questions: [
+        {
+          id: "q",
+          question: "Which one?",
+          options: [{ label: "A" }, { label: "B" }],
+          multiSelect: false,
+          allowOther: false,
+          secret: false,
+        },
+      ],
+    });
+    c?.driver.emit({ kind: "approval", requestId: "u1", type: "question" });
+    await until(async () => (await openAsks(r.inbox)).length === 1, "asked");
+    const [a] = await openAsks(r.inbox);
+    expect(a?.ask.options).toEqual([
+      { id: "1", label: "A" },
+      { id: "2", label: "B" },
+    ]);
+    await answerAsk(r.inbox, "chat", {
+      ask: a?.ask as never,
+      askSeq: a?.seq as number,
+      by: "p",
+      choice: "2",
+    });
+    await until(() => c?.replies.length === 1, "replied");
+    expect(c?.replies[0]).toEqual({
+      requestId: "u1",
+      answer: { answers: { q: { selected: ["B"] } } },
+    });
+    await r.agent.close();
+    r.approvals.close();
+  });
+});
+
+describe("workers' approvals go to people", () => {
+  async function crewRig(mode?: "owner" | "deny") {
+    const inbox = createInbox({ store: createMemoryStore() });
+    await inbox.saveStream(chat("lead"));
+    const approvals = inboxApprove({ inbox });
+    const runtime = scriptedAdapter();
+    const team = crew({
+      run: { wake: { quietMs: 5, maxWaitMs: 20 }, noticeMs: 5, tickMs: 0 },
+      worker: {
+        plugins: [files],
+        toolPolicies: [confirmWrites],
+        ...(mode ? { approvals: mode } : {}),
+      },
+    });
+    const lead = await createAgent({
+      id: "lead",
+      inbox,
+      runtime,
+      chat: "chat",
+      plugins: [team],
+      approve: approvals.approve,
+      ...fast,
+    });
+    await lead.start();
+    await inbox.append(
+      "chat",
+      { author: "p", body: { text: "go" } },
+      { basis: null },
+    );
+    await until(() => lead.run.current()?.state === "active", "lead turn");
+    const started = await lead.call("task_start", { title: "t", brief: "do" });
+    const t = (
+      started.result as {
+        value: { id: string; worker: string; origin?: string };
+      }
+    ).value;
+    await lead.call("message_post", { text: "started" });
+    const lc = runtime.conversations.get("agent:lead");
+    lc?.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => lead.run.current() === null, "lead idle");
+    await until(() => runtime.conversations.has(`task:${t.id}`), "worker");
+    const w = runtime.conversations.get(`task:${t.id}`);
+    await until(() => (w?.sent().length ?? 0) === 1, "worker turn");
+    return { inbox, approvals, lead, lc, t, w, team };
+  }
+
+  test("asked in the task's origin, answered by the person; the worker is woken, the lead is not", async () => {
+    const r = await crewRig();
+    expect(r.t.origin).toBe("chat");
+    // A held call of the worker's.
+    expect((await r.w?.call("save", { text: "x" }))?.result).toMatchObject({
+      ok: false,
+      error: { code: "held" },
+    });
+    const [a] = await openAsks(r.inbox, "chat");
+    expect(a?.ask.for).toBe(r.t.worker);
+    expect(a?.ask.title).toContain(`inbox:stream/${r.t.id}`);
+    expect(await openAsks(r.inbox, r.t.id)).toHaveLength(0);
+    await r.w?.call("task_report", { status: "progress", text: "waiting" });
+    r.w?.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await sleep(30);
+    const leadTurns = r.lc?.sent().length;
+    // Waiting, not reminded or failed.
+    expect((await r.team.crew().get(r.t.id))?.status).toBe("waiting");
+    expect(r.w?.sent()).toHaveLength(1);
+
+    await answerAsk(r.inbox, "chat", {
+      ask: a?.ask as never,
+      askSeq: a?.seq as number,
+      by: "p",
+      choice: "allow",
+    });
+    await until(() => (r.w?.sent().length ?? 0) === 2, "worker woken");
+    expect(r.w?.sent()[1]).toContain("allowed");
+    expect((await r.w?.call("save", { text: "x" }))?.text).toBe("saved x");
+    expect(r.lc?.sent().length).toBe(leadTurns);
+    expect((await r.team.crew().get(r.t.id))?.status).toBe("running");
+
+    // Its runtime's request is asked in the origin too.
+    r.w?.driver.emit({ kind: "approval", requestId: "w1", type: "permission" });
+    await until(
+      async () => (await openAsks(r.inbox, "chat")).length === 1,
+      "asked",
+    );
+    const [b] = await openAsks(r.inbox, "chat");
+    await answerAsk(r.inbox, "chat", {
+      ask: b?.ask as never,
+      askSeq: b?.seq as number,
+      by: "p",
+      choice: "deny",
+    });
+    await until(() => r.w?.answers.length === 1, "answered");
+    expect(r.w?.answers[0]).toEqual({ requestId: "w1", decision: "deny" });
+    await r.lead.close();
+    r.approvals.close();
+  });
+
+  test("approvals: deny refuses without asking", async () => {
+    const r = await crewRig("deny");
+    r.w?.driver.emit({ kind: "approval", requestId: "w1", type: "permission" });
+    await until(() => r.w?.answers.length === 1, "answered");
+    expect(r.w?.answers[0]).toEqual({ requestId: "w1", decision: "deny" });
+    expect((await r.w?.call("save", { text: "x" }))?.result).toMatchObject({
+      ok: false,
+      error: { code: "denied" },
+    });
+    expect(await openAsks(r.inbox, "chat")).toHaveLength(0);
+    await r.lead.close();
+    r.approvals.close();
+  });
+});
+
+test("oar: with an approve, sessions open with host approvals and questions unless refused", async () => {
+  const seen: Record<string, unknown>[] = [];
+  const runtime = scriptedRuntime({
+    turn: async (t) => {
+      seen.push(t.options as unknown as Record<string, unknown>);
+    },
+  });
+  const make = async (refused: Record<string, string>) => {
+    const adapter = oarAdapter({
+      runtime,
+      installation: (await runtime.installation?.()) as never,
+      declaration: { refusedSessionOptions: refused },
+      sessionOptions: () => ({ cwd: process.cwd() }),
+    });
+    const inbox = createInbox({ store: createMemoryStore() });
+    const { assemble } = await import("../src/agent.ts");
+    return assemble(
+      { inbox, runtime: adapter, approve: async () => "deny" },
+      {
+        agent: "w",
+        conversation: `c${seen.length}`,
+        turn: () => null,
+        inboxTools: false,
+        recall: false,
+      },
+    );
+  };
+  const a = await make({});
+  await a.engine.send("c0", { id: "m1", text: "hi" });
+  await until(() => seen.length === 1, "turn");
+  expect(seen[0]).toMatchObject({ approvals: "host", userQuestions: "host" });
+  await a.close();
+  const b = await make({ userQuestions: "no" });
+  await b.engine.send("c1", { id: "m2", text: "hi" });
+  await until(() => seen.length === 2, "turn 2");
+  expect(seen[1]?.approvals).toBe("host");
+  expect(seen[1]?.userQuestions).toBeUndefined();
+  await b.close();
+});

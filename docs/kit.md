@@ -34,7 +34,19 @@ A `BoundTool` is `{ tool, call(input, { signal?, callId? }) }` with all of that 
 | Two plugins with the same names | `withPrefix(plugin, "gh_")`; a plugin's own `prefix` option is better when it has one (its texts name its tools) |
 | Names | unique across the agent; a clash throws at assembly |
 
-**Outside the call path.** MCP servers a plugin brings (`mcp`) and the runtime's own tools (`deny` disables them by name) are the runtime's: kit policies do not see their calls. The adapter must say it `carries` them, or assembly throws. The runtime's permission requests go to the same `approve` (`kind: "runtime"`), answered through the adapter's `answer`; `pending` leaves one open for `agent.answer(requestId, decision)`. With oar, open sessions with `approvals: "host"`.
+**Outside the call path.** MCP servers a plugin brings (`mcp`) and the runtime's own tools (`deny` disables them by name) are the runtime's: kit policies do not see their calls. The adapter must say it `carries` them, or assembly throws. The runtime's permission requests go to the same `approve` (`kind: "runtime"`), and so do its questions (`kind: "question"`). The adapter `describe`s what a request asks, or returns null when it serves the request itself, and it answers through `answer` / `answerQuestion`. A runtime or question request carries `answer(...)` and a `signal`, which aborts when the runtime stops waiting. `pending` leaves a request open for later, including `agent.answer(requestId, decision)`. With an `approve`, oar sessions open with `approvals` and `userQuestions` set to `"host"`, unless the session options set them or the runtime refuses them.
+
+## Approvals through the inbox
+
+`inboxApprove({ inbox, who?, store?, onceMs?, member?, text? })` returns `{ approve, open(), close() }`, an `approve` that asks people through inbox asks (see "Asks are entries" in `inbox.md`):
+
+- **Where.** In `request.where`, else the turn's stream. If nobody may answer there, the request is denied.
+- **Who.** `who(request, stream)`, else the stream's people. An approval is a person's call: agents never answer.
+- **Held tool calls do not wait.** A held call gets `pending` and fails `held`. The answer allows or refuses that same call once (for `onceMs`, default 1 h). The answer wakes the agent, which calls again. A second hold of the same call before the answer reuses the open ask. "Always" grants the tool to the request's `principal`, which defaults to the agent. Grants live in `store`.
+- **Runtime requests wait in the runtime.** The answer goes to the runtime. A request the runtime stops waiting on is closed.
+- **Asked elsewhere.** When the ask is not in the requester's own stream, that stream gets `ask_pending`, then the answer (which wakes the requester for a held call) or the close.
+
+Every ask is written by the `approvals` system member. Its text describes the mechanism (who asks, which tool, the masked input, the policy's reason) and every text can be replaced.
 
 ## Plugins
 
@@ -81,7 +93,8 @@ Built in:
   | --- | --- |
   | `profiles: { name: { description, runtime?, meta?, plugins?, recall?, toolPolicies? } }` | Kinds of worker. The lead picks one with `task_start({ profile })`; their descriptions are listed in the tool's description. A profile can run on its own runtime, pass `meta` to it (`session: { model }` for oar) and bind its workers with policies (`onlyEffects` for a read-only kind). The chosen profile is kept in the task's record. |
   | `choose(input)` | the profile when the lead names none |
-  | `worker: { plugins?, recall?, toolPolicies?, member? }` | what every worker gets; its member in the task |
+  | `worker: { plugins?, recall?, toolPolicies?, approvals?, member? }` | what every worker gets; its member in the task |
+  | `approvals: "owner" \| "deny"` (worker or profile) | `owner` (default): the worker's holds and runtime requests go to the kit's `approve`, with the task's origin as `where`, `<lead>/crew/<profile>` as `principal` and the task as `context`. People decide in the stream the task came from, the worker waits (its task is `waiting`), and the lead sees the ask there. `deny`: refused without asking. There is no "lead" mode: an agent's approval is no approval. |
   | `max` | workers at once (default 3); the rest queue |
   | `wakeOn` | reports that wake the lead (default question, done, failed) |
   | `prefix`, `text` | tool names; the reminder, resume and worker texts |

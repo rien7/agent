@@ -55,6 +55,7 @@ The numbers are defaults, carried over from agent-center and Raft; each is an op
 - **A task is a stream** (`kind: "task"`): the lead, its worker, and the crew (a `system` member). Nobody else is in it, so a worker reaches people only through the lead. The lead's messages there are the worker's instructions.
 - **A worker is another agent** with its own run, in chat mode on the task stream: the brief and later instructions are its turns' text, steered in while it works. The host starts it: `start({ task, conversation, policy, observe }) → { stop, close }`, resolved once it runs. The crew says when, and gives the worker its report reminder (`policy`, first among its turn policies) and what it watches (`observe`, every event of the worker's run); it never runs the worker itself. The kit builds a full agent (`createAgent`); without the kit, `startWorkerRun(request, { inbox, engine, driver, source?, store?, run? })` runs a bare one. Its context conversation is `task:<id>`. `workerSource()` tells it its task and how to report (stable).
 - **One level.** Workers do not start workers: only the lead has the task tools.
+- **Origin.** `task_start` records the stream the lead started the task from (`Task.origin`, in the brief's data). People are asked there on the worker's behalf.
 - **Reports** (`task_report`):
 
   | Report | Entry | Wakes the lead |
@@ -70,6 +71,7 @@ The numbers are defaults, carried over from agent-center and Raft; each is an op
   - At most `max` workers (default 3) run at once; the rest queue.
   - Done, failed and stopped tasks release their worker.
   - A worker whose turn ends without a report is reminded once; if it still has not reported, or its turn failed for good, the crew fails the task (an event by `crew`).
+  - Not while it waits on a person: an `ask_pending` in the task stream makes the task `waiting` (no reminder, no failure, `[waiting, …]` in the lead's list) until the answer or the close arrives there.
   - `start()` picks up unfinished tasks after a restart. A worker with nothing to wake it is told the task was interrupted.
 
 Options:

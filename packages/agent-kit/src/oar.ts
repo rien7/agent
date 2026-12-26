@@ -5,9 +5,11 @@
  * them (scope, policies, approval, events).
  *
  * Plugins' MCP servers go into `mcpServers`, their denied tools into
- * `disallowedTools`. Runtime permission requests are answered through
- * `Session.answerApproval`, which oar offers with `approvals: "host"` in the
- * session options.
+ * `disallowedTools`. With an `approve`, sessions open with `approvals` and
+ * `userQuestions` set to `"host"` (unless the session options set them or
+ * the runtime refuses them); requests are read off the session's records
+ * (`describe`) and answered through `Session.answerApproval` and
+ * `answerQuestion`.
  */
 
 import type {
@@ -18,6 +20,12 @@ import type {
   SessionOptions,
 } from "@botiverse/oar";
 import type { HostTool, ServedMcpTools } from "@botiverse/oar/mcp";
+import {
+  appRequestKind,
+  appRequestText,
+  approvalOf,
+  userQuestionOf,
+} from "@botiverse/oar/observe";
 import type { ContextEngine } from "@rien7/agent-context";
 import { oarHost } from "@rien7/agent-context/oar";
 import { oarDriver } from "@rien7/agent-run/oar";
@@ -70,10 +78,18 @@ export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
         ...(s ? [s.server] : []),
       ];
       const deny = [...(base.disallowedTools ?? []), ...(w?.deny ?? [])];
+      // The host answers, where the runtime lets it and the host did not choose otherwise.
+      const refused = o.declaration.refusedSessionOptions ?? {};
+      const approvals =
+        w?.host && base.approvals === undefined && !refused.approvals;
+      const questions =
+        w?.host && base.userQuestions === undefined && !refused.userQuestions;
       return {
         ...base,
         ...(mcp.length ? { mcpServers: mcp } : {}),
         ...(deny.length ? { disallowedTools: [...new Set(deny)] } : {}),
+        ...(approvals ? { approvals: "host" as const } : {}),
+        ...(questions ? { userQuestions: "host" as const } : {}),
       };
     },
   });
@@ -87,6 +103,10 @@ export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
       metas.set(conversation, meta);
       if (wants) wanted.set(conversation, wants);
       let engine: ContextEngine | null = null;
+      const live = async () => {
+        const id = engine ? await engine.session(conversation) : null;
+        return id ? host.live(id) : undefined;
+      };
       return {
         host,
         driver(e) {
@@ -106,9 +126,57 @@ export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
               }),
             );
         },
+        async describe(requestId) {
+          const session = await live();
+          const rec = session
+            ?.records()
+            .find((r) => r.kind === "request" && r.id === requestId);
+          const body =
+            rec?.kind === "request" && rec.body.kind === "native"
+              ? rec.body
+              : null;
+          if (!body) return { kind: "approval" };
+          const kind = appRequestKind(body.type, body.native);
+          if (kind === "service") return null;
+          if (kind === "question") {
+            const q = userQuestionOf(body.type, body.native);
+            if (q) return { kind: "question", questions: q.questions };
+          }
+          const a = approvalOf(body.type, body.native);
+          const text = appRequestText(body.type, body.native);
+          return {
+            kind: "approval",
+            ...(text
+              ? { text }
+              : a?.action.title
+                ? { text: a.action.title }
+                : {}),
+            ...(a?.action.toolName ? { tool: a.action.toolName } : {}),
+            ...(a?.action.input === undefined ? {} : { input: a.action.input }),
+          };
+        },
+        async answerQuestion(requestId, answer) {
+          const session = await live();
+          if (!session?.answerQuestion)
+            throw new Error(
+              'the session cannot answer questions (open it with userQuestions: "host")',
+            );
+          const out = await session.answerQuestion(
+            requestId,
+            "declined" in answer
+              ? {
+                  kind: "declined",
+                  ...(answer.reason ? { reason: answer.reason } : {}),
+                }
+              : { kind: "answered", answers: answer.answers },
+          );
+          if (out.kind !== "answered")
+            throw new Error(
+              `question ${requestId}: ${out.code}, ${out.reason}`,
+            );
+        },
         async answer(requestId, decision) {
-          const id = engine ? await engine.session(conversation) : null;
-          const session = id ? host.live(id) : undefined;
+          const session = await live();
           if (!session?.answerApproval)
             throw new Error(
               'the session cannot answer approvals (open it with approvals: "host")',

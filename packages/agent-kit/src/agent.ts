@@ -16,6 +16,7 @@ import {
   traceSource,
 } from "@rien7/agent-context/sources";
 import {
+  answerOf,
   type Inbox,
   type InboxItem,
   type InboxText,
@@ -60,6 +61,7 @@ import type {
   KeyValue,
   PluginContext,
   PluginParts,
+  QuestionAnswer,
   RuntimeAdapter,
   RuntimeDecision,
   RuntimeWants,
@@ -177,6 +179,7 @@ export async function assemble(
       background: (name, task) => background(`${p.name}:${name}`, task),
       toolsChanged: () => refresh(),
       signal: closing.signal,
+      ...(kit.approve ? { approve: kit.approve } : {}),
       spawn: (s) => createAgent({ ...kitOf(kit), ...s }),
     };
     try {
@@ -193,6 +196,7 @@ export async function assemble(
   const wants: RuntimeWants = {
     mcp: parts.flatMap((p) => p.mcp ?? []),
     deny: [...new Set(parts.flatMap((p) => p.deny ?? []))],
+    ...(kit.approve ? { host: { approvals: true, questions: true } } : {}),
   };
   if (wants.mcp.length && !runtime.carries?.mcp)
     throw new Error(
@@ -286,6 +290,7 @@ export async function assemble(
     ? (r) =>
         approve({
           kind: "tool",
+          agent: spec.agent,
           turn: r.scope,
           tool: r.tool as Tool<unknown>,
           call: r.call,
@@ -372,6 +377,8 @@ export async function assemble(
 
   const classifiers = parts.flatMap((p) => (p.classify ? [p.classify] : []));
   const answer = attached.answer?.bind(attached);
+  const describe = attached.describe?.bind(attached);
+  const answerQuestion = attached.answerQuestion?.bind(attached);
   return {
     engine: theEngine,
     driver: attached.driver(theEngine),
@@ -391,6 +398,8 @@ export async function assemble(
       return run(t, input);
     },
     ...(answer ? { answer } : {}),
+    ...(describe ? { describe } : {}),
+    ...(answerQuestion ? { answerQuestion } : {}),
     observeRun: (e) => {
       for (const o of runObservers) quiet(() => o(e));
     },
@@ -504,7 +513,14 @@ export async function createAgent(o: AgentOptions): Promise<Agent> {
     o.inboxTools === false ? "" : (o.inboxTools?.prefix ?? ""),
   );
   const base = o.wake?.classify;
+  // An answer to one of its held calls wakes it, to call again.
+  const answered = (item: InboxItem): WakeClass | undefined => {
+    const ans =
+      item.unread > 0 && item.latest ? answerOf(item.latest) : undefined;
+    return ans?.for === o.id && ans.kind === "tool" ? "person" : undefined;
+  };
   const classify = (item: InboxItem): WakeClass =>
+    answered(item) ??
     a.classify(item) ??
     (base ? base(item) : item.waiting > 0 ? "person" : "never");
   const theRun = createRun({
@@ -523,7 +539,7 @@ export async function createAgent(o: AgentOptions): Promise<Agent> {
       ? {
           onApproval: (r, t) => {
             o.run?.onApproval?.(r, t);
-            if (o.approve && a.answer) void askRuntime(r);
+            if (o.approve) void askRuntime(r);
           },
         }
       : {}),
@@ -543,16 +559,64 @@ export async function createAgent(o: AgentOptions): Promise<Agent> {
     if (!a.answer) throw new Error("the runtime cannot answer its requests");
     await a.answer(requestId, decision);
   };
+  // The runtime's own requests: open until answered, withdrawn or the turn ends.
+  const open = new Map<string, AbortController>();
+  const settle = (id: string) => {
+    open.get(id)?.abort();
+    open.delete(id);
+  };
+  const offDriver = a.driver.events((e) => {
+    if (e.kind === "approval_answered") settle(e.requestId);
+    else if (e.kind === "turn_ended" || e.kind === "exited")
+      for (const id of [...open.keys()]) settle(id);
+  });
   async function askRuntime(r: { requestId: string; type: string }) {
+    const approve = o.approve as Approve;
+    const id = r.requestId;
+    const ctrl = new AbortController();
+    open.set(id, ctrl);
+    const once = <A>(f: (x: A) => Promise<void>) => {
+      let done = false;
+      return async (x: A) => {
+        if (done || ctrl.signal.aborted) return;
+        done = true;
+        await f(x);
+      };
+    };
     try {
-      const d = await (o.approve as Approve)({
+      const ask = a.describe
+        ? await a.describe(id)
+        : { kind: "approval" as const };
+      if (ask === null) return settle(id);
+      if (ask.kind === "question") {
+        const reply = a.answerQuestion;
+        if (!reply) return;
+        const respond = once((x: QuestionAnswer) => reply(id, x));
+        const d = await approve({
+          kind: "question",
+          agent: o.id,
+          turn: turn(),
+          requestId: id,
+          type: r.type,
+          questions: ask.questions,
+          signal: ctrl.signal,
+          answer: respond,
+        });
+        if (d === "deny") await respond({ declined: true });
+        return;
+      }
+      const respond = once((d: RuntimeDecision) => answer(id, d));
+      const d = await approve({
         kind: "runtime",
         agent: o.id,
         turn: turn(),
-        requestId: r.requestId,
+        requestId: id,
         type: r.type,
+        ask,
+        signal: ctrl.signal,
+        answer: respond,
       });
-      if (d !== "pending") await answer(r.requestId, d);
+      if (d !== "pending") await respond(d);
     } catch {
       // Unanswered: the runtime's own timeout or the watchdog ends it.
     }
@@ -572,6 +636,8 @@ export async function createAgent(o: AgentOptions): Promise<Agent> {
     answer,
     async close() {
       unobserve();
+      offDriver();
+      for (const id of [...open.keys()]) settle(id);
       await theRun.close();
       await a.close();
     },

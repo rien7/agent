@@ -18,7 +18,9 @@
  *   open question stays in its task list until answered. A report other
  *   than progress is held when the lead wrote since the worker last read.
  * - A worker whose turns end without a report is reminded once, then the
- *   task is failed for it. Done, failed and stopped tasks release their
+ *   task is failed for it. Not while it waits on a person's answer (an
+ *   approval asked for it elsewhere, `ask_pending` in its stream): the task
+ *   is `waiting` until the answer or the close. Done, failed and stopped tasks release their
  *   worker; at most `max` run at once, the rest queue.
  * - After a restart, `start` picks up every unfinished task from the record.
  */
@@ -29,6 +31,9 @@ import type {
   ContextSource,
 } from "@rien7/agent-context/core";
 import {
+  answerOf,
+  askClosedOf,
+  askPendingOf,
   type Inbox,
   type InboxItem,
   type InboxScope,
@@ -59,6 +64,8 @@ export type Report = "progress" | "question" | "done" | "failed";
 export type TaskStatus =
   | "queued"
   | "running"
+  /** Running, its work waiting on a person's answer (an approval asked for it). */
+  | "waiting"
   | "question"
   | "done"
   | "failed"
@@ -77,6 +84,8 @@ export interface Task {
   last?: string;
   /** The worker profile it was started with. */
   profile?: string;
+  /** The stream the lead started it from (where people are asked on its behalf). */
+  origin?: string;
 }
 
 /** What the crew says; every text can be replaced. */
@@ -174,6 +183,7 @@ export interface Crew {
     title: string;
     brief: string;
     profile?: string;
+    origin?: string;
   }): Promise<Task>;
   /** A message from the lead to the worker. */
   send(task: string, text: string): ReturnType<Inbox["append"]>;
@@ -215,6 +225,18 @@ export function taskClassify(
 }
 
 const conversationOf = (task: string) => `task:${task}`;
+
+/** Asks for the worker still open, by the task stream's entries (oldest first). */
+function waitingOn(entries: readonly ViewEntry[]): Set<string> {
+  const open = new Set<string>();
+  for (const e of entries) {
+    const p = askPendingOf(e);
+    if (p) open.add(p.ask);
+    const s = answerOf(e)?.ask ?? askClosedOf(e)?.ask;
+    if (s) open.delete(s);
+  }
+  return open;
+}
 
 export function createCrew(options: CrewOptions): Crew {
   const { inbox, lead } = options;
@@ -271,6 +293,7 @@ export function createCrew(options: CrewOptions): Crew {
       if (e.author.id !== lead) last = e.text;
     }
     status ??= "running";
+    if (status === "running" && waitingOn(entries).size > 0) status = "waiting";
     if (status === "running" && !live.has(st.id) && queue.includes(st.id))
       status = "queued";
     const task: Task = {
@@ -285,6 +308,8 @@ export function createCrew(options: CrewOptions): Crew {
     if (last !== undefined) task.last = last;
     const profile = first?.data?.profile;
     if (typeof profile === "string") task.profile = profile;
+    const origin = first?.data?.origin;
+    if (typeof origin === "string") task.origin = origin;
     return task;
   }
 
@@ -317,10 +342,23 @@ export function createCrew(options: CrewOptions): Crew {
       pendingStatus === "running"
         ? { note: text.reminder(names) }
         : null;
-    // The status reports move, for the reminder.
+    // The status reports move, for the reminder; asks for the worker pause it.
+    const asks = new Set<string>();
     const off = inbox.on((ev) => {
       if (ev.kind !== "appended" || ev.stream.id !== id) return;
-      const rep = reportOf(ev.entry.body);
+      const body = ev.entry.body;
+      const pending = askPendingOf(body);
+      const settled = answerOf(body)?.ask ?? askClosedOf(body)?.ask;
+      if (pending || settled) {
+        if (pending) asks.add(pending.ask);
+        if (settled) asks.delete(settled);
+        if (asks.size > 0) pendingStatus = "waiting";
+        else if (pendingStatus === "waiting") pendingStatus = "running";
+        void changed(id);
+        return;
+      }
+      const rep = reportOf(body);
+      if (asks.size > 0 && (rep === undefined || rep === "progress")) return;
       if (rep === undefined) {
         if (ev.entry.author.id === lead && ev.entry.kind === "message")
           pendingStatus = "running";
@@ -473,7 +511,7 @@ export function createCrew(options: CrewOptions): Crew {
       }
     },
 
-    async create({ title, brief, profile: asked }) {
+    async create({ title, brief, profile: asked, origin }) {
       const profile = asked ?? options.choose?.({ title, brief });
       if (
         profile !== undefined &&
@@ -496,7 +534,14 @@ export function createCrew(options: CrewOptions): Crew {
           author: lead,
           body: {
             text: brief,
-            ...(profile === undefined ? {} : { data: { profile } }),
+            ...(profile === undefined && origin === undefined
+              ? {}
+              : {
+                  data: {
+                    ...(profile === undefined ? {} : { profile }),
+                    ...(origin === undefined ? {} : { origin }),
+                  },
+                }),
           },
         },
         { basis: null },
@@ -571,7 +616,10 @@ export function createCrew(options: CrewOptions): Crew {
               },
             ],
           });
-        const t = await crew.create(input);
+        const t = await crew.create({
+          ...input,
+          ...(scope.stream === undefined ? {} : { origin: scope.stream }),
+        });
         return ok(t, `Started ${t.ref} (${t.status}).`);
       };
       const title = s.string({ min: 1 }).describe("A short name for the task.");
