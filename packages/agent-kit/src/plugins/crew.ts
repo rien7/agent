@@ -25,6 +25,7 @@ import {
 import type { ToolPolicy } from "@rien7/agent-tools";
 import type {
   AgentPlugin,
+  Approve,
   AttachMeta,
   RuntimeAdapter,
   TurnScope,
@@ -43,7 +44,16 @@ export interface WorkerProfile {
   recall?: boolean;
   /** Tool policies for its workers, after the common ones (`onlyEffects` for a read-only kind, say). */
   toolPolicies?: readonly ToolPolicy<TurnScope>[];
+  /** Its workers' approvals; default as `worker.approvals`. */
+  approvals?: WorkerApprovals;
 }
+
+/**
+ * A worker's approvals: `owner` (default) asks the kit's approve with the
+ * task's origin as `where`, so people decide; `deny` refuses them all (work
+ * nobody watches). Never the lead: an approval is a person's call.
+ */
+export type WorkerApprovals = "owner" | "deny";
 
 export interface CrewPluginOptions {
   /** Workers at once; default 3. */
@@ -55,6 +65,8 @@ export interface CrewPluginOptions {
     recall?: boolean;
     /** Tool policies for every worker, after the kit's. */
     toolPolicies?: readonly ToolPolicy<TurnScope>[];
+    /** Default `owner`. */
+    approvals?: WorkerApprovals;
     /** Its member in the task; default `{ id: "worker:<task>", kind: "agent" }`. */
     member?: (task: string) => Member;
   };
@@ -137,7 +149,23 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
         start: async ({ task, conversation, policy, observe }) => {
           const profile = profileOf(task);
           const { wake, policies, ...run } = options.run ?? {};
+          const mode =
+            profile?.approvals ?? options.worker?.approvals ?? "owner";
+          const kitApprove = ctx.approve;
+          const approve: Approve | undefined =
+            mode === "deny" || (kitApprove && !task.origin)
+              ? async () => "deny"
+              : kitApprove
+                ? (r) =>
+                    kitApprove({
+                      ...r,
+                      where: task.origin as string,
+                      principal: `${ctx.agent}/crew/${task.profile ?? "worker"}`,
+                      context: `${task.ref} ${task.title}`,
+                    })
+                : undefined;
           const w = await ctx.spawn({
+            ...(approve ? { approve } : {}),
             id: task.worker,
             conversation,
             chat: task.id,

@@ -4,7 +4,13 @@
  * agent like any other: one way in.
  */
 
-import type { EntryBody, Inbox, Member } from "@rien7/agent-inbox";
+import type {
+  Entry,
+  EntryBody,
+  EntryKind,
+  Inbox,
+  Member,
+} from "@rien7/agent-inbox";
 
 export async function postAs(
   inbox: Inbox,
@@ -12,15 +18,16 @@ export async function postAs(
   member: Member,
   body: EntryBody,
   key?: string,
-): Promise<boolean> {
+  extra: { kind?: EntryKind; replyTo?: number } = {},
+): Promise<Entry | null> {
   const st = await inbox.stream(stream);
-  if (!st) return false;
+  if (!st) return null;
   if (!st.members.some((m) => m.id === member.id))
     await inbox.saveStream({ ...st, members: [...st.members, member] });
-  await inbox.append(
+  const r = await inbox.append(
     stream,
-    { author: member.id, body, ...(key ? { key } : {}) },
+    { author: member.id, body, ...(key ? { key } : {}), ...extra },
     { basis: null },
   );
-  return true;
+  return r.status === "held" ? null : r.entry;
 }

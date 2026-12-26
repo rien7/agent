@@ -42,6 +42,7 @@ export function driverEvent(e: Event): DriverEvent | null {
     case "app_request":
       return { kind: "approval", requestId: e.requestId, type: e.type };
     case "app_answered":
+    case "app_request_cancelled":
       return { kind: "approval_answered", requestId: e.requestId };
     case "exited":
       return e.reason === undefined

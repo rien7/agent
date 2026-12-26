@@ -54,6 +54,14 @@ The inbox is the list derived from positions. The outbox is the pending deliveri
 9. **Membership is permission.** Only members read a stream or write to it.
 10. **No scheduling here.** When to wake the agent (debounce, hourly caps, quiet hours, loop guards) belongs to the run loop. The inbox gives facts: `list`, and `appended` events with the readers now behind.
 
+11. **Asks are entries.** A request someone must answer (may an agent go ahead, which option does the person pick) is an `event` with `data.ask` (`AskData { id, for, kind, title, options, text?, who? }`), written by a system member, so it is in the record and goes out to channels like any entry. There is no separate approval store: `asksIn(inbox, stream)` reads each ask's state off the stream.
+    - **Answering.** The answer replies to the ask (`replyTo`). It is an `event` with `data.answer` (`answerAsk`, for a button), or a plain message whose text is an option's id or label, or any text when the ask takes text (`readAnswer`).
+    - **Who may answer.** The ask's `who`, else the stream's people (`mayAnswer`). Agents never answer.
+    - **Closing.** An ask nobody can answer any more is closed with `data.ask_closed`.
+    - **Waiting elsewhere.** When an ask is made away from the stream of the member it is for (a worker's task, asked where people are), that stream gets `data.ask_pending`, then the answer or the close.
+
+    Channels render `data.ask` options as buttons and call `answerAsk`. Where they cannot, `text` already lists the options.
+
 Notifying people (push, mutes, quiet hours, collapse) is not a channel. A channel keeps a conversation faithfully; a notifier interrupts as little as it can. People are readers with cursors too, so whether they have already seen an entry is a fact of the record.
 
 ## API
