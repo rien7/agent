@@ -59,11 +59,11 @@ The numbers are defaults, carried over from agent-center and Raft; each is an op
   | Report | Entry | Wakes the lead |
   | --- | --- | --- |
   | `progress` | event | no: it shows in the lead's task list |
-  | `question` | message | yes |
-  | `done` (the complete result) | message | yes |
-  | `failed` | message | yes |
+  | `question` | event | yes |
+  | `done` (the complete result) | event | yes |
+  | `failed` | event | yes |
 
-  Reports wake the lead (`taskClassify`) but do not wait on it (`taskAwaits`). Whether to tell the person, and what, is the lead's call. An open question stays in the lead's task list (`leadSource()`, `[question, …] · asks: …`) until the lead answers it with `task_send`.
+  Reports are events, so they never wait on anyone and any inbox `awaits` works; `taskClassify` wakes the lead for the last three. A report other than progress is held when the lead wrote since the worker last read. Whether to tell the person, and what, is the lead's call. An open question stays in the lead's task list (`leadSource()`, `[question, …] · asks: …`) until the lead answers it with `task_send`.
 - **The lead's tools:** `task_start({ title, brief })`, `task_send({ task, text })`, `task_stop({ task, reason? })` and `task_list({ all? })`. A task's whole exchange reads with `inbox_read` on its ref.
 - **Lifecycle:**
   - At most `max` workers (default 3) run at once; the rest queue.
@@ -71,7 +71,7 @@ The numbers are defaults, carried over from agent-center and Raft; each is an op
   - A worker whose turn ends without a report is reminded once; if it still has not reported, or its turn failed for good, the crew fails the task (an event by `crew`).
   - `start()` picks up unfinished tasks after a restart. A worker with nothing to wake it is told the task was interrupted.
 
-Wiring: create the inbox with `awaits: taskAwaits()`, give the lead's run `wake: { classify: taskClassify() }`, its tools `crew.leadTools()`, its context `crew.leadSource()`, and each worker `crew.workerTools()` with `crew.workerSource()`.
+Wiring: give the lead's run `wake: { classify: taskClassify() }`, its tools `crew.leadTools()`, its context `crew.leadSource()`, and each worker `crew.workerTools()` with `crew.workerSource()`.
 
 ## API
 

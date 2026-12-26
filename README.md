@@ -4,6 +4,7 @@ Reusable building blocks for long-lived LLM agents. Each package is designed fro
 
 | Package | What it is | Status |
 | --- | --- | --- |
+| [`@rien7/agent-kit`](packages/agent-kit) | Agents assembled from the packages without fixing their shape: a member of inbox streams with one run, plus plugins (context, tools with their own scope, resolvers, ownership, wake rules, policies, lifecycle) and a runtime adapter; built-in `memory`, `crew`, `reminders` | `.`, `/oar` (`oarAdapter`), `/testing` (`scriptedAdapter`) |
 | [`@rien7/agent-context`](packages/agent-context) | Context management: blocks with stable / turn / once / opening delivery, window-relative budgets, packing by level (full, summary, count), runtime surface, ledger and lifecycle, sources and the engine that runs them (a recycled session opens from the same sources; no handoff step), references (`domain:noun/id` and short refs) with resolvers, and recall tools (resolve / search / read) | engine + recall (`.`), `core/{blocks,budget,card,ledger,lifecycle,pack,plan,refs,render,source,surface,tokens,trace}`, `/sources`, `/oar` (surface + `oarHost`), `/testkit`, `/testing` |
 | [`@rien7/agent-memory`](packages/agent-memory) | Agent notes over any store (memory, SQLite, Postgres, files; Center in agent-center): free-form Markdown, system-kept provenance, health and upkeep, file and tool views, a context source and resolver | `core/*`, stores, `MemorySpace`, tool view, `memorySource`, `memoryResolver`, `/fs` file view, `/testkit` |
 | [`@rien7/agent-run`](packages/agent-run) | One agent's loop over inbox + context + runtime: pure wake decisions (person debounce, auto caps and quiet hours, loop guard, focus), turns that commit only what the runtime took, the tools' scope, notices during a turn, turn policies (answer reminder, transient retries), stop, watchdog, recovery, background work; chat mode (texted like a contact); a crew (a lead hands tasks to workers that run on their own) | `.`, `/oar` (`oarDriver`), `/crew`, `/testkit`, `/testing` |
@@ -11,9 +12,9 @@ Reusable building blocks for long-lived LLM agents. Each package is designed fro
 | [`@rien7/agent-tools`](packages/agent-tools) | Tool definitions independent of runtime and transport: a checked schema (built-in `s` or any Standard Schema), coded errors with retry hints, effects, budgets (chars, timeout), scope from the binding, policies with hold/ask, masked events, a discovery catalog (search / describe / call) | `.`, `/oar` (`toHostTools`, `serveTools`), `/testkit` |
 | [`@rien7/agent-index`](packages/agent-index) | Derived full-text search over any corpus (notes, conversations): chunks with time and attributes, in-memory, SQLite FTS5 trigram and Postgres (`/pg`, optional `pg_trgm`) backends, version-based sync; the shared `SqlDatabase` and `PgClient` connection ports | backends, `syncIndex`, `/testkit` |
 
-Example: [examples/personal-agent](examples/personal-agent), a personal agent you text, composed from all six packages (about 320 lines of glue, tested end to end over oar).
+Example: [examples/personal-agent](examples/personal-agent), a personal agent you text, on the kit (about 110 lines, tested end to end over oar).
 
-Design notes: [docs/memory.md](docs/memory.md), [docs/context.md](docs/context.md), [docs/tools.md](docs/tools.md), [docs/inbox.md](docs/inbox.md), [docs/run.md](docs/run.md).
+Design notes: [docs/memory.md](docs/memory.md), [docs/context.md](docs/context.md), [docs/tools.md](docs/tools.md), [docs/inbox.md](docs/inbox.md), [docs/run.md](docs/run.md), [docs/kit.md](docs/kit.md).
 
 ```sh
 bun install
