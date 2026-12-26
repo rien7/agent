@@ -1,16 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import { scriptedRuntime } from "@botiverse/oar/testing";
 import { createContext, memoryContextStore } from "@rien7/agent-context";
-import { oarHost } from "@rien7/agent-context/oar";
 import {
   createInbox,
   createMemoryStore,
   inboxSource,
   type Stream,
 } from "@rien7/agent-inbox";
-import { createRun, type RunEvent } from "../src/index.ts";
-import { driverEvent, oarDriver } from "../src/oar.ts";
-import { driverContract } from "../src/testkit.ts";
+import { createRun, type RunEvent } from "@rien7/agent-run";
+import { driverContract } from "@rien7/agent-run/testkit";
+import { oarHost } from "../src/context.ts";
+import { driverEvent, oarDriver } from "../src/driver.ts";
 
 const until = async (
   cond: () => boolean | Promise<boolean>,

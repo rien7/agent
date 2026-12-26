@@ -6,7 +6,6 @@
       "name": "agent",
       "devDependencies": {
         "@biomejs/biome": "2.2.6",
-        "@botiverse/oar": "0.159.1",
         "@electric-sql/pglite": "0.6.4",
         "@electric-sql/pglite-socket": "0.3.5",
         "@types/bun": "1.3.2",
@@ -26,8 +25,12 @@
         "@rien7/agent-judge": "workspace:*",
         "@rien7/agent-kit": "workspace:*",
         "@rien7/agent-memory": "workspace:*",
+        "@rien7/agent-oar": "workspace:*",
         "@rien7/agent-run": "workspace:*",
         "@rien7/agent-tools": "workspace:*",
+      },
+      "devDependencies": {
+        "@botiverse/oar": "0.159.1",
       },
       "peerDependencies": {
         "@botiverse/oar": ">=0.159.0",
@@ -40,12 +43,6 @@
         "@rien7/agent-index": "workspace:*",
         "@rien7/agent-tools": "workspace:*",
       },
-      "peerDependencies": {
-        "@botiverse/oar": ">=0.159.0",
-      },
-      "optionalPeers": [
-        "@botiverse/oar",
-      ],
     },
     "packages/agent-inbox": {
       "name": "@rien7/agent-inbox",
@@ -80,12 +77,12 @@
         "@rien7/agent-memory": "workspace:*",
       },
       "peerDependencies": {
-        "@botiverse/oar": ">=0.159.0",
+        "@modelcontextprotocol/sdk": ">=1.32.0",
         "@rien7/agent-judge": "*",
         "@rien7/agent-memory": "*",
       },
       "optionalPeers": [
-        "@botiverse/oar",
+        "@modelcontextprotocol/sdk",
         "@rien7/agent-judge",
         "@rien7/agent-memory",
       ],
@@ -99,6 +96,23 @@
         "@rien7/agent-tools": "workspace:*",
       },
     },
+    "packages/agent-oar": {
+      "name": "@rien7/agent-oar",
+      "version": "0.0.0",
+      "dependencies": {
+        "@rien7/agent-context": "workspace:*",
+        "@rien7/agent-kit": "workspace:*",
+        "@rien7/agent-run": "workspace:*",
+        "@rien7/agent-tools": "workspace:*",
+      },
+      "devDependencies": {
+        "@botiverse/oar": "0.159.1",
+        "@rien7/agent-inbox": "workspace:*",
+      },
+      "peerDependencies": {
+        "@botiverse/oar": ">=0.159.0",
+      },
+    },
     "packages/agent-run": {
       "name": "@rien7/agent-run",
       "version": "0.0.0",
@@ -107,22 +121,10 @@
         "@rien7/agent-inbox": "workspace:*",
         "@rien7/agent-tools": "workspace:*",
       },
-      "peerDependencies": {
-        "@botiverse/oar": ">=0.159.0",
-      },
-      "optionalPeers": [
-        "@botiverse/oar",
-      ],
     },
     "packages/agent-tools": {
       "name": "@rien7/agent-tools",
       "version": "0.0.0",
-      "peerDependencies": {
-        "@botiverse/oar": ">=0.159.0",
-      },
-      "optionalPeers": [
-        "@botiverse/oar",
-      ],
     },
   },
   "packages": {
@@ -263,6 +265,8 @@
     "@rien7/agent-kit": ["@rien7/agent-kit@workspace:packages/agent-kit"],
 
     "@rien7/agent-memory": ["@rien7/agent-memory@workspace:packages/agent-memory"],
+
+    "@rien7/agent-oar": ["@rien7/agent-oar@workspace:packages/agent-oar"],
 
     "@rien7/agent-run": ["@rien7/agent-run@workspace:packages/agent-run"],
 

@@ -8,12 +8,14 @@ import {
 } from "@botiverse/oar";
 import { installedSessionCapabilities } from "@botiverse/oar/capabilities";
 import { scriptedRuntime } from "@botiverse/oar/testing";
-import { budgetFor, driftRemedy, planOpening } from "../src/core/index.ts";
 import {
   type ContextEngine,
   createContext,
   memoryContextStore,
-} from "../src/engine.ts";
+} from "@rien7/agent-context";
+import { budgetFor, driftRemedy, planOpening } from "@rien7/agent-context/core";
+import { traceSource } from "@rien7/agent-context/sources";
+import { scriptedSource } from "@rien7/agent-context/testing";
 import {
   composeInput,
   oarHost,
@@ -23,9 +25,7 @@ import {
   ownedOptions,
   surfaceFromOar,
   traceEvent,
-} from "../src/oar.ts";
-import { traceSource } from "../src/sources/index.ts";
-import { scriptedSource } from "../src/testing.ts";
+} from "../src/context.ts";
 
 const installation = {
   status: "available",

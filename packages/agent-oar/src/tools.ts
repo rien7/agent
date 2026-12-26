@@ -15,16 +15,16 @@ import type {
   HostToolResult,
   ServedMcpTools,
 } from "@botiverse/oar/mcp";
+import type { Tool, ToolPolicy } from "@rien7/agent-tools";
 import {
   type Ask,
   type CallOptions,
   type CallOutcome,
+  fail,
   invoke,
+  resultText,
   type ToolEvent,
-} from "./call.ts";
-import type { ToolPolicy } from "./policy.ts";
-import { fail, resultText } from "./result.ts";
-import type { Tool } from "./tool.ts";
+} from "@rien7/agent-tools";
 
 export interface BindOptions<S> {
   scope: S | (() => S | null);

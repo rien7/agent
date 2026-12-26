@@ -1,9 +1,9 @@
 /**
  * oar binding: a `Surface` from an oar runtime's declarations, the session
  * options for an opening plan, a session's compactions and context usage as
- * plain callbacks. Tools bind through `@rien7/agent-tools/oar`.
+ * plain callbacks. Tools bind through `./tools.ts`.
  *
- * Types only come from oar (an optional peer dependency); every function
+ * Types only come from oar (a peer dependency); every function
  * takes the few members it reads, so tests and other hosts can pass plain
  * objects. Declarations are read, never runtime names, except in
  * `SCHEDULE_TOOLS` and `MEMORY_ENV`: which native tools schedule work, and
@@ -22,15 +22,19 @@ import type {
   SessionCapabilityDeclaration,
   SessionOptions,
 } from "@botiverse/oar";
-import { parsePlanFrame } from "./core/plan.ts";
-import type { Observed, OpeningPlan, Surface } from "./core/surface.ts";
-import type { TraceEvent } from "./core/trace.ts";
 import type {
   ContextHost,
   OpenRequest,
   Ownership,
   SessionSink,
-} from "./engine.ts";
+} from "@rien7/agent-context";
+import type {
+  Observed,
+  OpeningPlan,
+  Surface,
+  TraceEvent,
+} from "@rien7/agent-context/core";
+import { parsePlanFrame } from "@rien7/agent-context/core";
 
 export interface SurfaceFromOarInput {
   runtime: Pick<Runtime, "resumedSessionOptions" | "mcpToolsListChanged">;

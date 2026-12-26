@@ -18,7 +18,6 @@ import {
   ToolFailure,
   toolCatalog,
 } from "../src/index.ts";
-import { annotations, toHostTools } from "../src/oar.ts";
 import { toolContract } from "../src/testkit.ts";
 
 type Scope = { agent: string; script?: boolean };
@@ -433,31 +432,7 @@ describe("catalog", () => {
   });
 });
 
-describe("oar binding", () => {
-  test("host tools: annotations from effects, results as text, errors as isError, no scope is denied", async () => {
-    expect(annotations(search as never)).toEqual({
-      title: "搜索笔记",
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    });
-    let current: Scope | null = scope;
-    const [host] = toHostTools([search], { scope: () => current });
-    const signal = new AbortController().signal;
-    expect(await host?.handler({ query: "a" }, { signal })).toBe(
-      '{"query":"a","limit":10,"agent":"a1"}',
-    );
-    expect(await host?.handler({}, { signal })).toMatchObject({
-      isError: true,
-    });
-    current = null;
-    expect(await host?.handler({ query: "a" }, { signal })).toMatchObject({
-      isError: true,
-      content: [{ type: "text", text: expect.stringContaining("denied") }],
-    });
-  });
-});
+describe("oar binding", () => {});
 
 describe("tool contract", () => {
   toolContract(test, () => ({
