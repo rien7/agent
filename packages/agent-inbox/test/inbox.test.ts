@@ -746,3 +746,79 @@ describe("replies, mentions, edits and quick replies", () => {
     expect(seen).toMatchObject({ text: "ok? yes", data: { open: false } });
   });
 });
+
+describe("several processes on one record", () => {
+  const wait = async (cond: () => boolean) => {
+    for (let i = 0; i < 200 && !cond(); i++)
+      await new Promise((r) => setTimeout(r, 5));
+    expect(cond()).toBe(true);
+  };
+
+  const twoStores = async (kind: "sqlite" | "pg") => {
+    if (kind === "pg") {
+      const prefix = `x${pgN++}_`;
+      return [
+        await createPgStore({ client: pglite, prefix }),
+        await createPgStore({ client: pglite, prefix }),
+      ] as const;
+    }
+    const { mkdtempSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const file = join(mkdtempSync(join(tmpdir(), "inbox-")), "inbox.db");
+    const a = createSqliteStore({ db: new Database(file) });
+    return [a, createSqliteStore({ db: new Database(file) })] as const;
+  };
+
+  test.each(["sqlite", "pg"] as const)(
+    "%s: on hears the other process; revs stay in order",
+    async (kind) => {
+      const [sa, sb] = await twoStores(kind);
+      const a = createInbox({ store: sa, pollMs: 5 });
+      const b = createInbox({ store: sb, pollMs: 5 });
+      await a.saveStream(S1);
+      const heard: InboxEvent[] = [];
+      const off = b.on((e) => heard.push(e));
+      await new Promise((r) => setTimeout(r, 20));
+      await a.append("s1", { author: "p", body: { text: "from a" } });
+      await b.append(
+        "s1",
+        { author: "a", body: { text: "from b" } },
+        { basis: null },
+      );
+      await wait(() => heard.length === 2);
+      off();
+      const appended = heard
+        .flatMap((e) =>
+          e.kind === "appended" ? [[e.entry.body.text, e.behind]] : [],
+        )
+        .sort();
+      // Each once: b's own write is not heard again from the log.
+      expect(appended).toEqual([
+        ["from a", ["a"]],
+        ["from b", ["p"]],
+      ]);
+      const revs = (await b.changes()).entries.map((e) => e.rev);
+      expect(revs).toEqual([1, 2]);
+    },
+  );
+
+  test("sqlite: a consumer in one process gets what another wrote while it was down", async () => {
+    const [sa, sb] = await twoStores("sqlite");
+    const a = createInbox({ store: sa });
+    await a.saveStream(S1);
+    const got: string[] = [];
+    const first = createInbox({ store: sb }).consume("c", (e) => {
+      got.push(e.body.text);
+    });
+    await first.ready;
+    first.close();
+    await a.append("s1", { author: "p", body: { text: "while down" } });
+    const again = createInbox({ store: sb }).consume("c", (e) => {
+      got.push(e.body.text);
+    });
+    await again.ready;
+    again.close();
+    expect(got).toEqual(["while down"]);
+  });
+});

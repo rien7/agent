@@ -22,6 +22,10 @@
  * one (`prefixKv(store, "approvals/")`). The runtime requests being waited
  * on live in memory, as the runtime's wait does; those a previous process
  * left open are closed at creation (`ready`).
+ *
+ * Replies are read by an inbox consumer (`approvals/<member>`): one given
+ * while no process ran is acted on when the next one starts, before the
+ * asks still open are closed.
  */
 
 import type { Inbox, Member, StreamState } from "@rien7/agent-inbox";
@@ -112,7 +116,7 @@ export interface InboxApprover {
   approve: Approve;
   /** Asks something in this process waits on (runtime requests, calls inside `waitMs`), by id. */
   open(): string[];
-  /** Settles once the runtime requests a previous process left open are closed (nobody can answer them now). */
+  /** Settles once replies given while no process ran are read and the runtime requests a previous process left open are closed (nobody can answer them now). */
   ready: Promise<void>;
   close(): void;
 }
@@ -421,25 +425,25 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
       );
   }
 
-  const off = inbox.on((ev) => {
-    if (ev.kind !== "appended") return;
-    const e = ev.entry;
+  const replies = inbox.consume(`approvals/${member.id}`, async (e) => {
     if (e.kind !== "message" || e.replyTo === undefined) return;
     if (e.author.kind === "system" || e.author.kind === "agent") return;
-    void onReply(ev.stream.id, e.seq, e.replyTo).catch(() => undefined);
+    await onReply(e.stream, e.seq, e.replyTo);
   });
 
   // A runtime's wait does not survive its process: what an earlier one left open is closed.
-  const ready = (async () => {
-    for (const st of await inbox.streams(member.id))
-      for (const s of await asksIn(inbox, st.id)) {
-        if (s.by !== member.id || s.ask.kind === "tool") continue;
-        if (s.decision.state !== "open" || live.has(s.ask.id)) continue;
-        const p: Posted = { ask: s.ask, stream: st.id, seq: s.seq };
-        await mark(p, "closed", text.closed);
-        await tellHome(s.ask, text.closed, false);
-      }
-  })().catch(() => undefined);
+  const ready = replies.ready
+    .then(async () => {
+      for (const st of await inbox.streams(member.id))
+        for (const s of await asksIn(inbox, st.id)) {
+          if (s.by !== member.id || s.ask.kind === "tool") continue;
+          if (s.decision.state !== "open" || live.has(s.ask.id)) continue;
+          const p: Posted = { ask: s.ask, stream: st.id, seq: s.seq };
+          await mark(p, "closed", text.closed);
+          await tellHome(s.ask, text.closed, false);
+        }
+    })
+    .catch(() => undefined);
 
   return {
     ready,
@@ -450,6 +454,6 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
           ? runtime(r)
           : question(r),
     open: () => [...live.keys()],
-    close: off,
+    close: () => replies.close(),
   };
 }

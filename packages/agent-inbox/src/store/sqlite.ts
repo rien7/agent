@@ -19,6 +19,8 @@ export function createSqliteStore({
   prefix = "inbox_",
 }: SqliteInboxOptions): InboxStore {
   const p = checkPrefix(prefix);
+  // Other processes may hold the write lock for a moment: wait, do not fail.
+  db.exec("PRAGMA busy_timeout = 5000");
   for (const s of schema(p)) db.exec(s);
   const exec: Exec = async (sql, params = []) => {
     const st = db.prepare(sql);

@@ -20,6 +20,13 @@
  *
  * Writes go through one store transaction each; events are emitted after
  * the transaction commits.
+ *
+ * Two ways to follow the record:
+ * - `on`: live events, at most once, to this process. With `pollMs`, entries
+ *   other processes write come too (read from the change log).
+ * - `consume`: every entry in rev order, at least once, from a position the
+ *   store keeps under a name: what a consumer missed while it was down it
+ *   gets when it starts again.
  */
 
 import {
@@ -201,6 +208,30 @@ export interface EarlierPage {
   more: number;
 }
 
+/** A page of the change log: every stream, in rev order. */
+export interface Changes {
+  entries: Entry[];
+  /** The last rev in the page (or `after` when it is empty): pass it as the next `after`. */
+  through: number;
+}
+
+export interface ConsumeOptions {
+  /** Where a consumer the store has no position for starts; default `now` (only what comes next). */
+  from?: "now" | "start";
+  /** How often to look for entries without being told (other processes, retries); default 10 s. */
+  everyMs?: number;
+  /** Failures in a row on one entry before it is skipped; default 5. */
+  maxFailures?: number;
+  /** A handler failed (`skipped`: it will not be retried). */
+  onError?: (error: unknown, entry: Entry, skipped: boolean) => void;
+}
+
+export interface Consumer {
+  /** Resolves once the consumer has caught up with what was there when it started. */
+  ready: Promise<void>;
+  close(): void;
+}
+
 export interface SyncResult {
   sent: number;
   retried: number;
@@ -234,6 +265,12 @@ export interface InboxOptions {
   maxAttempts?: number;
   /** Quick replies an entry offers in channels (`OutPart.actions`), from its body. */
   actions?: (entry: Entry) => OutAction[] | undefined;
+  /**
+   * Poll the change log this often (ms) while anything listens, so `on`
+   * also hears entries other processes write. Default: no polling (one
+   * process).
+   */
+  pollMs?: number;
 }
 
 export interface Inbox {
@@ -275,6 +312,21 @@ export interface Inbox {
     options?: { limit?: number },
   ): Promise<SyncResult>;
   on(listener: (event: InboxEvent) => void): () => void;
+  /** The whole record in rev order, for the host (not a reader's view: no membership check). */
+  changes(options?: { after?: number; limit?: number }): Promise<Changes>;
+  /** The last rev written. */
+  head(): Promise<number>;
+  /**
+   * Hand every entry to `handler`, in rev order, at least once: the position
+   * moves after the handler returns, and is kept under `name` in the store.
+   * A handler that throws is retried later. Handlers must be idempotent, and
+   * two processes consuming one name both get every entry.
+   */
+  consume(
+    name: string,
+    handler: (entry: Entry) => Promise<void> | void,
+    options?: ConsumeOptions,
+  ): Consumer;
 }
 
 const EDIT_SCAN = 1000;
@@ -293,10 +345,77 @@ export function createInbox(options: InboxOptions): Inbox {
   const backoff = options.backoff ?? [5_000, 30_000, 120_000, 600_000];
   const maxAttempts = options.maxAttempts ?? 8;
   const listeners = new Set<(e: InboxEvent) => void>();
+  const pollMs = options.pollMs;
+  /** Polling: the rev up to which `appended` was emitted, and revs this process emitted after it. */
+  let tail: number | null = null;
+  const mine = new Set<number>();
+  let poller: ReturnType<typeof setInterval> | null = null;
+  let polling = false;
 
   const emit = (events: InboxEvent[]) => {
-    for (const e of events) for (const l of listeners) l(e);
+    for (const e of events) {
+      if (poller && e.kind === "appended") mine.add(e.entry.rev);
+      for (const l of listeners) l(e);
+    }
   };
+
+  /** Emit what other processes appended since `tail`. */
+  async function poll() {
+    if (polling || listeners.size === 0) return;
+    polling = true;
+    try {
+      if (tail === null) {
+        tail = await store.transaction((tx) => tx.head());
+        return;
+      }
+      for (;;) {
+        const from = tail;
+        const events = await store.transaction(async (tx) => {
+          const out: Appended[] = [];
+          const page = await tx.changes(from, 200);
+          for (const entry of page) {
+            if (mine.has(entry.rev)) continue;
+            const st = await tx.stream(entry.stream);
+            if (!st) continue;
+            const behind: string[] = [];
+            for (const m of st.members) {
+              if (m.id === entry.author.id) continue;
+              const c = await tx.cursor(m.id, st.id);
+              if ((c?.seen ?? 0) < entry.seq) behind.push(m.id);
+            }
+            out.push({ kind: "appended", entry, stream: st, behind });
+          }
+          return { out, last: page.at(-1)?.rev };
+        });
+        if (events.last === undefined) break;
+        tail = events.last;
+        for (const r of mine) if (r <= events.last) mine.delete(r);
+        for (const e of events.out) for (const l of listeners) l(e);
+      }
+    } finally {
+      polling = false;
+    }
+  }
+
+  const report = () => undefined;
+
+  function on(listener: (event: InboxEvent) => void): () => void {
+    listeners.add(listener);
+    if (pollMs !== undefined && !poller) {
+      poller = setInterval(() => void poll().catch(report), pollMs);
+      (poller as { unref?: () => void }).unref?.();
+      void poll().catch(report);
+    }
+    return () => {
+      listeners.delete(listener);
+      if (listeners.size === 0 && poller) {
+        clearInterval(poller);
+        poller = null;
+        tail = null;
+        mine.clear();
+      }
+    };
+  }
 
   const zero = (reader: string, stream: string): Cursor => ({
     reader,
@@ -318,11 +437,16 @@ export function createInbox(options: InboxOptions): Inbox {
   async function write(
     tx: InboxTx,
     st: StreamState,
-    entry: Omit<Entry, "seq" | "stream">,
+    entry: Omit<Entry, "seq" | "stream" | "rev">,
     from: Binding | null,
   ): Promise<Appended> {
     const prev = st.seq;
-    const full: Entry = { ...entry, stream: st.id, seq: prev + 1 };
+    const full: Entry = {
+      ...entry,
+      stream: st.id,
+      seq: prev + 1,
+      rev: await tx.nextRev(),
+    };
     await tx.insert(full);
     if (full.kind !== "event")
       for (const b of st.bindings) {
@@ -693,7 +817,7 @@ export function createInbox(options: InboxOptions): Inbox {
           if ((kind === "edit" || kind === "retract") && target === undefined)
             return { status: "ignored", reason: "unknown_target" };
           const replyTo = await local(input.replyTo);
-          const entry: Omit<Entry, "seq" | "stream"> = {
+          const entry: Omit<Entry, "seq" | "stream" | "rev"> = {
             id: newId(),
             author: input.author,
             at: input.at ?? now(),
@@ -790,7 +914,7 @@ export function createInbox(options: InboxOptions): Inbox {
               };
             }
           }
-          const entry: Omit<Entry, "seq" | "stream"> = {
+          const entry: Omit<Entry, "seq" | "stream" | "rev"> = {
             id: newId(),
             author,
             at: now(),
@@ -934,9 +1058,88 @@ export function createInbox(options: InboxOptions): Inbox {
       return out;
     },
 
-    on(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
+    on,
+
+    changes: (opts = {}) =>
+      store.transaction(async (tx) => {
+        const after = opts.after ?? 0;
+        const entries = await tx.changes(after, opts.limit ?? 100);
+        return { entries, through: entries.at(-1)?.rev ?? after };
+      }),
+
+    head: () => store.transaction((tx) => tx.head()),
+
+    consume(name, handler, opts = {}) {
+      const maxFailures = opts.maxFailures ?? 5;
+      let closed = false;
+      let running: Promise<void> | null = null;
+      let again = false;
+      let failing: { rev: number; n: number } | null = null;
+
+      async function drain() {
+        let pos = await store.transaction(async (tx) => {
+          const at = await tx.position(name);
+          if (at !== null) return at;
+          const start = opts.from === "start" ? 0 : await tx.head();
+          await tx.savePosition(name, start);
+          return start;
+        });
+        while (!closed) {
+          const page = await store.transaction((tx) => tx.changes(pos, 100));
+          if (page.length === 0) return;
+          for (const entry of page) {
+            if (closed) return;
+            try {
+              await handler(entry);
+            } catch (e) {
+              const n = failing?.rev === entry.rev ? failing.n + 1 : 1;
+              const skip = n >= maxFailures;
+              failing = skip ? null : { rev: entry.rev, n };
+              opts.onError?.(e, entry, skip);
+              if (!skip) return;
+            }
+            failing = null;
+            pos = entry.rev;
+            await store.transaction((tx) => tx.savePosition(name, pos));
+          }
+        }
+      }
+
+      /** One drain at a time; a call during one runs another after it. */
+      const kick = (): Promise<void> => {
+        if (running) {
+          again = true;
+          return running;
+        }
+        running = (async () => {
+          try {
+            do {
+              again = false;
+              await drain();
+            } while (again && !closed);
+          } finally {
+            running = null;
+          }
+        })();
+        return running;
+      };
+
+      const off = on((e) => {
+        if (e.kind === "appended") void kick().catch(report);
+      });
+      const timer = setInterval(
+        () => void kick().catch(report),
+        opts.everyMs ?? 10_000,
+      );
+      (timer as { unref?: () => void }).unref?.();
+      return {
+        ready: kick().catch(report),
+        close() {
+          closed = true;
+          off();
+          clearInterval(timer);
+        },
+      };
     },
   };
 }

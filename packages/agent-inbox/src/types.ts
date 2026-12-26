@@ -1,6 +1,7 @@
 /**
  * The record: streams (where things are said or happen) and their entries
- * (append-only). Readers' positions (`Cursor`) and the record's ties to
+ * (append-only, numbered per stream by `seq` and across the inbox by `rev`).
+ * Readers' positions (`Cursor`, a consumer's `rev`) and the record's ties to
  * outside channels (`ExternalRef`, `Delivery`) are the only state that
  * changes.
  *
@@ -75,6 +76,11 @@ export type EntryKind = "message" | "event" | "edit" | "retract";
 export interface Entry {
   stream: string;
   seq: number;
+  /**
+   * The entry's place in the whole inbox, in commit order: an entry with a
+   * higher rev became visible after every entry with a lower one.
+   */
+  rev: number;
   /** Unique across the inbox. */
   id: string;
   author: Member;
