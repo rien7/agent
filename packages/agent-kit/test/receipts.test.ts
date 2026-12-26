@@ -162,6 +162,18 @@ describe("receipts", () => {
     await r.agent.close();
   });
 
+  test("a big result is kept as its text, cut", async () => {
+    const r = await rig();
+    const x = "y".repeat(5_000);
+    await r.agent.call("send", { x });
+    const again = await r.agent.call("send", { x });
+    expect(again.result).toMatchObject({ ok: true, value: null });
+    expect(again.text).toContain("already ran in this turn");
+    expect(again.text).toContain("(cut: 5004 characters in all)");
+    expect(r.w.ran.filter((c) => c.tool === "send")).toHaveLength(1);
+    await r.agent.close();
+  });
+
   test("a new turn starts afresh", async () => {
     const r = await rig();
     await r.agent.call("send", { x: "1" });
@@ -214,7 +226,7 @@ describe("receipts", () => {
         });
     // A session that has to open during the turn is told what it did.
     const text = (await opening(turn)).map((x) => x.text).join("\n");
-    expect(text).toContain("This turn was interrupted");
+    expect(text).toContain("This turn went on in a new session");
     expect(text).toContain("✓ send");
     expect(text).toContain("? send");
     expect(await opening({ ...turn, turn: "other" })).toEqual([]);

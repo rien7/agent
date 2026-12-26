@@ -29,6 +29,7 @@ import {
   type ToolContext,
   type ToolResult,
 } from "@rien7/agent-tools";
+import { kitDefaults } from "./defaults.ts";
 import type { KeyValue, TurnScope } from "./types.ts";
 
 export interface Receipt {
@@ -40,7 +41,7 @@ export interface Receipt {
   at: string;
   /** The process that ran it. */
   by: string;
-  /** For `done`: the result (without image parts). */
+  /** For `done`: the result (without image parts); a big one only its text, cut (kitDefaults.receipts.resultChars). */
   result?: ToolResult;
 }
 
@@ -95,11 +96,29 @@ export interface Receipts {
 
 export function createReceipts(
   kv: KeyValue,
-  options: { agent: string; now?: () => Date; instance?: string } = {
+  options: {
+    agent: string;
+    now?: () => Date;
+    instance?: string;
+    /** Default: kitDefaults.receipts.resultChars. */
+    resultChars?: number;
+  } = {
     agent: "",
   },
 ): Receipts {
   const now = options.now ?? (() => new Date());
+  const resultChars = options.resultChars ?? kitDefaults.receipts.resultChars;
+  /** What is kept of a done call's result: a turn's receipts are one record. */
+  const kept = (result: ToolResult & { ok: true }): ToolResult => {
+    const { parts: _parts, ...whole } = result;
+    if ((JSON.stringify(whole)?.length ?? 0) <= resultChars) return whole;
+    const text = resultText(whole);
+    return {
+      ok: true,
+      value: null,
+      text: `${text.slice(0, resultChars)}\n… (cut: ${text.length} characters in all)`,
+    };
+  };
   const instance =
     options.instance ??
     `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
@@ -181,9 +200,8 @@ export function createReceipts(
         const r = calls[id];
         if (!r) return;
         if (result.ok) {
-          const { parts: _parts, ...kept } = result;
           r.state = "done";
-          r.result = kept;
+          r.result = kept(result);
         } else if (
           result.error.code === "timeout" ||
           result.error.code === "cancelled"
@@ -216,7 +234,7 @@ export function createReceipts(
               standing: "record",
               priority: 30,
               attrs: { turn: t.turn, calls: String(lines.length) },
-              text: `This turn was interrupted (a restart). Before that it already did:\n${lines.join("\n")}\nDo not do these again; a call marked ? may have taken effect, so check first.`,
+              text: `This turn went on in a new session. Before that it already did:\n${lines.join("\n")}\nDo not do these again; a call marked ? may have taken effect, so check first.`,
             },
           ];
         },

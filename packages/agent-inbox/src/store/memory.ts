@@ -201,7 +201,7 @@ export function createMemoryStore(): InboxStore {
       return s.positions.get(name) ?? null;
     },
     async savePosition(name, rev) {
-      s.positions.set(name, rev);
+      s.positions.set(name, Math.max(rev, s.positions.get(name) ?? rev));
     },
   });
 

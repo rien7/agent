@@ -11,6 +11,11 @@ export const kitDefaults = {
     /** Receipts for writes, so a resumed turn does not do them again. */
     receipts: true,
   },
+  /** `createReceipts`. */
+  receipts: {
+    /** A done call's result is kept whole up to this size (as JSON); a bigger one keeps its text, cut to it. */
+    resultChars: 4_000,
+  },
   /** `ToolSet`. */
   toolSet: {
     /** Carried by every session (not found through the catalog). */
