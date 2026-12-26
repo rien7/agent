@@ -7,6 +7,7 @@
 
 import type { SqlDatabase } from "@rien7/agent-index";
 import type { Attribution, LineMeta } from "../core/lineage.ts";
+import { memoryDefaults } from "../defaults.ts";
 import type {
   CommitResult,
   DocInfo,
@@ -68,6 +69,8 @@ export function createSqliteStore({
   space,
   clock = () => new Date(),
 }: SqliteStoreOptions): MemoryStore {
+  // Other processes may hold the write lock for a moment: wait, do not fail.
+  db.exec(`PRAGMA busy_timeout = ${memoryDefaults.sqliteStore.busyTimeoutMs}`);
   db.exec(SCHEMA);
   const q = {
     list: db.prepare(

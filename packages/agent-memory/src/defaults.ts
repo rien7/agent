@@ -147,4 +147,9 @@ export const memoryDefaults = {
     /** Table name prefix; several deployments share one database by prefix. */
     prefix: "memory_",
   },
+  /** `createSqliteStore` (`SqliteStoreOptions`). */
+  sqliteStore: {
+    /** `PRAGMA busy_timeout` (ms): wait this long for another process's write lock. */
+    busyTimeoutMs: 5000,
+  },
 } as const;
