@@ -87,3 +87,8 @@ export function check<S>(tool: Tool<S>): Tool<S> {
     throw new Error(`${tool.name}: input must be an object schema`);
   return tool;
 }
+
+/** The same tool under another name (a namespace when installing, say); its description is unchanged. */
+export function renamed<S>(tool: Tool<S>, name: string): Tool<S> {
+  return check({ ...tool, name });
+}

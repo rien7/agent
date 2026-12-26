@@ -1,8 +1,9 @@
 /**
  * Reminders: the agent sets one for a time; when it is due, its text is
  * written into a stream as the clock (a `system` member), which wakes the
- * agent like any entry. Kept in a `ReminderStore`, so they survive a
- * restart; one that came due while down fires at start.
+ * agent like any entry. Kept in a `ReminderStore` (default: the plugin's
+ * `ctx.kv`), so they survive a restart; one that came due while down fires
+ * at start.
  *
  * The stream is the one the turn is about when it is set (or `stream`), so
  * it works in a chat, a group or a task alike.
@@ -10,6 +11,7 @@
 
 import type { Member } from "@rien7/agent-inbox";
 import { defineTool, fail, ok, s } from "@rien7/agent-tools";
+import { postAs } from "../post.ts";
 import type { AgentPlugin } from "../types.ts";
 
 export interface Reminder {
@@ -58,6 +60,7 @@ export function kvReminderStore(
 }
 
 export interface RemindersOptions {
+  /** Default: `kvReminderStore(ctx.kv(), "reminders")`. */
   store?: ReminderStore;
   /** Every reminder goes here; default: the stream the turn is about. */
   stream?: string;
@@ -69,7 +72,6 @@ export interface RemindersOptions {
 const MAX_DELAY = 2 ** 31 - 1;
 
 export function reminders(options: RemindersOptions = {}): AgentPlugin {
-  const store = options.store ?? memoryReminderStore();
   const clock: Member = options.clock ?? {
     id: "clock",
     kind: "system",
@@ -81,26 +83,17 @@ export function reminders(options: RemindersOptions = {}): AgentPlugin {
   return {
     name: "reminders",
     setup(ctx) {
+      const store = options.store ?? kvReminderStore(ctx.kv(), "reminders");
       const timers = new Map<string, ReturnType<typeof setTimeout>>();
       let stopped = false;
 
       async function fire(r: Reminder) {
         timers.delete(r.id);
-        const st = await ctx.inbox.stream(r.stream);
-        if (!st) return store.remove(r.id);
-        if (!st.members.some((m) => m.id === clock.id))
-          await ctx.inbox.saveStream({
-            ...st,
-            members: [...st.members, clock],
-          });
-        await ctx.inbox.append(
-          r.stream,
-          {
-            author: clock.id,
-            body: { text: r.text, data: { reminder: r.id, at: r.at } },
-          },
-          { basis: null },
-        );
+        if (!(await ctx.inbox.stream(r.stream))) return store.remove(r.id);
+        await postAs(ctx.inbox, r.stream, clock, {
+          text: r.text,
+          data: { reminder: r.id, at: r.at },
+        });
         await store.remove(r.id);
       }
 

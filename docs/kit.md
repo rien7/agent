@@ -10,28 +10,67 @@ An agent is **a member of inbox streams with one run**. It is woken by entries, 
 | --- | --- |
 | The product's shape (one chat, a team group, many customers, a crew) | Which streams the host creates and who is in them; `chat` puts one stream's messages straight into the turn's text |
 | Which runtime | A `RuntimeAdapter`: `oarAdapter` (`/oar`), `scriptedAdapter` (`/testing`), or your own |
-| Where state lives | The stores the host passes: inbox, memory, context (`contextStore(conversation)`), run, reminders |
+| Where state lives | The stores the host passes: inbox, context (`contextStore(conversation)`), run, plugins' `kv(namespace)` |
 | What the agent can do and knows | Plugins |
+| What its tools may do | Tool policies and `approve` |
+
+## Tools: one call path
+
+The kit owns the call path; `@rien7/agent-tools` owns the call (see "The boundary with the kit" in `tools.md`). Every kit tool, whoever calls it, goes through `invoke` with:
+
+1. the scope: `TurnScope { agent, conversation, turn, stream? }` from the run, then the set's own scope derived from it (null between turns or when a set refuses: `denied`);
+2. tool policies, in order: the kit's (`tools.policies`), the participant's (`toolPolicies`, a profile's for workers), the plugins' (`toolPolicies`). All of them see `TurnScope`;
+3. a hold goes to `approve({ kind: "tool", … })`; without `approve` it fails `held`;
+4. events to `tools.onEvent(event, turn)` and plugins' `observe.tool`.
+
+A `BoundTool` is `{ tool, call(input, { signal?, callId? }) }` with all of that bound. Adapters only carry it (oar: `hostTool`), and `agent.call(name, input)` takes the same path, so there is no way around the policies.
+
+| Need | Interface |
+| --- | --- |
+| Many tools | a set with `exposure: "discover"` is behind the catalog (`tools_search`, `tool_describe`, `tool_call`; options in `tools.catalog`); inner calls meet the policies |
+| Tools that change | a set's `tools` may be a function; the plugin calls `ctx.toolsChanged()`. Discoverable ones change at once; carried ones go to `setTools` (a runtime may only see them in its next session) |
+| Work longer than a call | `asyncTool(ctx, spec)`: a receipt at once; the result is written into the turn's stream by a `system` member and wakes the agent. Aborted at close or past `jobTimeoutMs` (30 min); not kept across restarts |
+| Images in a result | `ok(value, text, [{ kind: "image", data, mediaType }])` |
+| Two plugins with the same names | `withPrefix(plugin, "gh_")`; a plugin's own `prefix` option is better when it has one (its texts name its tools) |
+| Names | unique across the agent; a clash throws at assembly |
+
+**Outside the call path.** MCP servers a plugin brings (`mcp`) and the runtime's own tools (`deny` disables them by name) are the runtime's: kit policies do not see their calls. The adapter must say it `carries` them, or assembly throws. The runtime's permission requests go to the same `approve` (`kind: "runtime"`), answered through the adapter's `answer`; `pending` leaves one open for `agent.answer(requestId, decision)`. With oar, open sessions with `approvals: "host"`.
 
 ## Plugins
 
 ```ts
-interface AgentPlugin { name: string; setup(ctx: PluginContext): PluginParts }
+interface AgentPlugin { name: string; requires?: string[]; setup(ctx: PluginContext): PluginParts }
 ```
 
-`PluginContext` gives the agent's id, conversation, inbox, runtime, clock, the current turn, and `assemble(spec)`, which builds another participant on the same runtime (a crew builds its workers this way).
+`PluginContext`:
+
+| Member | What it is |
+| --- | --- |
+| `agent`, `conversation`, `plugin`, `inbox`, `runtime`, `now()`, `turn()` | where it is installed |
+| `kv(name?)` | its own storage: `kv("<agent>/<plugin>[/<name>]")` from the host, in memory by default |
+| `background(name, task)` | idle-time work: the run gives way to a turn (`task(signal)` is aborted); a worker runs it at once |
+| `toolsChanged()` | read the tool sets again |
+| `signal` | aborts at close |
+| `assemble(spec)` | build another participant on the same runtime (a crew's workers) |
 
 `PluginParts`, every part optional:
 
 | Part | Effect |
 | --- | --- |
 | `sources` | context sources (`@rien7/agent-context`) |
-| `tools` | `{ tools, scope(turn) }`: tools of one scope type with how that scope comes from the turn; every set is derived from one `TurnScope { agent, conversation, turn, stream? }` |
+| `tools` | `{ tools, scope(turn), exposure? }` sets |
+| `toolPolicies` | over every kit tool of the agent, after the host's |
+| `turnPolicies` | turn policies, before the defaults |
 | `resolvers` | their refs become readable through recall |
-| `owns` | capabilities the host takes from the runtime (`memory`, `schedule`) |
+| `owns` | capabilities the host takes from the runtime's context (`memory`, `schedule`) |
+| `mcp`, `deny` | MCP servers for the runtime to attach; runtime tools to disable |
 | `classify(item)` | a wake class for an inbox item, or undefined to pass to the next plugin and then the default |
-| `policies` | turn policies, before the defaults |
+| `observe` | `{ inbox?, run?, tool? }`: they see, they do not steer; a throwing observer is ignored |
 | `start` / `close` | lifecycle |
+
+`requires` names plugins that must be installed with it; a plugin offers an API through its own object (`crew().crew()`, `memory().space()`), not a registry.
+
+Not plugins: channels (Telegram, Feishu…) belong to the inbox, not to an agent; the host syncs them.
 
 Built in:
 
@@ -40,14 +79,16 @@ Built in:
 
   | Option | What it changes |
   | --- | --- |
-  | `profiles: { name: { description, runtime?, meta?, plugins?, recall? } }` | Kinds of worker. The lead picks one with `task_start({ profile })`; their descriptions are listed in the tool's description. A profile can run on its own runtime and pass `meta` to it, such as `session: { model }` for oar. The chosen profile is kept in the task's record. |
+  | `profiles: { name: { description, runtime?, meta?, plugins?, recall?, toolPolicies? } }` | Kinds of worker. The lead picks one with `task_start({ profile })`; their descriptions are listed in the tool's description. A profile can run on its own runtime, pass `meta` to it (`session: { model }` for oar) and bind its workers with policies (`onlyEffects` for a read-only kind). The chosen profile is kept in the task's record. |
   | `choose(input)` | the profile when the lead names none |
-  | `worker: { plugins?, recall?, member? }` | what every worker gets; its member in the task |
+  | `worker: { plugins?, recall?, toolPolicies?, member? }` | what every worker gets; its member in the task |
   | `max` | workers at once (default 3); the rest queue |
   | `wakeOn` | reports that wake the lead (default question, done, failed) |
   | `prefix`, `text` | tool names; the reminder, resume and worker texts |
   | `run` | worker run options; their `policies` come after the crew's report reminder, which always stays |
-- `reminders({ store?, stream?, clock? })` adds `remind`, `reminder_list` and `reminder_cancel`. A due reminder is written into the stream the turn was about, as a `system` clock, which wakes the agent. Reminders are kept in a `ReminderStore` (`memoryReminderStore`, `kvReminderStore`), so they survive restarts; overdue ones fire at start.
+- `reminders({ store?, stream?, clock? })` adds `remind`, `reminder_list` and `reminder_cancel`. A due reminder is written into the stream the turn was about, as a `system` clock, which wakes the agent. Reminders are kept in the plugin's `kv` by default (or a `ReminderStore`), so they survive restarts when the host's `kv` does; overdue ones fire at start.
+
+`postAs(inbox, stream, member, body)` writes as a system member, adding it to the stream first: how reminders and async tools wake the agent.
 
 Always on, and configurable:
 
@@ -60,17 +101,17 @@ Always on, and configurable:
 ```ts
 const agent = await createAgent({
   id, inbox, runtime, conversation?, plugins?, chat?,
-  inboxTools?, recall?, trace?, contextStore?, index?, runStore?,
-  wake?, policies?, run?, now?,
+  inboxTools?, recall?, trace?, contextStore?, index?, kv?, runStore?,
+  tools?: { policies?, onEvent?, catalog? }, toolPolicies?, approve?,
+  wake?, turnPolicies?, run?, now?,
 })
-agent.start() / close() / call(name, input) / tools / run / engine / on(listener)
+agent.start() / close() / call(name, input) / tools() / answer(id, decision) / run / engine / on(listener)
 
-assemble(kit, spec)   // the parts without a run: { engine, driver, source, tools, classify, policies, call, start, close }
+assemble(kit, spec)   // the parts without a run: { engine, driver, source, tools(), classify, turnPolicies, call, answer?, observeRun, start, close }
 ```
 
-A `RuntimeAdapter` attaches a conversation with optional `meta` (a worker's task and profile, plus what the profile adds): `{ host, driver(engine), setTools(tools), close() }`. `assemble` takes its own `runtime` and `meta`, so participants of one agent can run on different runtimes.
+A `RuntimeAdapter` is `attach(conversation, meta?, wants?)` returning `{ host, driver(engine), setTools(tools), answer?, close() }`, and `carries?: { mcp?, deny? }`. `meta` is a worker's task and profile plus what the profile adds; `wants` is the plugins' `mcp` and `deny`. `assemble` takes its own `runtime` and `meta`, so participants of one agent can run on different runtimes.
 
-- `oarAdapter` passes `meta` to `sessionOptions(conversation, meta)` and lays `meta.session` over the result (a shallow merge). It shares one `oarHost`, serves each conversation's tools over MCP (`serve: serveMcpTools`) into its session options, and closes the session and server on `close`.
-- Tool names must be unique across plugins; a clash throws at assembly.
+- `oarAdapter` passes `meta` to `sessionOptions(conversation, meta)` and lays `meta.session` over the result (a shallow merge). It shares one `oarHost`, serves each conversation's tools over MCP (`serve: serveMcpTools`), adds the plugins' servers to `mcpServers` and their denials to `disallowedTools`, answers approvals through `Session.answerApproval`, and closes the session and server on `close`.
 
 See `examples/personal-agent`, about 110 lines on the kit: a chat, memory, reminders and a crew.

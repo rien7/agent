@@ -36,11 +36,17 @@ export interface ToolError {
   details?: unknown;
 }
 
+/** Content beside the text a model reads: an image (a screenshot, a chart), as base64. */
+export type ToolPart = { kind: "image"; data: string; mediaType: string };
+
 export type ToolResult<T = unknown> =
   | {
       ok: true;
-      value: T /** What the model reads; default: the value as JSON. */;
+      value: T;
+      /** What the model reads; default: the value as JSON. */
       text?: string;
+      /** Shown with the text where the transport can carry them; not counted against `maxChars`. */
+      parts?: readonly ToolPart[];
     }
   | { ok: false; error: ToolError };
 
@@ -57,8 +63,17 @@ const RETRY: Record<ErrorCode, Retry> = {
   internal: "never",
 };
 
-export function ok<T>(value: T, text?: string): ToolResult<T> {
-  return text === undefined ? { ok: true, value } : { ok: true, value, text };
+export function ok<T>(
+  value: T,
+  text?: string,
+  parts?: readonly ToolPart[],
+): ToolResult<T> {
+  return {
+    ok: true,
+    value,
+    ...(text === undefined ? {} : { text }),
+    ...(parts?.length ? { parts } : {}),
+  };
 }
 
 export function fail(

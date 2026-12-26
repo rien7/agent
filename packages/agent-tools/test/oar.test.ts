@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { serveMcpTools } from "@botiverse/oar/mcp";
-import { defineTool, ok, s } from "../src/index.ts";
-import { serveTools } from "../src/oar.ts";
+import { defineTool, invoke, ok, renamed, s } from "../src/index.ts";
+import { hostResult, hostTool, serveTools } from "../src/oar.ts";
 
 test("served over oar's MCP server: list, call, refuse invalid input, change tools", async () => {
   const echo = defineTool({
@@ -78,4 +78,32 @@ test("served over oar's MCP server: list, call, refuse invalid input, change too
   } finally {
     await served.close();
   }
+});
+
+test("hostTool carries a bound call; image parts become MCP image content", async () => {
+  const shot = defineTool({
+    name: "shot",
+    description: "A screenshot.",
+    input: s.object({}),
+    effect: "read",
+    run: () =>
+      ok({}, "here", [{ kind: "image", data: "AAA=", mediaType: "image/png" }]),
+  });
+  const calls: unknown[] = [];
+  const h = hostTool(shot as never, async (input) => {
+    calls.push(input);
+    return invoke(shot, input, { scope: undefined });
+  });
+  expect(h.annotations?.readOnlyHint).toBe(true);
+  const out = await h.handler({}, { signal: new AbortController().signal });
+  expect(out).toEqual({
+    content: [
+      { type: "text", text: "here" },
+      { type: "image", data: "AAA=", mimeType: "image/png" },
+    ],
+  });
+  expect(calls).toEqual([{}]);
+  expect(hostResult({ result: ok(1), text: "1" })).toBe("1");
+  expect(renamed(shot, "gh_shot").name).toBe("gh_shot");
+  expect(() => renamed(shot, "bad name")).toThrow("invalid tool name");
 });

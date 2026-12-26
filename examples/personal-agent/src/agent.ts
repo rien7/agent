@@ -111,7 +111,7 @@ export async function createPersonalAgent(
     engine: agent.engine,
     chat: CHAT,
     call: agent.call,
-    toolNames: agent.tools.map((t) => t.tool.name),
+    toolNames: agent.tools().map((t) => t.tool.name),
     async text(text, attachments) {
       await inbox.append(
         CHAT,

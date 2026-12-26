@@ -281,17 +281,14 @@ describe("kit", () => {
     expect(JSON.stringify(wc?.host.opens[0]?.opening)).toContain("task_report");
     expect(wc?.tools.map((t) => t.tool.name)).toEqual(["task_report"]);
     const report = wc?.tools[0];
-    const { invoke } = await import("@rien7/agent-tools");
-    await until(() => report?.scope() !== null, "worker scope");
-    expect(
-      (
-        await invoke(
-          report?.tool as never,
-          { status: "done", text: "晴，18 度" },
-          { scope: report?.scope() },
-        )
-      ).result,
-    ).toMatchObject({ ok: true });
+    let out:
+      | Awaited<ReturnType<NonNullable<typeof report>["call"]>>
+      | undefined;
+    await until(async () => {
+      out = await report?.call({ status: "done", text: "晴，18 度" });
+      return out?.result.ok === true;
+    }, "worker turn running");
+    expect(out?.result).toMatchObject({ ok: true });
     wc?.driver.emit({ kind: "turn_ended", outcome: "completed" });
     await until(() => wc?.closed === true, "worker released");
     await until(() => (lc?.sent().length ?? 0) === 2, "lead woken");
