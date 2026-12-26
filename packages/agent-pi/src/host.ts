@@ -19,6 +19,7 @@
  */
 
 import { readFile } from "node:fs/promises";
+import { extname } from "node:path";
 import {
   Agent,
   type AgentEvent,
@@ -70,6 +71,8 @@ export interface PiHostOptions {
   tools(conversation: string): AgentTool[];
   store?: PiStore;
   now?: () => number;
+  /** A transcript that could not be saved (the run goes on). Default: piDefaults.host.onError. */
+  onError?: (error: unknown) => void;
 }
 
 /** A session living in this process. */
@@ -122,6 +125,23 @@ const add = (a: Tokens, b: Tokens): Tokens => ({
 
 const isAssistant = (m: AgentMessage | undefined): m is AssistantMessage =>
   (m as { role?: string } | undefined)?.role === "assistant";
+
+/** A transcript's usage so far: the session's total carries over a resume. */
+const usageIn = (messages: readonly AgentMessage[]): Tokens | null => {
+  let total: Tokens | null = null;
+  for (const m of messages)
+    if (isAssistant(m) && m.usage) {
+      const used = tokensOf(m.usage);
+      total = total ? add(total, used) : used;
+    }
+  return total;
+};
+
+/** An image's media type: its own, else by its file's extension. */
+const mediaTypeOf = (i: ImageInput): string =>
+  i.mediaType ??
+  piDefaults.userMessage.mediaTypes[extname(i.path).toLowerCase()] ??
+  piDefaults.userMessage.mediaType;
 
 /** The opening, as the system prompt's `opening` section (a later system message replaces it). */
 const opened = (text: string, timestamp: number): AgentMessage => ({
@@ -197,12 +217,12 @@ async function imagesOf(
     (images ?? []).map(async (i) => ({
       type: "image" as const,
       data: (await readFile(i.path)).toString("base64"),
-      mimeType: i.mediaType ?? piDefaults.userMessage.mediaType,
+      mimeType: mediaTypeOf(i),
     })),
   );
 }
 
-/** A user message with text and images, for a prompt or a steer. An image's media type defaults to piDefaults.userMessage.mediaType. */
+/** A user message with text and images, for a prompt or a steer. An image without a media type gets one by its extension (piDefaults.userMessage). */
 export async function userMessage(
   text: string,
   images: readonly ImageInput[] | undefined,
@@ -223,6 +243,7 @@ export function piHost(input: PiHostOptions): ContextHost & {
 } {
   const store = input.store ?? memoryStore();
   const now = input.now ?? Date.now;
+  const onError = input.onError ?? piDefaults.host.onError;
   // Unique across processes: a store outlives the host that wrote it.
   const newId = () => `pi-${crypto.randomUUID()}`;
 
@@ -236,6 +257,9 @@ export function piHost(input: PiHostOptions): ContextHost & {
     listeners: Set<(e: DriverEvent) => void>;
     usage: Tokens | null;
     tokens: number | null;
+    /** A send is starting its run (reading images, say). */
+    sending: boolean;
+    emit(e: DriverEvent): void;
     off: () => void;
   }
   const live = new Map<string, Live>();
@@ -269,8 +293,13 @@ export function piHost(input: PiHostOptions): ContextHost & {
       agent,
       log: [],
       listeners: new Set(),
-      usage: null,
+      usage: usageIn(messages),
       tokens: null,
+      sending: false,
+      emit: (e) => {
+        s.log.push(e);
+        for (const l of s.listeners) l(e);
+      },
       off: () => {},
       events(listener) {
         for (const e of s.log) listener(e);
@@ -278,15 +307,15 @@ export function piHost(input: PiHostOptions): ContextHost & {
         return () => s.listeners.delete(listener);
       },
     };
-    const emit = (e: DriverEvent) => {
-      s.log.push(e);
-      for (const l of s.listeners) l(e);
-    };
+    const emit = s.emit;
+    // A store that fails does not stop the run: it is told, and the next save tries again.
     const save = () =>
-      store.put(keyOf(id), {
-        conversation: request.conversation,
-        messages: agent.state.messages,
-      } satisfies Stored);
+      store
+        .put(keyOf(id), {
+          conversation: request.conversation,
+          messages: agent.state.messages,
+        } satisfies Stored)
+        .catch(onError);
     s.off = agent.subscribe(async (e) => {
       const t = traceOf(e, new Date(now()).toISOString());
       if (t) request.sink.record(t);
@@ -341,16 +370,20 @@ export function piHost(input: PiHostOptions): ContextHost & {
     async send(request) {
       const s = live.get(request.session);
       if (!s) throw new Error(`no live session ${request.session}`);
-      if (s.agent.state.isStreaming)
+      if (s.sending || s.agent.state.isStreaming)
         throw new Error(`session ${request.session} is already running`);
+      s.sending = true;
       s.log = [];
-      const message = await userMessage(request.text, request.images, now());
+      let message: AgentMessage;
+      try {
+        message = await userMessage(request.text, request.images, now());
+      } finally {
+        s.sending = false;
+      }
       // The run goes on in the background; its end comes as an event.
       void s.agent.prompt(message).catch((e: unknown) => {
         const reason = e instanceof Error ? e.message : String(e);
-        for (const l of s.listeners)
-          l({ kind: "turn_ended", outcome: "failed", reason });
-        s.log.push({ kind: "turn_ended", outcome: "failed", reason });
+        s.emit({ kind: "turn_ended", outcome: "failed", reason });
       });
     },
     async close(id) {
