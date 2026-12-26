@@ -224,7 +224,7 @@ describe("inboxApprove: held tool calls", () => {
     expect(first.result).toMatchObject({ error: { code: "held" } });
     expect(first.text).toContain("Do not call it again or work around it");
     const [a] = await openAsks(r.inbox);
-    expect(a?.ask.options.map((o) => o.id)).toEqual(["allow", "deny"]);
+    expect(a?.ask.options.map((o) => o.id)).toEqual(["allow", "deny", "stop"]);
     // Typing the lasting option's words is not an answer here.
     await r.inbox.append(
       "chat",
@@ -286,6 +286,63 @@ describe("inboxApprove: held tool calls", () => {
       choice: "deny",
     });
     await until(async () => (await openAsks(r.inbox)).length === 0, "answered");
+    expect((await r.agent.call("save", { text: "x" })).result).toMatchObject({
+      ok: false,
+      error: { code: "denied" },
+    });
+    await r.agent.close();
+    r.approvals.close();
+  });
+});
+
+describe("inboxApprove: deny and stop", () => {
+  test("a runtime request: refused, and the agent's turn stops", async () => {
+    const r = await rig();
+    const c = r.c();
+    c?.driver.emit({ kind: "approval", requestId: "q1", type: "permission" });
+    await until(async () => (await openAsks(r.inbox)).length === 1, "asked");
+    const [a] = await openAsks(r.inbox);
+    expect(a?.ask.options.map((o) => o.id)).toEqual([
+      "allow",
+      "always",
+      "deny",
+      "stop",
+    ]);
+    await answerAsk(r.inbox, "chat", {
+      ask: a?.ask as never,
+      seq: a?.seq as number,
+      by: "p",
+      choice: "stop",
+    });
+    await until(() => c?.answers.length === 1, "answered");
+    expect(c?.answers[0]).toEqual({ requestId: "q1", decision: "deny" });
+    await until(() => r.agent.run.current() === null, "stopped", 5_000);
+    const [card] = await r.inbox.history("chat", { after: 1, limit: 1 });
+    expect(card?.text).toContain("Deny and stop · p");
+    await r.agent.close();
+    r.approvals.close();
+  });
+
+  test("a held call answered later: the turn running then stops; the retry is refused", async () => {
+    const r = await rig();
+    await r.agent.call("save", { text: "x" });
+    const [a] = await openAsks(r.inbox);
+    expect(a?.ask.options.map((o) => o.id)).toContain("stop");
+    expect(r.agent.run.current()?.state).toBe("active");
+    await answerAsk(r.inbox, "chat", {
+      ask: a?.ask as never,
+      seq: a?.seq as number,
+      by: "p",
+      choice: "stop",
+    });
+    await until(async () => (await openAsks(r.inbox)).length === 0, "answered");
+    await until(() => r.agent.run.current()?.state !== "active", "stopping");
+    await until(
+      () => r.agent.run.current() !== null,
+      "woken by the reply",
+      5_000,
+    );
+    await until(() => r.agent.run.current()?.state === "active", "turn");
     expect((await r.agent.call("save", { text: "x" })).result).toMatchObject({
       ok: false,
       error: { code: "denied" },
@@ -465,6 +522,32 @@ describe("workers' approvals go to people", () => {
     });
     await until(() => r.w?.answers.length === 1, "answered");
     expect(r.w?.answers[0]).toEqual({ requestId: "w1", decision: "deny" });
+    await r.lead.close();
+    r.approvals.close();
+  });
+
+  test("deny and stop: a worker's held call stops its task, by the record", async () => {
+    const r = await crewRig();
+    await r.w?.call("save", { text: "x" });
+    await r.w?.call("task_report", { status: "progress", text: "waiting" });
+    r.w?.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    const [a] = await openAsks(r.inbox, "chat");
+    expect(a?.ask.home?.stopped).toEqual({ task: "cancelled" });
+    await answerAsk(r.inbox, "chat", {
+      ask: a?.ask as never,
+      seq: a?.seq as number,
+      by: "p",
+      choice: "stop",
+    });
+    await until(
+      async () => (await r.team.crew().get(r.t.id))?.status === "cancelled",
+      "cancelled",
+    );
+    const timeline = await r.team.crew().timeline(r.t.id);
+    expect(timeline.at(-1)).toMatchObject({ kind: "stopped", by: "p" });
+    // Not woken to retry.
+    await sleep(30);
+    expect(r.w?.sent()).toHaveLength(1);
     await r.lead.close();
     r.approvals.close();
   });

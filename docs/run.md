@@ -90,6 +90,7 @@ Entries not addressed to the agent (outside events, a group's other talk) can be
   - Done, failed and stopped tasks release their worker.
   - A worker whose turn ends without a report is reminded once; if it still has not reported, or its turn failed for good, the crew fails the task (an event by `crew`).
   - Not while it waits on a person: an entry with `taskWaiting(id)` as its data in the task stream makes the task `waiting` (no reminder, no failure, `[waiting, …]` in the lead's list) until one with `taskResumed(id)` arrives there. Whoever asks for the worker writes them (the kit's approvals do); the crew only reads them.
+  - Stopped from elsewhere: an entry with `taskStopped(by?)` as its data (`task: "cancelled"`) stops the task, whoever writes it except the lead. Its worker is stopped and the timeline shows `stopped` by `by`. A person's "deny and stop" on a worker's approval writes one, and so can a UI.
   - `start()` picks up unfinished tasks after a restart. A worker with nothing to wake it is told the task was interrupted.
 
 **Reopening.** A message to a finished task (done, failed or stopped) reopens it. `task_send` to it, or `crew.send`, writes the message with `data.task: "reopened"`. The task queues again, and its worker comes back on the same conversation, so it picks up where it left off and reports as before.

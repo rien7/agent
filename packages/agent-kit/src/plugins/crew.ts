@@ -25,6 +25,7 @@ import {
   type Task,
   taskClassify,
   taskResumed,
+  taskStopped,
   taskWaiting,
 } from "@rien7/agent-run/crew";
 import type { ToolPolicy } from "@rien7/agent-tools";
@@ -218,7 +219,11 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
                       where: task.origin as string,
                       principal: `${ctx.agent}/crew/${task.profile ?? "worker"}`,
                       context: `${task.ref} ${task.title}`,
-                      waitMarks: { waiting: taskWaiting, resumed: taskResumed },
+                      waitMarks: {
+                        waiting: taskWaiting,
+                        resumed: taskResumed,
+                        stopped: () => taskStopped(),
+                      },
                     })
                 : undefined;
           const w = await ctx.spawn({

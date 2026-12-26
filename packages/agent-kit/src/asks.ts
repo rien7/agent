@@ -47,7 +47,12 @@ export interface AskData {
   /** The held tool, for `kind: "tool"`. */
   tool?: string;
   /** Where the member it is for waits, when not here: told there when it is over (with `resumed` as data). */
-  home?: { stream: string; resumed?: Record<string, unknown> };
+  home?: {
+    stream: string;
+    resumed?: Record<string, unknown>;
+    /** Data for the entry that stops the requester's work there, on a "deny and stop" (`by` is set to who answered). */
+    stopped?: Record<string, unknown>;
+  };
 }
 
 export const askOf = (e: { data?: Record<string, unknown> }) =>
