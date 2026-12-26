@@ -8,6 +8,7 @@ There is no separate inbox table and no separate outbox table. There are four ki
 | --- | --- | --- |
 | Something was said or happened somewhere | `Stream`, `Entry` | Entries are append-only |
 | A reader saw up to some point | `Cursor { seen, told, done }` | Only positions |
+| A consumer handled up to some point | a consumer's `rev` | Only positions |
 | An entry is some message in an outside channel | `ExternalRef`, `Delivery` | Sync progress |
 
 The inbox is the list derived from positions. The outbox is the pending deliveries.
@@ -59,12 +60,29 @@ The inbox is the list derived from positions. The outbox is the pending deliveri
     - an edit replaces the target's `data` as well as its text, so a card can show it is closed;
     - `createInbox({ actions })` turns an entry into quick replies (`OutPart.actions`), shown as buttons where the channel has them. Pressing one sends its label as a reply. The text must read without them, and an edit sends `[]` to take them away.
 
+12. **The record is its own change log.**
+    - Every entry has a `rev`: its place in the whole inbox, in commit order. A writer takes the next rev inside its transaction and holds it until commit (one counter row, locked), so a reader of the log never sees rev n + 1 while rev n can still appear. The price is that writers to different streams commit one at a time; an entry is a small row, so this is not where an agent's time goes.
+    - `changes({ after, limit })` reads the log; `head()` gives the last rev. It is the host's view of everything, not a reader's: there is no membership check.
+    - Two ways to follow it:
+
+      | | `on(listener)` | `consume(name, handler)` |
+      | --- | --- | --- |
+      | Delivery | at most once, live | at least once, in rev order |
+      | After a restart | what came meanwhile is gone | read from the position kept under `name` |
+      | Other processes | with `createInbox({ pollMs })` | always (it polls, `everyMs`) |
+      | For | waking, notices, status (the next read finds the truth anyway) | acting on an entry exactly when it arrives (answers to asks) |
+
+    - A consumer's position moves after its handler returns, one entry at a time. A handler that throws is retried at the next poll, and after `maxFailures` (default 5) in a row the entry is skipped and reported (`onError`). Handlers must be idempotent: a crash between the handler and the position replays one entry.
+    - A new name starts at `head` (only what comes next) unless `from: "start"`.
+    - Several processes on one record (one SQLite file, one Postgres database) each write safely already (the stream lock, the rev row). With `pollMs` each process hears what the others wrote, with the readers then behind computed when it reads.
+    - **Not here: who runs which agent.** Two processes consuming one name both get every entry, and two runs of one agent both answer. Deciding that only one process runs an agent (a lease) depends on how agents are placed on machines, so it is designed with that placement, not guessed here.
+
 Notifying people (push, mutes, quiet hours, collapse) is not a channel. A channel keeps a conversation faithfully; a notifier interrupts as little as it can. People are readers with cursors too, so whether they have already seen an entry is a fact of the record.
 
 ## API
 
 ```ts
-const inbox = createInbox({ store, awaits?, route?, actions?, now?, id?, backoff?, maxAttempts? })
+const inbox = createInbox({ store, awaits?, route?, actions?, now?, id?, backoff?, maxAttempts?, pollMs? })
 
 inbox.saveStream(stream) / stream(id)
 inbox.ingest({ channel, chat, thread?, externalId, author, kind?, body, at?, mentions?, replyTo?, target? })
@@ -76,6 +94,8 @@ inbox.earlier(reader, stream, { before?, limit?, maxChars? }) // a page back fro
 inbox.seen / tell / done(reader, stream, …) / cursor(reader, stream)
 inbox.sync(channels, { limit? })
 inbox.on(listener)   // appended { entry, stream, behind } | synced | sync_failed
+inbox.changes({ after?, limit? }) / head()                    // the change log: { entries, through }
+inbox.consume(name, handler, { from?, everyMs?, maxFailures?, onError? })  // { ready, close }
 ```
 
 - **Stores:** `createMemoryStore()`, `createSqliteStore({ db })` (`bun:sqlite` or `node:sqlite`) and `createPgStore({ client })` (PGlite, node-postgres, Bun.sql). Every rule lives above the store port, and every backend passes `storeContract` (`/testkit`).
