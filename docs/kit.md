@@ -11,7 +11,7 @@ An agent is **a member of inbox streams with one run**. It is woken by entries, 
 | The product's shape (one chat, a team group, many customers, a crew) | Which streams the host creates and who is in them; `chat` puts one stream's messages straight into the turn's text |
 | Which runtime | A `RuntimeAdapter`: `oarAdapter` (`/oar`), `scriptedAdapter` (`/testing`), or your own |
 | Where state lives | The inbox, plus one `store` for the rest (see "Persistence"); `contextStore`, `kv` and `runStore` override parts of it |
-| What the agent can do and knows | Plugins |
+| What the agent can do and knows | Capabilities: given directly (`tools`, `mcp`, `sources`…) or by plugins |
 | What its tools may do | Tool policies and `approve` |
 
 ## Tools: one call path
@@ -19,9 +19,9 @@ An agent is **a member of inbox streams with one run**. It is woken by entries, 
 The kit owns the call path; `@rien7/agent-tools` owns the call (see "The boundary with the kit" in `tools.md`). Every kit tool, whoever calls it, goes through `invoke` with:
 
 1. the scope: `TurnScope { agent, conversation, turn, stream? }` from the run, then the set's own scope derived from it (null between turns or when a set refuses: `denied`);
-2. tool policies, in order: the kit's (`tools.policies`), the participant's (`toolPolicies`, a profile's for workers), the plugins' (`toolPolicies`). All of them see `TurnScope`;
+2. tool policies, in order: the kit's (`calls.policies`), the participant's (`toolPolicies`, a profile's for workers), the plugins' (`toolPolicies`). All of them see `TurnScope`;
 3. a hold goes to `approve({ kind: "tool", … })`; without `approve` it fails `held`;
-4. events to `tools.onEvent(event, turn)` and plugins' `observe.tool`.
+4. events to `calls.onEvent(event, turn)` and plugins' `observe.tool`.
 
 A `BoundTool` is `{ tool, call(input, { signal?, callId? }) }` with all of that bound. Adapters only carry it (oar: `hostTool`), and `agent.call(name, input)` takes the same path, so there is no way around the policies.
 
@@ -74,13 +74,23 @@ The inbox has no approvals (see decision 11 in `inbox.md`). An ask is an ordinar
 - **Asked elsewhere.** When the ask is not in the requester's own stream, it records `home`. That stream gets a note while it waits and another when it is over: a message mentioning the requester for a held call, which wakes it; an event otherwise. A request's `waitMarks` adds data to both notes (a crew passes `taskWaiting` / `taskResumed`).
 - **State.** `store` keeps lasting grants and which ask stands for each held call: an index into the record. If it is lost, the call is asked again. Pass a durable one, such as the kit's `kv`. The runtime requests being waited on live in memory, as the runtime's wait does.
 
-**The agent's own asks (`ask_person`).** The agent asks the people in a stream to choose. The tool comes with the inbox tools; turn it off with `inboxTools: { ask: false }`. The ask is the agent's own message with `data.ask` (`kind: "agent"`, options numbered `1`, `2`, …, `text?` for free answers, `to?` for who may answer, who are also mentioned). The tool returns at once. The answer is a person's reply to it, and it wakes the agent like any message, because a reply to a reader's own entry awaits that reader (`inbox.md`). Once an answer arrives, the kit edits the ask to show the outcome and take its buttons away (`watchAgentAsks`, an inbox consumer `asks/<agent>`). Nothing waits in memory, and an answer given while no process ran is shown when the next one starts.
+**The agent's own asks (`ask_person`).** The agent asks the people in a stream to choose. The tool comes with the `asks()` plugin (`/asks`; `prefix` when the inbox tools have one). The ask is the agent's own message with `data.ask` (`kind: "agent"`, options numbered `1`, `2`, …, `text?` for free answers, `to?` for who may answer, who are also mentioned). The tool returns at once. The answer is a person's reply to it, and it wakes the agent like any message, because a reply to a reader's own entry awaits that reader (`inbox.md`). Once an answer arrives, the kit edits the ask to show the outcome and take its buttons away (`watchAgentAsks`, an inbox consumer `asks/<agent>`). Nothing waits in memory, and an answer given while no process ran is shown when the next one starts.
 
 Every approval ask is written by the `approvals` system member. Its text describes the mechanism (who asks, which tool, the masked input, the policy's reason) and every text can be replaced.
 
 **Deny wins.** `invoke` runs every policy's `before` first. A deny from any of them refuses the call, and holds are asked only when none denies.
 
-## Plugins
+## Capabilities and plugins
+
+A capability is something an agent is given: tools, MCP servers, runtime tools to disable, context sources, resolvers (`Capabilities`). They come from three places, in this order, and go through the same assembly:
+
+| From | How |
+| --- | --- |
+| The host | `createAgent({ tools, mcp, deny, sources, resolvers })`. `tools` takes sets (`{ tools, scope(turn), exposure? }`) or single tools, which run on the turn's own scope |
+| A crew's worker | `worker` and each profile take the same fields, besides `plugins` |
+| Plugins | `setup(ctx)` returns them, with hooks only code can give |
+
+A tool or a source needs no plugin. A plugin is a named bundle with code of its own: storage (`kv`), idle work, spawning, hooks, a lifecycle and an API on its object. Two capabilities with one name (tools, MCP servers) fail assembly.
 
 ```ts
 interface AgentPlugin { name: string; requires?: string[]; setup(ctx: PluginContext): PluginParts }
@@ -97,18 +107,15 @@ interface AgentPlugin { name: string; requires?: string[]; setup(ctx: PluginCont
 | `signal` | aborts at close |
 | `spawn(options)` | another agent on the same kit (stores, runtime, kv, tool policies, `approve`), not started; `runtime` may be its own. A crew's workers are spawned agents |
 
-`PluginParts`, every part optional:
+`PluginParts`, every part optional: the capabilities above, and
 
 | Part | Effect |
 | --- | --- |
-| `sources` | context sources (`@rien7/agent-context`) |
-| `tools` | `{ tools, scope(turn), exposure? }` sets |
 | `toolPolicies` | over every kit tool of the agent, after the host's |
 | `turnPolicies` | turn policies, before the defaults |
-| `resolvers` | their refs become readable through recall |
 | `owns` | capabilities the host takes from the runtime's context (`memory`, `schedule`) |
-| `mcp`, `deny` | MCP servers for the runtime to attach; runtime tools to disable |
 | `classify(item)` | a wake class for an inbox item, or undefined to pass to the next plugin and then the default |
+| `screen` | decides what `classify` marked `screen` (the run's `screen`); one per agent |
 | `observe` | `{ inbox?, run?, tool? }`: they see, they do not steer; a throwing observer is ignored |
 | `start` / `close` | lifecycle |
 
@@ -116,24 +123,27 @@ interface AgentPlugin { name: string; requires?: string[]; setup(ctx: PluginCont
 
 Not plugins: channels (Telegram, Feishu…) belong to the inbox, not to an agent; the host syncs them.
 
-Built in:
+Ours, each its own entry point (`@rien7/agent-kit/<name>`), so a host pulls in only what it installs (`agent-memory` and `agent-judge` are optional peers):
 
 - `memory({ store?, space?, index?, upkeep? })` gives notes as stable context, `memory_*` tools attributed to the turn, and notes readable by ref. Upkeep is decided by the memory's schedule (`upkeep: false` turns it off):
   - **Hints** (on by default): when the agent goes idle and its notes have health findings, they are written into its own `memory:<agent>` stream by the `memory` system member, mentioning the agent, which wakes it. A hint is not repeated for a day unless a finding is new or the entry note grew. When it went out last is kept in the plugin's kv.
   - **Jobs** (`upkeep.job`): the host's `execute(stage, signal)` edits a staged copy, for example an LLM session with `stageTools(stage)`. The memory verifies it and commits all or nothing. Jobs run as idle work once a local day after `dailyAt` (minutes after midnight in `timeZone`; at most `maxFailures` failed runs a day), and when `memory().upkeep()` is called. Evidence is what the agent's streams said since the last job; `evidence(cursors)` replaces it. A job cut short by a restart is recorded as failed at start.
-- `crew({ … })` adds the lead tools and the open-tasks block, and wakes the lead for reports. Each worker is an agent (`ctx.spawn`) in chat mode on its task, with only `task_report` plus its plugins, so it has what any agent has: `approve` for its runtime's requests, observers, background work, the kit's kv and tool policies. Workers do not start workers: `crew` among the worker or profile plugins fails assembly. `crew()` returns the `Crew` for a UI (tasks, `timeline`, `stop`; see "Watching a task" in `run.md`). `activity(task, { actions? })` is what the worker did, from its trace: `{ plan, actions, notes, running, live }`, the runtime's own tools included; live while it runs, then as kept in the kit's store (none with contexts in memory). Live tool calls come through `tools.onEvent`, with the worker's id as `turn.agent`. Plugins read a conversation's stored trace with `ctx.trace(conversation)` (`readTrace` in `@rien7/agent-context`). Options:
+- `crew({ … })` adds the lead tools and the open-tasks block, and wakes the lead for reports. Each worker is an agent (`ctx.spawn`) in chat mode on its task, with only `task_report` plus its plugins, so it has what any agent has: `approve` for its runtime's requests, observers, background work, the kit's kv and tool policies. Workers do not start workers: `crew` among the worker or profile plugins fails assembly. `crew()` returns the `Crew` for a UI (tasks, `timeline`, `stop`; see "Watching a task" in `run.md`). `activity(task, { actions? })` is what the worker did, from its trace: `{ plan, actions, notes, running, live }`, the runtime's own tools included; live while it runs, then as kept in the kit's store (none with contexts in memory). Live tool calls come through `calls.onEvent`, with the worker's id as `turn.agent`. Plugins read a conversation's stored trace with `ctx.trace(conversation)` (`readTrace` in `@rien7/agent-context`). Options:
 
   | Option | What it changes |
   | --- | --- |
-  | `profiles: { name: { description, runtime?, meta?, plugins?, recall?, toolPolicies? } }` | Kinds of worker. The lead picks one with `task_start({ profile })`; their descriptions are listed in the tool's description. A profile can run on its own runtime, pass `meta` to it (`session: { model }` for oar) and bind its workers with policies (`onlyEffects` for a read-only kind). The chosen profile is kept in the task's record. |
+  | `profiles: { name: { description, runtime?, meta?, plugins?, tools?, mcp?, …, recall?, toolPolicies? } }` | Kinds of worker. The lead picks one with `task_start({ profile })`; their descriptions are listed in the tool's description. A profile can run on its own runtime, pass `meta` to it (`session: { model }` for oar) and bind its workers with policies (`onlyEffects` for a read-only kind). The chosen profile is kept in the task's record. |
   | `choose(input)` | the profile when the lead names none |
-  | `worker: { plugins?, recall?, toolPolicies?, approvals?, member? }` | what every worker gets; its member in the task |
+  | `worker: { plugins?, tools?, mcp?, …, recall?, toolPolicies?, approvals?, member? }` | what every worker gets; its member in the task |
   | `approvals: "owner" \| "deny"` (worker or profile) | `owner` (default): the worker's holds and runtime requests go to the kit's `approve`, with the task's origin as `where`, `<lead>/crew/<profile>` as `principal` and the task as `context`. People decide in the stream the task came from. The worker waits (its task is `waiting`, by `taskWaiting` / `taskResumed` in its stream), and the lead sees the ask there without being woken by it. `deny`: refused without asking. There is no "lead" mode: an agent's approval is no approval. |
   | `max` | workers at once (default 3); the rest queue |
   | `wakeOn` | reports that wake the lead (default question, done, failed) |
   | `prefix`, `text` | tool names; the reminder, resume and worker texts |
   | `run` | worker run options (`wake`, watchdog…); their `policies` come after the crew's report reminder (default transient retries; no answer reminder: a worker answers by reporting) |
 - `reminders({ store?, stream?, clock? })` adds `remind`, `reminder_list` and `reminder_cancel`. A due reminder is written into the stream the turn was about, as a `system` clock, which wakes the agent. Reminders are kept in the plugin's `kv` by default (or a `ReminderStore`), so they survive restarts when the host's `kv` does; overdue ones fire at start.
+- `asks({ prefix? })` adds `ask_person` (see "Approvals through the inbox").
+- `journal({ keep?, maxSteps? })` keeps the agent's recent turns (see "Journal"); read it through the value.
+- `screen({ judge, instructions, when?, threshold?, perHour?, perDay?, … })` puts streams where nothing waits on the agent to a judge before they cost a turn (`judgeScreen`, "Screening" in `run.md`). `when(item)` picks which of them (default all). Its budget counts in the plugin's kv, so a restart does not reset it.
 
 `postAs(inbox, stream, member, body)` writes as a system member, adding it to the stream first: how reminders and async tools wake the agent.
 
@@ -161,7 +171,7 @@ Not kept, since it ends with the process: the runtime's session, a runtime's wai
 
 ## Journal
 
-`agent.journal` keeps the newest 50 turns (`journal: { keep }`, or `false` for none) in the kit's kv. Each `TurnJournal` records why the turn ran (`reason`, `focus`, `parent`, a follow-up's `note`), its steps (tool calls with outcome, masked summary and time; notices; approvals; stalls; recoveries), how it ended (`outcome`, `failure`, `why`, `next`), `ms` and `usage`. A resend adds to the same record. `list({ limit? })` returns the newest first, and `get(turn)` returns one record. `screens({ limit? })` gives the screenings between turns, newest first (see "Screening" in `run.md`). `judgeScreen({ judge, instructions, store?, … })` is a run `screen` built on a judge (`judge.md`); pass it as `run: { screen }`, with `wake.classify` returning `screen` for what it should decide. Its hourly and daily budgets count in `store` when given (`prefixKv(store, "screen/")`), so a restart does not reset them. It holds no model text, which is the runtime's own record.
+The `journal()` plugin keeps the newest 50 turns (`keep`) in its kv. Each `TurnJournal` records why the turn ran (`reason`, `focus`, `parent`, a follow-up's `note`), its steps (tool calls with outcome, masked summary and time; notices; approvals; stalls; recoveries), how it ended (`outcome`, `failure`, `why`, `next`), `ms` and `usage`. A resend adds to the same record. `list({ limit? })` returns the newest first, and `get(turn)` returns one record. `screens({ limit? })` gives the screenings between turns, newest first (see "Screening" in `run.md`). It holds no model text, which is the runtime's own record. `judgeScreen({ judge, instructions, store?, … })` (`/screen`) is the screen without the plugin, for `run: { screen }`.
 
 ## Files
 
@@ -178,8 +188,9 @@ Helpers for a host on one machine:
 ```ts
 const agent = await createAgent({
   id, inbox, runtime, conversation?, plugins?, chat?,
-  inboxTools?, files?, journal?, recall?, trace?, store?, contextStore?, index?, kv?, runStore?,
-  tools?: { policies?, onEvent?, catalog? }, toolPolicies?, approve?,
+  tools?, mcp?, deny?, sources?, resolvers?,              // capabilities, before the plugins'
+  inboxTools?, files?, recall?, trace?, store?, contextStore?, index?, kv?, runStore?,
+  calls?: { policies?, onEvent?, catalog? }, toolPolicies?, approve?,
   meta?, wake?, turnPolicies?, run?, now?,
 })
 agent.start() / close() / call(name, input) / tools() / answer(id, decision) / run / engine / on(listener)
@@ -193,4 +204,4 @@ A `RuntimeAdapter` is `attach(conversation, meta?, wants?)` returning `{ host, d
 
 - `oarAdapter` passes `meta` to `sessionOptions(conversation, meta)` and lays `meta.session` over the result (a shallow merge). It shares one `oarHost`, serves each conversation's tools over MCP (`serve: serveMcpTools`), adds the plugins' servers to `mcpServers` and their denials to `disallowedTools`, answers approvals through `Session.answerApproval`, and closes the session and server on `close`.
 
-See `examples/personal-agent`, about 110 lines on the kit: a chat, memory, reminders and a crew.
+See `examples/personal-agent`, about 200 lines on the kit: a chat, memory, reminders, a crew, asks, the journal and screening.

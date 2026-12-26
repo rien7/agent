@@ -1,6 +1,7 @@
 /**
- * Assembling a participant: plugins' parts, the inbox (always: an agent is
- * a member of streams), recall and the trace, on an attached runtime.
+ * Assembling a participant: the host's capabilities, plugins' parts, the
+ * inbox (always: an agent is a member of streams), recall, the trace and
+ * receipts, on an attached runtime.
  */
 
 import {
@@ -55,8 +56,6 @@ import {
   type ToolPolicy,
   toolCatalog,
 } from "@rien7/agent-tools";
-import { askPersonTool, watchAgentAsks } from "./ask-person.ts";
-import { createJournal, type Journal } from "./journal.ts";
 import { createReceipts, hasReceipts, type Receipts } from "./receipts.ts";
 import { prefixKv } from "./stores.ts";
 import type {
@@ -66,6 +65,7 @@ import type {
   AssembleSpec,
   AttachMeta,
   BoundTool,
+  Capabilities,
   KeyValue,
   PluginContext,
   PluginParts,
@@ -73,11 +73,13 @@ import type {
   RuntimeAdapter,
   RuntimeDecision,
   RuntimeWants,
+  ToolEntry,
   ToolSet,
   TurnScope,
 } from "./types.ts";
 
-export interface KitTools {
+/** The call path of every kit tool. */
+export interface KitCalls {
   /** Over every kit tool of every participant, first. */
   policies?: readonly ToolPolicy<TurnScope>[];
   /** Every call's start and end. */
@@ -102,7 +104,7 @@ export interface KitOptions {
   index?: () => SearchIndex;
   /** Plugins' storage by namespace (`<agent>/<plugin>[/<name>]`), over `store`'s. */
   kv?: (namespace: string) => KeyValue;
-  tools?: KitTools;
+  calls?: KitCalls;
   /** Held tool calls and the runtime's permission requests; absent: holds fail `held`, runtime requests are only reported. */
   approve?: Approve;
   now?: () => Date;
@@ -175,7 +177,7 @@ const kitOf = (k: KitOptions): KitOptions => ({
   ...(k.index ? { index: k.index } : {}),
   // Spawned agents share the spawner's storage, its default included.
   kv: k.kv ?? ((namespace) => kvOf(k, namespace)),
-  ...(k.tools ? { tools: k.tools } : {}),
+  ...(k.calls ? { calls: k.calls } : {}),
   ...(k.approve ? { approve: k.approve } : {}),
   ...(k.now ? { now: k.now } : {}),
 });
@@ -201,7 +203,7 @@ export async function assemble(
     ((_name: string, task: (signal: AbortSignal) => Promise<void>) => {
       void task(closing.signal).catch(() => undefined);
     });
-  const parts: PluginParts[] = [];
+  const parts: PluginParts[] = spec.own ? [spec.own] : [];
   for (const p of plugins) {
     const ctx: PluginContext = {
       agent: spec.agent,
@@ -312,25 +314,17 @@ export async function assemble(
 
   // Every tool set, each with its scope from the turn.
   const sets: ToolSet[] = [];
-  let unwatchAsks = () => {};
   if (spec.inboxTools !== false) {
     const prefix = spec.inboxTools?.prefix;
     sets.push({
-      tools: [
-        ...inboxTools(inbox, {
-          ...(prefix ? { prefix } : {}),
-          ...(spec.files ? { files: spec.files } : {}),
-        }),
-        ...(spec.inboxTools?.ask === false
-          ? []
-          : [askPersonTool(inbox, { ...(prefix ? { prefix } : {}), now })]),
-      ],
+      tools: inboxTools(inbox, {
+        ...(prefix ? { prefix } : {}),
+        ...(spec.files ? { files: spec.files } : {}),
+      }),
       scope: inboxScope,
     });
-    if (spec.inboxTools?.ask !== false)
-      unwatchAsks = watchAgentAsks(inbox, spec.agent);
   }
-  for (const p of parts) sets.push(...(p.tools ?? []));
+  for (const p of parts) sets.push(...(p.tools ?? []).map(setOf));
   if (theEngine.tools)
     sets.push({
       tools: theEngine.tools,
@@ -339,7 +333,7 @@ export async function assemble(
 
   // The one call path: scope, policies, approval, events.
   const policies: ToolPolicy<TurnScope>[] = [
-    ...(kit.tools?.policies ?? []),
+    ...(kit.calls?.policies ?? []),
     ...(spec.toolPolicies ?? []),
     ...parts.flatMap((p) => p.toolPolicies ?? []),
   ];
@@ -361,19 +355,9 @@ export async function assemble(
           signal: r.signal,
         })
     : undefined;
-  const journal =
-    spec.journal === false
-      ? undefined
-      : createJournal(kvOf(kit, `${spec.agent}/journal`), {
-          ...(spec.journal?.keep === undefined
-            ? {}
-            : { keep: spec.journal.keep }),
-          now,
-        });
   const onEvent = (e: ToolEvent) => {
     const t = spec.turn();
-    if (journal) quiet(() => journal.tool(e, t));
-    quiet(() => kit.tools?.onEvent?.(e, t));
+    quiet(() => kit.calls?.onEvent?.(e, t));
     for (const o of toolObservers) quiet(() => o(e, t));
   };
   const run = (
@@ -415,7 +399,7 @@ export async function assemble(
         (set.exposure === "discover" ? discover : always).push(t);
       }
     if (discover.length && !catalog)
-      catalog = toolCatalog({ ...kit.tools?.catalog, discover });
+      catalog = toolCatalog({ ...kit.calls?.catalog, discover });
     else catalog?.setDiscoverable(discover);
     const exposed = [...always, ...(catalog?.tools() ?? [])];
     for (const t of catalog?.tools() ?? []) {
@@ -448,6 +432,8 @@ export async function assemble(
     : () => undefined;
 
   const classifiers = parts.flatMap((p) => (p.classify ? [p.classify] : []));
+  const screens = parts.flatMap((p) => (p.screen ? [p.screen] : []));
+  if (screens.length > 1) throw new Error("two plugins give a screen");
   const answer = attached.answer?.bind(attached);
   const describe = attached.describe?.bind(attached);
   const answerQuestion = attached.answerQuestion?.bind(attached);
@@ -472,9 +458,8 @@ export async function assemble(
     ...(answer ? { answer } : {}),
     ...(describe ? { describe } : {}),
     ...(answerQuestion ? { answerQuestion } : {}),
-    ...(journal ? { journal } : {}),
+    ...(screens[0] ? { screen: screens[0] } : {}),
     observeRun: (e) => {
-      if (journal) quiet(() => journal.run(e));
       for (const o of runObservers) quiet(() => o(e));
     },
     async start() {
@@ -483,7 +468,6 @@ export async function assemble(
     async close() {
       closing.abort();
       unwatch();
-      unwatchAsks();
       for (const p of [...parts].reverse())
         await p.close?.().catch(() => undefined);
       await attached.close();
@@ -500,13 +484,18 @@ const imageOf =
     return path ? { path, mediaType: a.mediaType } : null;
   };
 
-const inboxScope = (t: TurnScope) => ({
+/** A single tool runs on the turn's own scope. */
+const setOf = (e: ToolEntry): ToolSet =>
+  "run" in e ? { tools: [e], scope: (t: TurnScope) => t } : e;
+
+/** The inbox tools' scope from the turn: for tools built on `@rien7/agent-inbox`. */
+export const inboxScope = (t: TurnScope) => ({
   reader: t.agent,
   turn: t.turn,
   ...(t.stream === undefined ? {} : { stream: t.stream }),
 });
 
-export interface AgentOptions extends KitOptions {
+export interface AgentOptions extends KitOptions, Capabilities {
   /** Its member id in the inbox. */
   id: string;
   /** Its context conversation; default `agent:<id>`. */
@@ -514,23 +503,21 @@ export interface AgentOptions extends KitOptions {
   plugins?: readonly AgentPlugin[];
   /** A stream it is texted in (chat mode); absent: every stream through the inbox view. */
   chat?: string;
-  /** The inbox tools (with `ask_person`, unless `ask: false`); false: none. */
-  inboxTools?: false | { prefix?: string; ask?: false };
+  /** The inbox tools; false: none. */
+  inboxTools?: false | { prefix?: string };
   /** Files the agent sends and opens; `open` also brings images to the runtime unless `run.image` is given. */
   files?: InboxFiles;
   recall?: boolean;
   trace?: boolean;
   /** Receipts for writes within a turn; default true. */
   receipts?: boolean;
-  /** Its recent turns, kept to go over (`agent.journal`); default the last 50. */
-  journal?: false | { keep?: number };
   runStore?: RunStore;
   wake?: Partial<WakePolicy>;
   /** Turn policies after the plugins' (which always come first); default: an answer reminder, transient retries. */
   turnPolicies?: readonly TurnPolicy[];
   /** Passed to the runtime when it is attached (a profile's `session`, say). */
   meta?: AttachMeta;
-  /** Tool policies for this agent only, after the kit's (`tools.policies`). */
+  /** Tool policies for this agent only, after the kit's (`calls.policies`). */
   toolPolicies?: readonly ToolPolicy<TurnScope>[];
   /** Anything else for the run. */
   run?: Partial<
@@ -560,8 +547,6 @@ export interface Agent {
   tools(): readonly BoundTool[];
   /** Call any of its tools as the current turn (tests, or another binding): the same path as the runtime's. */
   call(name: string, input: unknown): Promise<CallOutcome>;
-  /** Its recent turns (absent with `journal: false`). */
-  journal?: Journal;
   /** Answer a runtime permission request `approve` left pending (when the runtime can). */
   answer(requestId: string, decision: RuntimeDecision): Promise<void>;
   start(): Promise<void>;
@@ -589,6 +574,7 @@ export async function createAgent(o: AgentOptions): Promise<Agent> {
     agent: o.id,
     conversation,
     plugins: o.plugins ?? [],
+    own: capabilitiesOf(o),
     turn,
     background: (name, task) => {
       if (run) run.background(name, task);
@@ -603,7 +589,6 @@ export async function createAgent(o: AgentOptions): Promise<Agent> {
     ...(o.recall === undefined ? {} : { recall: o.recall }),
     ...(o.trace === undefined ? {} : { trace: o.trace }),
     ...(o.receipts === undefined ? {} : { receipts: o.receipts }),
-    ...(o.journal === undefined ? {} : { journal: o.journal }),
   });
   const words = inboxText(
     o.inboxTools === false ? "" : (o.inboxTools?.prefix ?? ""),
@@ -622,6 +607,7 @@ export async function createAgent(o: AgentOptions): Promise<Agent> {
     source: a.source,
     words,
     ...(o.chat ? { chat: o.chat } : {}),
+    ...(a.screen && !o.run?.screen ? { screen: a.screen } : {}),
     ...(o.files?.open && !o.run?.image
       ? { image: imageOf(o.id, o.files.open) }
       : {}),
@@ -725,7 +711,6 @@ export async function createAgent(o: AgentOptions): Promise<Agent> {
     engine: a.engine,
     tools: a.tools,
     call: a.call,
-    ...(a.journal ? { journal: a.journal } : {}),
     async start() {
       await a.start();
       await theRun.start();
@@ -740,4 +725,32 @@ export async function createAgent(o: AgentOptions): Promise<Agent> {
     },
     on: (l) => theRun.on(l),
   };
+}
+
+/** The capabilities among some options (an agent's, a profile's). */
+export function capabilitiesOf(o: Capabilities): Capabilities {
+  return {
+    ...(o.tools ? { tools: o.tools } : {}),
+    ...(o.mcp ? { mcp: o.mcp } : {}),
+    ...(o.deny ? { deny: o.deny } : {}),
+    ...(o.sources ? { sources: o.sources } : {}),
+    ...(o.resolvers ? { resolvers: o.resolvers } : {}),
+  };
+}
+
+/** Several sets of capabilities as one, in order. */
+export function mergeCapabilities(
+  ...all: readonly (Capabilities | undefined)[]
+): Capabilities {
+  const out: Capabilities = {};
+  for (const c of all) {
+    if (!c) continue;
+    for (const k of ["tools", "mcp", "deny", "sources", "resolvers"] as const)
+      if (c[k])
+        (out as Record<string, unknown[]>)[k] = [
+          ...((out as Record<string, unknown[]>)[k] ?? []),
+          ...(c[k] as readonly unknown[]),
+        ];
+  }
+  return out;
 }

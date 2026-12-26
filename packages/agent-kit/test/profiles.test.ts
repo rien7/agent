@@ -7,13 +7,9 @@ import {
   type Stream,
 } from "@rien7/agent-inbox";
 import { defineTool, ok, onlyEffects, s } from "@rien7/agent-tools";
-import {
-  type ApprovalRequest,
-  createAgent,
-  crew,
-  withPrefix,
-} from "../src/index.ts";
+import { type ApprovalRequest, createAgent, withPrefix } from "../src/index.ts";
 import { oarAdapter } from "../src/oar.ts";
+import { crew } from "../src/plugins/crew.ts";
 import { scriptedAdapter } from "../src/testing.ts";
 
 const until = async (
@@ -64,12 +60,8 @@ async function rig(extra: Parameters<typeof crew>[0] = {}) {
         description: "reading and searching at length",
         runtime: other,
         meta: { session: { model: "big" } },
-        plugins: [
-          {
-            name: "web",
-            setup: () => ({ tools: [{ tools: [web], scope: () => ({}) }] }),
-          },
-        ],
+        // A tool given directly: no plugin needed.
+        tools: [web],
       },
     },
     choose: () => "quick",
@@ -163,9 +155,10 @@ describe("crew profiles", () => {
       profile: "research",
       task: { id: ta.id, title: "r" },
     });
+    // Capabilities given directly come before the plugins'.
     expect(wa?.tools.map((t) => t.tool.name)).toEqual([
-      "task_report",
       "web_search",
+      "task_report",
     ]);
 
     const b = await r.lead.call("task_start", {
