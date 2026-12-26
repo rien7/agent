@@ -11,6 +11,7 @@
 
 import type { Member } from "@rien7/agent-inbox";
 import { defineTool, fail, ok, s } from "@rien7/agent-tools";
+import { kitDefaults } from "../defaults.ts";
 import { postAs } from "../post.ts";
 import type { AgentPlugin } from "../types.ts";
 
@@ -60,11 +61,11 @@ export function kvReminderStore(
 }
 
 export interface RemindersOptions {
-  /** Default: `kvReminderStore(ctx.kv(), "reminders")`. */
+  /** Default: `kvReminderStore(ctx.kv(), kitDefaults.reminders.storeKey)`. */
   store?: ReminderStore;
   /** Every reminder goes here; default: the stream the turn is about. */
   stream?: string;
-  /** Who writes them; default `{ id: "clock", kind: "system", name: "reminder" }`. */
+  /** Who writes them. Default: kitDefaults.reminders.clock. */
   clock?: Member;
   id?: () => string;
 }
@@ -72,18 +73,16 @@ export interface RemindersOptions {
 const MAX_DELAY = 2 ** 31 - 1;
 
 export function reminders(options: RemindersOptions = {}): AgentPlugin {
-  const clock: Member = options.clock ?? {
-    id: "clock",
-    kind: "system",
-    name: "reminder",
-  };
+  const clock: Member = options.clock ?? { ...kitDefaults.reminders.clock };
   let n = 0;
   const newId =
     options.id ?? (() => `r${Date.now().toString(36)}${(++n).toString(36)}`);
   return {
     name: "reminders",
     setup(ctx) {
-      const store = options.store ?? kvReminderStore(ctx.kv(), "reminders");
+      const store =
+        options.store ??
+        kvReminderStore(ctx.kv(), kitDefaults.reminders.storeKey);
       const timers = new Map<string, ReturnType<typeof setTimeout>>();
       let stopped = false;
 

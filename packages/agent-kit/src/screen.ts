@@ -23,21 +23,24 @@ import {
   yes,
 } from "@rien7/agent-judge";
 import type { Screen, ScreenItem, ScreenVerdict } from "@rien7/agent-run";
+import { kitDefaults } from "./defaults.ts";
 import type { KeyValue } from "./types.ts";
 
 export interface JudgeScreenOptions {
   judge: Judge;
   /** What is worth a turn for this agent. */
   instructions: string;
-  /** The probability of yes that wakes; default 0.6. */
+  /** The probability of yes that wakes. Default: kitDefaults.judgeScreen.threshold. */
   threshold?: number;
-  /** Judge calls allowed; default 60 an hour, 500 a day. */
+  /** Judge calls allowed an hour. Default: kitDefaults.judgeScreen.perHour. */
   perHour?: number;
+  /** Judge calls allowed a day. Default: kitDefaults.judgeScreen.perDay. */
   perDay?: number;
   /** Where the calls of the last day are counted; default memory. */
   store?: KeyValue;
-  /** Holds after a transient failure before skipping; default 3, each `retryMs` (default 60 s). */
+  /** Holds after a transient failure before skipping, each `retryMs`. Default: kitDefaults.judgeScreen.retries. */
   retries?: number;
+  /** Default: kitDefaults.judgeScreen.retryMs. */
   retryMs?: number;
   /** The question; default asks whether the agent should look now. */
   question?: string;
@@ -76,11 +79,11 @@ export function screenEvidence(item: ScreenItem) {
 }
 
 export function judgeScreen(o: JudgeScreenOptions): Screen {
-  const threshold = o.threshold ?? 0.6;
-  const perHour = o.perHour ?? 60;
-  const perDay = o.perDay ?? 500;
-  const retries = o.retries ?? 3;
-  const retryMs = o.retryMs ?? 60_000;
+  const threshold = o.threshold ?? kitDefaults.judgeScreen.threshold;
+  const perHour = o.perHour ?? kitDefaults.judgeScreen.perHour;
+  const perDay = o.perDay ?? kitDefaults.judgeScreen.perDay;
+  const retries = o.retries ?? kitDefaults.judgeScreen.retries;
+  const retryMs = o.retryMs ?? kitDefaults.judgeScreen.retryMs;
   const now = o.now ?? Date.now;
   let calls: number[] | null = null;
   const loaded = async (): Promise<number[]> => {

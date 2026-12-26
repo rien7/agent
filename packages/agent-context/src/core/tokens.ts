@@ -10,6 +10,8 @@
  * Pure: no IO.
  */
 
+import { contextDefaults } from "../defaults.ts";
+
 export interface TokenRates {
   /** Tokens per CJK ideograph, kana or hangul character. */
   cjk: number;
@@ -19,7 +21,7 @@ export interface TokenRates {
   space: number;
 }
 
-export const defaultTokenRates: TokenRates = { cjk: 1, other: 0.3, space: 0.1 };
+export const defaultTokenRates: TokenRates = contextDefaults.rates;
 
 const CJK =
   /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;

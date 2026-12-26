@@ -3,6 +3,7 @@
  * Linear scan; ranking by term occurrences over chunk length.
  */
 
+import { indexDefaults } from "./defaults.ts";
 import {
   type AttrValue,
   type Chunk,
@@ -41,7 +42,12 @@ export function matches(
   return score / Math.sqrt(Math.max(1, [...text].length));
 }
 
-export function createMemoryIndex(options: { id?: string } = {}): SearchIndex {
+export function createMemoryIndex(
+  options: {
+    /** Default: indexDefaults.memory.id. */
+    id?: string;
+  } = {},
+): SearchIndex {
   const docs = new Map<string, Map<string, Stored>>();
   const state = new Map<string, unknown>();
   const bucket = (source: string) => {
@@ -53,7 +59,7 @@ export function createMemoryIndex(options: { id?: string } = {}): SearchIndex {
     return b;
   };
   return {
-    id: options.id ?? "memory",
+    id: options.id ?? indexDefaults.memory.id,
     async upsert(list) {
       for (const d of list)
         bucket(d.source).set(d.key, {

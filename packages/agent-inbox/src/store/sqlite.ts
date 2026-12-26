@@ -5,22 +5,23 @@
  */
 
 import type { SqlDatabase } from "@rien7/agent-index";
+import { inboxDefaults } from "../defaults.ts";
 import { checkPrefix, type Exec, schema, sqlTx } from "./sql.ts";
 import type { InboxStore, InboxTx } from "./types.ts";
 
 export interface SqliteInboxOptions {
   db: SqlDatabase;
-  /** Table name prefix (default "inbox_"). */
+  /** Table name prefix. Default: inboxDefaults.sqliteStore.prefix. */
   prefix?: string;
 }
 
 export function createSqliteStore({
   db,
-  prefix = "inbox_",
+  prefix = inboxDefaults.sqliteStore.prefix,
 }: SqliteInboxOptions): InboxStore {
   const p = checkPrefix(prefix);
   // Other processes may hold the write lock for a moment: wait, do not fail.
-  db.exec("PRAGMA busy_timeout = 5000");
+  db.exec(`PRAGMA busy_timeout = ${inboxDefaults.sqliteStore.busyTimeoutMs}`);
   for (const s of schema(p)) db.exec(s);
   const exec: Exec = async (sql, params = []) => {
     const st = db.prepare(sql);

@@ -8,6 +8,7 @@
  * term used the index.
  */
 
+import { indexDefaults } from "./defaults.ts";
 import type { SqlDatabase, SqlValue } from "./sql.ts";
 import { type AttrValue, type Hit, type SearchIndex, terms } from "./types.ts";
 
@@ -33,6 +34,7 @@ export function createSqliteIndex({
   id,
 }: {
   db: SqlDatabase;
+  /** Default: indexDefaults.sqlite.id. */
   id?: string;
 }): SearchIndex {
   db.exec(SCHEMA);
@@ -76,7 +78,7 @@ export function createSqliteIndex({
   };
 
   return {
-    id: id ?? "sqlite",
+    id: id ?? indexDefaults.sqlite.id,
     async upsert(docs) {
       tx(() => {
         for (const d of docs) {

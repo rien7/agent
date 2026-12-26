@@ -33,6 +33,7 @@ import {
 } from "./core/card.ts";
 import { type Aliases, parseRef, type Ref, shorten } from "./core/refs.ts";
 import { estimateTokens } from "./core/tokens.ts";
+import { contextDefaults } from "./defaults.ts";
 import {
   type ConversationArchive,
   type ConversationMessage,
@@ -110,30 +111,24 @@ export function resolverRegistry(
 export interface Recall {
   index: SearchIndex;
   archive: ConversationArchive;
-  /** The index source of conversations; default "conversation". */
+  /** The index source of conversations. Default: contextDefaults.recall.source. */
   source?: string;
 }
 
 export interface ToolBudgets {
-  /** Tokens of a resolved card's text; default 2000. */
+  /** Tokens of a resolved card's text. Default: contextDefaults.toolBudgets.card. */
   card: number;
-  /** Tokens per message in search hits; default 80. */
+  /** Tokens per message in search hits. Default: contextDefaults.toolBudgets.snippet. */
   snippet: number;
-  /** Tokens per message read around a hit; default 300. */
+  /** Tokens per message read around a hit. Default: contextDefaults.toolBudgets.message. */
   message: number;
-  /** Most hits; default 30. */
+  /** Most hits. Default: contextDefaults.toolBudgets.hits. */
   hits: number;
-  /** Most messages each side of one read; default 10. */
+  /** Most messages each side of one read. Default: contextDefaults.toolBudgets.around. */
   around: number;
 }
 
-export const defaultToolBudgets: ToolBudgets = {
-  card: 2000,
-  snippet: 80,
-  message: 300,
-  hits: 30,
-  around: 10,
-};
+export const defaultToolBudgets: ToolBudgets = contextDefaults.toolBudgets;
 
 /** The part of a text around its first matching term, within `budget` tokens. */
 export function snippet(text: string, query: string, budget: number): string {
@@ -166,7 +161,7 @@ export function contextTools(input: {
   prefix?: string;
 }): ContextTool[] {
   const b = { ...defaultToolBudgets, ...input.budgets };
-  const prefix = input.prefix ?? "context_";
+  const prefix = input.prefix ?? contextDefaults.tools.prefix;
   const tools: ContextTool[] = [];
   const { registry, recall } = input;
 
@@ -215,7 +210,7 @@ export function contextTools(input: {
     );
 
   if (recall) {
-    const source = recall.source ?? "conversation";
+    const source = recall.source ?? contextDefaults.recall.source;
     const line = (m: ConversationMessage, budget: number) => {
       const page = pageText(m.text, budget);
       return {
@@ -257,7 +252,9 @@ export function contextTools(input: {
             ...(since ? { since } : {}),
             ...(until ? { until } : {}),
             sort: args.sort === "time" ? "time" : "relevance",
-            limit: args.limit ?? Math.min(10, b.hits),
+            limit:
+              args.limit ??
+              Math.min(contextDefaults.tools.search.limit, b.hits),
           });
           return ok(
             hits.map((h) => ({
@@ -272,8 +269,7 @@ export function contextTools(input: {
       }),
       defineTool({
         name: `${prefix}read`,
-        description:
-          "Read the messages around one, by its ref: `before` and `after` messages on each side (default 3).",
+        description: `Read the messages around one, by its ref: \`before\` and \`after\` messages on each side (default ${contextDefaults.tools.read.before}).`,
         input: s.object({
           ref: text("A message ref."),
           before: s.integer({ min: 0, max: b.around }).optional(),
@@ -288,8 +284,9 @@ export function contextTools(input: {
             recall.archive,
             m.conversation,
             m.id,
-            args.before ?? Math.min(3, b.around),
-            args.after ?? Math.min(3, b.around),
+            args.before ??
+              Math.min(contextDefaults.tools.read.before, b.around),
+            args.after ?? Math.min(contextDefaults.tools.read.after, b.around),
           );
           return ok({
             conversation: m.conversation,

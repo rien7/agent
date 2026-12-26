@@ -23,6 +23,7 @@ import { dirname, join, relative, sep } from "node:path";
 import { validKey } from "../core/keys.ts";
 import type { Attribution, Author, LineMeta } from "../core/lineage.ts";
 import { hash } from "../core/lines.ts";
+import { memoryDefaults } from "../defaults.ts";
 import type {
   Doc,
   DocInfo,
@@ -34,7 +35,7 @@ import type {
 export interface FsStoreOptions {
   root: string;
   stateDir: string;
-  /** Who external edits are attributed to. Default "owner". */
+  /** Who external edits are attributed to. Default: memoryDefaults.fsStore.externalAuthor. */
   externalAuthor?: Author;
   /** Which files under root are documents. Default: every file. */
   include?: (key: string) => boolean;
@@ -90,7 +91,8 @@ export function createFsStore(options: FsStoreOptions): MemoryStore {
   const { root, stateDir } = options;
   const clock = options.clock ?? (() => new Date());
   const include = options.include ?? (() => true);
-  const externalAuthor = options.externalAuthor ?? "owner";
+  const externalAuthor =
+    options.externalAuthor ?? memoryDefaults.fsStore.externalAuthor;
   const indexPath = join(stateDir, "index.json");
   const historyPath = (key: string) =>
     join(stateDir, "history", `${encodeURIComponent(key)}.jsonl`);

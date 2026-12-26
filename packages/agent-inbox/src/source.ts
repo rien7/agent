@@ -18,6 +18,7 @@ import type {
   ContextScope,
   ContextSource,
 } from "@rien7/agent-context/core";
+import { inboxDefaults } from "./defaults.ts";
 import type { Inbox } from "./inbox.ts";
 import { entryLine, type InboxText, inboxText, itemLine } from "./tools.ts";
 import { ref } from "./types.ts";
@@ -28,18 +29,19 @@ export interface InboxSourceOptions {
   reader: (conversation: string) => string;
   /** The streams the conversation's current turn is about. */
   focus?: (conversation: string) => readonly string[];
-  /** Characters of entries per focused stream; default 6000. */
+  /** Characters of entries per focused stream. Default: inboxDefaults.inboxSource.maxChars. */
   maxChars?: number;
-  /** Most inbox lines; default 20. */
+  /** Most inbox lines. Default: inboxDefaults.inboxSource.lines. */
   lines?: number;
-  /** Entries already read repeated per focused stream, once per session; default 6. 0: none. */
+  /** Entries already read repeated per focused stream, once per session; 0: none. Default: inboxDefaults.inboxSource.recent. */
   recent?: number;
-  /** Characters of those; default 2000. */
+  /** Characters of those. Default: inboxDefaults.inboxSource.recentChars. */
   recentChars?: number;
   /** Streams whose unread entries the turn's own text carries (a chat): no unread block for them, the read ones still repeat. */
   inline?: (conversation: string) => readonly string[];
   /** The tool names the text points at; default `inboxText()` (no prefix). */
   text?: InboxText;
+  /** Default: inboxDefaults.inboxSource.id. */
   id?: string;
 }
 
@@ -49,9 +51,9 @@ export interface InboxSource extends ContextSource {
 }
 
 export function inboxSource(options: InboxSourceOptions): InboxSource {
-  const id = options.id ?? "inbox";
+  const id = options.id ?? inboxDefaults.inboxSource.id;
   const say = options.text ?? inboxText();
-  const recent = options.recent ?? 6;
+  const recent = options.recent ?? inboxDefaults.inboxSource.recent;
   const shown = new Map<string, { stream: string; through: number }[]>();
   return {
     id,
@@ -65,7 +67,8 @@ export function inboxSource(options: InboxSourceOptions): InboxSource {
         if (recent > 0) {
           const back = await options.inbox.earlier(reader, stream, {
             limit: recent,
-            maxChars: options.recentChars ?? 2000,
+            maxChars:
+              options.recentChars ?? inboxDefaults.inboxSource.recentChars,
           });
           if (back.entries.length > 0) {
             const lines = back.entries.map(entryLine);
@@ -88,7 +91,7 @@ export function inboxSource(options: InboxSourceOptions): InboxSource {
         if (inline.has(stream)) continue;
         const page = await options.inbox.read(reader, stream, {
           peek: true,
-          maxChars: options.maxChars ?? 6000,
+          maxChars: options.maxChars ?? inboxDefaults.inboxSource.maxChars,
           limit: 50,
         });
         if (page.entries.length === 0) continue;
@@ -117,7 +120,7 @@ export function inboxSource(options: InboxSourceOptions): InboxSource {
         (it) => !focus.includes(it.stream),
       );
       if (items.length > 0) {
-        const max = options.lines ?? 20;
+        const max = options.lines ?? inboxDefaults.inboxSource.lines;
         const lines = items.slice(0, max).map((it) => itemLine(it, scope.now));
         if (items.length > max) lines.push(say.moreItems(items.length - max));
         blocks.push({

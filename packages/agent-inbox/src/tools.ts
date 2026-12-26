@@ -29,6 +29,7 @@ import {
   type Tool,
   type ToolResult,
 } from "@rien7/agent-tools";
+import { inboxDefaults } from "./defaults.ts";
 import {
   type EarlierPage,
   type Inbox,
@@ -57,9 +58,9 @@ export interface InboxFiles {
 }
 
 export interface InboxToolsOptions {
-  /** Tool name prefix; default none. */
+  /** Tool name prefix. Default: inboxDefaults.inboxTools.prefix (none). */
   prefix?: string;
-  /** Characters per read page; default 8000. */
+  /** Characters per read page. Default: inboxDefaults.inboxTools.pageChars. */
   pageChars?: number;
   files?: InboxFiles;
 }
@@ -67,7 +68,9 @@ export interface InboxToolsOptions {
 const STREAM_PREFIX = "inbox:stream/";
 
 /** The tool names under a prefix. */
-export function inboxToolNames(prefix = "") {
+export function inboxToolNames(
+  prefix: string = inboxDefaults.inboxTools.prefix,
+) {
   return {
     check: `${prefix}inbox_check`,
     read: `${prefix}inbox_read`,
@@ -101,7 +104,9 @@ export interface InboxText {
   ): string;
 }
 
-export function inboxText(prefix = ""): InboxText {
+export function inboxText(
+  prefix: string = inboxDefaults.inboxTools.prefix,
+): InboxText {
   const t = inboxToolNames(prefix);
   const refs = (streams: readonly string[]) =>
     streams.map((x) => `${STREAM_PREFIX}${x}`).join(", ");
@@ -243,7 +248,7 @@ export function inboxTools(
   options: InboxToolsOptions = {},
 ): InboxTool[] {
   const names = inboxToolNames(options.prefix);
-  const pageChars = options.pageChars ?? 8000;
+  const pageChars = options.pageChars ?? inboxDefaults.inboxTools.pageChars;
   const files = options.files;
   const proposals = new Map<
     string,

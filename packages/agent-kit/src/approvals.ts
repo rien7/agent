@@ -41,6 +41,7 @@ import {
   asksIn,
   type Decision,
 } from "./asks.ts";
+import { kitDefaults } from "./defaults.ts";
 import { postAs } from "./post.ts";
 import type {
   ApprovalRequest,
@@ -112,11 +113,11 @@ export interface InboxApproveOptions {
   ) => readonly string[] | undefined;
   /** Lasting grants and held calls' asks; default in memory. Pass a durable one (the kit's `kv`) to keep them across restarts. */
   store?: KeyValue;
-  /** How long an answer to a held call stays good for its retry; default 1 h. */
+  /** How long an answer to a held call stays good for its retry. Default: kitDefaults.approvals.onceMs. */
   onceMs?: number;
-  /** Wait this long for an answer before a held call fails `held` (someone may be right there); default 0. */
+  /** Wait this long for an answer before a held call fails `held` (someone may be right there). Default: kitDefaults.approvals.waitMs. */
   waitMs?: number;
-  /** Who writes asks; default `{ id: "approvals", kind: "system", name: "approvals" }`. */
+  /** Who writes asks. Default: kitDefaults.approvals.member. */
   member?: Member;
   text?: Partial<ApprovalText>;
   now?: () => number;
@@ -164,13 +165,11 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
   const { inbox } = options;
   const text: ApprovalText = { ...defaultApprovalText, ...options.text };
   const member: Member = options.member ?? {
-    id: "approvals",
-    kind: "system",
-    name: "approvals",
+    ...kitDefaults.approvals.member,
   };
   const now = options.now ?? Date.now;
-  const onceMs = options.onceMs ?? 3_600_000;
-  const waitMs = options.waitMs ?? 0;
+  const onceMs = options.onceMs ?? kitDefaults.approvals.onceMs;
+  const waitMs = options.waitMs ?? kitDefaults.approvals.waitMs;
   const mem = new Map<string, unknown>();
   const store: KeyValue = options.store ?? {
     get: async (k) => mem.get(k),

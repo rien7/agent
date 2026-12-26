@@ -32,6 +32,7 @@ import {
   inboxText,
   type ViewEntry,
 } from "@rien7/agent-inbox";
+import { runDefaults } from "./defaults.ts";
 import type { Driver, DriverEvent, Tokens } from "./driver.ts";
 import {
   memoryRunStore,
@@ -162,18 +163,15 @@ export function retryTransient(
   options: {
     failures?: readonly string[];
     backoffMs?: readonly number[];
-    /** Most sends of one turn, the first included; default 3. */
+    /** Most sends of one turn, the first included. Default: runDefaults.retryTransient.attempts. */
     attempts?: number;
   } = {},
 ): TurnPolicy {
-  const failures = options.failures ?? [
-    "rate_limited",
-    "overloaded",
-    "provider",
-    "runtime_exited",
-  ];
-  const backoff = options.backoffMs ?? [30_000, 120_000, 300_000];
-  const attempts = options.attempts ?? 3;
+  const failures: readonly string[] =
+    options.failures ?? runDefaults.retryTransient.failures;
+  const backoff: readonly number[] =
+    options.backoffMs ?? runDefaults.retryTransient.backoffMs;
+  const attempts = options.attempts ?? runDefaults.retryTransient.attempts;
   return (end) => {
     if (end.outcome !== "failed" && end.outcome !== "exited") return null;
     if (!end.failure || !failures.includes(end.failure)) return null;
@@ -246,7 +244,7 @@ export interface RunOptions {
    * turn's own text (give the inbox source `inline: () => [chat]`), images
    * go with them, messages sent during a turn are steered in as they are,
    * the tools' default target is this stream, and bursts end sooner
-   * (`quietMs` 300, `maxWaitMs` 2000 unless `wake` says otherwise).
+   * (`quietMs` and `maxWaitMs` from runDefaults.chat unless `wake` says otherwise).
    */
   chat?: string;
   /** An attachment as an image for the runtime; null: not one. Default: an image media type whose uri is an absolute path. */
@@ -260,11 +258,11 @@ export interface RunOptions {
    * is told how many entries were let pass, with the last `screenContext`.
    */
   screen?: Screen;
-  /** A screen taking longer fails; default 10 s. */
+  /** A screen taking longer fails. Default: runDefaults.run.screenTimeoutMs. */
   screenTimeoutMs?: number;
-  /** The verdict when the screen fails or times out; default `skip` (screened items are not addressed to the reader). */
+  /** The verdict when the screen fails or times out. Default: runDefaults.run.screenOnError (screened items are not addressed to the reader). */
   screenOnError?: "skip" | "wake";
-  /** Screened-out entries shown at the next turn; default 3. */
+  /** Screened-out entries shown at the next turn. Default: runDefaults.run.screenContext. */
   screenContext?: number;
   /** The runtime asks something during a turn: the host answers it (an approval card, say). */
   onApproval?: (
@@ -273,15 +271,15 @@ export interface RunOptions {
   ) => void;
   /** What a turn is told about background work that ended (or was lost to a restart). */
   runtimeText?: (ended: readonly TaskEnd[]) => string;
-  /** A turn quiet this long is stopped as stalled; default 15 min. */
+  /** A turn quiet this long is stopped as stalled. Default: runDefaults.run.watchdogMs. */
   watchdogMs?: number;
-  /** New entries during a turn are told after this long, together; default 300 ms. */
+  /** New entries during a turn are told after this long, together. Default: runDefaults.run.noticeMs. */
   noticeMs?: number;
-  /** How long an abort may take before the session is replaced; default 3 s. */
+  /** How long an abort may take before the session is replaced. Default: runDefaults.run.graceMs. */
   graceMs?: number;
-  /** An idle tick for the engine (cold recycles) this often; default 10 min. 0: none. */
+  /** An idle tick for the engine (cold recycles) this often; 0: none. Default: runDefaults.run.tickMs. */
   tickMs?: number;
-  /** Sends of a committed turn after restarts before giving up; default 2. */
+  /** Sends of a committed turn after restarts before giving up. Default: runDefaults.run.recoverAttempts. */
   recoverAttempts?: number;
   now?: () => number;
   id?: () => string;
@@ -325,7 +323,7 @@ export function createRun(options: RunOptions): Run {
   const chat = options.chat;
   const base: WakePolicy = {
     ...defaultWakePolicy,
-    ...(chat ? { quietMs: 300, maxWaitMs: 2_000 } : {}),
+    ...(chat ? runDefaults.chat : {}),
     ...options.wake,
   };
   const screen = options.screen;
@@ -350,11 +348,12 @@ export function createRun(options: RunOptions): Run {
   let seq = 0;
   const newId =
     options.id ?? (() => `${conversation}:${Date.now().toString(36)}:${++seq}`);
-  const watchdogMs = options.watchdogMs ?? 15 * 60_000;
-  const noticeMs = options.noticeMs ?? 300;
-  const graceMs = options.graceMs ?? 3_000;
-  const tickMs = options.tickMs ?? 10 * 60_000;
-  const recoverAttempts = options.recoverAttempts ?? 2;
+  const watchdogMs = options.watchdogMs ?? runDefaults.run.watchdogMs;
+  const noticeMs = options.noticeMs ?? runDefaults.run.noticeMs;
+  const graceMs = options.graceMs ?? runDefaults.run.graceMs;
+  const tickMs = options.tickMs ?? runDefaults.run.tickMs;
+  const recoverAttempts =
+    options.recoverAttempts ?? runDefaults.run.recoverAttempts;
   const listeners = new Set<(e: RunEvent) => void>();
 
   let wake: WakeState = emptyWakeState();
@@ -562,7 +561,7 @@ export function createRun(options: RunOptions): Run {
         new Promise<never>((_, reject) => {
           timer = setTimeout(
             () => reject(new Error("the screen timed out")),
-            options.screenTimeoutMs ?? 10_000,
+            options.screenTimeoutMs ?? runDefaults.run.screenTimeoutMs,
           );
         }),
       ]);
@@ -571,7 +570,9 @@ export function createRun(options: RunOptions): Run {
     } catch (e) {
       ctrl.abort();
       error = e instanceof Error ? e.message : String(e);
-      verdicts = batch.map(() => options.screenOnError ?? "skip");
+      verdicts = batch.map(
+        () => options.screenOnError ?? runDefaults.run.screenOnError,
+      );
     } finally {
       if (timer) clearTimeout(timer);
     }
@@ -610,7 +611,7 @@ export function createRun(options: RunOptions): Run {
 
   /** What screens let pass in `focus`, told once; empty when nothing. */
   async function screenedNote(focus: readonly string[]): Promise<string> {
-    const k = options.screenContext ?? 3;
+    const k = options.screenContext ?? runDefaults.run.screenContext;
     const parts: string[] = [];
     for (const s of focus) {
       const sc = wake.screened?.[s];

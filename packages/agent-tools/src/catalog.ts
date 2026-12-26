@@ -12,6 +12,7 @@
  * may bring their own.
  */
 
+import { toolDefaults } from "./defaults.ts";
 import { fail, ok } from "./result.ts";
 import { s } from "./schema.ts";
 import { defineTool, type Tool } from "./tool.ts";
@@ -19,13 +20,14 @@ import { defineTool, type Tool } from "./tool.ts";
 export interface CatalogOptions<S> {
   always?: readonly Tool<S>[];
   discover: readonly Tool<S>[];
-  /** Characters of full schemas a search returns; default 24,000. */
+  /** Characters of full schemas a search returns. Default: toolDefaults.catalog.schemaBudget. */
   schemaBudget?: number;
-  /** Most hits; default 25. Schemas for at most `schemas` of them; default 3. */
+  /** Most hits. Default: toolDefaults.catalog.hits. Schemas for at most `schemas` of them (default: toolDefaults.catalog.schemas). */
   hits?: number;
   schemas?: number;
   /** Higher is better; 0 leaves the tool out. */
   rank?: (tool: Tool<S>, query: string) => number;
+  /** Prefix of the catalog's tool names. Default: toolDefaults.catalog.prefix (none). */
   prefix?: string;
 }
 
@@ -67,10 +69,10 @@ export function lexicalRank<S>(tool: Tool<S>, query: string): number {
 }
 
 export function toolCatalog<S>(options: CatalogOptions<S>): Catalog<S> {
-  const prefix = options.prefix ?? "";
+  const prefix = options.prefix ?? toolDefaults.catalog.prefix;
   const always = [...(options.always ?? [])];
   let discover = [...options.discover];
-  const budget = options.schemaBudget ?? 24_000;
+  const budget = options.schemaBudget ?? toolDefaults.catalog.schemaBudget;
   const rank = options.rank ?? lexicalRank;
   const all = () => [...always, ...discover];
   const find = (name: string) => all().find((t) => t.name === name);
@@ -94,10 +96,13 @@ export function toolCatalog<S>(options: CatalogOptions<S>): Catalog<S> {
         .map((t) => ({ t, score: rank(t, query ?? "") }))
         .filter((x) => x.score > 0)
         .sort((a, b) => b.score - a.score || a.t.name.localeCompare(b.t.name))
-        .slice(0, options.hits ?? 25);
+        .slice(0, options.hits ?? toolDefaults.catalog.hits);
       const schemas: Record<string, unknown> = {};
       let used = 0;
-      for (const { t } of scored.slice(0, options.schemas ?? 3)) {
+      for (const { t } of scored.slice(
+        0,
+        options.schemas ?? toolDefaults.catalog.schemas,
+      )) {
         const j = JSON.stringify(schemaOf(t));
         if (used + j.length > budget) continue;
         used += j.length;

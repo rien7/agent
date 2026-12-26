@@ -52,6 +52,7 @@ import {
   type Verdict,
   verify,
 } from "./core/upkeep.ts";
+import { memoryDefaults } from "./defaults.ts";
 import type { DocInfo, MemoryStore, WriteOp } from "./store/types.ts";
 
 export interface MemoryPolicy {
@@ -74,9 +75,9 @@ export const defaultMemoryPolicy: MemoryPolicy = {
   health: defaultHealthPolicy,
   upkeep: defaultUpkeepPolicy,
   budget: deriveBudget(),
-  aliases: {},
-  timeZone: "UTC",
-  maxTombstones: 2000,
+  aliases: memoryDefaults.policy.aliases,
+  timeZone: memoryDefaults.policy.timeZone,
+  maxTombstones: memoryDefaults.policy.maxTombstones,
 };
 
 export type ApplyResult =
@@ -86,6 +87,7 @@ export type ApplyResult =
   | { ok: false; reason: "rejected"; detail: string };
 
 export interface ApplyOptions {
+  /** Default: memoryDefaults.apply.mode. */
   mode?: "turn" | "job";
   /** Versions the caller based its changes on; defaults to the current ones. */
   bases?: ReadonlyMap<string, number>;
@@ -246,7 +248,7 @@ export function openMemory(deps: {
     const g = guard({
       before,
       after,
-      mode: options.mode ?? "turn",
+      mode: options.mode ?? memoryDefaults.apply.mode,
       meta: prev,
       policy: policy.guard,
     });

@@ -12,6 +12,7 @@
 
 import type { PgClient, PgQueryable } from "@rien7/agent-index/pg";
 import type { Attribution, LineMeta } from "../core/lineage.ts";
+import { memoryDefaults } from "../defaults.ts";
 import type {
   CommitResult,
   DocInfo,
@@ -26,7 +27,7 @@ export interface PgStoreOptions {
   client: PgClient;
   /** Namespace inside the database (one per agent). */
   space: string;
-  /** Table name prefix (default "memory_"). Letters, digits and `_` only. */
+  /** Table name prefix. Letters, digits and `_` only. Default: memoryDefaults.pgStore.prefix. */
   prefix?: string;
   clock?: () => Date;
 }
@@ -52,7 +53,7 @@ const DOC_COLS = "key, version, updated_at, deleted, content";
 export async function createPgStore({
   client,
   space,
-  prefix = "memory_",
+  prefix = memoryDefaults.pgStore.prefix,
   clock = () => new Date(),
 }: PgStoreOptions): Promise<MemoryStore> {
   if (!/^[a-z_][a-z0-9_]*$/i.test(prefix))

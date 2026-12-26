@@ -12,13 +12,14 @@
 
 import type { Chunk, Corpus, IndexDoc } from "@rien7/agent-index";
 import { splitLines } from "./core/lines.ts";
+import { memoryDefaults } from "./defaults.ts";
 import type { MemorySpace } from "./space.ts";
 
 export function memoryCorpus(
   space: MemorySpace,
   options: { source?: string } = {},
 ): Corpus {
-  const source = options.source ?? "memory";
+  const source = options.source ?? memoryDefaults.memoryCorpus.source;
   return {
     source,
     async versions(signal) {

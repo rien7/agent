@@ -21,6 +21,7 @@
  * Pure: no IO.
  */
 
+import { contextDefaults } from "../defaults.ts";
 import {
   type Block,
   type BlockProblem,
@@ -159,7 +160,9 @@ function pack(
   // Output order: priority (high first), then source order.
   const order = [...items].sort(
     (a, b) =>
-      (b.block.priority ?? 0) - (a.block.priority ?? 0) || a.index - b.index,
+      (b.block.priority ?? contextDefaults.block.priority) -
+        (a.block.priority ?? contextDefaults.block.priority) ||
+      a.index - b.index,
   );
   const render = () => {
     const parts: string[] = [];
