@@ -22,6 +22,7 @@ import {
   type Shape,
   type ToolResult,
 } from "@rien7/agent-tools";
+import { kitDefaults } from "./defaults.ts";
 import { postAs } from "./post.ts";
 import type { PluginContext, ToolSet, TurnScope } from "./types.ts";
 
@@ -32,13 +33,13 @@ export interface AsyncToolSpec<Sh extends Shape> {
   input: ObjectSchema<InferShape<Sh>, Sh>;
   effect: Effect;
   external?: boolean;
-  /** Most a job may take; default 30 min. */
+  /** Most a job may take. Default: kitDefaults.asyncTool.jobTimeoutMs. */
   jobTimeoutMs?: number;
   run(
     input: InferShape<Sh>,
     job: { id: string; turn: TurnScope; signal: AbortSignal },
   ): Promise<ToolResult>;
-  /** Who writes results; default `{ id: "jobs", kind: "system", name: "jobs" }`. */
+  /** Who writes results. Default: kitDefaults.asyncTool.author. */
   author?: Member;
   id?: () => string;
 }
@@ -49,14 +50,10 @@ export function asyncTool<Sh extends Shape>(
   ctx: PluginContext,
   spec: AsyncToolSpec<Sh>,
 ): ToolSet<TurnScope> {
-  const author: Member = spec.author ?? {
-    id: "jobs",
-    kind: "system",
-    name: "jobs",
-  };
+  const author: Member = spec.author ?? { ...kitDefaults.asyncTool.author };
   const newId =
     spec.id ?? (() => `job-${Date.now().toString(36)}${(++n).toString(36)}`);
-  const limit = spec.jobTimeoutMs ?? 30 * 60_000;
+  const limit = spec.jobTimeoutMs ?? kitDefaults.asyncTool.jobTimeoutMs;
   const kv = ctx.kv(`jobs/${spec.name}`);
   type Running = Record<string, { stream: string; at: string }>;
   // One update at a time to the record of running jobs; first, the jobs a

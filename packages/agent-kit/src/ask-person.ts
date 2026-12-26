@@ -17,6 +17,7 @@ import {
 } from "@rien7/agent-inbox";
 import { defineTool, fail, ok, s, type Tool } from "@rien7/agent-tools";
 import { type AskData, askAt, askBody } from "./asks.ts";
+import { kitDefaults } from "./defaults.ts";
 
 export interface AskScope {
   reader: string;
@@ -37,11 +38,12 @@ const STREAM_PREFIX = "inbox:stream/";
 
 export function askPersonTool(
   inbox: Inbox,
+  /** `prefix` default: kitDefaults.askPerson.prefix. */
   options: { prefix?: string; now?: () => Date } = {},
 ): Tool<AskScope> {
   const now = options.now ?? (() => new Date());
   return defineTool({
-    name: `${options.prefix ?? ""}ask_person`,
+    name: `${options.prefix ?? kitDefaults.askPerson.prefix}ask_person`,
     description:
       "Ask the people in a stream to choose between options. Returns at once: the answer comes later as a reply to the ask (its text is the option chosen, or their own words when `text` is true). Ask one thing per call. Default target: the stream this turn is about; `to`: only these members may answer, and they are mentioned.",
     input: s.object({

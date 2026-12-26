@@ -35,12 +35,13 @@ import type {
   TraceEvent,
 } from "@rien7/agent-context/core";
 import { parsePlanFrame } from "@rien7/agent-context/core";
+import { oarDefaults } from "./defaults.ts";
 
 export interface SurfaceFromOarInput {
   runtime: Pick<Runtime, "resumedSessionOptions" | "mcpToolsListChanged">;
   /** `installedSessionCapabilities(runtime, installation)` from `@botiverse/oar/capabilities`. */
   declaration: SessionCapabilityDeclaration;
-  /** Preferred opening option; the other is used when this one is refused. Default "append". */
+  /** Preferred opening option; the other is used when this one is refused. Default: oarDefaults.surface.prefer. */
   prefer?: "replace" | "append";
   /** The model's window, when the host knows it before the first turn. */
   window?: number;
@@ -53,7 +54,8 @@ const OPTION = {
 
 export function surfaceFromOar(input: SurfaceFromOarInput): Surface {
   const refused = input.declaration.refusedSessionOptions ?? {};
-  const prefer: "replace" | "append" = input.prefer ?? "append";
+  const prefer: "replace" | "append" =
+    input.prefer ?? oarDefaults.surface.prefer;
   const order: ("replace" | "append")[] =
     prefer === "append" ? ["append", "replace"] : ["replace", "append"];
   const mode = order.find((m) => refused[OPTION[m]] === undefined);
@@ -83,11 +85,11 @@ export function openingOptions(
     : { appendSystemPrompt: plan.text };
 }
 
-/** The user's text with the packed turn context before it. */
+/** The user's text with the packed turn context before it. `separator` default: oarDefaults.composeInput.separator. */
 export function composeInput(
   context: string,
   text: string,
-  separator = "\n\n",
+  separator: string = oarDefaults.composeInput.separator,
 ): string {
   return context === "" ? text : `${context}${separator}${text}`;
 }
@@ -259,7 +261,7 @@ export interface OarHostOptions {
   declaration: SessionCapabilityDeclaration;
   /** The conversation's own session options (cwd, model, MCP servers…). */
   options(conversation: string): SessionOptions;
-  /** See `surfaceFromOar`. */
+  /** See `surfaceFromOar`. Default: oarDefaults.surface.prefer. */
   prefer?: "replace" | "append";
   window?: number;
 }

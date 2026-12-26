@@ -8,6 +8,7 @@
 
 import type { SqlDatabase } from "@rien7/agent-index";
 import type { PgClient } from "@rien7/agent-index/pg";
+import { kitDefaults } from "./defaults.ts";
 import type { KeyValue } from "./types.ts";
 
 const checkPrefix = (prefix: string) => {
@@ -42,11 +43,14 @@ export function prefixKv(kv: KeyValue, prefix: string): KeyValue {
 export interface SqliteKvOptions {
   /** `bun:sqlite` or `node:sqlite` (`DatabaseSync`). */
   db: SqlDatabase;
-  /** Table name prefix (default "kit_"): the table is `<prefix>kv`. */
+  /** Table name prefix: the table is `<prefix>kv`. Default: kitDefaults.kv.prefix. */
   prefix?: string;
 }
 
-export function sqliteKv({ db, prefix = "kit_" }: SqliteKvOptions): KeyValue {
+export function sqliteKv({
+  db,
+  prefix = kitDefaults.kv.prefix,
+}: SqliteKvOptions): KeyValue {
   const t = `${checkPrefix(prefix)}kv`;
   db.exec(
     `CREATE TABLE IF NOT EXISTS ${t} (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)`,
@@ -71,13 +75,13 @@ export function sqliteKv({ db, prefix = "kit_" }: SqliteKvOptions): KeyValue {
 export interface PgKvOptions {
   /** PGlite, node-postgres (`fromNodePg`), Bun.sql (`fromBunSql`); see `@rien7/agent-index/pg`. */
   client: PgClient;
-  /** Table name prefix (default "kit_"): the table is `<prefix>kv`. */
+  /** Table name prefix: the table is `<prefix>kv`. Default: kitDefaults.kv.prefix. */
   prefix?: string;
 }
 
 export async function pgKv({
   client,
-  prefix = "kit_",
+  prefix = kitDefaults.kv.prefix,
 }: PgKvOptions): Promise<KeyValue> {
   const t = `${checkPrefix(prefix)}kv`;
   await client.query(

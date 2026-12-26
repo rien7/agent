@@ -17,27 +17,31 @@ import type { Block } from "../core/blocks.ts";
 import type { ContextScope, ContextSource } from "../core/source.ts";
 import { fitLines } from "../core/tokens.ts";
 import type { Trace } from "../core/trace.ts";
+import { contextDefaults } from "../defaults.ts";
 
 export interface TraceSourceOptions {
   /** The engine's trace for a conversation: `engine.trace` or a read of the same store. */
   read(conversation: string): Promise<Trace | null>;
-  /** A todo list older than this is not shown; default 2 h. */
+  /** A todo list older than this is not shown. Default: contextDefaults.traceSource.planMaxAgeMs. */
   planMaxAgeMs?: number;
-  /** Actions shown; default 15, warm 30. */
+  /** Actions shown after a cold recycle. Default: contextDefaults.traceSource.actions. */
   actions?: number;
+  /** Actions shown after a warm recycle. Default: contextDefaults.traceSource.warmActions. */
   warmActions?: number;
-  /** Last notes shown when warm; default 2. */
+  /** Last notes shown when warm. Default: contextDefaults.traceSource.notes. */
   notes?: number;
-  /** Tokens per note; default 400. */
+  /** Tokens per note. Default: contextDefaults.traceSource.noteTokens. */
   noteTokens?: number;
+  /** Default: contextDefaults.traceSource.id. */
   id?: string;
 }
 
 const time = (iso: string) => (iso.length >= 19 ? iso.slice(11, 19) : iso);
 
 export function traceSource(options: TraceSourceOptions): ContextSource {
-  const id = options.id ?? "trace";
-  const maxAge = options.planMaxAgeMs ?? 2 * 60 * 60_000;
+  const id = options.id ?? contextDefaults.traceSource.id;
+  const maxAge =
+    options.planMaxAgeMs ?? contextDefaults.traceSource.planMaxAgeMs;
   return {
     id,
     async blocks(scope: ContextScope): Promise<readonly Block[]> {
@@ -72,8 +76,8 @@ export function traceSource(options: TraceSourceOptions): ContextSource {
       }
 
       const limit = opening.warm
-        ? (options.warmActions ?? 30)
-        : (options.actions ?? 15);
+        ? (options.warmActions ?? contextDefaults.traceSource.warmActions)
+        : (options.actions ?? contextDefaults.traceSource.actions);
       const actions = trace.actions
         .filter((a) => a.session === previous)
         .slice(-limit);
@@ -104,9 +108,12 @@ export function traceSource(options: TraceSourceOptions): ContextSource {
       if (opening.warm) {
         const notes = trace.notes
           .filter((n) => n.session === previous)
-          .slice(-(options.notes ?? 2));
+          .slice(-(options.notes ?? contextDefaults.traceSource.notes));
         notes.forEach((n, i) => {
-          const fit = fitLines(n.text, options.noteTokens ?? 400);
+          const fit = fitLines(
+            n.text,
+            options.noteTokens ?? contextDefaults.traceSource.noteTokens,
+          );
           out.push({
             id: `${id}.note.${i}`,
             source: id,

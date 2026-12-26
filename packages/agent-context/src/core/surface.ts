@@ -14,6 +14,7 @@
  * Pure: no IO.
  */
 
+import { contextDefaults } from "../defaults.ts";
 import { type Block, contentHash, type StableSnapshot } from "./blocks.ts";
 import {
   type ContextBudget,
@@ -37,7 +38,7 @@ export interface Surface {
      */
     refresh?: "immediate" | "next_compaction";
   };
-  /** How a running session takes a changed tool list. Absent: unknown, treated as "none". */
+  /** How a running session takes a changed tool list. Absent: unknown. Default: contextDefaults.surface.toolChanges. */
   toolChanges?: "full" | "additions" | "none";
   /** The host can ask for a compaction. */
   manualCompaction?: true;
@@ -180,7 +181,7 @@ export function planTools(
   const want = new Set(wanted);
   const add = wanted.filter((n) => !have.has(n));
   const remove = current.filter((n) => !want.has(n));
-  const mode = surface.toolChanges ?? "none";
+  const mode = surface.toolChanges ?? contextDefaults.surface.toolChanges;
   return {
     now: {
       add: mode === "none" ? [] : add,

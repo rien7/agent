@@ -10,6 +10,7 @@
  */
 
 import { estimateTokens, type TokenRates } from "@rien7/agent-context/core";
+import { memoryDefaults } from "../defaults.ts";
 import type { MemoryBudget } from "./budget.ts";
 import {
   catalog,
@@ -76,12 +77,7 @@ export interface HealthPolicy {
   maxDuplicates: number;
 }
 
-export const defaultHealthPolicy: HealthPolicy = {
-  staleDays: 90,
-  duplicateThreshold: 0.85,
-  duplicateMinChars: 6,
-  maxDuplicates: 20,
-};
+export const defaultHealthPolicy: HealthPolicy = memoryDefaults.health;
 
 export interface HealthInput {
   snapshot: Snapshot;

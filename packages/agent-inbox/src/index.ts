@@ -1,4 +1,5 @@
 export * from "./archive.ts";
+export * from "./defaults.ts";
 export * from "./inbox.ts";
 export * from "./project.ts";
 export * from "./source.ts";

@@ -1,0 +1,608 @@
+# Defaults
+
+Every value a package uses when an option is not given, by package. Each package keeps its defaults in one exported object in `src/defaults.ts` (`runDefaults`, `kitDefaults`…); code and option comments refer to it, so a value is written once. This file is generated from those modules (`bun scripts/defaults.ts`); a test fails when it is out of date.
+
+## @rien7/agent-context: `contextDefaults`
+
+### `context`: `createContext` (`ContextOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `separator` | `"\n\n"` | Between the context and the user's text. |
+| `keepTurns` | `20` | Turn records kept per conversation (to replay a resend); at least 1. |
+
+### `budget`: `deriveContextBudget` / `windowOf`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `window` | `128_000` | Context window in tokens when the runtime reports none and the surface declares none. |
+
+### `shares`: `deriveContextBudget` shares (`ContextOptions.shares`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `stable` | `0.1` | Opening (stable) context, of the window. |
+| `turnCap` | `0.012` | One turn's turn + once blocks, of the window. |
+| `turnTotal` | `0.12` | All turn + once blocks of one session, of the window; when spent the session is recycled. |
+| `drift` | `0.5` | Accumulated stable drift that calls for a recycle, of `turnCap`. |
+
+### `policy`: `decide` (`LifecyclePolicy`, `ContextOptions.policy`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `compactions` | `3` | Completed compactions after which the session is recycled. |
+| `coldIdleMs` | `60 * 60_000` | Idle this long with a large context: recycle instead of recomputing the cache. |
+| `coldIdleShortCacheMs` | `12 * 60_000` | The same, when the runtime reports a five-minute cache. |
+| `coldShare` | `0.5` | "Large": context tokens at least this share of the window. |
+| `compactShare` | `0.6` | Ask for a compaction at an idle point past this share of the window. |
+| `retryMs` | `6 * 60 * 60_000` | After a recycle failed, hold further recycles back this long. |
+
+### `rates`: Token estimates (`TokenRates`, `ContextOptions.rates`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `cjk` | `1` | Tokens per CJK ideograph, kana or hangul character. |
+| `other` | `0.3` | Tokens per other non-space character. |
+| `space` | `0.1` | Tokens per whitespace run. |
+
+### `toolBudgets`: `contextTools` budgets (`ToolBudgets`, `ContextOptions.toolBudgets`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `card` | `2000` | Tokens of a resolved card's text (also `engine.resolve` without `budget`). |
+| `snippet` | `80` | Tokens per message in search hits. |
+| `message` | `300` | Tokens per message read around a hit. |
+| `hits` | `30` | Most hits a search may ask for. |
+| `around` | `10` | Most messages each side of one read. |
+
+### `tools`: `contextTools` and the arguments of the tools it builds.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `prefix` | `"context_"` | Prefix of the tool names. |
+| `search` | `{ limit: 10 }` | Search tool: hits when `limit` is omitted (capped at `toolBudgets.hits`). |
+| `read` | `{ before: 3, after: 3 }` | Read tool: messages each side when `before`/`after` are omitted (capped at `toolBudgets.around`). |
+
+### `recall`: `Recall`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `source` | `"conversation"` | The index source of conversations. |
+
+### `conversationCorpus`: `conversationCorpus` options.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `source` | `"conversation"` | The index source the corpus writes. |
+
+### `conversationResolver`: `conversationResolver` options.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `id` | `"conversation"` | The resolver id. |
+
+### `traceSource`: `traceSource` (`TraceSourceOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `id` | `"trace"` | Source id and block id prefix. |
+| `planMaxAgeMs` | `2 * 60 * 60_000` | A todo list older than this is not shown. |
+| `actions` | `15` | Actions shown after a cold recycle. |
+| `warmActions` | `30` | Actions shown after a warm recycle. |
+| `notes` | `2` | Last notes shown when warm. |
+| `noteTokens` | `400` | Tokens per note. |
+
+### `block`: `Block` fields.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `priority` | `0` | Packing order when over budget: higher is kept at full level first. |
+
+### `surface`: `Surface` fields.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `toolChanges` | `"none"` | How a running session takes a changed tool list, when unknown. |
+
+## @rien7/agent-inbox: `inboxDefaults`
+
+### `inbox`: `createInbox` (`InboxOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `backoff` | `[5_000, 30_000, 2 * 60_000, 10 * 60_000]` | Waits between sync attempts of one delivery (ms); the last repeats. |
+| `maxAttempts` | `8` | Attempts before a delivery is marked failed. |
+
+### `stream`: `Stream`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `settle` | `"read"` | When the stream leaves a reader's inbox: once nothing is unread. |
+
+### `ingest`: `Inbox.ingest` (`IngestInput`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `kind` | `"message"` | Kind of an inbound entry. |
+
+### `append`: `Inbox.append` (`AppendInput`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `kind` | `"message"` | Kind of an appended entry. |
+
+### `read`: `Inbox.read` (`ReadOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `limit` | `20` | Most entries in a page. |
+| `maxChars` | `8000` | Most characters of text in a page; a longer entry comes alone, cut. |
+
+### `earlier`: `Inbox.earlier` (`EarlierOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `limit` | `20` | Most entries in a page. |
+| `maxChars` | `8000` | Most characters of text in a page; a longer entry comes alone, cut. |
+
+### `sync`: `Inbox.sync`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `limit` | `50` | Most due deliveries taken in one sync. |
+
+### `changes`: `Inbox.changes`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `limit` | `100` | Most change-log entries in a page. |
+
+### `consume`: `Inbox.consume` (`ConsumeOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `from` | `"now"` | Where a consumer the store has no position for starts: only what comes next. |
+| `everyMs` | `10_000` | How often to look for entries without being told (other processes, retries). |
+| `maxFailures` | `5` | Failures in a row on one entry before it is skipped. |
+
+### `inboxSource`: `inboxSource` (`InboxSourceOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `id` | `"inbox"` | Context source id. |
+| `maxChars` | `6000` | Characters of unread entries per focused stream. |
+| `lines` | `20` | Most inbox lines for the other streams. |
+| `recent` | `6` | Entries already read repeated per focused stream, once per session. |
+| `recentChars` | `2000` | Characters of those repeated entries. |
+
+### `inboxTools`: `inboxTools` (`InboxToolsOptions`), `inboxToolNames`, `inboxText`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `prefix` | `""` | Tool name prefix: none. |
+| `pageChars` | `8000` | Characters per read page. |
+
+### `sqliteStore`: `createSqliteStore` (`SqliteInboxOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `prefix` | `"inbox_"` | Table name prefix; several inboxes share a file by prefix. |
+| `busyTimeoutMs` | `5000` | `PRAGMA busy_timeout` (ms): wait this long for another process's write lock. |
+
+### `pgStore`: `createPgStore` (`PgInboxOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `prefix` | `"inbox_"` | Table name prefix; several inboxes share a database by prefix. |
+
+## @rien7/agent-index: `indexDefaults`
+
+### `memory`: `createMemoryIndex`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `id` | `"memory"` | The index's id. |
+
+### `sqlite`: `createSqliteIndex`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `id` | `"sqlite"` | The index's id. |
+
+### `pg`: `createPgIndex` (`PgIndexOptions`); its default id is `pg:<prefix>`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `prefix` | `"idx_"` | Table name prefix, so several indexes can share one database. |
+
+### `sync`: `syncIndex`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `batch` | `100` | Documents loaded and upserted at a time. |
+
+## @rien7/agent-judge: `judgeDefaults`
+
+### `http`: `openaiDecisions` and `systemOne` (`HttpJudgeOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `preamble` | (text, 238 characters) | What every request says before the caller's instructions (`judgePreamble`). |
+| `timeoutMs` | `10_000` | One attempt taking longer fails (and may be retried). |
+| `retries` | `2` | Retries after the first attempt (429, 5xx, network errors, timeouts). |
+| `backoffMs` | `[1_000, 4_000]` | The wait before each retry, unless `Retry-After` says otherwise. |
+| `deadlineMs` | `25_000` | All attempts together, waits included. |
+
+### `openaiDecisions`: `openaiDecisions`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `model` | `"gpt-6-luna"` | The model asked. |
+| `url` | `"https://api.openai.com/v1/decisions"` | The OpenAI Decisions endpoint. |
+
+### `systemOne`: `systemOne`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `model` | `"jev-latest"` | The model asked. |
+| `url` | `"https://api.typesafe.ai/v1/systemone"` | The TypeSafe System One endpoint. |
+
+## @rien7/agent-kit: `kitDefaults`
+
+### `agent`: `createAgent` (`AgentOptions`) and `assemble` (`AssembleSpec`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `conversation` | `(id: string) => `agent:${id}`` | Its context conversation, from its member id. |
+| `recall` | `true` | Recall over the agent's streams and plugins' resolvers. |
+| `trace` | `true` | The runtime trace as opening context. |
+| `receipts` | `true` | Receipts for writes, so a resumed turn does not do them again. |
+
+### `toolSet`: `ToolSet`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `exposure` | `"always"` | Carried by every session (not found through the catalog). |
+
+### `approvals`: `inboxApprove` (`InboxApproveOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `onceMs` | `60 * 60_000` | How long an answer to a held call stays good for its retry. |
+| `waitMs` | `0` | Wait this long for an answer before a held call fails `held`. |
+| `member` | `{ id: "approvals", kind: "system", name: "approvals" }` | Who writes asks. |
+
+### `askPerson`: `askPersonTool`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `prefix` | `""` | Before the tool's name (the inbox tools' prefix). |
+
+### `asks`: `askAt` (`scan`) and `asksIn` (`limit`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `scan` | `200` | Entries read after an ask for its answer. |
+| `limit` | `200` | Recent entries searched for asks. |
+
+### `asyncTool`: `asyncTool` (`AsyncToolSpec`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `jobTimeoutMs` | `30 * 60_000` | Most a job may take. |
+| `author` | `{ id: "jobs", kind: "system", name: "jobs" }` | Who writes results. |
+
+### `judgeScreen`: `judgeScreen` (`JudgeScreenOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `threshold` | `0.6` | The probability of yes that wakes. |
+| `perHour` | `60` | Judge calls allowed in the last hour. |
+| `perDay` | `500` | Judge calls allowed in the last day. |
+| `retries` | `3` | Holds after a transient failure before skipping. |
+| `retryMs` | `60_000` | How long each hold is. |
+
+### `journal`: `createJournal` and the `journal` plugin (`JournalPluginOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `keep` | `50` | Turns kept (and screenings; the page size of `list` and `screens`). |
+| `maxSteps` | `200` | Steps kept per turn. |
+
+### `skillsCatalog`: `skillsCatalogSource`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `chars` | `16_000` | Characters of catalog lines in the opening; the rest are counted, not listed. |
+| `tool` | `"skill_read"` | The read tool the catalog names. |
+
+### `skillRead`: `skillReadTool`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `name` | `"skill_read"` |  |
+
+### `kv`: `sqliteKv` (`SqliteKvOptions`) and `pgKv` (`PgKvOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `prefix` | `"kit_"` | Table name prefix: the table is `<prefix>kv`. |
+
+### `reminders`: The `reminders` plugin (`RemindersOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `clock` | `{ id: "clock", kind: "system", name: "reminder" }` | Who writes them. |
+| `storeKey` | `"reminders"` | The key of the default store, `kvReminderStore(ctx.kv(), storeKey)`. |
+
+### `crew`: The `crew` plugin (`CrewPluginOptions`, `CrewPlugin`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `approvals` | `"owner"` | Workers' approvals (`worker.approvals`). |
+| `recall` | `false` | Recall over a worker's task (`worker.recall`). |
+| `actions` | `30` | Last actions in `activity`. |
+
+### `memory`: The `memory` plugin (`MemoryPluginOptions`, `MemoryUpkeepOptions`, `MemoryJobOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `prefix` | `"memory_"` | The memory tools' prefix the instructions and skill name (`memoryInstructions`, `memoryNotesSkill`). |
+| `hints` | `true` | Hints at idle points (`upkeep.hints`). |
+| `timeZone` | `"UTC"` | For evidence times and the daily run (`upkeep.timeZone`). |
+| `maxFailures` | `3` | Failed daily runs a day before it waits for the next (`upkeep.job.maxFailures`). |
+
+## @rien7/agent-memory: `memoryDefaults`
+
+### `layout`: `Layout` (`defaultLayout`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `entry` | `"MEMORY.md"` | The entry note every fresh session reads. |
+| `notesDir` | `"notes/"` | Directory of notes, with trailing slash. |
+| `extension` | `".md"` | Note file extension, with the dot. |
+
+### `budget`: `deriveBudget`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `root` | `4000` | Tokens memory may occupy at the start of a session; every size limit derives from it. |
+| `shares` | `{ /** Share for the entry note (also the largest note health accepts). */ entry: 0.6, /** Share for the catalog of no…` | `BudgetShares` (`defaultShares`): shares of the root. |
+
+### `guard`: `GuardPolicy` (`defaultGuardPolicy`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `massDeleteRatio` | `0.3` | Share of content characters one write may remove. |
+| `massDeleteMinChars` | `400` | Below this many content characters the ratio is not applied. |
+| `extensions` | `[".md"]` | File extensions the notes space holds, with the dot. |
+| `maxFiles` | `200` | Most files in the notes space. |
+| `maxFileBytes` | `64 * 1024` | Most UTF-8 bytes per file. |
+| `editedThreshold` | `0.5` | A removed line this similar to an added line counts as edited, not deleted. |
+
+### `health`: `HealthPolicy` (`defaultHealthPolicy`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `staleDays` | `90` | A note neither changed nor confirmed for this many days is stale. |
+| `duplicateThreshold` | `0.85` | Lines at least this similar (and not identical) are near-duplicates. |
+| `duplicateMinChars` | `6` | Lines shorter than this (normalised characters) are not compared for near-duplicates. |
+| `maxDuplicates` | `20` | Most duplicate findings. |
+
+### `upkeep`: `UpkeepPolicy` (`defaultUpkeepPolicy`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `evidenceTokens` | `12_000` | Token budget for the evidence of one job. |
+| `verifyBatch` | `40` | Lines checked per job. |
+
+### `schedule`: `SchedulePolicy` (`defaultSchedulePolicy`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `level` | `"hint"` | What `idle` and `recycle` may do: nudge the agent (`hint`) or also run the job (`job`). |
+| `hintCooldownMs` | `24 * 60 * 60_000` | A hint with the same findings is not repeated within this time. |
+| `hintGrowth` | `0.25` | Share the entry note must grow by to repeat a hint within the cooldown. |
+
+### `lineage`: `LineageOptions` (`defaultLineageOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `derivedThreshold` | `0.5` | Minimum similarity for a new line to count as derived from a removed one. |
+| `maxDerived` | `3` | Most `derivedFrom` entries per line. |
+| `maxAnchors` | `8` | Most anchors kept per line. |
+
+### `policy`: `openMemory` (`MemoryPolicy`, `defaultMemoryPolicy`); layout, guard, health, upkeep and budget come from the groups above.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `aliases` | `{}` | Short reference aliases: none. |
+| `timeZone` | `"UTC"` | Time zone for daily counters. |
+| `maxTombstones` | `2000` | Tombstones kept for restores and derivation chains. |
+
+### `apply`: `MemorySpace.apply` / `write` (`ApplyOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `mode` | `"turn"` | Who is present: `turn` (the owner may ask for anything) or `job` (unattended). |
+
+### `capture`: `FileView.capture`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `mode` | `"turn"` | Mode the captured changes are applied in. |
+
+### `noteTitle`: `noteTitle`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `maxChars` | `40` | Most characters of a note title; longer ones are clipped with an ellipsis. |
+
+### `catalog`: `catalog`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `titleChars` | `40` | Most characters of each catalog entry's title. |
+
+### `memorySource`: `memorySource` (`MemorySourceOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `id` | `"memory"` | Context source id (block ids are `<id>.entry`, `<id>.catalog`). |
+| `kind` | `noteRefKind` | Ref kind for notes (`MEMORY_REF_KIND`). |
+
+### `memoryResolver`: `memoryResolver`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `id` | `"memory"` | Resolver id. |
+| `kind` | `noteRefKind` | Ref kind it resolves. |
+
+### `memoryCorpus`: `memoryCorpus`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `source` | `"memory"` | Index source name of the notes. |
+
+### `tools`: `memoryTools`, `stageTools`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `prefix` | `"memory_"` | Tool name prefix. |
+| `searchLimit` | `20` | The search tool's `limit` when the call gives none. |
+
+### `memoryStore`: `createMemoryStore` (`MemoryStoreOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `id` | `"memory"` | Store id. |
+
+### `fsStore`: `createFsStore` (`FsStoreOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `externalAuthor` | `"owner"` | Who external edits (files changed outside the store) are attributed to. |
+
+### `pgStore`: `createPgStore` (`PgStoreOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `prefix` | `"memory_"` | Table name prefix; several deployments share one database by prefix. |
+
+## @rien7/agent-oar: `oarDefaults`
+
+### `adapter`: `oarAdapter` (`OarAdapterOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `serverName` | `"agent"` | The MCP server's name in sessions (runtimes prefix tools with it). |
+
+### `surface`: `surfaceFromOar` (`SurfaceFromOarInput`), and `prefer` of `oarHost` and `oarAdapter`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `prefer` | `"append"` | Preferred opening option; the other is used when this one is refused. |
+
+### `composeInput`: `composeInput`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `separator` | `"\n\n"` | Between the packed turn context and the user's text. |
+
+## @rien7/agent-pi: `piDefaults`
+
+### `userMessage`: `userMessage` (and prompts and steers through it).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `mediaType` | `"image/png"` | The media type of an image given without one. |
+
+## @rien7/agent-run: `runDefaults`
+
+### `run`: `createRun` (`RunOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `watchdogMs` | `15 * 60_000` | A turn quiet this long is stopped as stalled. |
+| `noticeMs` | `300` | New entries during a turn are told after this long, together. |
+| `graceMs` | `3_000` | How long an abort may take before the session is replaced. |
+| `tickMs` | `10 * 60_000` | An idle tick for the engine (cold recycles) this often; 0: none. |
+| `recoverAttempts` | `2` | Sends of a committed turn after restarts before giving up. |
+| `screenTimeoutMs` | `10_000` | A screen taking longer fails. |
+| `screenOnError` | `"skip"` | The verdict when the screen fails or times out (screened items are not addressed to the reader). |
+| `screenContext` | `3` | Screened-out entries shown at the next turn. |
+
+### `wake`: `defaultWakePolicy` (`WakePolicy`, the run's `wake`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `quietMs` | `2_000` | A person burst ends after this long quiet after its newest item. |
+| `maxWaitMs` | `8_000` | A person burst ends at most this long after its oldest waiting item. |
+| `autoPerHour` | `6` | Most auto wakes in an hour. |
+| `loopStrikes` | `3` | Wakes in a row with the reader's position unmoved before a stream is parked. |
+| `focus` | `3` | Most streams per turn. |
+| `screenWindowMs` | `30_000` | How long `screen` items gather before they are screened together. |
+
+### `chat`: Chat mode (`RunOptions.chat`): the wake policy over `wake`, unless the run's `wake` says otherwise.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `quietMs` | `300` | A chat burst ends after this long quiet. |
+| `maxWaitMs` | `2_000` | A chat burst ends at most this long after its oldest waiting message. |
+
+### `retryTransient`: `retryTransient`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `failures` | `["rate_limited", "overloaded", "provider", "runtime_exited"]` | Turn failures that pass, so the turn is resent. |
+| `backoffMs` | `[30_000, 120_000, 300_000]` | The wait before each resend; the last repeats. |
+| `attempts` | `3` | Most sends of one turn, the first included. |
+
+### `crew`: `createCrew` (`CrewOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `max` | `3` | Workers running at once; the rest queue. |
+| `prefix` | `""` | Tool name prefix (`crewToolNames`). |
+
+### `timeline`: `Crew.timeline`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `limit` | `50` | Items per page. |
+
+### `taskClassify`: `taskClassify`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `on` | `["question", "done", "failed"]` | Worker reports that wake the lead now. |
+
+## @rien7/agent-tools: `toolDefaults`
+
+### `tool`: `Tool` (`defineTool`, run by `invoke`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `maxChars` | `24_000` | Most characters of text the model reads; over it the call fails `too_large` (`DEFAULT_MAX_CHARS`). |
+| `timeoutMs` | `45_000` | A call taking longer fails `timeout`; under the shortest common MCP client timeout, 60 s (`DEFAULT_TIMEOUT_MS`). |
+
+### `catalog`: `toolCatalog` (`CatalogOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `schemaBudget` | `24_000` | Characters of full schemas a search returns. |
+| `hits` | `25` | Most hits of a search. |
+| `schemas` | `3` | Hits that come with their full schema. |
+| `prefix` | `""` | Prefix of the catalog's tool names. |
+
+### `summary`: `summary`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `max` | `120` | Most characters of the one line. |
+
+### `fail`: `fail` and `ToolFailure`: `retry` by error code when the caller gives none.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `retry` | `{ invalid_input: "fix_input", not_found: "fix_input", denied: "never", held: "later", conflict: "fix_input", unavaila…` |  |

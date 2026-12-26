@@ -24,6 +24,7 @@ import { dirname, join, relative, sep } from "node:path";
 import type { Violation } from "./core/guard.ts";
 import { validKey } from "./core/keys.ts";
 import type { Attribution } from "./core/lineage.ts";
+import { memoryDefaults } from "./defaults.ts";
 import { inLayout, type MemorySpace } from "./space.ts";
 
 export interface Conflict {
@@ -43,7 +44,7 @@ export interface FileView {
   readonly dir: string;
   /** Write the store's documents into the directory and take them as the base. */
   materialize(): Promise<void>;
-  /** Send local changes to the store. */
+  /** Send local changes to the store. `mode` default: memoryDefaults.capture.mode. */
   capture(
     attribution: Attribution,
     options?: { mode?: "turn" | "job" },
@@ -139,7 +140,7 @@ export function createFileView(space: MemorySpace, dir: string): FileView {
           [...changes.keys()].map((k) => [k, base.get(k)?.version ?? 0]),
         );
         const r = await space.apply(changes, attribution, {
-          mode: options.mode ?? "turn",
+          mode: options.mode ?? memoryDefaults.capture.mode,
           bases,
         });
         if (r.ok) {

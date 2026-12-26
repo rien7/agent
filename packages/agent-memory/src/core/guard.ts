@@ -15,6 +15,7 @@
  * Pure: no IO.
  */
 
+import { memoryDefaults } from "../defaults.ts";
 import type { LineMeta } from "./lineage.ts";
 import { occurrences, type Snapshot, similarity } from "./lines.ts";
 
@@ -32,14 +33,7 @@ export interface GuardPolicy {
   editedThreshold: number;
 }
 
-export const defaultGuardPolicy: GuardPolicy = {
-  massDeleteRatio: 0.3,
-  massDeleteMinChars: 400,
-  extensions: [".md"],
-  maxFiles: 200,
-  maxFileBytes: 64 * 1024,
-  editedThreshold: 0.5,
-};
+export const defaultGuardPolicy: GuardPolicy = memoryDefaults.guard;
 
 export type Violation =
   | {

@@ -42,6 +42,7 @@ import type {
   TraceEvent,
 } from "@rien7/agent-context/core";
 import type { DriverEvent, Tokens } from "@rien7/agent-run";
+import { piDefaults } from "./defaults.ts";
 
 /** What a session runs on: the model and how pi reaches it. */
 export interface PiSessionOptions {
@@ -196,12 +197,12 @@ async function imagesOf(
     (images ?? []).map(async (i) => ({
       type: "image" as const,
       data: (await readFile(i.path)).toString("base64"),
-      mimeType: i.mediaType ?? "image/png",
+      mimeType: i.mediaType ?? piDefaults.userMessage.mediaType,
     })),
   );
 }
 
-/** A user message with text and images, for a prompt or a steer. */
+/** A user message with text and images, for a prompt or a steer. An image's media type defaults to piDefaults.userMessage.mediaType. */
 export async function userMessage(
   text: string,
   images: readonly ImageInput[] | undefined,

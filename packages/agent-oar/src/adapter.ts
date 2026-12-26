@@ -45,6 +45,7 @@ import {
   writeSkills,
 } from "@rien7/agent-kit/skills-fs";
 import { oarHost } from "./context.ts";
+import { oarDefaults } from "./defaults.ts";
 import { oarDriver } from "./driver.ts";
 import { hostTool } from "./tools.ts";
 
@@ -56,8 +57,9 @@ export interface OarAdapterOptions {
   sessionOptions(conversation: string, meta?: AttachMeta): SessionOptions;
   /** Serve tools over MCP; absent: sessions get none (tools are still callable). */
   serve?: (o: { name: string; tools: HostTool[] }) => Promise<ServedMcpTools>;
-  /** The MCP server's name in sessions; default "agent". */
+  /** The MCP server's name in sessions. Default: oarDefaults.adapter.serverName. */
   serverName?: string;
+  /** See `surfaceFromOar`. Default: oarDefaults.surface.prefer. */
   prefer?: "replace" | "append";
   window?: number;
   /**
@@ -176,7 +178,7 @@ export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
             served.set(
               conversation,
               await o.serve({
-                name: o.serverName ?? "agent",
+                name: o.serverName ?? oarDefaults.adapter.serverName,
                 tools: hostTools(tools),
               }),
             );

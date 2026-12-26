@@ -10,6 +10,7 @@
  * Pure: no IO.
  */
 
+import { toolDefaults } from "./defaults.ts";
 import type { Issue } from "./schema.ts";
 
 export type ErrorCode =
@@ -50,18 +51,7 @@ export type ToolResult<T = unknown> =
     }
   | { ok: false; error: ToolError };
 
-const RETRY: Record<ErrorCode, Retry> = {
-  invalid_input: "fix_input",
-  not_found: "fix_input",
-  denied: "never",
-  held: "later",
-  conflict: "fix_input",
-  unavailable: "later",
-  timeout: "later",
-  cancelled: "never",
-  too_large: "fix_input",
-  internal: "never",
-};
+const RETRY: Readonly<Record<ErrorCode, Retry>> = toolDefaults.fail.retry;
 
 export function ok<T>(
   value: T,

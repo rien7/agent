@@ -1,0 +1,110 @@
+/** Every default of @rien7/agent-kit, in one place (docs/defaults.md lists them). */
+export const kitDefaults = {
+  /** `createAgent` (`AgentOptions`) and `assemble` (`AssembleSpec`). */
+  agent: {
+    /** Its context conversation, from its member id. */
+    conversation: (id: string) => `agent:${id}`,
+    /** Recall over the agent's streams and plugins' resolvers. */
+    recall: true,
+    /** The runtime trace as opening context. */
+    trace: true,
+    /** Receipts for writes, so a resumed turn does not do them again. */
+    receipts: true,
+  },
+  /** `ToolSet`. */
+  toolSet: {
+    /** Carried by every session (not found through the catalog). */
+    exposure: "always",
+  },
+  /** `inboxApprove` (`InboxApproveOptions`). */
+  approvals: {
+    /** How long an answer to a held call stays good for its retry. */
+    onceMs: 60 * 60_000,
+    /** Wait this long for an answer before a held call fails `held`. */
+    waitMs: 0,
+    /** Who writes asks. */
+    member: { id: "approvals", kind: "system", name: "approvals" },
+  },
+  /** `askPersonTool`. */
+  askPerson: {
+    /** Before the tool's name (the inbox tools' prefix). */
+    prefix: "",
+  },
+  /** `askAt` (`scan`) and `asksIn` (`limit`). */
+  asks: {
+    /** Entries read after an ask for its answer. */
+    scan: 200,
+    /** Recent entries searched for asks. */
+    limit: 200,
+  },
+  /** `asyncTool` (`AsyncToolSpec`). */
+  asyncTool: {
+    /** Most a job may take. */
+    jobTimeoutMs: 30 * 60_000,
+    /** Who writes results. */
+    author: { id: "jobs", kind: "system", name: "jobs" },
+  },
+  /** `judgeScreen` (`JudgeScreenOptions`). */
+  judgeScreen: {
+    /** The probability of yes that wakes. */
+    threshold: 0.6,
+    /** Judge calls allowed in the last hour. */
+    perHour: 60,
+    /** Judge calls allowed in the last day. */
+    perDay: 500,
+    /** Holds after a transient failure before skipping. */
+    retries: 3,
+    /** How long each hold is. */
+    retryMs: 60_000,
+  },
+  /** `createJournal` and the `journal` plugin (`JournalPluginOptions`). */
+  journal: {
+    /** Turns kept (and screenings; the page size of `list` and `screens`). */
+    keep: 50,
+    /** Steps kept per turn. */
+    maxSteps: 200,
+  },
+  /** `skillsCatalogSource`. */
+  skillsCatalog: {
+    /** Characters of catalog lines in the opening; the rest are counted, not listed. */
+    chars: 16_000,
+    /** The read tool the catalog names. */
+    tool: "skill_read",
+  },
+  /** `skillReadTool`. */
+  skillRead: {
+    name: "skill_read",
+  },
+  /** `sqliteKv` (`SqliteKvOptions`) and `pgKv` (`PgKvOptions`). */
+  kv: {
+    /** Table name prefix: the table is `<prefix>kv`. */
+    prefix: "kit_",
+  },
+  /** The `reminders` plugin (`RemindersOptions`). */
+  reminders: {
+    /** Who writes them. */
+    clock: { id: "clock", kind: "system", name: "reminder" },
+    /** The key of the default store, `kvReminderStore(ctx.kv(), storeKey)`. */
+    storeKey: "reminders",
+  },
+  /** The `crew` plugin (`CrewPluginOptions`, `CrewPlugin`). */
+  crew: {
+    /** Workers' approvals (`worker.approvals`). */
+    approvals: "owner",
+    /** Recall over a worker's task (`worker.recall`). */
+    recall: false,
+    /** Last actions in `activity`. */
+    actions: 30,
+  },
+  /** The `memory` plugin (`MemoryPluginOptions`, `MemoryUpkeepOptions`, `MemoryJobOptions`). */
+  memory: {
+    /** The memory tools' prefix the instructions and skill name (`memoryInstructions`, `memoryNotesSkill`). */
+    prefix: "memory_",
+    /** Hints at idle points (`upkeep.hints`). */
+    hints: true,
+    /** For evidence times and the daily run (`upkeep.timeZone`). */
+    timeZone: "UTC",
+    /** Failed daily runs a day before it waits for the next (`upkeep.job.maxFailures`). */
+    maxFailures: 3,
+  },
+} as const;

@@ -9,17 +9,15 @@
  * Pure: no IO.
  */
 
+import { memoryDefaults } from "../defaults.ts";
+
 export interface BudgetShares {
   entry: number;
   catalog: number;
   findings: number;
 }
 
-export const defaultShares: BudgetShares = {
-  entry: 0.6,
-  catalog: 0.3,
-  findings: 0.1,
-};
+export const defaultShares: BudgetShares = memoryDefaults.budget.shares;
 
 export interface MemoryBudget {
   root: number;
@@ -34,7 +32,7 @@ export interface MemoryBudget {
 }
 
 export function deriveBudget(
-  root = 4000,
+  root: number = memoryDefaults.budget.root,
   shares: BudgetShares = defaultShares,
 ): MemoryBudget {
   const sum = shares.entry + shares.catalog + shares.findings;

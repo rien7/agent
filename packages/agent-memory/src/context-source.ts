@@ -20,13 +20,15 @@ import {
   type Resolver,
 } from "@rien7/agent-context/core";
 import { noteTitle } from "./core/catalog.ts";
+import { memoryDefaults } from "./defaults.ts";
 import type { MemorySpace } from "./space.ts";
 
-export const MEMORY_REF_KIND = "memory:note";
+export const MEMORY_REF_KIND = memoryDefaults.memorySource.kind;
 
 export interface MemorySourceOptions {
+  /** Default: memoryDefaults.memorySource.id. */
   id?: string;
-  /** Ref kind for notes; default `memory:note`. */
+  /** Ref kind for notes. Default: memoryDefaults.memorySource.kind. */
   kind?: string;
 }
 
@@ -34,8 +36,8 @@ export function memorySource(
   space: MemorySpace,
   options: MemorySourceOptions = {},
 ): ContextSource {
-  const id = options.id ?? "memory";
-  const kind = options.kind ?? MEMORY_REF_KIND;
+  const id = options.id ?? memoryDefaults.memorySource.id;
+  const kind = options.kind ?? memoryDefaults.memorySource.kind;
   const layout = space.policy.layout;
   return {
     id,
@@ -72,9 +74,9 @@ export function memoryResolver(
   space: MemorySpace,
   options: { kind?: string; aliases?: Aliases; id?: string } = {},
 ): Resolver {
-  const kind = options.kind ?? MEMORY_REF_KIND;
+  const kind = options.kind ?? memoryDefaults.memoryResolver.kind;
   return {
-    id: options.id ?? "memory",
+    id: options.id ?? memoryDefaults.memoryResolver.id,
     kinds: [kind],
     async resolve(ref, { budget, cursor }) {
       const { snapshot, docs } = await space.load();

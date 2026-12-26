@@ -10,6 +10,7 @@
  * Pure: no IO.
  */
 
+import { toolDefaults } from "./defaults.ts";
 import type { ToolResult } from "./result.ts";
 import type { InferShape, ObjectSchema, Shape } from "./schema.ts";
 
@@ -54,8 +55,9 @@ export interface Tool<S = unknown> {
    * call skips the `before` policies, the inner call meets them.
    */
   readonly dispatches?: boolean;
-  /** Most characters of text the model reads; over it the call fails `too_large`. */
+  /** Most characters of text the model reads; over it the call fails `too_large`. Default: toolDefaults.tool.maxChars. */
   readonly maxChars?: number;
+  /** A call taking longer fails `timeout`. Default: toolDefaults.tool.timeoutMs. */
   readonly timeoutMs?: number;
   readonly run: (
     // biome-ignore lint/suspicious/noExplicitAny: input types vary per tool
@@ -75,9 +77,9 @@ export interface ToolSpec<Sh extends Shape, S>
 
 export const NAME = /^[A-Za-z0-9_-]{1,64}$/;
 export const DESCRIPTION_MAX = 2000;
-export const DEFAULT_MAX_CHARS = 24_000;
+export const DEFAULT_MAX_CHARS: number = toolDefaults.tool.maxChars;
 /** Under the shortest common MCP client timeout (60 s). */
-export const DEFAULT_TIMEOUT_MS = 45_000;
+export const DEFAULT_TIMEOUT_MS: number = toolDefaults.tool.timeoutMs;
 
 /** A tool, checked: a bad name, an empty or overlong description or a non-object input throws. */
 export function defineTool<Sh extends Shape, S = unknown>(

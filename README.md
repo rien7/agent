@@ -15,6 +15,8 @@ Reusable building blocks for long-lived LLM agents. Each package is designed fro
 | [`@rien7/agent-judge`](packages/agent-judge) | Fixed questions (yes/no, choice, score) about some evidence, answered with probabilities by a decision model rather than a chat session: nothing guessed (a malformed or refused answer is null), evidence never taken as instructions; OpenAI Decisions and System One (TypeSafe, OpenRouter) providers with retries | `.`, `/testkit` (`judgeContract`), `/testing` (`scriptedJudge`) |
 | [`@rien7/agent-index`](packages/agent-index) | Derived full-text search over any corpus (notes, conversations): chunks with time and attributes, in-memory, SQLite FTS5 trigram and Postgres (`/pg`, optional `pg_trgm`) backends, version-based sync; the shared `SqlDatabase` and `PgClient` connection ports | backends, `syncIndex`, `/testkit` |
 
+Every default value, by package: [docs/defaults.md](docs/defaults.md) (generated from each package's `src/defaults.ts`).
+
 Example: [examples/personal-agent](examples/personal-agent), a personal agent you text, on the kit (about 110 lines, tested end to end over oar).
 
 Design notes: [docs/memory.md](docs/memory.md), [docs/context.md](docs/context.md), [docs/tools.md](docs/tools.md), [docs/inbox.md](docs/inbox.md), [docs/run.md](docs/run.md), [docs/kit.md](docs/kit.md), [docs/judge.md](docs/judge.md).

@@ -9,22 +9,19 @@
  * Pure: no IO.
  */
 
+import { memoryDefaults } from "../defaults.ts";
 import { type Snapshot, splitLines } from "./lines.ts";
 
 export interface Layout {
-  /** The entry note every fresh session reads ("MEMORY.md"). */
+  /** The entry note every fresh session reads. Default: memoryDefaults.layout.entry. */
   entry: string;
-  /** Directory of notes, with trailing slash ("notes/"). */
+  /** Directory of notes, with trailing slash. Default: memoryDefaults.layout.notesDir. */
   notesDir: string;
-  /** Note file extension, with the dot. */
+  /** Note file extension, with the dot. Default: memoryDefaults.layout.extension. */
   extension: string;
 }
 
-export const defaultLayout: Layout = {
-  entry: "MEMORY.md",
-  notesDir: "notes/",
-  extension: ".md",
-};
+export const defaultLayout: Layout = memoryDefaults.layout;
 
 export interface FileStat {
   path: string;
@@ -55,7 +52,11 @@ export function isNote(path: string, layout: Layout = defaultLayout): boolean {
 }
 
 /** First heading, else first content line, stripped of Markdown marks and clipped. */
-export function noteTitle(path: string, text: string, maxChars = 40): string {
+export function noteTitle(
+  path: string,
+  text: string,
+  maxChars: number = memoryDefaults.noteTitle.maxChars,
+): string {
   const lines = splitLines(text).filter((l) => l.id !== null);
   const pick = lines.find((l) => l.kind === "heading") ?? lines[0];
   const raw = pick
@@ -82,7 +83,7 @@ export function catalog(
   snapshot: Snapshot,
   stats: readonly FileStat[],
   layout: Layout = defaultLayout,
-  titleChars = 40,
+  titleChars: number = memoryDefaults.catalog.titleChars,
 ): Catalog {
   const modified = new Map(stats.map((s) => [s.path, s.modifiedAt]));
   const entries: CatalogEntry[] = [];

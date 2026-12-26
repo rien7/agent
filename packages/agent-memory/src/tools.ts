@@ -21,6 +21,7 @@ import {
 } from "@rien7/agent-tools";
 import { defaultLayout, type Layout } from "./core/catalog.ts";
 import type { Attribution } from "./core/lineage.ts";
+import { memoryDefaults } from "./defaults.ts";
 import { memoryCorpus } from "./index-corpus.ts";
 import { inLayout, type MemorySpace, type Stage } from "./space.ts";
 
@@ -144,7 +145,8 @@ function build(access: Access, prefix: string): MemoryTool[] {
         }),
         effect: "read",
         idempotent: true,
-        run: async ({ q, limit }) => ok(await search(q, limit ?? 20)),
+        run: async ({ q, limit }) =>
+          ok(await search(q, limit ?? memoryDefaults.tools.searchLimit)),
       }),
     );
   }
@@ -229,7 +231,7 @@ export function memoryTools(
       },
       ...(search ? { search } : {}),
     },
-    options.prefix ?? "memory_",
+    options.prefix ?? memoryDefaults.tools.prefix,
   );
 }
 
@@ -268,6 +270,6 @@ export function stageTools(
         return hits.slice(0, limit);
       },
     },
-    options.prefix ?? "memory_",
+    options.prefix ?? memoryDefaults.tools.prefix,
   );
 }
