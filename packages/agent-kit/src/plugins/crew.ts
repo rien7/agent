@@ -8,6 +8,7 @@
  * tools); the lead picks one at task start, or `choose` does.
  */
 
+import type { Trace, TraceAction, TraceNote } from "@rien7/agent-context/core";
 import type { Member } from "@rien7/agent-inbox";
 import {
   type RunOptions,
@@ -99,13 +100,38 @@ export interface CrewPluginOptions {
   id?: () => string;
 }
 
+/** What a task's worker did, from its trace: for a UI's detail view. */
+export interface TaskActivity {
+  /** Its todo list, as it last wrote it. */
+  plan: Trace["plan"];
+  /** Its last actions (tools, the runtime's included), oldest first; failed ones marked. */
+  actions: TraceAction[];
+  /** Its last words of its last turns. */
+  notes: TraceNote[];
+  /** Calls running now. */
+  running: { tool: string; at: string; input?: string }[];
+  /** Its worker is running in this process. */
+  live: boolean;
+}
+
 export interface CrewPlugin extends AgentPlugin {
-  /** The crew, once set up (tasks for a UI, say). */
+  /** The crew, once set up (tasks, `timeline`, `stop` for a UI). */
   crew(): Crew;
+  /** What a task's worker did (live, or as kept in the kit's store); null: nothing kept. */
+  activity(
+    task: string,
+    options?: { actions?: number },
+  ): Promise<TaskActivity | null>;
 }
 
 export function crew(options: CrewPluginOptions = {}): CrewPlugin {
   let made: Crew | null = null;
+  let traceOf: ((conversation: string) => Promise<Trace | null>) | null = null;
+  /** Workers running in this process, by task. */
+  const workers = new Map<
+    string,
+    { engine: { trace(c: string): Promise<Trace | null> } }
+  >();
   const profiles = options.profiles ?? {};
   const profileOf = (t: Task) =>
     t.profile !== undefined && Object.hasOwn(profiles, t.profile)
@@ -117,7 +143,26 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
       if (!made) throw new Error("crew is not set up");
       return made;
     },
+    async activity(task, o = {}) {
+      if (!made || !traceOf) throw new Error("crew is not set up");
+      const t = await made.get(task);
+      if (!t) return null;
+      const conversation = `task:${t.id}`;
+      const w = workers.get(t.id);
+      const trace = w
+        ? await w.engine.trace(conversation)
+        : await traceOf(conversation);
+      if (!trace) return null;
+      return {
+        plan: trace.plan,
+        actions: trace.actions.slice(-(o.actions ?? 30)),
+        notes: trace.notes,
+        running: Object.values(trace.open).map((c) => ({ ...c })),
+        live: w !== undefined,
+      };
+    },
     setup(ctx) {
+      traceOf = ctx.trace;
       // One level: a worker does not start workers.
       const nested = [
         ...(options.worker?.plugins ?? []).map((p) => ["worker", p] as const),
@@ -212,7 +257,14 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
             run,
           });
           await w.start();
-          return { stop: () => w.run.stop(), close: () => w.close() };
+          workers.set(task.id, w);
+          return {
+            stop: () => w.run.stop(),
+            close: async () => {
+              workers.delete(task.id);
+              await w.close();
+            },
+          };
         },
       });
       made = c;

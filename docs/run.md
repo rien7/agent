@@ -74,6 +74,8 @@ The numbers are defaults, carried over from agent-center and Raft; each is an op
   - Not while it waits on a person: an entry with `taskWaiting(id)` as its data in the task stream makes the task `waiting` (no reminder, no failure, `[waiting, …]` in the lead's list) until one with `taskResumed(id)` arrives there. Whoever asks for the worker writes them (the kit's approvals do); the crew only reads them.
   - `start()` picks up unfinished tasks after a restart. A worker with nothing to wake it is told the task was interrupted.
 
+**Watching a task.** The task stream is its record, so a UI reads it without being a member (`history` asks for no reader; who may see a task is the host's rule, such as whoever sees its `origin`). `crew.timeline(task, { before?, limit? })` reads it as items `{ seq, at, kind, text, by }`: `brief`, `instruction` (the lead's later messages), `progress`, `question`, `done`, `failed`, `waiting` / `resumed`, `stopped`, `restarted`. Metadata and text only, no tool calls. A person stops a task with `crew.stop(task, reason, { by })`, which the timeline shows. There is no way for people to talk to a worker: what they want goes to the lead, in the origin, and the lead says it with `task_send`.
+
 Options:
 - `profiles` (name → description): the lead picks one at `task_start({ profile })`, and it is kept in the brief's data;
 - `choose`: the profile when the lead names none;

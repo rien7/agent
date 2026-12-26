@@ -184,7 +184,13 @@ export interface Crew {
   }): Promise<Task>;
   /** A message from the lead to the worker. */
   send(task: string, text: string): ReturnType<Inbox["append"]>;
-  stop(task: string, reason?: string): Promise<void>;
+  /** Stop a task; `by`: who stopped it (a person from a UI), for the timeline. */
+  stop(task: string, reason?: string, options?: { by?: string }): Promise<void>;
+  /** What happened in a task, oldest first: for a UI (metadata and text, no tool calls). */
+  timeline(
+    task: string,
+    options?: { before?: number; limit?: number },
+  ): Promise<TimelineItem[]>;
   /** Unfinished tasks; `all`: finished ones too. Oldest first. */
   list(options?: { all?: boolean }): Promise<Task[]>;
   get(task: string): Promise<Task | null>;
@@ -197,6 +203,32 @@ export interface Crew {
   /** For a worker: its task and how to report (stable). */
   workerSource(): ContextSource;
   on(listener: (e: CrewEvent) => void): () => void;
+}
+
+/**
+ * One thing that happened in a task, as a UI shows it. `brief`: what the
+ * task was started with; `instruction`: the lead's later messages;
+ * `progress` … `failed`: the worker's reports (and the crew's failures);
+ * `waiting` / `resumed`: on an answer asked for it elsewhere; `stopped`;
+ * `restarted`: picked up after a restart.
+ */
+export interface TimelineItem {
+  seq: number;
+  at: string;
+  kind:
+    | "brief"
+    | "instruction"
+    | "progress"
+    | "question"
+    | "done"
+    | "failed"
+    | "waiting"
+    | "resumed"
+    | "stopped"
+    | "restarted";
+  text: string;
+  /** Who: the lead, the worker, the crew, or whoever stopped it. */
+  by: string;
 }
 
 const REPORTS: readonly Report[] = ["progress", "question", "done", "failed"];
@@ -566,18 +598,19 @@ export function createCrew(options: CrewOptions): Crew {
     send: (task, text) =>
       inbox.append(taskId(task), { author: lead, body: { text } }),
 
-    async stop(task, reason) {
+    async stop(task, reason, o = {}) {
       const id = taskId(task);
       const qi = queue.indexOf(id);
       if (qi >= 0) queue.splice(qi, 1);
+      const by = o.by && o.by !== lead ? ` by ${o.by}` : "";
       await inbox.append(
         id,
         {
           author: lead,
           kind: "event",
           body: {
-            text: reason ? `stopped: ${reason}` : "stopped",
-            data: { task: "cancelled" },
+            text: `stopped${by}${reason ? `: ${reason}` : ""}`,
+            data: { task: "cancelled", ...(o.by ? { by: o.by } : {}) },
           },
         },
         { basis: null },
@@ -587,6 +620,34 @@ export function createCrew(options: CrewOptions): Crew {
         await w.stop().catch((e) => report(id, e));
         await retire(id);
       } else await changed(id);
+    },
+
+    async timeline(task, o = {}) {
+      const id = taskId(task);
+      const st = await inbox.stream(id);
+      if (!st || st.kind !== TASK_KIND) return [];
+      const entries = await inbox.history(id, {
+        before: o.before ?? st.seq + 1,
+        limit: o.limit ?? 50,
+      });
+      const out: TimelineItem[] = [];
+      for (const e of entries) {
+        const item = (kind: TimelineItem["kind"], by = e.author.id) =>
+          out.push({ seq: e.seq, at: e.at, kind, text: e.text, by });
+        const r = reportOf(e);
+        if (r === "cancelled") {
+          const by = e.data?.by;
+          item("stopped", typeof by === "string" ? by : e.author.id);
+        } else if (r !== undefined && (REPORTS as string[]).includes(r))
+          item(r as TimelineItem["kind"]);
+        else if (waitOf(e)) item("waiting");
+        else if (resumeOf(e)) item("resumed");
+        else if (e.author.id === lead && e.kind === "message")
+          item(e.seq === 1 ? "brief" : "instruction");
+        else if (e.author.id === CREW.id && e.text === text.resume)
+          item("restarted");
+      }
+      return out;
     },
 
     async list(o = {}) {
