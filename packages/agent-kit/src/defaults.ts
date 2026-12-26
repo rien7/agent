@@ -75,11 +75,10 @@ export const kitDefaults = {
   skillsCatalog: {
     /** Characters of catalog lines in the opening; the rest are counted, not listed. */
     chars: 16_000,
-    /** The read tool the catalog names. */
-    tool: "skill_read",
   },
   /** `skillReadTool`. */
   skillRead: {
+    /** The tool's name; the catalog (`skillsCatalogSource`) names it too. */
     name: "skill_read",
   },
   /** `sqliteKv` (`SqliteKvOptions`) and `pgKv` (`PgKvOptions`). */
@@ -105,8 +104,6 @@ export const kitDefaults = {
   },
   /** The `memory` plugin (`MemoryPluginOptions`, `MemoryUpkeepOptions`, `MemoryJobOptions`). */
   memory: {
-    /** The memory tools' prefix the instructions and skill name (`memoryInstructions`, `memoryNotesSkill`). */
-    prefix: "memory_",
     /** Hints at idle points (`upkeep.hints`). */
     hints: true,
     /** For evidence times and the daily run (`upkeep.timeZone`). */

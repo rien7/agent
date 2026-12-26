@@ -9,8 +9,8 @@ export const toolDefaults = {
   },
   /** `toolCatalog` (`CatalogOptions`). */
   catalog: {
-    /** Characters of full schemas a search returns. */
-    schemaBudget: 24_000,
+    /** Characters of full schemas a search returns; with the hits' lines it stays under `tool.maxChars`. */
+    schemaBudget: 16_000,
     /** Most hits of a search. */
     hits: 25,
     /** Hits that come with their full schema. */

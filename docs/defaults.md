@@ -208,6 +208,7 @@ Every value a package uses when an option is not given, by package. Each package
 | Key | Default | What |
 | --- | --- | --- |
 | `id` | `"sqlite"` | The index's id. |
+| `busyTimeoutMs` | `5000` | `PRAGMA busy_timeout` (ms): wait this long for another process's write lock. |
 
 ### `pg`: `createPgIndex` (`PgIndexOptions`); its default id is `pg:<prefix>`.
 
@@ -258,6 +259,12 @@ Every value a package uses when an option is not given, by package. Each package
 | `trace` | `true` | The runtime trace as opening context. |
 | `receipts` | `true` | Receipts for writes, so a resumed turn does not do them again. |
 
+### `receipts`: `createReceipts`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `resultChars` | `4_000` | A done call's result is kept whole up to this size (as JSON); a bigger one keeps its text, cut to it. |
+
 ### `toolSet`: `ToolSet`.
 
 | Key | Default | What |
@@ -301,6 +308,7 @@ Every value a package uses when an option is not given, by package. Each package
 | `perDay` | `500` | Judge calls allowed in the last day. |
 | `retries` | `3` | Holds after a transient failure before skipping. |
 | `retryMs` | `60_000` | How long each hold is. |
+| `concurrency` | `4` | Judge calls at once within one screening. |
 
 ### `journal`: `createJournal` and the `journal` plugin (`JournalPluginOptions`).
 
@@ -314,13 +322,12 @@ Every value a package uses when an option is not given, by package. Each package
 | Key | Default | What |
 | --- | --- | --- |
 | `chars` | `16_000` | Characters of catalog lines in the opening; the rest are counted, not listed. |
-| `tool` | `"skill_read"` | The read tool the catalog names. |
 
 ### `skillRead`: `skillReadTool`.
 
 | Key | Default | What |
 | --- | --- | --- |
-| `name` | `"skill_read"` |  |
+| `name` | `"skill_read"` | The tool's name; the catalog (`skillsCatalogSource`) names it too. |
 
 ### `kv`: `sqliteKv` (`SqliteKvOptions`) and `pgKv` (`PgKvOptions`).
 
@@ -347,7 +354,6 @@ Every value a package uses when an option is not given, by package. Each package
 
 | Key | Default | What |
 | --- | --- | --- |
-| `prefix` | `"memory_"` | The memory tools' prefix the instructions and skill name (`memoryInstructions`, `memoryNotesSkill`). |
 | `hints` | `true` | Hints at idle points (`upkeep.hints`). |
 | `timeZone` | `"UTC"` | For evidence times and the daily run (`upkeep.timeZone`). |
 | `maxFailures` | `3` | Failed daily runs a day before it waits for the next (`upkeep.job.maxFailures`). |
@@ -489,6 +495,12 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `prefix` | `"memory_"` | Table name prefix; several deployments share one database by prefix. |
 
+### `sqliteStore`: `createSqliteStore` (`SqliteStoreOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `busyTimeoutMs` | `5000` | `PRAGMA busy_timeout` (ms): wait this long for another process's write lock. |
+
 ## @rien7/agent-oar: `oarDefaults`
 
 ### `adapter`: `oarAdapter` (`OarAdapterOptions`).
@@ -515,7 +527,14 @@ Every value a package uses when an option is not given, by package. Each package
 
 | Key | Default | What |
 | --- | --- | --- |
-| `mediaType` | `"image/png"` | The media type of an image given without one. |
+| `mediaTypes` | `{ ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" } as R…` | An image's media type by its file's extension, when the image gives none. |
+| `mediaType` | `"image/png"` | The media type of an image whose extension is not in `mediaTypes`. |
+
+### `host`: `piHost`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `onError` | `(error: unknown): void => console.error(error)` | Where a failure to save a transcript goes (the run goes on). |
 
 ## @rien7/agent-run: `runDefaults`
 
@@ -528,7 +547,7 @@ Every value a package uses when an option is not given, by package. Each package
 | `graceMs` | `3_000` | How long an abort may take before the session is replaced. |
 | `tickMs` | `10 * 60_000` | An idle tick for the engine (cold recycles) this often; 0: none. |
 | `recoverAttempts` | `2` | Sends of a committed turn after restarts before giving up. |
-| `screenTimeoutMs` | `10_000` | A screen taking longer fails. |
+| `screenTimeoutMs` | `30_000` | A screen taking longer is aborted; what it decided by then counts. Longer than one judge call with its retries (`judgeDefaults.http.deadlineMs`). |
 | `screenOnError` | `"skip"` | The verdict when the screen fails or times out (screened items are not addressed to the reader). |
 | `screenContext` | `3` | Screened-out entries shown at the next turn. |
 
@@ -555,7 +574,7 @@ Every value a package uses when an option is not given, by package. Each package
 | Key | Default | What |
 | --- | --- | --- |
 | `failures` | `["rate_limited", "overloaded", "provider", "runtime_exited"]` | Turn failures that pass, so the turn is resent. |
-| `backoffMs` | `[30_000, 120_000, 300_000]` | The wait before each resend; the last repeats. |
+| `backoffMs` | `[30_000, 120_000]` | The wait before each resend; the last repeats. |
 | `attempts` | `3` | Most sends of one turn, the first included. |
 
 ### `crew`: `createCrew` (`CrewOptions`).
@@ -590,7 +609,7 @@ Every value a package uses when an option is not given, by package. Each package
 
 | Key | Default | What |
 | --- | --- | --- |
-| `schemaBudget` | `24_000` | Characters of full schemas a search returns. |
+| `schemaBudget` | `16_000` | Characters of full schemas a search returns; with the hits' lines it stays under `tool.maxChars`. |
 | `hits` | `25` | Most hits of a search. |
 | `schemas` | `3` | Hits that come with their full schema. |
 | `prefix` | `""` | Prefix of the catalog's tool names. |
