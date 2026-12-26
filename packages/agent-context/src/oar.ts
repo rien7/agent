@@ -314,6 +314,7 @@ export function oarHost(input: OarHostOptions): ContextHost & {
   const host: ContextHost & { live(session: string): Session | undefined } = {
     surface,
     live: (id) => live.get(id)?.session,
+    holds: (id) => live.has(id),
     open: (request) => start(request),
     resume: async (request) => {
       await stop(request.session);

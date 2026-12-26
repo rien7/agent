@@ -389,7 +389,11 @@ export function createCrew(options: CrewOptions): Crew {
         ? { note: text.reminder(names) }
         : null;
     // The status reports move, for the reminder; asks for the worker pause it.
-    const asks = new Set<string>();
+    // What it waits on starts from the record: a restart may come mid-wait.
+    const st = await inbox.stream(id);
+    const asks = st
+      ? waitingOn(await inbox.history(id, { before: st.seq + 1, limit: 200 }))
+      : new Set<string>();
     const off = inbox.on((ev) => {
       if (ev.kind !== "appended" || ev.stream.id !== id) return;
       const body = ev.entry.body;

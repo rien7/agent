@@ -6,7 +6,7 @@ import {
 } from "@rien7/agent-inbox";
 import { JudgeError } from "@rien7/agent-judge";
 import { p, scriptedJudge } from "@rien7/agent-judge/testing";
-import { createAgent, judgeScreen } from "../src/index.ts";
+import { createAgent, judgeScreen, memoryKv } from "../src/index.ts";
 import { scriptedAdapter } from "../src/testing.ts";
 
 const until = async (
@@ -121,6 +121,18 @@ describe("judgeScreen", () => {
     const signal = new AbortController().signal;
     expect(await ok([item(1)], signal)).toEqual(["wake"]);
     expect(await ok([item(2)], signal)).toEqual(["skip"]);
+
+    // With a store, the count outlives the screen (a restart).
+    const store = memoryKv();
+    const kept = () =>
+      judgeScreen({
+        judge: scriptedJudge(() => ({ wake: p(0.9) })),
+        instructions: "",
+        perHour: 1,
+        store,
+      });
+    expect(await kept()([item(1)], signal)).toEqual(["wake"]);
+    expect(await kept()([item(2)], signal)).toEqual(["skip"]);
 
     const down = judgeScreen({
       judge: scriptedJudge(() => {

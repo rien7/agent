@@ -7,6 +7,8 @@
  * - A transient judge failure holds the stream (`later`), at most
  *   `retries` times in a row; any other failure, or the last retry, skips.
  * - Over `perHour` / `perDay` calls, streams are skipped without asking.
+ *   With `store` the count outlives the process (`prefixKv(store,
+ *   "screen/")`); without, it starts again at each start.
  * - `onJudged` sees each outcome (a log, the journal).
  *
  * The question describes the mechanism only; what matters to this agent is
@@ -21,6 +23,7 @@ import {
   yes,
 } from "@rien7/agent-judge";
 import type { Screen, ScreenItem, ScreenVerdict } from "@rien7/agent-run";
+import type { KeyValue } from "./types.ts";
 
 export interface JudgeScreenOptions {
   judge: Judge;
@@ -31,6 +34,8 @@ export interface JudgeScreenOptions {
   /** Judge calls allowed; default 60 an hour, 500 a day. */
   perHour?: number;
   perDay?: number;
+  /** Where the calls of the last day are counted; default memory. */
+  store?: KeyValue;
   /** Holds after a transient failure before skipping; default 3, each `retryMs` (default 60 s). */
   retries?: number;
   retryMs?: number;
@@ -77,7 +82,15 @@ export function judgeScreen(o: JudgeScreenOptions): Screen {
   const retries = o.retries ?? 3;
   const retryMs = o.retryMs ?? 60_000;
   const now = o.now ?? Date.now;
-  const calls: number[] = [];
+  let calls: number[] | null = null;
+  const loaded = async (): Promise<number[]> => {
+    if (calls) return calls;
+    const kept = o.store ? await o.store.get("calls") : undefined;
+    calls = Array.isArray(kept)
+      ? kept.filter((c): c is number => typeof c === "number")
+      : [];
+    return calls;
+  };
   const failures = new Map<string, number>();
   const tell = (
     stream: string,
@@ -91,6 +104,7 @@ export function judgeScreen(o: JudgeScreenOptions): Screen {
   };
   return async (items, signal) => {
     const out: ScreenVerdict[] = [];
+    const calls = await loaded();
     for (const item of items) {
       const stream = item.item.stream;
       const t = now();
@@ -102,6 +116,7 @@ export function judgeScreen(o: JudgeScreenOptions): Screen {
         continue;
       }
       calls.push(t);
+      await o.store?.put("calls", calls).catch(() => undefined);
       try {
         const judgment = await o.judge.judge(
           {

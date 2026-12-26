@@ -7,6 +7,15 @@
  *                                     │ task_start
  *                                     ▼
  *                    task stream ◀──▶ worker (one per task)
+ *
+ * What it adds over the kit's defaults, each one line or two:
+ * - `db`: one SQLite database for everything that outlives the process
+ *   (the inbox, runs, contexts, reminders, approvals, the journal).
+ * - Approvals: held calls and the runtime's permission requests are asked
+ *   in the chat; the owner answers by replying.
+ * - `files`: what the agent may send, and where received files are kept.
+ * - `screen`: streams where nothing waits on the agent (a group it was
+ *   added to) are put to a judge before they cost a turn.
  */
 
 import type {
@@ -21,15 +30,25 @@ import {
   type Attachment,
   createInbox,
   createMemoryStore,
+  createSqliteStore,
   type Inbox,
-  type InboxStore,
 } from "@rien7/agent-inbox";
+import type { SqlDatabase } from "@rien7/agent-index";
+import type { Judge } from "@rien7/agent-judge";
 import {
+  askActions,
   createAgent,
   crew,
+  fileCache,
+  inboxApprove,
+  type Journal,
+  judgeScreen,
+  localFiles,
   memory,
-  type ReminderStore,
+  memoryKv,
+  prefixKv,
   reminders,
+  sqliteKv,
 } from "@rien7/agent-kit";
 import { oarAdapter } from "@rien7/agent-kit/oar";
 import type { MemoryStore } from "@rien7/agent-memory";
@@ -45,9 +64,23 @@ export interface PersonalAgentOptions {
   sessionOptions(conversation: string): SessionOptions;
   owner: { id: string; name?: string };
   agent?: { id?: string; name?: string };
-  inboxStore?: InboxStore;
+  /** One database for what outlives the process (`bun:sqlite`, `node:sqlite`); absent: memory. */
+  db?: SqlDatabase;
+  /** Notes (`createFsStore({ root })`, say); absent: memory. */
   memoryStore?: MemoryStore;
-  reminderStore?: ReminderStore;
+  /** Files the agent may send (under `roots`), and received ones fetched into `cache`. */
+  files?: {
+    roots: string[];
+    cache: string;
+    fetch(attachment: Attachment): Promise<Uint8Array | ArrayBuffer | null>;
+  };
+  /** A judge for streams where nothing waits on the agent; absent: they never wake it. */
+  screen?: {
+    judge: Judge;
+    instructions: string;
+    /** How long a stream's activity gathers before it is judged; default 30 s. */
+    windowMs?: number;
+  };
   /** Serve tools over MCP (`serveMcpTools`); absent: only `call` reaches them. */
   serve?: (o: { name: string; tools: HostTool[] }) => Promise<ServedMcpTools>;
   maxWorkers?: number;
@@ -58,6 +91,7 @@ export interface PersonalAgent {
   run: Run;
   crew: Crew;
   engine: ContextEngine;
+  journal: Journal | undefined;
   chat: string;
   call(name: string, input: unknown): Promise<CallOutcome>;
   toolNames: string[];
@@ -72,7 +106,12 @@ export async function createPersonalAgent(
   o: PersonalAgentOptions,
 ): Promise<PersonalAgent> {
   const id = o.agent?.id ?? "agent";
-  const inbox = createInbox({ store: o.inboxStore ?? createMemoryStore() });
+  const store = o.db ? sqliteKv({ db: o.db }) : memoryKv();
+  const inbox = createInbox({
+    store: o.db ? createSqliteStore({ db: o.db }) : createMemoryStore(),
+    // Asks (approvals, `ask_person`) offer their options as buttons where a channel has them.
+    actions: askActions,
+  });
   if (!(await inbox.stream(CHAT)))
     await inbox.saveStream({
       id: CHAT,
@@ -84,12 +123,52 @@ export async function createPersonalAgent(
       bindings: [],
     });
 
+  const approvals = inboxApprove({
+    inbox,
+    store: prefixKv(store, "approvals/"),
+  });
+  await approvals.ready;
+
   const team = crew(o.maxWorkers ? { max: o.maxWorkers } : {});
+  const screen = o.screen
+    ? judgeScreen({
+        judge: o.screen.judge,
+        instructions: o.screen.instructions,
+        store: prefixKv(store, "screen/"),
+      })
+    : undefined;
   const agent = await createAgent({
     id,
     conversation: "lead",
     inbox,
+    store,
+    approve: approvals.approve,
     chat: CHAT,
+    ...(o.files
+      ? {
+          files: {
+            attach: localFiles({ roots: o.files.roots }),
+            open: fileCache({ dir: o.files.cache, fetch: o.files.fetch }),
+          },
+        }
+      : {}),
+    ...(screen
+      ? {
+          run: { screen },
+          // What waits on the agent wakes it; other activity in a group is screened.
+          wake: {
+            ...(o.screen?.windowMs === undefined
+              ? {}
+              : { screenWindowMs: o.screen.windowMs }),
+            classify: (item) =>
+              item.waiting > 0
+                ? "person"
+                : item.kind === "group"
+                  ? "screen"
+                  : "never",
+          },
+        }
+      : {}),
     runtime: oarAdapter({
       runtime: o.runtime,
       installation: o.installation,
@@ -99,7 +178,7 @@ export async function createPersonalAgent(
     }),
     plugins: [
       memory(o.memoryStore ? { store: o.memoryStore } : {}),
-      reminders(o.reminderStore ? { store: o.reminderStore } : {}),
+      reminders(),
       team,
     ],
   });
@@ -109,6 +188,7 @@ export async function createPersonalAgent(
     run: agent.run,
     crew: team.crew(),
     engine: agent.engine,
+    journal: agent.journal,
     chat: CHAT,
     call: agent.call,
     toolNames: agent.tools().map((t) => t.tool.name),
@@ -123,7 +203,10 @@ export async function createPersonalAgent(
       );
     },
     start: agent.start,
-    close: agent.close,
+    async close() {
+      await agent.close();
+      approvals.close();
+    },
   };
 }
 
