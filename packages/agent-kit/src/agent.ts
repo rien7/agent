@@ -28,6 +28,7 @@ import { createMemoryIndex, type SearchIndex } from "@rien7/agent-index";
 import {
   answerReminder,
   createRun,
+  kvRunStore,
   type Run,
   type RunEvent,
   type RunOptions,
@@ -50,6 +51,7 @@ import {
   type ToolPolicy,
   toolCatalog,
 } from "@rien7/agent-tools";
+import { prefixKv } from "./stores.ts";
 import type {
   AgentPlugin,
   Approve,
@@ -80,11 +82,18 @@ export interface KitTools {
 export interface KitOptions {
   inbox: Inbox;
   runtime: RuntimeAdapter;
-  /** A context store per conversation; default in memory. */
+  /**
+   * Where the kit keeps what must outlive the process, split by key prefix:
+   * each run's record (`run/<agent>`), each conversation's context
+   * (`ctx/<conversation>/`), plugins' storage (`kv/<namespace>/`: reminders,
+   * jobs). Default in memory. `sqliteKv` / `pgKv` beside the inbox.
+   */
+  store?: KeyValue;
+  /** A context store per conversation, over `store`'s. */
   contextStore?: (conversation: string) => ContextStore;
   /** The recall index; default in memory. */
   index?: () => SearchIndex;
-  /** Plugins' storage by namespace (`<agent>/<plugin>[/<name>]`); default in memory. */
+  /** Plugins' storage by namespace (`<agent>/<plugin>[/<name>]`), over `store`'s. */
   kv?: (namespace: string) => KeyValue;
   tools?: KitTools;
   /** Held tool calls and the runtime's permission requests; absent: holds fail `held`, runtime requests are only reported. */
@@ -96,6 +105,7 @@ const memoryKv = new WeakMap<KitOptions, Map<string, KeyValue>>();
 
 function kvOf(kit: KitOptions, namespace: string): KeyValue {
   if (kit.kv) return kit.kv(namespace);
+  if (kit.store) return prefixKv(kit.store, `kv/${namespace}/`);
   const m = memoryKv.get(kit) ?? new Map<string, KeyValue>();
   memoryKv.set(kit, m);
   const kv = m.get(namespace) ?? memoryContextStore();
@@ -133,6 +143,7 @@ const quiet = (f: () => void) => {
 const kitOf = (k: KitOptions): KitOptions => ({
   inbox: k.inbox,
   runtime: k.runtime,
+  ...(k.store ? { store: k.store } : {}),
   ...(k.contextStore ? { contextStore: k.contextStore } : {}),
   ...(k.index ? { index: k.index } : {}),
   // Spawned agents share the spawner's storage, its default included.
@@ -249,6 +260,7 @@ export async function assemble(
     store:
       spec.contextStore ??
       kit.contextStore?.(spec.conversation) ??
+      (kit.store ? prefixKv(kit.store, `ctx/${spec.conversation}/`) : null) ??
       memoryContextStore(),
     sources,
     owns,
@@ -526,7 +538,11 @@ export async function createAgent(o: AgentOptions): Promise<Agent> {
     source: a.source,
     words,
     ...(o.chat ? { chat: o.chat } : {}),
-    ...(o.runStore ? { store: o.runStore } : {}),
+    ...(o.runStore
+      ? { store: o.runStore }
+      : o.store
+        ? { store: kvRunStore(o.store, `run/${o.id}`) }
+        : {}),
     wake: { ...o.wake, classify },
     ...(o.approve || o.run?.onApproval
       ? {
