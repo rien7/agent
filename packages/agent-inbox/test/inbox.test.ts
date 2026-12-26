@@ -626,3 +626,99 @@ describe("tools, source, archive", () => {
     });
   });
 });
+
+describe("replies, mentions, edits and quick replies", () => {
+  const SYS = { id: "bot", kind: "system" as const };
+  const chat: Stream = {
+    id: "c",
+    kind: "chat",
+    members: [P, { id: "a", kind: "agent" }, SYS],
+    bindings: [{ channel: "tg", chat: "1" }],
+  };
+
+  test("a reply to a system member's card is for it and whoever it mentions; mentions narrow a message", async () => {
+    const inbox = createInbox({ store: createMemoryStore() });
+    await inbox.saveStream(chat);
+    await inbox.saveStream({
+      id: "t",
+      kind: "task",
+      members: [{ id: "a", kind: "agent" }, W, SYS],
+      bindings: [],
+    });
+    const card = async (mentions?: string[]) =>
+      (
+        await inbox.append(
+          "c",
+          {
+            author: "bot",
+            kind: "event",
+            body: { text: "ok?" },
+            ...(mentions ? { mentions } : {}),
+          },
+          { basis: null },
+        )
+      ).status === "added";
+    expect(await card()).toBe(true);
+    await inbox.append(
+      "c",
+      { author: "p", body: { text: "yes" }, replyTo: 1 },
+      { basis: null },
+    );
+    expect((await inbox.list("a"))[0]).toMatchObject({ unread: 2, waiting: 0 });
+    await card(["a"]);
+    await inbox.append(
+      "c",
+      { author: "p", body: { text: "yes" }, replyTo: 3 },
+      { basis: null },
+    );
+    expect((await inbox.list("a"))[0]).toMatchObject({ waiting: 1 });
+    // Two agents and a system member: a message mentioning one is not for the other.
+    await inbox.append(
+      "t",
+      { author: "bot", body: { text: "go on" }, mentions: ["w"] },
+      { basis: null },
+    );
+    expect((await inbox.list("w"))[0]).toMatchObject({ waiting: 1 });
+    expect((await inbox.list("a")).find((i) => i.stream === "t")).toMatchObject(
+      { waiting: 0 },
+    );
+  });
+
+  test("an edit replaces the data too; quick replies go with the send and an edit takes them away", async () => {
+    const inbox = createInbox({
+      store: createMemoryStore(),
+      actions: (e) =>
+        e.body.data?.open === true
+          ? [{ id: "y", label: "Yes" }]
+          : e.body.data
+            ? []
+            : undefined,
+    });
+    await inbox.saveStream(chat);
+    const tg = scriptedChannel({ id: "tg", edit: true });
+    await inbox.append(
+      "c",
+      { author: "bot", body: { text: "ok?", data: { open: true } } },
+      { basis: null },
+    );
+    await inbox.sync([tg]);
+    expect(tg.sent[0]?.part).toEqual({
+      text: "ok?",
+      actions: [{ id: "y", label: "Yes" }],
+    });
+    await inbox.append(
+      "c",
+      {
+        author: "bot",
+        kind: "edit",
+        target: 1,
+        body: { text: "ok? yes", data: { open: false } },
+      },
+      { basis: null },
+    );
+    await inbox.sync([tg]);
+    expect(tg.edited[0]?.parts).toEqual([{ text: "ok? yes", actions: [] }]);
+    const [seen] = await inbox.history("c", { limit: 5 });
+    expect(seen).toMatchObject({ text: "ok? yes", data: { open: false } });
+  });
+});

@@ -172,6 +172,11 @@ export interface ApprovalRouting {
   principal?: string;
   /** Shown with the request (which task it is for). */
   context?: string;
+  /** Data for the requester's own stream while it waits on an ask elsewhere, and when that is over (a crew's `taskWaiting` / `taskResumed`). */
+  waitMarks?: {
+    waiting(id: string): Record<string, unknown>;
+    resumed(id: string): Record<string, unknown>;
+  };
 }
 
 /**
@@ -188,6 +193,8 @@ export type ApprovalRequest = ApprovalRouting &
         call: CallInfo;
         reason: string;
         details?: unknown;
+        /** No lasting grant answers it. */
+        everyTime?: true;
         signal: AbortSignal;
       }
     | {
@@ -216,10 +223,10 @@ export type ApprovalRequest = ApprovalRouting &
   );
 
 /**
- * `allow` / `deny` now, or `pending`: a held tool call fails `held` (the
- * agent is woken when it is answered, and calls again); a runtime request
- * stays open for `answer`. A question is answered only through `answer`
- * (`deny` declines it).
+ * `allow` / `deny` now, or pending: a held tool call fails `held` (with
+ * `{ pending }`'s text, if given; the agent is woken when it is answered,
+ * and calls again); a runtime request stays open for `answer`. A question
+ * is answered only through `answer` (`deny` declines it).
  */
 export type Approve = (request: ApprovalRequest) => Promise<AskAnswer>;
 

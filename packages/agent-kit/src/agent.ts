@@ -16,7 +16,6 @@ import {
   traceSource,
 } from "@rien7/agent-context/sources";
 import {
-  answerOf,
   type Inbox,
   type InboxItem,
   type InboxText,
@@ -296,6 +295,7 @@ export async function assemble(
           call: r.call,
           reason: r.reason,
           ...(r.details === undefined ? {} : { details: r.details }),
+          ...(r.everyTime ? { everyTime: true as const } : {}),
           signal: r.signal,
         })
     : undefined;
@@ -513,14 +513,7 @@ export async function createAgent(o: AgentOptions): Promise<Agent> {
     o.inboxTools === false ? "" : (o.inboxTools?.prefix ?? ""),
   );
   const base = o.wake?.classify;
-  // An answer to one of its held calls wakes it, to call again.
-  const answered = (item: InboxItem): WakeClass | undefined => {
-    const ans =
-      item.unread > 0 && item.latest ? answerOf(item.latest) : undefined;
-    return ans?.for === o.id && ans.kind === "tool" ? "person" : undefined;
-  };
   const classify = (item: InboxItem): WakeClass =>
-    answered(item) ??
     a.classify(item) ??
     (base ? base(item) : item.waiting > 0 ? "person" : "never");
   const theRun = createRun({
@@ -616,7 +609,7 @@ export async function createAgent(o: AgentOptions): Promise<Agent> {
         signal: ctrl.signal,
         answer: respond,
       });
-      if (d !== "pending") await respond(d);
+      if (d === "allow" || d === "deny") await respond(d);
     } catch {
       // Unanswered: the runtime's own timeout or the watchdog ends it.
     }

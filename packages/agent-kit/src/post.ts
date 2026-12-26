@@ -18,7 +18,12 @@ export async function postAs(
   member: Member,
   body: EntryBody,
   key?: string,
-  extra: { kind?: EntryKind; replyTo?: number } = {},
+  extra: {
+    kind?: EntryKind;
+    replyTo?: number;
+    target?: number;
+    mentions?: string[];
+  } = {},
 ): Promise<Entry | null> {
   const st = await inbox.stream(stream);
   if (!st) return null;
