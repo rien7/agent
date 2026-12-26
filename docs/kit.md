@@ -161,7 +161,7 @@ Not kept, since it ends with the process: the runtime's session, a runtime's wai
 
 ## Journal
 
-`agent.journal` keeps the newest 50 turns (`journal: { keep }`, or `false` for none) in the kit's kv. Each `TurnJournal` records why the turn ran (`reason`, `focus`, `parent`, a follow-up's `note`), its steps (tool calls with outcome, masked summary and time; notices; approvals; stalls; recoveries), how it ended (`outcome`, `failure`, `why`, `next`), `ms` and `usage`. A resend adds to the same record. `list({ limit? })` returns the newest first, and `get(turn)` returns one record. It holds no model text, which is the runtime's own record.
+`agent.journal` keeps the newest 50 turns (`journal: { keep }`, or `false` for none) in the kit's kv. Each `TurnJournal` records why the turn ran (`reason`, `focus`, `parent`, a follow-up's `note`), its steps (tool calls with outcome, masked summary and time; notices; approvals; stalls; recoveries), how it ended (`outcome`, `failure`, `why`, `next`), `ms` and `usage`. A resend adds to the same record. `list({ limit? })` returns the newest first, and `get(turn)` returns one record. `screens({ limit? })` gives the screenings between turns, newest first (see "Screening" in `run.md`). `judgeScreen({ judge, instructions, … })` is a run `screen` built on a judge (`judge.md`); pass it as `run: { screen }`, with `wake.classify` returning `screen` for what it should decide. It holds no model text, which is the runtime's own record.
 
 ## Files
 

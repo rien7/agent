@@ -592,3 +592,148 @@ describe("chat mode", () => {
     await run.close();
   });
 });
+
+describe("screen", () => {
+  const G: Stream = {
+    id: "g",
+    kind: "group",
+    members: [
+      { id: "p", kind: "person" },
+      { id: "q", kind: "person" },
+      { id: "a", kind: "agent" },
+    ],
+    bindings: [],
+  };
+
+  function screenRig(verdict: (texts: string[]) => "wake" | "skip" | "throw") {
+    const inbox = createInbox({ store: createMemoryStore() });
+    const driver = scriptedDriver();
+    const sends: string[] = [];
+    const screened: string[][] = [];
+    const events: RunEvent[] = [];
+    const run = createRun({
+      reader: "a",
+      conversation: "a-main",
+      inbox,
+      driver,
+      engine: { send: async (_c, m) => void sends.push(m.text) },
+      wake: {
+        quietMs: 5,
+        maxWaitMs: 20,
+        screenWindowMs: 20,
+        classify: (i) => (i.waiting > 0 ? "person" : "screen"),
+      },
+      screen: async (items) => {
+        const texts = items.flatMap((i) => i.entries.map((e) => e.text));
+        screened.push(texts);
+        const v = verdict(texts);
+        if (v === "throw") throw new Error("judge down");
+        return items.map(() => v);
+      },
+      noticeMs: 5,
+      tickMs: 0,
+    });
+    run.on((e) => events.push(e));
+    const say = (author: string, text: string, mentions?: string[]) =>
+      inbox.append(
+        "g",
+        { author, body: { text }, ...(mentions ? { mentions } : {}) },
+        { basis: null },
+      );
+    return { inbox, driver, run, sends, screened, events, say };
+  }
+
+  test("screened-out entries are marked read and told in one note at the next turn; a wake verdict starts an auto turn", async () => {
+    let urgent = false;
+    const r = screenRig((t) =>
+      urgent && t.some((x) => x.includes("urgent")) ? "wake" : "skip",
+    );
+    await r.inbox.saveStream(G);
+    await r.run.start();
+    await r.say("p", "one");
+    await r.say("q", "two");
+    await r.say("p", "three");
+    await until(() => r.screened.length === 1, "screened");
+    expect(r.screened[0]).toEqual(["one", "two", "three"]);
+    await until(
+      async () => (await r.inbox.cursor("a", "g")).seen === 3,
+      "marked read",
+    );
+    await r.say("q", "four");
+    await r.say("p", "five");
+    await until(() => r.screened.length === 2, "screened again");
+    expect(r.screened[1]).toEqual(["four", "five"]);
+    expect(r.sends).toHaveLength(0);
+    expect(await r.inbox.list("a")).toEqual([]);
+
+    // A mention wakes at once; its turn is told what was let pass.
+    await r.say("p", "@a what do you think", ["a"]);
+    await until(() => r.sends.length === 1, "person turn");
+    expect(r.sends[0]).toContain("5 entries up to #5");
+    expect(r.sends[0]).toContain("before=6");
+    expect(r.sends[0]).toContain("five");
+    expect(r.sends[0]).not.toContain(": one");
+    await r.inbox.append(
+      "g",
+      { author: "a", body: { text: "hm" } },
+      { basis: null },
+    );
+    // No context source here: the turn reads the mention itself.
+    await r.inbox.done("a", "g");
+    r.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => r.run.current() === null, "idle");
+
+    // Told once: a screened-in turn later does not repeat it.
+    urgent = true;
+    await r.say("q", "urgent: the server is down");
+    await until(() => r.sends.length === 2, "screened-in turn");
+    expect(r.run.current()?.reason).toBe("auto");
+    expect(r.sends[1]).not.toContain("screened");
+    expect(
+      r.events
+        .filter((e) => e.kind === "screened")
+        .map((e) => (e.kind === "screened" ? e.results[0]?.verdict : null)),
+    ).toEqual(["skip", "skip", "wake"]);
+    await r.run.close();
+  });
+
+  test("a failing screen skips, and says why; without a screen, such items never wake", async () => {
+    const r = screenRig(() => "throw");
+    await r.inbox.saveStream(G);
+    await r.run.start();
+    await r.say("p", "hello all");
+    await until(() => r.events.some((e) => e.kind === "screened"), "screened");
+    expect(r.events.find((e) => e.kind === "screened")).toMatchObject({
+      results: [{ stream: "g", verdict: "skip", error: "judge down" }],
+    });
+    await r.run.close();
+
+    const inbox = createInbox({ store: createMemoryStore() });
+    await inbox.saveStream(G);
+    const sends: string[] = [];
+    const bare = createRun({
+      reader: "a",
+      conversation: "c",
+      inbox,
+      driver: scriptedDriver(),
+      engine: { send: async (_c, m) => void sends.push(m.text) },
+      wake: {
+        quietMs: 5,
+        maxWaitMs: 20,
+        screenWindowMs: 5,
+        classify: () => "screen",
+      },
+      tickMs: 0,
+    });
+    await bare.start();
+    await inbox.append(
+      "g",
+      { author: "p", body: { text: "x" } },
+      { basis: null },
+    );
+    await sleep(60);
+    expect(sends).toEqual([]);
+    expect((await inbox.cursor("a", "g")).seen).toBe(0);
+    await bare.close();
+  });
+});

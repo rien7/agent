@@ -1,0 +1,12 @@
+{
+  "name": "@rien7/agent-judge",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts",
+    "./testing": "./src/testing.ts",
+    "./testkit": "./src/testkit.ts"
+  }
+}

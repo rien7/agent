@@ -1,0 +1,138 @@
+/**
+ * `judgeScreen`: a run `screen` (`createAgent({ run: { screen } })`) that
+ * asks a judge (`@rien7/agent-judge`) one yes-or-no question per stream:
+ * is this worth a turn now? Yes at `threshold` or more wakes; a refused
+ * answer is a no.
+ *
+ * - A transient judge failure holds the stream (`later`), at most
+ *   `retries` times in a row; any other failure, or the last retry, skips.
+ * - Over `perHour` / `perDay` calls, streams are skipped without asking.
+ * - `onJudged` sees each outcome (a log, the journal).
+ *
+ * The question describes the mechanism only; what matters to this agent is
+ * the host's `instructions`.
+ */
+
+import type { Member } from "@rien7/agent-inbox";
+import {
+  type Judge,
+  type Judgment,
+  transientJudgeError,
+  yes,
+} from "@rien7/agent-judge";
+import type { Screen, ScreenItem, ScreenVerdict } from "@rien7/agent-run";
+
+export interface JudgeScreenOptions {
+  judge: Judge;
+  /** What is worth a turn for this agent. */
+  instructions: string;
+  /** The probability of yes that wakes; default 0.6. */
+  threshold?: number;
+  /** Judge calls allowed; default 60 an hour, 500 a day. */
+  perHour?: number;
+  perDay?: number;
+  /** Holds after a transient failure before skipping; default 3, each `retryMs` (default 60 s). */
+  retries?: number;
+  retryMs?: number;
+  /** The question; default asks whether the agent should look now. */
+  question?: string;
+  onJudged?(
+    stream: string,
+    outcome:
+      | { judgment: Judgment; verdict: ScreenVerdict }
+      | { error: unknown; verdict: ScreenVerdict }
+      | { limit: true; verdict: "skip" },
+  ): void;
+  now?: () => number;
+}
+
+const QUESTION =
+  "Should the agent look at these entries now? Only when they concern it, need something done, or the people there would want it to act now; when unsure, no.";
+
+const HOUR = 3_600_000;
+
+/** The evidence for one stream: who said what, newest last. */
+export function screenEvidence(item: ScreenItem) {
+  const who = (m: Member) => m.name ?? m.id;
+  return {
+    stream: { kind: item.item.kind, title: item.item.title ?? null },
+    entries: item.entries.map((e) => ({
+      seq: e.seq,
+      at: e.at,
+      author: who(e.author),
+      authorKind: e.author.kind,
+      kind: e.kind,
+      text: e.text,
+      ...(e.attachments?.length
+        ? { files: e.attachments.map((a) => a.name) }
+        : {}),
+    })),
+  };
+}
+
+export function judgeScreen(o: JudgeScreenOptions): Screen {
+  const threshold = o.threshold ?? 0.6;
+  const perHour = o.perHour ?? 60;
+  const perDay = o.perDay ?? 500;
+  const retries = o.retries ?? 3;
+  const retryMs = o.retryMs ?? 60_000;
+  const now = o.now ?? Date.now;
+  const calls: number[] = [];
+  const failures = new Map<string, number>();
+  const tell = (
+    stream: string,
+    x: Parameters<NonNullable<JudgeScreenOptions["onJudged"]>>[1],
+  ) => {
+    try {
+      o.onJudged?.(stream, x);
+    } catch {
+      // An observer that throws is ignored.
+    }
+  };
+  return async (items, signal) => {
+    const out: ScreenVerdict[] = [];
+    for (const item of items) {
+      const stream = item.item.stream;
+      const t = now();
+      while (calls.length && (calls[0] ?? 0) <= t - 24 * HOUR) calls.shift();
+      const lastHour = calls.filter((c) => c > t - HOUR).length;
+      if (lastHour >= perHour || calls.length >= perDay) {
+        tell(stream, { limit: true, verdict: "skip" });
+        out.push("skip");
+        continue;
+      }
+      calls.push(t);
+      try {
+        const judgment = await o.judge.judge(
+          {
+            instructions: o.instructions,
+            evidence: screenEvidence(item),
+            questions: [
+              {
+                kind: "predicate",
+                name: "wake",
+                instructions: o.question ?? QUESTION,
+              },
+            ],
+          },
+          signal,
+        );
+        failures.delete(stream);
+        const p = yes(judgment, "wake");
+        const verdict: ScreenVerdict =
+          p !== null && p >= threshold ? "wake" : "skip";
+        tell(stream, { judgment, verdict });
+        out.push(verdict);
+      } catch (error) {
+        const n = (failures.get(stream) ?? 0) + 1;
+        const hold = transientJudgeError(error) && n <= retries;
+        if (hold) failures.set(stream, n);
+        else failures.delete(stream);
+        const verdict: ScreenVerdict = hold ? { laterMs: retryMs } : "skip";
+        tell(stream, { error, verdict });
+        out.push(verdict);
+      }
+    }
+    return out;
+  };
+}
