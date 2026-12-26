@@ -6,7 +6,7 @@
 
 1. **The schema is the contract, and it is checked.** Every call is validated before `run`. Unknown fields are rejected, nothing is coerced, and every issue has a path (`a.b[0]`), so the model can fix its input. Runtimes do not validate MCP calls, so this package does.
 2. **Zero-dependency builder, any Standard Schema.** `s.string/number/integer/boolean/enum/array/object/unknown` with `.optional()`, `.nullable()`, `.describe()` and `.secret()`. `fromStandard(schema)` adapts zod 4, valibot or any other library that implements Standard Schema plus Standard JSON Schema. With zod, use `z.strictObject`; `z.object` drops unknown fields and its JSON omits `additionalProperties: false`.
-3. **Errors have codes, not prose.** A result is `{ ok: true, value }` or `{ ok: false, error: { code, message, retry, issues?, details? } }`. The codes are `invalid_input`, `not_found`, `denied`, `held`, `conflict`, `unavailable`, `timeout`, `cancelled`, `too_large` and `internal`. `retry` (`fix_input`, `later` or `never`) tells the model what to do next and defaults from the code. A domain's own reason goes in `details.reason`. `run` may return `fail(...)` or throw `ToolFailure`; any other exception becomes `internal`.
+3. **Errors have codes, not prose.** A result is `{ ok: true, value, text?, parts? }` or `{ ok: false, error: { code, message, retry, issues?, details? } }`. The codes are `invalid_input`, `not_found`, `denied`, `held`, `conflict`, `unavailable`, `timeout`, `cancelled`, `too_large` and `internal`. `retry` (`fix_input`, `later` or `never`) tells the model what to do next and defaults from the code. A domain's own reason goes in `details.reason`. `run` may return `fail(...)` or throw `ToolFailure`; any other exception becomes `internal`. `parts` carries images (`{ kind: "image", data, mediaType }`, base64) beside the text; they do not count against `maxChars`.
 4. **Effects, not permissions.** A tool declares its effect (`read`, `write` or `destructive`), plus `idempotent` and `external`. Policies decide from these facts, and so do the oar annotations (`readOnlyHint`, `destructiveHint` and the rest). The package hard-codes no tool names.
 5. **Scope is the binding's job.** `Tool<S>` receives `ctx.scope` of type `S`, for example memory's `{ attribution }` or context's `{ conversation }`. A binding supplies the scope in one of two ways:
    - a fixed value for the session;
@@ -35,10 +35,19 @@
 
 `@rien7/agent-tools/oar` (oar is an optional peer dependency):
 
-- `toHostTools(tools, { scope, policies?, ask?, onEvent? })` returns oar `HostTool`s.
+- `hostTool(tool, call)` is the transport alone: the tool's name, description, schema and annotations, with `call(input, { signal })` running it and `hostResult` mapping the outcome (text, image parts as MCP image content, failures as `isError`). It binds nothing; a host that binds calls itself (the kit) uses this.
+- `toHostTools(tools, { scope, policies?, ask?, onEvent? })` is the plain binding on top of it, returning oar `HostTool`s.
 - `serveTools({ name, tools, serve: serveMcpTools, ... })` returns `{ server, setTools, close }`.
 
 Errors reach the model as `isError` content: `{"error":{code,message,retry,...}}`.
+
+## The boundary with the kit
+
+This package is about **one tool and one call**: what a tool is, and how a call runs (validate, policies, ask, run under a timeout, measure, events). It has no turn, agent, inbox, plugin or runtime session; the scope is a type parameter the caller supplies. `renamed(tool, name)` is the only helper over a tool's identity.
+
+`@rien7/agent-kit` decides **which tools an agent has in a turn, under which rules, and how they reach the runtime**: it collects the sets, derives each scope from the turn, composes the policies and approval, picks what is discoverable, checks names, and hands adapters bound calls. It runs nothing itself: every call is `invoke`.
+
+Tools a runtime has on its own (its shell, its file tools) and MCP servers a plugin brings are not `Tool`s and never pass through `invoke`, so these policies do not cover them; the kit only declares them, and the runtime's own permission requests cover them.
 
 ## Users in this repo
 
