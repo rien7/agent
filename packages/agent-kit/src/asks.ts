@@ -1,0 +1,208 @@
+/**
+ * Asks: a question someone must answer (may an agent go ahead, which option
+ * does the person choose), kept as ordinary entries. The inbox knows nothing
+ * of them:
+ *
+ * - The ask is an entry (`event`) by a system member, with `data.ask`; its
+ *   text lists the options, so it reads where there are no buttons
+ *   (`askActions` offers them as `OutPart.actions` where there are).
+ * - The answer is a person's ordinary reply to it (`replyTo`): its text is
+ *   an option's id or label (any case), or free text when the ask takes it.
+ * - When it can no longer be answered, the asker edits it (`done: "closed"`);
+ *   once answered, the edit only shows the outcome.
+ *
+ * What was decided is read off the record (`decisionOf`): the first reply,
+ * in stream order, by someone who may answer, that is an answer. Nothing
+ * else stores it.
+ */
+
+import type {
+  Entry,
+  EntryBody,
+  Inbox,
+  Member,
+  ViewEntry,
+} from "@rien7/agent-inbox";
+import type { OutAction } from "@rien7/agent-inbox/channels";
+
+export interface AskOption {
+  id: string;
+  label: string;
+}
+
+export interface AskData {
+  id: string;
+  /** The member it is asked for (whose work waits on it). */
+  for: string;
+  /** `tool`: a held tool call; `approval`: a runtime's permission request; `question`: a runtime's question. */
+  kind: "tool" | "approval" | "question";
+  title: string;
+  options: AskOption[];
+  /** Free text answers it too. */
+  text?: boolean;
+  /** Member ids who may answer; absent: the stream's people. */
+  who?: string[];
+  /** Set by the asker's edit: `closed` (nobody waits for it now), `answered` (shown). */
+  done?: "answered" | "closed";
+  /** The held tool, for `kind: "tool"`. */
+  tool?: string;
+  /** Where the member it is for waits, when not here: told there when it is over (with `resumed` as data). */
+  home?: { stream: string; resumed?: Record<string, unknown> };
+}
+
+export const askOf = (e: { data?: Record<string, unknown> }) =>
+  e.data?.ask as AskData | undefined;
+
+/** The ask as an entry body: its title, then its options, so it reads without buttons. */
+export function askBody(ask: AskData, status?: string): EntryBody {
+  const opts = ask.options.map((o) => `[${o.id}] ${o.label}`).join("  ");
+  const tail = status ?? opts;
+  return {
+    text: tail ? `${ask.title}\n${tail}` : ask.title,
+    data: { ask: { ...ask } },
+  };
+}
+
+/** For `createInbox({ actions })`: an open ask's options as buttons; none once it is done. */
+export function askActions(entry: Entry): OutAction[] | undefined {
+  const ask = askOf(entry.body);
+  if (!ask) return undefined;
+  return ask.done ? [] : ask.options.map((o) => ({ ...o }));
+}
+
+/** May `member` answer `ask` in a stream with these members? Agents never do. */
+export function mayAnswer(
+  ask: AskData,
+  member: Member,
+  members: readonly Member[],
+): boolean {
+  if (ask.who) return ask.who.includes(member.id);
+  return member.kind === "person" && members.some((m) => m.id === member.id);
+}
+
+export interface AskChoice {
+  /** An option's id. */
+  choice?: string;
+  /** Free text. */
+  text?: string;
+}
+
+/** Read a reply's text as an answer to `ask`: an option (id or label, any case), else free text if it takes it. */
+export function readChoice(ask: AskData, text: string): AskChoice | undefined {
+  const t = text.trim();
+  const low = t.toLowerCase();
+  const opt = ask.options.find(
+    (o) => o.id.toLowerCase() === low || o.label.toLowerCase() === low,
+  );
+  if (opt) return { choice: opt.id };
+  if (ask.text && t) return { text: t };
+  return undefined;
+}
+
+export type Decision =
+  | { state: "open" }
+  | { state: "closed" }
+  | (AskChoice & {
+      state: "answered";
+      /** Who answered. */
+      by: string;
+      /** The answering entry. */
+      seq: number;
+      at: string;
+    });
+
+/**
+ * What was decided on an ask, from its stream: `ask` as seen now (edits
+ * folded in), `after`: the entries after it, oldest first.
+ */
+export function decisionOf(
+  ask: Pick<ViewEntry, "seq" | "data">,
+  after: readonly Pick<
+    ViewEntry,
+    "seq" | "kind" | "text" | "replyTo" | "author" | "at"
+  >[],
+  members: readonly Member[],
+): Decision {
+  const data = askOf(ask);
+  if (!data) return { state: "closed" };
+  for (const e of after) {
+    if (e.replyTo !== ask.seq || e.kind !== "message") continue;
+    if (!mayAnswer(data, e.author, members)) continue;
+    const c = readChoice(data, e.text);
+    if (c)
+      return { ...c, state: "answered", by: e.author.id, seq: e.seq, at: e.at };
+  }
+  return data.done === "closed" ? { state: "closed" } : { state: "open" };
+}
+
+export interface AskState {
+  ask: AskData;
+  seq: number;
+  /** Who posted it. */
+  by: string;
+  decision: Decision;
+}
+
+/** The ask at `seq` in `stream` and what was decided on it; null: no ask there. */
+export async function askAt(
+  inbox: Inbox,
+  stream: string,
+  seq: number,
+  scan = 200,
+): Promise<AskState | null> {
+  const st = await inbox.stream(stream);
+  if (!st) return null;
+  const [entry, ...after] = await inbox.history(stream, {
+    after: seq - 1,
+    limit: scan,
+  });
+  const ask = entry && entry.seq === seq ? askOf(entry) : undefined;
+  if (!entry || !ask) return null;
+  return {
+    ask,
+    seq,
+    by: entry.author.id,
+    decision: decisionOf(entry, after, st.members),
+  };
+}
+
+/** The asks in a stream's recent entries, with what was decided on each. */
+export async function asksIn(
+  inbox: Inbox,
+  stream: string,
+  limit = 200,
+): Promise<AskState[]> {
+  const st = await inbox.stream(stream);
+  if (!st) return [];
+  const entries = await inbox.history(stream, {
+    before: st.seq + 1,
+    limit,
+  });
+  const out: AskState[] = [];
+  entries.forEach((e, i) => {
+    const ask = askOf(e);
+    if (ask)
+      out.push({
+        ask,
+        seq: e.seq,
+        by: e.author.id,
+        decision: decisionOf(e, entries.slice(i + 1), st.members),
+      });
+  });
+  return out;
+}
+
+/** Answer an ask as `by` (a button press, a host's UI): a reply with the option's label. */
+export function answerAsk(
+  inbox: Inbox,
+  stream: string,
+  input: { ask: AskData; seq: number; by: string; choice: string },
+) {
+  const label =
+    input.ask.options.find((o) => o.id === input.choice)?.label ?? input.choice;
+  return inbox.append(
+    stream,
+    { author: input.by, body: { text: label }, replyTo: input.seq },
+    { basis: null },
+  );
+}

@@ -20,14 +20,14 @@ The inbox is the list derived from positions. The outbox is the pending deliveri
    - The record is stored once. Every member reads it with its own cursor, so a group of agents needs no copies, and agents talk to each other by appending to a shared stream.
 2. **Entries never change.**
    - Edits and retractions are entries of their own (`edit` / `retract` with a `target`).
-   - Reading a span folds those whose target is inside the span. Otherwise the change is itself the new thing: a reader who saw the original learns that it changed.
+   - Reading a span folds those whose target is inside the span (an edit replaces the text, and the attachments and data it carries). Otherwise the change is itself the new thing: a reader who saw the original learns that it changed.
 3. **Positions, not flags.**
    - `seen` is how far content was given to the reader.
    - `told` is how far the reader was told that there is more.
    - `done` is where the reader marked the stream done. A stream with `settle: "done"`, such as a reminder, stays in the inbox until marked done, and new activity brings it back.
    - Reading is contiguous (a page starts after `seen`), so one number per stream is enough. Fetching an entry by ref does not move it.
 4. **Waiting on you is about unread only.**
-   - `awaits(entry, stream, reader)` decides which unread entries expect the reader. It is replaceable. By default: a message in a two-party stream, or one that mentions you.
+   - `awaits(entry, stream, reader, replied?)` decides which unread entries expect the reader. It is replaceable. By default: a message that mentions you, or, mentioning nobody, one in a two-party stream (system members do not count). A reply to a system member's entry is for that member and whoever that entry mentions.
    - Whether the reader answered is not inferred. A reminder to answer belongs to the run loop, as a policy at turn end.
 5. **The inbox is derived and ordered.**
    - `list(reader)` holds streams with something unread, or not yet done.
@@ -54,20 +54,17 @@ The inbox is the list derived from positions. The outbox is the pending deliveri
 9. **Membership is permission.** Only members read a stream or write to it.
 10. **No scheduling here.** When to wake the agent (debounce, hourly caps, quiet hours, loop guards) belongs to the run loop. The inbox gives facts: `list`, and `appended` events with the readers now behind.
 
-11. **Asks are entries.** A request someone must answer (may an agent go ahead, which option does the person pick) is an `event` with `data.ask` (`AskData { id, for, kind, title, options, text?, who? }`), written by a system member, so it is in the record and goes out to channels like any entry. There is no separate approval store: `asksIn(inbox, stream)` reads each ask's state off the stream.
-    - **Answering.** The answer replies to the ask (`replyTo`). It is an `event` with `data.answer` (`answerAsk`, for a button), or a plain message whose text is an option's id or label, or any text when the ask takes text (`readAnswer`).
-    - **Who may answer.** The ask's `who`, else the stream's people (`mayAnswer`). Agents never answer.
-    - **Closing.** An ask nobody can answer any more is closed with `data.ask_closed`.
-    - **Waiting elsewhere.** When an ask is made away from the stream of the member it is for (a worker's task, asked where people are), that stream gets `data.ask_pending`, then the answer or the close.
-
-    Channels render `data.ask` options as buttons and call `answerAsk`. Where they cannot, `text` already lists the options.
+11. **The inbox has no approvals.** An approval or a question for a person is an ordinary entry by a system member, and the answer an ordinary reply (`@rien7/agent-kit` asks). Three general rules make that work:
+    - a reply to a system member's entry is for that member and whoever the entry mentions (see `awaits`), so answering a card does not wake the other agents in the stream;
+    - an edit replaces the target's `data` as well as its text, so a card can show it is closed;
+    - `createInbox({ actions })` turns an entry into quick replies (`OutPart.actions`), shown as buttons where the channel has them. Pressing one sends its label as a reply. The text must read without them, and an edit sends `[]` to take them away.
 
 Notifying people (push, mutes, quiet hours, collapse) is not a channel. A channel keeps a conversation faithfully; a notifier interrupts as little as it can. People are readers with cursors too, so whether they have already seen an entry is a fact of the record.
 
 ## API
 
 ```ts
-const inbox = createInbox({ store, awaits?, route?, now?, id?, backoff?, maxAttempts? })
+const inbox = createInbox({ store, awaits?, route?, actions?, now?, id?, backoff?, maxAttempts? })
 
 inbox.saveStream(stream) / stream(id)
 inbox.ingest({ channel, chat, thread?, externalId, author, kind?, body, at?, mentions?, replyTo?, target? })
@@ -94,7 +91,7 @@ inbox.on(listener)   // appended { entry, stream, behind } | synced | sync_faile
   - Farther back: `inbox_read({ before })` for one stream, recall (`context_search` / `context_read` over `inboxArchive`) across streams.
 - **Recall:** `inboxArchive(inbox, { reader, streams })` is a `ConversationArchive` over the record, with refs `inbox:entry/<id>`.
 - **Channels** (`/channels`):
-  - `Channel { id, limits, send, edit?, retract?, typing? }`, `ChannelError` and `splitText`;
+  - `Channel { id, limits, send, edit?, retract?, typing? }`, `OutPart { text, attachments?, actions?, replyTo? }`, `ChannelError` and `splitText`;
   - `channelContract` in `/testkit`;
   - `scriptedChannel` in `/testing`.
 

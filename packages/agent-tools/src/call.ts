@@ -4,7 +4,7 @@
  * read, report. Whatever happens comes back as a result; nothing throws.
  */
 
-import type { CallInfo, ToolPolicy } from "./policy.ts";
+import type { CallInfo, ToolPolicy, Verdict } from "./policy.ts";
 import { maskTokens, redact, summary } from "./redact.ts";
 import {
   type ErrorCode,
@@ -20,15 +20,21 @@ import {
   type ToolContext,
 } from "./tool.ts";
 
-export type AskAnswer = "allow" | "deny" | "pending";
+/**
+ * The host's answer to a held call: allow or deny now, or pending (the call
+ * fails `held`; call again later). `{ pending }` says what the model reads
+ * instead of the hold's reason.
+ */
+export type AskAnswer = "allow" | "deny" | "pending" | { pending: string };
 
-/** The host's answer to a held call: allow or deny now, or `pending` (the call fails `held`; call again later). */
 export type Ask<S> = (request: {
   call: CallInfo;
   tool: Tool<S>;
   scope: S;
   reason: string;
   details?: unknown;
+  /** No lasting grant answers it. */
+  everyTime?: true;
   signal: AbortSignal;
 }) => Promise<AskAnswer>;
 
@@ -73,6 +79,8 @@ export interface CallOutcome {
   /** What the model reads. */
   text: string;
 }
+
+type Hold = Extract<Verdict, { hold: unknown }>["hold"];
 
 let seq = 0;
 const newId = () => `call-${Date.now().toString(36)}-${(seq++).toString(36)}`;
@@ -159,6 +167,8 @@ export async function invoke<S>(
     const signal = o.signal
       ? AbortSignal.any([o.signal, timeout.signal])
       : timeout.signal;
+    // Every policy first: a deny anywhere wins over holds.
+    const holds: { id: string; hold: Hold }[] = [];
     for (const p of tool.dispatches ? [] : (o.policies ?? [])) {
       let v: Awaited<ReturnType<NonNullable<ToolPolicy<S>["before"]>>>;
       try {
@@ -168,31 +178,32 @@ export async function invoke<S>(
       }
       if ("deny" in v)
         return fail("denied", v.deny, { details: { policy: p.id } });
-      if ("hold" in v) {
-        if (!o.ask)
-          return fail("held", v.hold.reason, { details: v.hold.details });
-        let answer: AskAnswer;
-        try {
-          answer = await o.ask({
-            call,
-            tool,
-            scope: o.scope,
-            reason: v.hold.reason,
-            ...(v.hold.details === undefined
-              ? {}
-              : { details: v.hold.details }),
-            signal,
-          });
-        } catch (e) {
-          return fail("unavailable", `asking failed: ${message(e)}`);
-        }
-        if (answer === "deny")
-          return fail("denied", "the call was declined", {
-            details: { policy: p.id },
-          });
-        if (answer === "pending")
-          return fail("held", v.hold.reason, { details: v.hold.details });
+      if ("hold" in v) holds.push({ id: p.id, hold: v.hold });
+    }
+    for (const { id: policy, hold } of holds) {
+      if (!o.ask) return fail("held", hold.reason, { details: hold.details });
+      let answer: AskAnswer;
+      try {
+        answer = await o.ask({
+          call,
+          tool,
+          scope: o.scope,
+          reason: hold.reason,
+          ...(hold.details === undefined ? {} : { details: hold.details }),
+          ...(hold.everyTime ? { everyTime: true as const } : {}),
+          signal,
+        });
+      } catch (e) {
+        return fail("unavailable", `asking failed: ${message(e)}`);
       }
+      if (answer === "deny")
+        return fail("denied", "the call was declined", {
+          details: { policy },
+        });
+      if (answer === "pending")
+        return fail("held", hold.reason, { details: hold.details });
+      if (typeof answer === "object")
+        return fail("held", answer.pending, { details: hold.details });
     }
 
     const ms = tool.timeoutMs ?? DEFAULT_TIMEOUT_MS;
