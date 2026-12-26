@@ -17,7 +17,12 @@ import type { InferShape, ObjectSchema, Shape } from "./schema.ts";
 export type Effect = "read" | "write" | "destructive";
 
 export interface ToolContext<S> {
-  call: { id: string; tool: string; parent?: string };
+  /**
+   * `key`: the host's key for this piece of work (the same when the call is
+   * done again, as after a restart); pass it to a system that takes
+   * idempotency keys.
+   */
+  call: { id: string; tool: string; parent?: string; key?: string };
   scope: S;
   /** Aborts on the runtime's cancel, the tool's timeout, or the server closing. */
   signal: AbortSignal;
@@ -37,6 +42,13 @@ export interface Tool<S = unknown> {
   readonly idempotent?: boolean;
   /** Reaches outside the host (sends a message, calls a third party). */
   readonly external?: boolean;
+  /**
+   * What makes two calls the same piece of work, for the host's receipts
+   * (default: the same input); `false`: every call is new work (a read that
+   * moves on, an append meant twice), so the host keeps no receipt.
+   */
+  // biome-ignore lint/suspicious/noExplicitAny: input types vary per tool
+  readonly callKey?: false | ((input: any, scope: S) => string);
   /**
    * Runs other tools through `ctx.invoke` (a catalog's call tool): its own
    * call skips the `before` policies, the inner call meets them.

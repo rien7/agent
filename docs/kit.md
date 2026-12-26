@@ -36,6 +36,23 @@ A `BoundTool` is `{ tool, call(input, { signal?, callId? }) }` with all of that 
 
 **Outside the call path.** MCP servers a plugin brings (`mcp`) and the runtime's own tools (`deny` disables them by name) are the runtime's: kit policies do not see their calls. The adapter must say it `carries` them, or assembly throws. The runtime's permission requests go to the same `approve` (`kind: "runtime"`), and so do its questions (`kind: "question"`). The adapter `describe`s what a request asks, or returns null when it serves the request itself, and it answers through `answer` / `answerQuestion`. A runtime or question request carries `answer(...)` and a `signal`, which aborts when the runtime stops waiting. `pending` leaves a request open for later, including `agent.answer(requestId, decision)`. With an `approve`, oar sessions open with `approvals` and `userQuestions` set to `"host"`, unless the session options set them or the runtime refuses them.
 
+## Receipts
+
+A turn resent after a restart may do its writes again: the model may not see what it already did. So the kit keeps a receipt for every write call in the turn (in its store, `kv/<agent>/receipts/`):
+
+| Seen before the call | What happens |
+| --- | --- |
+| nothing | `started`, then run; a success becomes `done` with its result, a failure leaves no receipt |
+| `done` | not run again: the recorded result, with a line saying it already ran in this turn |
+| `started` in this process | `conflict`: the same call is running |
+| `started` by an earlier process, or a timeout / cancel | `unavailable`, once: it may have taken effect, check first; the next call runs |
+
+- The same call is the same tool with the same input, or the tool's `callKey(input, scope)`. Reads, `idempotent` tools, dispatchers and `callKey: false` keep none (`inbox_read` reads on; `message_post` is already keyed by the inbox).
+- Only the current turn's are kept: the next turn's first write starts afresh. Telling the same work apart across turns is the tool's (its own key, its system's).
+- `ctx.call.key` is the call's key: `<agent>:<turn>:<tool>|<key>`, the same when it is done again. Pass it to a system that takes idempotency keys; that is what covers a crash in the middle of a call.
+- When the turn has to go on in a new session, its opening lists what the turn already did (`✓` done, `?` may have happened).
+- `createAgent({ receipts: false })` turns them off. The runtime's own tools and plugins' MCP servers are outside the call path and have none.
+
 ## Approvals through the inbox
 
 The inbox has no approvals (see decision 11 in `inbox.md`). An ask is an ordinary entry and the answer an ordinary reply; what was decided is read off the record when it is needed.
