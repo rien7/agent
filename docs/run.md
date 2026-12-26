@@ -71,6 +71,14 @@ The numbers are defaults, carried over from agent-center and Raft; each is an op
   - A worker whose turn ends without a report is reminded once; if it still has not reported, or its turn failed for good, the crew fails the task (an event by `crew`).
   - `start()` picks up unfinished tasks after a restart. A worker with nothing to wake it is told the task was interrupted.
 
+Options:
+- `profiles` (name → description): the lead picks one at `task_start({ profile })`, and it is kept in the brief's data;
+- `choose`: the profile when the lead names none;
+- `prefix`: the tool names;
+- `text`: the reminder, resume and worker texts;
+- `run`: worker run options; their `policies` come after the report reminder, which always stays;
+- `taskClassify(base, on)`: which reports wake the lead.
+
 Wiring: give the lead's run `wake: { classify: taskClassify() }`, its tools `crew.leadTools()`, its context `crew.leadSource()`, and each worker `crew.workerTools()` with `crew.workerSource()`.
 
 ## API
