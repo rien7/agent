@@ -93,6 +93,12 @@ export interface InboxText {
   moreEarlier(n: number, from: number): string;
   /** A chat's new messages as a turn's own text: one per line, with the time, attachments named; a non-person author is named. */
   chat(entries: readonly ViewEntry[]): string;
+  /** Entries a screen let pass without the reader (marked read for it), with the last few of them. */
+  screened(
+    stream: string,
+    s: { from: number; to: number; count: number },
+    last: readonly ViewEntry[],
+  ): string;
 }
 
 export function inboxText(prefix = ""): InboxText {
@@ -112,6 +118,11 @@ export function inboxText(prefix = ""): InboxText {
     moreItems: (n) => `${n} more: ${t.check} lists them all.`,
     moreEarlier: (n, from) =>
       `${n} earlier: ${t.read} with before=${from} pages back.`,
+    screened: (stream, s, last) =>
+      [
+        `${s.count} entries up to #${s.to} in ${STREAM_PREFIX}${stream} were screened as not needing you and marked read; ${t.read} with before=${s.to + 1} pages back through them.`,
+        ...(last.length ? ["The last of them:", ...last.map(entryLine)] : []),
+      ].join("\n"),
     chat: (entries) =>
       entries
         .map((e) => {

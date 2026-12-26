@@ -41,11 +41,29 @@ import {
   decide,
   defaultWakePolicy,
   emptyWakeState,
+  noteScreen,
+  noteScreening,
   noteWake,
   park,
+  tellScreened,
   type WakePolicy,
   type WakeState,
 } from "./wake.ts";
+
+/** A stream for the screen: its item and its unread entries (oldest first, at most 50). */
+export interface ScreenItem {
+  item: InboxItem;
+  entries: ViewEntry[];
+}
+
+/** `wake`: a turn for it; `skip`: marked read for the reader, told at its next turn; `later`: screen again after this long. */
+export type ScreenVerdict = "wake" | "skip" | { laterMs: number };
+
+/** Decides, for `screen` items, whether they are worth a turn: one verdict per item, in order. */
+export type Screen = (
+  items: readonly ScreenItem[],
+  signal: AbortSignal,
+) => Promise<readonly ScreenVerdict[]>;
 
 /** What the run needs from the context engine (`@rien7/agent-context`). */
 /** An image for the runtime: a path on its machine. */
@@ -180,6 +198,18 @@ export type RunEvent =
       name: string;
       state: "started" | "ended" | "preempted";
     }
+  | {
+      kind: "screened";
+      results: {
+        stream: string;
+        verdict: "wake" | "skip" | "later";
+        /** `skip`: the entries marked read. */
+        from?: number;
+        to?: number;
+        /** The screen failed or timed out: `verdict` is `screenOnError`. */
+        error?: string;
+      }[];
+    }
   | { kind: "error"; error: string };
 
 export interface RunOptions {
@@ -212,6 +242,19 @@ export interface RunOptions {
   image?: (
     attachment: Attachment,
   ) => RunImage | null | Promise<RunImage | null>;
+  /**
+   * For items `wake.classify` calls `screen`: whether they are worth a
+   * turn. Absent: such items never wake (as `never`). A skipped stream is
+   * marked read for the reader up to what was screened, and its next turn
+   * is told how many entries were let pass, with the last `screenContext`.
+   */
+  screen?: Screen;
+  /** A screen taking longer fails; default 10 s. */
+  screenTimeoutMs?: number;
+  /** The verdict when the screen fails or times out; default `skip` (screened items are not addressed to the reader). */
+  screenOnError?: "skip" | "wake";
+  /** Screened-out entries shown at the next turn; default 3. */
+  screenContext?: number;
   /** The runtime asks something during a turn: the host answers it (an approval card, say). */
   onApproval?: (
     request: { requestId: string; type: string },
@@ -259,11 +302,22 @@ const defaultImage = (a: Attachment): RunImage | null =>
 export function createRun(options: RunOptions): Run {
   const { reader, conversation, inbox, engine, driver } = options;
   const chat = options.chat;
-  const policy: WakePolicy = {
+  const base: WakePolicy = {
     ...defaultWakePolicy,
     ...(chat ? { quietMs: 300, maxWaitMs: 2_000 } : {}),
     ...options.wake,
   };
+  const screen = options.screen;
+  // Without a screen, `screen` items never wake.
+  const policy: WakePolicy = screen
+    ? base
+    : {
+        ...base,
+        classify: (i) => {
+          const c = base.classify(i);
+          return c === "screen" ? "never" : c;
+        },
+      };
   const toImage = options.image ?? defaultImage;
   const words = options.words ?? inboxText();
   const policies = options.policies ?? [
@@ -378,6 +432,10 @@ export function createRun(options: RunOptions): Run {
     }
     const items = await inbox.list(reader);
     const d = decide(items, wake, t, policy);
+    if (d.screening?.length) {
+      wake = noteScreening(wake, d.screening, t);
+      await save();
+    }
     if (d.park.length > 0) {
       wake = park(wake, d.park);
       emit({ kind: "parked", streams: d.park.map((p) => p.stream) });
@@ -399,6 +457,27 @@ export function createRun(options: RunOptions): Run {
       );
       return;
     }
+    if (d.screen?.length && screen) {
+      const woke = await screenNow(d.screen, items);
+      if (woke) {
+        await preempt();
+        wake = noteWake(wake, { focus: woke, reason: "auto" }, items, now());
+        await begin(
+          {
+            id: newId(),
+            focus: woke,
+            reason: "auto",
+            attempt: 1,
+            startedAt: now(),
+            state: "starting",
+          },
+          items,
+        );
+        return;
+      }
+      again = true;
+      return;
+    }
     if (d.nextAt !== undefined) arm("wake", d.nextAt - t, pump);
     startBackground();
     if (tickMs > 0 && !timers.tick)
@@ -407,6 +486,100 @@ export function createRun(options: RunOptions): Run {
           void engine.idle(conversation, { kind: "tick" }).catch(report);
         pump();
       });
+  }
+
+  /** Screen `streams` now; the streams to wake for (at most `focus`), or null. */
+  async function screenNow(
+    streams: readonly string[],
+    items: readonly InboxItem[],
+  ): Promise<string[] | null> {
+    const batch: ScreenItem[] = [];
+    for (const s of streams) {
+      const item = items.find((i) => i.stream === s);
+      if (!item) continue;
+      const entries = await inbox.history(s, { after: item.seen, limit: 50 });
+      batch.push({ item, entries });
+    }
+    if (batch.length === 0) return null;
+    const ctrl = new AbortController();
+    let timer: Timer | undefined;
+    let verdicts: readonly ScreenVerdict[];
+    let error: string | undefined;
+    try {
+      verdicts = await Promise.race([
+        (screen as Screen)(batch, ctrl.signal),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("the screen timed out")),
+            options.screenTimeoutMs ?? 10_000,
+          );
+        }),
+      ]);
+      if (verdicts.length !== batch.length)
+        throw new Error("the screen gave a verdict per item");
+    } catch (e) {
+      ctrl.abort();
+      error = e instanceof Error ? e.message : String(e);
+      verdicts = batch.map(() => options.screenOnError ?? "skip");
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    const at = now();
+    const notes: Parameters<typeof noteScreen>[1][number][] = [];
+    const results: Extract<RunEvent, { kind: "screened" }>["results"] = [];
+    const woke: string[] = [];
+    for (const [i, b] of batch.entries()) {
+      const v = verdicts[i] ?? "skip";
+      const stream = b.item.stream;
+      const extra = error === undefined ? {} : { error };
+      if (v === "wake") {
+        woke.push(stream);
+        notes.push({ stream, verdict: "wake" });
+        results.push({ stream, verdict: "wake", ...extra });
+      } else if (v === "skip") {
+        const from = b.item.seen + 1;
+        const to = b.item.seq;
+        await inbox.seen(reader, stream, to).catch(report);
+        notes.push({ stream, verdict: "skip", from, to });
+        results.push({ stream, verdict: "skip", from, to, ...extra });
+      } else {
+        notes.push({
+          stream,
+          verdict: "later",
+          notBefore: at + Math.max(0, v.laterMs),
+        });
+        results.push({ stream, verdict: "later", ...extra });
+      }
+    }
+    wake = noteScreen(wake, notes);
+    await save();
+    emit({ kind: "screened", results });
+    return woke.length > 0 ? woke.slice(0, policy.focus) : null;
+  }
+
+  /** What screens let pass in `focus`, told once; empty when nothing. */
+  async function screenedNote(focus: readonly string[]): Promise<string> {
+    const k = options.screenContext ?? 3;
+    const parts: string[] = [];
+    for (const s of focus) {
+      const sc = wake.screened?.[s];
+      if (!sc) continue;
+      const last =
+        k > 0
+          ? await inbox
+              .history(s, { before: sc.to + 1, limit: k })
+              .catch(() => [] as ViewEntry[])
+          : [];
+      parts.push(
+        words.screened(
+          s,
+          sc,
+          last.filter((e) => e.seq >= sc.from),
+        ),
+      );
+    }
+    wake = tellScreened(wake, focus);
+    return parts.join("\n\n");
   }
 
   async function begin(t: Turn, items: readonly InboxItem[]) {
@@ -441,14 +614,15 @@ export function createRun(options: RunOptions): Run {
         return null;
       });
     const others = t.focus.filter((s) => s !== chat);
+    const told = t.attempt === 1 ? await screenedNote(t.focus) : "";
     const text =
-      t.note ??
-      options.text?.(t) ??
-      (said
-        ? others.length > 0
-          ? `${said.text}\n\n${words.turn(others)}`
-          : said.text
-        : words.turn(t.focus));
+      (t.note ??
+        options.text?.(t) ??
+        (said
+          ? others.length > 0
+            ? `${said.text}\n\n${words.turn(others)}`
+            : said.text
+          : words.turn(t.focus))) + (told ? `\n\n${told}` : "");
     sentAt = now();
     try {
       if (engine.open) await engine.open(conversation);

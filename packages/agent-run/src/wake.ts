@@ -12,13 +12,18 @@
  * - Loop guard: a stream woken `loopStrikes` times while the reader's
  *   position there did not move is parked until something new arrives.
  * - At most `focus` streams per turn, person ones first, in inbox order.
+ * - `screen` items are for a screen to decide (the run's `screen` option):
+ *   gathered for `screenWindowMs` from when they were first seen, then
+ *   handed over (`WakeDecision.screen`), unless a `later` holds them. Quiet
+ *   hours and `autoPerHour` hold them too, as a screened-in wake is an auto
+ *   wake.
  *
  * `noteWake` records a wake into the state; neither function mutates.
  */
 
 import type { InboxItem } from "@rien7/agent-inbox";
 
-export type WakeClass = "person" | "auto" | "never";
+export type WakeClass = "person" | "auto" | "never" | "screen";
 
 export interface WakePolicy {
   classify(item: InboxItem): WakeClass;
@@ -29,6 +34,8 @@ export interface WakePolicy {
   quietHours: (now: number) => number | null;
   loopStrikes: number;
   focus: number;
+  /** How long `screen` items gather before they are screened together. */
+  screenWindowMs: number;
 }
 
 export const defaultWakePolicy: WakePolicy = {
@@ -39,6 +46,7 @@ export const defaultWakePolicy: WakePolicy = {
   quietHours: () => null,
   loopStrikes: 3,
   focus: 3,
+  screenWindowMs: 30_000,
 };
 
 export interface StreamMemo {
@@ -50,10 +58,21 @@ export interface StreamMemo {
   parkedAt?: number;
 }
 
+/** A stream's entries a screen let pass without the reader: told once, at its next turn. */
+export interface Screened {
+  from: number;
+  to: number;
+  count: number;
+}
+
 export interface WakeState {
   /** Times (ms) of auto wakes in the last hour. */
   autoWakes: number[];
   streams: Record<string, StreamMemo>;
+  /** Streams with entries waiting for the screen: since when (ms), and not before (`later`). */
+  screening?: Record<string, { since: number; notBefore?: number }>;
+  /** Streams with screened-out entries not yet told. */
+  screened?: Record<string, Screened>;
 }
 
 export const emptyWakeState = (): WakeState => ({ autoWakes: [], streams: {} });
@@ -64,6 +83,10 @@ export interface WakeDecision {
   nextAt?: number;
   /** Streams parked by this decision (record with `park`). */
   park: { stream: string; seq: number }[];
+  /** `screen` items whose window is over: screen them now. */
+  screen?: string[];
+  /** `screen` streams seen for the first time: their window starts now (record with `noteScreening`). */
+  screening?: string[];
 }
 
 const HOUR = 3_600_000;
@@ -81,6 +104,8 @@ export function decide(
   };
   const person: string[] = [];
   const auto: string[] = [];
+  const screen: string[] = [];
+  const screening: string[] = [];
   const recent = state.autoWakes.filter((t) => t > now - HOUR);
   const quietEnd = policy.quietHours(now);
   for (const it of items) {
@@ -93,6 +118,23 @@ export function decide(
     }
     if (memo && memo.strikes >= policy.loopStrikes && memo.seen === it.seen) {
       out.park.push({ stream: it.stream, seq: it.seq });
+      continue;
+    }
+    if (cls === "screen") {
+      // Nothing new to screen (a `done` stream keeps its item while read).
+      if (it.unread === 0) continue;
+      const s = state.screening?.[it.stream];
+      if (!s) {
+        screening.push(it.stream);
+        later(now + policy.screenWindowMs);
+        continue;
+      }
+      const at = Math.max(s.since + policy.screenWindowMs, s.notBefore ?? 0);
+      if (at > now) later(at);
+      else if (quietEnd !== null) later(quietEnd);
+      else if (recent.length >= policy.autoPerHour)
+        later((recent[0] ?? now) + HOUR);
+      else screen.push(it.stream);
       continue;
     }
     if (cls === "person") {
@@ -119,7 +161,74 @@ export function decide(
   const focus = [...person, ...auto].slice(0, policy.focus);
   if (focus.length > 0)
     out.wake = { focus, reason: person.length > 0 ? "person" : "auto" };
+  else if (screen.length > 0) out.screen = screen;
+  if (screening.length > 0) out.screening = screening;
   return out;
+}
+
+/** The state with `streams`' screening windows started at `now`. */
+export function noteScreening(
+  state: WakeState,
+  streams: readonly string[],
+  now: number,
+): WakeState {
+  if (streams.length === 0) return state;
+  const screening = { ...state.screening };
+  for (const s of streams) screening[s] ??= { since: now };
+  return { ...state, screening };
+}
+
+/**
+ * The state after a screen's verdicts: `skip` adds `[from, to]` to what is
+ * told later; `later` holds the stream until `notBefore`; both a skip and
+ * a wake end its screening.
+ */
+export function noteScreen(
+  state: WakeState,
+  verdicts: readonly (
+    | { stream: string; verdict: "wake" }
+    | { stream: string; verdict: "skip"; from: number; to: number }
+    | { stream: string; verdict: "later"; notBefore: number }
+  )[],
+): WakeState {
+  const screening = { ...state.screening };
+  const screened = { ...state.screened };
+  for (const v of verdicts) {
+    if (v.verdict === "later") {
+      const s = screening[v.stream];
+      screening[v.stream] = {
+        since: s?.since ?? v.notBefore,
+        notBefore: v.notBefore,
+      };
+      continue;
+    }
+    delete screening[v.stream];
+    if (v.verdict === "skip" && v.to >= v.from) {
+      const prev = screened[v.stream];
+      screened[v.stream] = prev
+        ? {
+            from: Math.min(prev.from, v.from),
+            to: Math.max(prev.to, v.to),
+            count: prev.count + (v.to - v.from + 1),
+          }
+        : { from: v.from, to: v.to, count: v.to - v.from + 1 };
+    }
+  }
+  return { ...state, screening, screened };
+}
+
+/** The state once a turn about `streams` began: their screened entries are told, their screening is over. */
+export function tellScreened(
+  state: WakeState,
+  streams: readonly string[],
+): WakeState {
+  const screened = { ...state.screened };
+  const screening = { ...state.screening };
+  for (const s of streams) {
+    delete screened[s];
+    delete screening[s];
+  }
+  return { ...state, screened, screening };
 }
 
 /** The state after a wake for `focus` (`items` as decided on). */
@@ -142,6 +251,7 @@ export function noteWake(
     };
   }
   return {
+    ...state,
     autoWakes: [
       ...state.autoWakes.filter((t) => t > now - HOUR),
       ...(wake.reason === "auto" ? [now] : []),
