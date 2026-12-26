@@ -18,6 +18,7 @@ import {
   type Task,
   taskClassify,
 } from "@rien7/agent-run/crew";
+import type { ToolPolicy } from "@rien7/agent-tools";
 import type {
   AgentPlugin,
   AttachMeta,
@@ -36,6 +37,8 @@ export interface WorkerProfile {
   plugins?: readonly AgentPlugin[];
   /** Recall over its task; default as `worker.recall`. */
   recall?: boolean;
+  /** Tool policies for its workers, after the common ones (`onlyEffects` for a read-only kind, say). */
+  toolPolicies?: readonly ToolPolicy<TurnScope>[];
 }
 
 export interface CrewPluginOptions {
@@ -46,6 +49,8 @@ export interface CrewPluginOptions {
     plugins?: readonly AgentPlugin[];
     /** Recall over its task; default false. */
     recall?: boolean;
+    /** Tool policies for every worker, after the kit's. */
+    toolPolicies?: readonly ToolPolicy<TurnScope>[];
     /** Its member in the task; default `{ id: "worker:<task>", kind: "agent" }`. */
     member?: (task: string) => Member;
   };
@@ -124,6 +129,10 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
             inboxTools: false,
             recall: profile?.recall ?? options.worker?.recall ?? false,
             ...(profile?.runtime ? { runtime: profile.runtime } : {}),
+            toolPolicies: [
+              ...(options.worker?.toolPolicies ?? []),
+              ...(profile?.toolPolicies ?? []),
+            ],
             meta: {
               ...profile?.meta,
               task: { id: task.id, title: task.title },

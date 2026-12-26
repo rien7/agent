@@ -5,6 +5,9 @@
  * the binding supplies the scope: a fixed one (one server per session), or a
  * function read at each call (one server shared by sessions, the host
  * knowing which turn is running). A call with no scope is denied.
+ *
+ * `hostTool` is the transport alone (schema, annotations, results with
+ * image parts) for hosts that bind calls themselves, as the kit does.
  */
 
 import type {
@@ -12,7 +15,13 @@ import type {
   HostToolResult,
   ServedMcpTools,
 } from "@botiverse/oar/mcp";
-import { type Ask, type CallOptions, invoke, type ToolEvent } from "./call.ts";
+import {
+  type Ask,
+  type CallOptions,
+  type CallOutcome,
+  invoke,
+  type ToolEvent,
+} from "./call.ts";
 import type { ToolPolicy } from "./policy.ts";
 import { fail, resultText } from "./result.ts";
 import type { Tool } from "./tool.ts";
@@ -37,6 +46,46 @@ export function annotations(
   };
 }
 
+/** One call as a transport sees it: input in, the outcome out. */
+export type Caller = (
+  input: Record<string, unknown>,
+  options: { signal: AbortSignal },
+) => Promise<CallOutcome>;
+
+/** What a model reads for an outcome, as MCP content: text, then any image parts; failures are `isError`. */
+export function hostResult(outcome: CallOutcome): HostToolResult {
+  const { result, text } = outcome;
+  if (!result.ok) return { content: [{ type: "text", text }], isError: true };
+  if (!result.parts?.length) return text;
+  return {
+    content: [
+      { type: "text", text },
+      ...result.parts.map((p) => ({
+        type: "image" as const,
+        data: p.data,
+        mimeType: p.mediaType,
+      })),
+    ],
+  };
+}
+
+/**
+ * Transport only: a tool's name, description, schema and annotations, run
+ * by `call`. Whatever binds the call (scope, policies, asking, events) is
+ * the caller's; `toHostTools` is the plain binding.
+ */
+export function hostTool(tool: Tool<unknown>, call: Caller): HostTool {
+  return {
+    name: tool.name,
+    description: tool.description,
+    inputSchema: tool.input.json(),
+    annotations: annotations(tool),
+    handler: async (input, { signal }) =>
+      hostResult(await call({ ...input }, { signal })),
+  };
+}
+
+/** Tools bound to a scope (or a scope getter: null fails the call `denied`), policies, asking and events. */
 export function toHostTools<S>(
   tools: readonly Tool<S>[],
   options: BindOptions<S>,
@@ -45,19 +94,12 @@ export function toHostTools<S>(
     typeof options.scope === "function"
       ? (options.scope as () => S | null)()
       : options.scope;
-  return tools.map((tool) => ({
-    name: tool.name,
-    description: tool.description,
-    inputSchema: tool.input.json(),
-    annotations: annotations(tool as Tool<unknown>),
-    handler: async (input, { signal }): Promise<HostToolResult> => {
+  return tools.map((tool) =>
+    hostTool(tool as Tool<unknown>, async (input, { signal }) => {
       const scope = scopeOf();
       if (scope === null) {
-        const r = fail("denied", "no turn is running for this call");
-        return {
-          content: [{ type: "text", text: resultText(r) }],
-          isError: true,
-        };
+        const result = fail("denied", "no turn is running for this call");
+        return { result, text: resultText(result) };
       }
       const o: CallOptions<S> = {
         scope,
@@ -66,12 +108,9 @@ export function toHostTools<S>(
         ...(options.ask ? { ask: options.ask } : {}),
         ...(options.onEvent ? { onEvent: options.onEvent } : {}),
       };
-      const { result, text } = await invoke(tool, { ...input }, o);
-      return result.ok
-        ? text
-        : { content: [{ type: "text", text }], isError: true };
-    },
-  }));
+      return invoke(tool, input, o);
+    }),
+  );
 }
 
 export interface ServeOptions<S> extends BindOptions<S> {
