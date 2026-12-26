@@ -1,0 +1,150 @@
+import { describe, expect, test } from "bun:test";
+import {
+  createInbox,
+  createMemoryStore as createInboxStore,
+  type Stream,
+} from "@rien7/agent-inbox";
+import { createMemoryStore, openMemory } from "@rien7/agent-memory";
+import {
+  type AgentPlugin,
+  createAgent,
+  memory,
+  memoryStreamOf,
+} from "../src/index.ts";
+import { scriptedAdapter } from "../src/testing.ts";
+
+const until = async (
+  cond: () => boolean | Promise<boolean>,
+  what: string,
+  ms = 2_000,
+) => {
+  const end = Date.now() + ms;
+  while (!(await cond())) {
+    if (Date.now() > end) throw new Error(`timed out: ${what}`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+};
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const fast = {
+  wake: { quietMs: 5, maxWaitMs: 20 },
+  run: { noticeMs: 5, tickMs: 0 },
+};
+const CHAT: Stream = {
+  id: "chat",
+  kind: "chat",
+  members: [
+    { id: "p", kind: "person" },
+    { id: "a", kind: "agent" },
+  ],
+  bindings: [],
+};
+
+async function rig(plugins: AgentPlugin[] = []) {
+  const inbox = createInbox({ store: createInboxStore() });
+  await inbox.saveStream(CHAT);
+  const runtime = scriptedAdapter();
+  const agent = await createAgent({
+    id: "a",
+    inbox,
+    runtime,
+    chat: "chat",
+    plugins,
+    ...fast,
+  });
+  await agent.start();
+  const c = () => runtime.conversations.get("agent:a");
+  const turns = () => c()?.sent().length ?? 0;
+  const end = async () => {
+    c()?.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => agent.run.current() === null, "idle");
+  };
+  const say = (text: string) =>
+    inbox.append("chat", { author: "p", body: { text } }, { basis: null });
+  return { inbox, agent, c, turns, end, say };
+}
+
+describe("journal", () => {
+  test("each turn: why it ran, its tool calls, how it ended, what it used", async () => {
+    const r = await rig();
+    await r.say("hi");
+    await until(() => r.agent.run.current()?.state === "active", "turn");
+    await r.agent.call("message_post", { text: "hello" });
+    r.c()?.driver.emit({
+      kind: "usage",
+      tokens: { input: 120, output: 8 },
+    });
+    await r.end();
+    const [j] = (await r.agent.journal?.list()) ?? [];
+    expect(j).toMatchObject({
+      reason: "person",
+      focus: ["chat"],
+      attempt: 1,
+      outcome: "completed",
+      next: "none",
+      usage: { input: 120, output: 8 },
+      steps: [{ kind: "tool", tool: "message_post", outcome: "ok" }],
+    });
+    expect(typeof j?.ms).toBe("number");
+    expect(await r.agent.journal?.get(j?.turn as string)).toEqual(j ?? null);
+    await r.agent.close();
+  });
+});
+
+describe("memory upkeep", () => {
+  test("hints: findings at an idle point go to the agent's memory stream and wake it; not again while nothing changed", async () => {
+    const space = openMemory({ store: createMemoryStore() });
+    await space.write("scratch.md", "loose\n", {
+      kind: "owner",
+      id: "o1",
+      author: "owner",
+      at: new Date().toISOString(),
+    });
+    const r = await rig([memory({ space })]);
+    await r.say("hi");
+    await until(() => r.turns() === 1, "turn");
+    await r.agent.call("message_post", { text: "hello" });
+    await r.end();
+    const stream = memoryStreamOf("a");
+    await until(async () => (await r.inbox.stream(stream)) !== null, "hint");
+    const [hint] = await r.inbox.history(stream, { after: 0, limit: 5 });
+    expect(hint?.text).toContain("scratch.md");
+    expect(hint?.mentions).toEqual(["a"]);
+    await until(() => r.turns() === 2, "woken by the hint");
+    await r.inbox.done("a", stream);
+    await r.end();
+    await sleep(40);
+    expect(await r.inbox.history(stream, { after: 0, limit: 5 })).toHaveLength(
+      1,
+    );
+    await r.agent.close();
+  });
+
+  test("a job: the host's executor edits a staged copy; it commits, and the evidence is used up", async () => {
+    const space = openMemory({ store: createMemoryStore() });
+    const seen: number[] = [];
+    const plugin = memory({
+      space,
+      upkeep: {
+        hints: false,
+        job: {
+          execute: async (stage) => {
+            seen.push(stage.job.evidence.length);
+            stage.files.set("MEMORY.md", "- likes tea\n");
+          },
+        },
+      },
+    });
+    const r = await rig([plugin]);
+    await r.say("I like tea");
+    await until(() => r.turns() === 1, "turn");
+    await r.agent.call("message_post", { text: "noted" });
+    await r.end();
+    expect(await plugin.upkeep()).toEqual({ outcome: "applied" });
+    expect(seen).toEqual([2]);
+    expect((await space.blame("MEMORY.md"))[0]?.line.raw).toBe("- likes tea");
+    // The evidence is used up: a later job (checking lines, say) gets none of it again.
+    await plugin.upkeep();
+    expect(seen.slice(1).every((n) => n === 0)).toBe(true);
+    await r.agent.close();
+  });
+});

@@ -230,6 +230,48 @@ describe("crew", () => {
     await r.crew.close();
   });
 
+  test("a message to a finished task reopens it: the worker comes back and reports again", async () => {
+    const r = rig();
+    await r.crew.start();
+    const t = await r.crew.create({ title: "x", brief: "do x" });
+    const first = r.workers.get(t.id) as Worker;
+    await until(() => first.sends.length === 1, "turn 1");
+    await r.workerCall(first, { status: "done", text: "did x" });
+    first.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => first.closed, "released");
+    expect((await r.crew.get(t.id))?.status).toBe("done");
+
+    // The lead read the report; its follow-up reopens the task.
+    await r.inbox.done("lead", t.id);
+    const sent = await r.leadCall(r.tools.send, {
+      task: t.ref,
+      text: "also do y",
+    });
+    expect(sent.result).toMatchObject({ ok: true, value: { reopened: true } });
+    expect(sent.text).toContain("Reopened");
+    await until(() => r.workers.get(t.id) !== first, "a worker again");
+    const again = r.workers.get(t.id) as Worker;
+    await until(() => again.sends.length === 1, "reopened turn");
+    expect(again.sends[0]).toContain("also do y");
+    expect((await r.crew.get(t.id))?.status).toBe("running");
+    expect((await r.crew.list()).map((x) => x.id)).toEqual([t.id]);
+
+    await r.workerCall(again, { status: "done", text: "did y" });
+    again.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => again.closed, "released again");
+    expect(await r.crew.get(t.id)).toMatchObject({
+      status: "done",
+      last: "did y",
+    });
+    expect((await r.crew.timeline(t.id)).map((i) => i.kind)).toEqual([
+      "brief",
+      "done",
+      "reopened",
+      "done",
+    ]);
+    await r.crew.close();
+  });
+
   test("a worker that stops without a report is reminded once, then failed", async () => {
     const r = rig();
     await r.crew.start();

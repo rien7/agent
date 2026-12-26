@@ -9,7 +9,7 @@
  */
 
 import type { Event, Session } from "@botiverse/oar";
-import type { Driver, DriverEvent } from "./driver.ts";
+import type { Driver, DriverEvent, Tokens } from "./driver.ts";
 
 export interface OarDriverOptions {
   engine: {
@@ -28,6 +28,11 @@ export interface OarDriverOptions {
 export function driverEvent(e: Event): DriverEvent | null {
   if (e.agentPath.length > 0) return { kind: "activity" };
   switch (e.kind) {
+    case "usage": {
+      // The session's own total where the runtime has one (it covers sub-agents), else the root's.
+      const t = e.usage.total ?? e.usage.tokens;
+      return t ? { kind: "usage", tokens: tokensOf(t) } : { kind: "activity" };
+    }
     case "turn_ended": {
       const o = e.outcome;
       if (o.kind === "failed")
@@ -56,6 +61,22 @@ export function driverEvent(e: Event): DriverEvent | null {
   }
 }
 
+function tokensOf(t: {
+  input: number;
+  output: number;
+  reasoning?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+}): Tokens {
+  return {
+    input: t.input,
+    output: t.output,
+    ...(t.reasoning === undefined ? {} : { reasoning: t.reasoning }),
+    ...(t.cacheRead === undefined ? {} : { cacheRead: t.cacheRead }),
+    ...(t.cacheWrite === undefined ? {} : { cacheWrite: t.cacheWrite }),
+  };
+}
+
 export function oarDriver(options: OarDriverOptions): Driver {
   const listeners = new Set<(e: DriverEvent) => void>();
   let current: { id: string; session: Session; off: () => void } | null = null;
@@ -77,7 +98,7 @@ export function oarDriver(options: OarDriverOptions): Driver {
       const off = session.events(
         (e) => {
           const d = driverEvent(e);
-          if (d) emit(d);
+          if (d) emit(d.kind === "usage" ? { ...d, session: id } : d);
         },
         { cursor: { sessionId: session.id, afterSeq: -1 } },
       );

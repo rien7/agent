@@ -1,8 +1,21 @@
 /**
  * Memory: the agent's notes (`@rien7/agent-memory`) as stable context, its
  * tools (writes attributed to the turn), and its notes readable by ref.
+ *
+ * Upkeep, as the memory's schedule decides it:
+ * - **Hints** (default on): when the agent goes idle and its notes have
+ *   health findings, they are written to it in its own memory stream (as
+ *   the `memory` system member), which wakes it like any entry. A hint is
+ *   not repeated for a day unless something new is found or the entry note
+ *   grew (`decide`); when it went out last is kept in the plugin's kv.
+ * - **Jobs** (with `job`): the host's `execute` edits a staged copy of the
+ *   notes (an LLM session with `stageTools(stage)`, say); the memory
+ *   verifies it and commits it or nothing. They run as idle work, daily
+ *   after `dailyAt` and on `upkeep()`. Evidence is what the agent's streams
+ *   said since the last job (`evidence` replaces it).
  */
 
+import type { Member, StreamState } from "@rien7/agent-inbox";
 import type { SearchIndex } from "@rien7/agent-index";
 import {
   createMemoryStore,
@@ -12,8 +25,47 @@ import {
   memorySource,
   memoryTools,
   openMemory,
+  type Stage,
 } from "@rien7/agent-memory";
-import type { AgentPlugin } from "../types.ts";
+import {
+  type Checkpoint,
+  decide,
+  defaultSchedulePolicy,
+  type Evidence,
+  findingText,
+  type Job,
+  type LastHint,
+  localTime,
+  type SchedulePolicy,
+} from "@rien7/agent-memory/core";
+import type { RunEvent } from "@rien7/agent-run";
+import { postAs } from "../post.ts";
+import type { AgentPlugin, PluginContext } from "../types.ts";
+
+export interface MemoryJobOptions {
+  /** Edit `stage.files` (or through `stageTools(stage)`); return the report, if any. */
+  execute(
+    stage: Stage,
+    signal: AbortSignal,
+  ): Promise<{ report?: unknown } | undefined> | Promise<void>;
+  /** Run once a local day after this time (minutes after midnight in `timeZone`); absent: only on `upkeep()`. */
+  dailyAt?: number;
+  /** Failed daily runs a day before it waits for the next; default 3. */
+  maxFailures?: number;
+  /** What was said since the cursors (stream → seq); default: the agent's streams, read from the inbox. */
+  evidence?(cursors: Readonly<Record<string, number>>): Promise<Evidence[]>;
+}
+
+export interface MemoryUpkeepOptions {
+  /** Hints at idle points; default true. */
+  hints?: boolean;
+  job?: MemoryJobOptions;
+  /** The hint text: the findings' lines in, the message out. */
+  hintText?(lines: readonly string[]): string;
+  schedule?: Partial<SchedulePolicy>;
+  /** For evidence times and the daily run; default UTC. */
+  timeZone?: string;
+}
 
 export interface MemoryPluginOptions {
   /** An open space; else one over `store` (default in memory). */
@@ -22,28 +74,56 @@ export interface MemoryPluginOptions {
   /** Search the notes through this index. */
   index?: SearchIndex;
   prefix?: string;
+  /** Hints and jobs; false: none. */
+  upkeep?: false | MemoryUpkeepOptions;
 }
 
 export interface MemoryPlugin extends AgentPlugin {
   /** The space, once set up. */
   space(): MemorySpace;
+  /** Run an upkeep job now (with `upkeep.job`); null: nothing to do, or none configured. */
+  upkeep(): Promise<{ outcome: string } | null>;
 }
+
+/** The system member that writes hints. */
+export const MEMORY_MEMBER: Member = {
+  id: "memory",
+  kind: "system",
+  name: "memory",
+};
+
+export const memoryStreamOf = (agent: string) => `memory:${agent}`;
+
+const defaultHint = (lines: readonly string[]) =>
+  `Your notes have upkeep to do:\n${lines.map((l) => `- ${l}`).join("\n")}\nFix what is worth fixing with the memory tools. Nothing needs saying here: mark this stream done when finished.`;
 
 export function memory(options: MemoryPluginOptions = {}): MemoryPlugin {
   let space: MemorySpace | null = options.space ?? null;
+  let runJob: (() => Promise<{ outcome: string } | null>) | null = null;
   return {
     name: "memory",
     space: () => {
       if (!space) throw new Error("memory is not set up");
       return space;
     },
+    upkeep: () => (runJob ? runJob() : Promise.resolve(null)),
     setup(ctx) {
       space ??= openMemory({
         store: options.store ?? createMemoryStore(),
         clock: ctx.now,
       });
       const s = space;
+      const up = options.upkeep === false ? null : (options.upkeep ?? {});
+      const keeper = up ? upkeeper(ctx, s, up) : null;
+      runJob = keeper?.job ?? null;
       return {
+        ...(keeper
+          ? {
+              observe: { run: keeper.observe },
+              start: keeper.start,
+              close: keeper.close,
+            }
+          : {}),
         sources: [memorySource(s)],
         resolvers: [memoryResolver(s)],
         owns: { memory: true },
@@ -66,6 +146,191 @@ export function memory(options: MemoryPluginOptions = {}): MemoryPlugin {
           },
         ],
       };
+    },
+  };
+}
+
+function upkeeper(ctx: PluginContext, s: MemorySpace, up: MemoryUpkeepOptions) {
+  const kv = ctx.kv("upkeep");
+  const policy: SchedulePolicy = { ...defaultSchedulePolicy, ...up.schedule };
+  const tz = up.timeZone ?? "UTC";
+  const stream = memoryStreamOf(ctx.agent);
+  const say = up.hintText ?? defaultHint;
+  let checking = false;
+  let running: Promise<{ outcome: string } | null> | null = null;
+  let timer: ReturnType<typeof setInterval> | null = null;
+
+  async function ensureStream() {
+    if (await ctx.inbox.stream(stream)) return;
+    await ctx.inbox.saveStream({
+      id: stream,
+      kind: "memory",
+      title: "memory",
+      members: [{ id: ctx.agent, kind: "agent" }, MEMORY_MEMBER],
+      bindings: [],
+      settle: "done",
+    });
+  }
+
+  async function hint() {
+    if (checking || ctx.turn() || running) return;
+    checking = true;
+    try {
+      const [findings, checkpoint, entryTokens] = await Promise.all([
+        s.findings(),
+        s.checkpoint(),
+        s.entryTokens(),
+      ]);
+      const lastHint =
+        ((await kv.get("lastHint")) as LastHint | undefined) ?? null;
+      const now = ctx.now();
+      const d = decide({
+        event: { kind: "idle" },
+        now,
+        checkpoint,
+        busy: ctx.turn() !== null,
+        findings,
+        lastHint,
+        pending: false,
+        entryTokens,
+        policy,
+      });
+      if (!("run" in d)) return;
+      const top = [...findings]
+        .sort((a, b) => b.weight - a.weight)
+        .slice(0, 10);
+      await ensureStream();
+      await postAs(
+        ctx.inbox,
+        stream,
+        MEMORY_MEMBER,
+        {
+          text: say(top.map(findingText)),
+          data: { memory: "hint", findings: top.map((f) => f.key) },
+        },
+        undefined,
+        { mentions: [ctx.agent] },
+      );
+      await kv.put("lastHint", {
+        at: now.getTime(),
+        keys: findings.map((f) => f.key),
+        entryTokens,
+      } satisfies LastHint);
+    } finally {
+      checking = false;
+    }
+  }
+
+  async function inboxEvidence(
+    cursors: Readonly<Record<string, number>>,
+  ): Promise<Evidence[]> {
+    const out: Evidence[] = [];
+    const streams: StreamState[] = await ctx.inbox.streams(ctx.agent);
+    for (const st of streams) {
+      if (st.id === stream) continue;
+      const after = cursors[st.id] ?? 0;
+      if (st.seq <= after) continue;
+      for (const e of await ctx.inbox.history(st.id, { after, limit: 200 })) {
+        if (e.kind !== "message" || !e.text) continue;
+        out.push({
+          ref: `inbox:entry/${e.id}`,
+          conversation: st.id,
+          seq: e.seq,
+          author:
+            e.author.kind === "person"
+              ? "owner"
+              : e.author.kind === "agent"
+                ? "agent"
+                : "system",
+          at: e.at,
+          timeZone: tz,
+          text: e.text,
+        });
+      }
+    }
+    return out.sort((a, b) => a.at.localeCompare(b.at));
+  }
+
+  const job = up.job;
+  async function runJob(
+    trigger: "daily" | "manual",
+    signal: AbortSignal,
+  ): Promise<{ outcome: string } | null> {
+    if (!job) return null;
+    const cp = await s.checkpoint();
+    const evidence = await (job.evidence ?? inboxEvidence)(cp.cursors);
+    const at = ctx.now();
+    const planned: Job | null = await s.plan({
+      id: `job-${at.getTime().toString(36)}`,
+      trigger,
+      evidence,
+    });
+    if (!planned) return null;
+    const stage = await s.stage(planned);
+    try {
+      const r = await job.execute(stage, signal);
+      if (signal.aborted) throw new Error("aborted");
+      const done = await stage.finish({
+        attribution: {
+          kind: "job",
+          id: planned.id,
+          author: "agent",
+          at: ctx.now().toISOString(),
+        },
+        ...(r && r.report !== undefined ? { report: r.report } : {}),
+      });
+      return { outcome: done.outcome };
+    } catch (e) {
+      await s.fail(planned, e instanceof Error ? e.message : String(e));
+      return { outcome: "failed" };
+    }
+  }
+
+  const once = (trigger: "daily" | "manual", signal: AbortSignal) => {
+    if (running) return running;
+    running = runJob(trigger, signal).finally(() => {
+      running = null;
+    });
+    return running;
+  };
+
+  /** Whether today's daily job is due (and not failed too often today). */
+  const dailyDue = (cp: Checkpoint, now: Date) => {
+    if (job?.dailyAt === undefined) return false;
+    const today = localTime(now, tz);
+    if (today.minutes < job.dailyAt) return false;
+    const last = cp.runs.daily;
+    if (last && localTime(new Date(last.at), tz).day === today.day)
+      return false;
+    const f = cp.failures;
+    return !(f && f.day === today.day && f.count >= (job.maxFailures ?? 3));
+  };
+
+  async function tick() {
+    if (running || !job || job.dailyAt === undefined) return;
+    if (!dailyDue(await s.checkpoint(), ctx.now())) return;
+    ctx.background("memory-upkeep", async (signal) => {
+      await once("daily", signal);
+    });
+  }
+
+  return {
+    job: () => once("manual", ctx.signal),
+    observe: (e: RunEvent) => {
+      if (e.kind !== "turn_ended" || e.next) return;
+      if (up.hints ?? true) void hint().catch(() => undefined);
+    },
+    async start() {
+      // A job a restart cut short is recorded as failed.
+      await s.recover();
+      if (job?.dailyAt !== undefined) {
+        void tick().catch(() => undefined);
+        timer = setInterval(() => void tick().catch(() => undefined), 600_000);
+      }
+    },
+    async close() {
+      if (timer) clearInterval(timer);
+      timer = null;
     },
   };
 }

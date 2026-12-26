@@ -142,6 +142,17 @@ describe("engine: opening and turns", () => {
     expect((await engine.ledger("c"))?.turns).toBe(1);
   });
 
+  test("only the newest keepTurns turn records are kept; a kept one still replays", async () => {
+    const { engine, store } = setup(undefined, { keepTurns: 2 });
+    for (const id of ["m1", "m2", "m3"])
+      await engine.send("c", { id, text: id });
+    const keys = [...store.data.keys()].filter((k) => k.includes("/turn/"));
+    expect(keys.sort()).toEqual(["context/c/turn/m2", "context/c/turn/m3"]);
+    expect((await engine.send("c", { id: "m3", text: "m3" })).replayed).toBe(
+      true,
+    );
+  });
+
   test("images go with the message and with its replay", async () => {
     const { engine, host } = setup();
     const img = { path: "/tmp/a.png", mediaType: "image/png" };
