@@ -126,7 +126,11 @@ describe("skills on disk", () => {
     const docs = async (...xs: ReturnType<typeof skill>[]) => {
       const src = inlineSkills(xs);
       return Promise.all(
-        (await src.list()).map(async (m) => (await src.read(m.name))!),
+        (await src.list()).map(async (m) => {
+          const d = await src.read(m.name);
+          if (!d) throw new Error(`no ${m.name}`);
+          return d;
+        }),
       );
     };
     const first = await writeSkills(

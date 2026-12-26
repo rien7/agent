@@ -75,6 +75,7 @@
         "@rien7/agent-tools": "workspace:*",
       },
       "devDependencies": {
+        "@modelcontextprotocol/sdk": "^1.32.3",
         "@rien7/agent-judge": "workspace:*",
         "@rien7/agent-memory": "workspace:*",
       },
