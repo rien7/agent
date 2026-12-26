@@ -15,7 +15,12 @@ import type {
   Ownership,
 } from "@rien7/agent-context";
 import type { ContextSource, Resolver, Trace } from "@rien7/agent-context/core";
-import type { Inbox, InboxEvent, InboxItem } from "@rien7/agent-inbox";
+import type {
+  Inbox,
+  InboxEvent,
+  InboxFiles,
+  InboxItem,
+} from "@rien7/agent-inbox";
 import type { Driver, RunEvent, TurnPolicy, WakeClass } from "@rien7/agent-run";
 import type {
   AskAnswer,
@@ -323,8 +328,10 @@ export interface AssembleSpec {
   focus?(): readonly string[];
   /** A stream whose new messages are the turns' own text. */
   chat?: string;
-  /** The inbox tools; false: none; default: all, unprefixed. */
-  inboxTools?: false | { prefix?: string };
+  /** The inbox tools (with `ask_person`, unless `ask: false`); false: none; default: all, unprefixed. */
+  inboxTools?: false | { prefix?: string; ask?: false };
+  /** Files the agent sends and opens (`message_post` files, `attachment_open`); absent: none. */
+  files?: InboxFiles;
   /** Recall over the agent's streams and plugins' resolvers; default true. */
   recall?: boolean;
   /** The runtime trace as opening context; default true. */

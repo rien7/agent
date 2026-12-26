@@ -74,7 +74,9 @@ The inbox has no approvals (see decision 11 in `inbox.md`). An ask is an ordinar
 - **Asked elsewhere.** When the ask is not in the requester's own stream, it records `home`. That stream gets a note while it waits and another when it is over: a message mentioning the requester for a held call, which wakes it; an event otherwise. A request's `waitMarks` adds data to both notes (a crew passes `taskWaiting` / `taskResumed`).
 - **State.** `store` keeps lasting grants and which ask stands for each held call: an index into the record. If it is lost, the call is asked again. Pass a durable one, such as the kit's `kv`. The runtime requests being waited on live in memory, as the runtime's wait does.
 
-Every ask is written by the `approvals` system member. Its text describes the mechanism (who asks, which tool, the masked input, the policy's reason) and every text can be replaced.
+**The agent's own asks (`ask_person`).** The agent asks the people in a stream to choose. The tool comes with the inbox tools; turn it off with `inboxTools: { ask: false }`. The ask is the agent's own message with `data.ask` (`kind: "agent"`, options numbered `1`, `2`, …, `text?` for free answers, `to?` for who may answer, who are also mentioned). The tool returns at once. The answer is a person's reply to it, and it wakes the agent like any message, because a reply to a reader's own entry awaits that reader (`inbox.md`). Once an answer arrives, the kit edits the ask to show the outcome and take its buttons away (`watchAgentAsks`). Nothing waits in memory, so this survives a restart.
+
+Every approval ask is written by the `approvals` system member. Its text describes the mechanism (who asks, which tool, the masked input, the policy's reason) and every text can be replaced.
 
 **Deny wins.** `invoke` runs every policy's `before` first. A deny from any of them refuses the call, and holds are asked only when none denies.
 
@@ -155,12 +157,22 @@ Not kept, since it ends with the process: the runtime's session, a runtime's wai
 
 `kvContract` (`/testkit`) is what every store passes: JSON values by key, copies out, `undefined` deletes.
 
+## Files
+
+`files: InboxFiles` is the host's say over files, and both members are optional:
+- `attach(file, reader)` turns what the agent names in `message_post`'s `files` (a path it wrote, a URL) into an `Attachment`. Returning null refuses it. Without `attach`, `message_post` takes no files.
+- `open(attachment, reader)` brings an attachment to a local path. With it, the agent gets `attachment_open` (an entry's files, by `#seq` and `name`), and image attachments reach the runtime as images, unless `run.image` is given.
+
+Helpers for a host on one machine:
+- `localFiles({ roots })` is an `attach` that allows existing files under those directories only. It follows symlinks first.
+- `fileCache({ dir, fetch })` is an `open` that keeps one copy per uri. `fetch` returns the bytes (a URL, a messenger's file id, a blob key), and an absolute path uri is used as it is.
+
 ## API
 
 ```ts
 const agent = await createAgent({
   id, inbox, runtime, conversation?, plugins?, chat?,
-  inboxTools?, recall?, trace?, store?, contextStore?, index?, kv?, runStore?,
+  inboxTools?, files?, recall?, trace?, store?, contextStore?, index?, kv?, runStore?,
   tools?: { policies?, onEvent?, catalog? }, toolPolicies?, approve?,
   meta?, wake?, turnPolicies?, run?, now?,
 })

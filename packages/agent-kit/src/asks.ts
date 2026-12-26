@@ -34,8 +34,8 @@ export interface AskData {
   id: string;
   /** The member it is asked for (whose work waits on it). */
   for: string;
-  /** `tool`: a held tool call; `approval`: a runtime's permission request; `question`: a runtime's question. */
-  kind: "tool" | "approval" | "question";
+  /** `tool`: a held tool call; `approval`: a runtime's permission request; `question`: a runtime's question; `agent`: the agent's own (`ask_person`), posted by it. */
+  kind: "tool" | "approval" | "question" | "agent";
   title: string;
   options: AskOption[];
   /** Free text answers it too. */

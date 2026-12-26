@@ -589,9 +589,11 @@ describe("tools, source, archive", () => {
     expect(t.notice(["l"])).toBe(
       "New in the inbox (read with x_inbox_read):\nl",
     );
+    const open = async () => null;
     expect(
       inboxTools(createInbox({ store: createMemoryStore() }), {
         prefix: "x_",
+        files: { open },
       }).map((x) => x.name),
     ).toEqual(Object.values(inboxToolNames("x_")));
   });
@@ -682,6 +684,28 @@ describe("replies, mentions, edits and quick replies", () => {
     expect((await inbox.list("a")).find((i) => i.stream === "t")).toMatchObject(
       { waiting: 0 },
     );
+  });
+
+  test("in a group, a reply to the reader's own entry awaits it; to someone else's, not", async () => {
+    const inbox = createInbox({ store: createMemoryStore() });
+    await inbox.saveStream({
+      id: "g",
+      kind: "group",
+      members: [P, { id: "q", kind: "person" }, { id: "a", kind: "agent" }],
+      bindings: [],
+    });
+    const say = (author: string, text: string, replyTo?: number) =>
+      inbox.append(
+        "g",
+        { author, body: { text }, ...(replyTo ? { replyTo } : {}) },
+        { basis: null },
+      );
+    await say("a", "which one?");
+    await say("q", "hello");
+    await say("p", "re q", 2);
+    expect((await inbox.list("a"))[0]).toMatchObject({ waiting: 0 });
+    await say("p", "the first", 1);
+    expect((await inbox.list("a"))[0]).toMatchObject({ waiting: 1 });
   });
 
   test("an edit replaces the data too; quick replies go with the send and an edit takes them away", async () => {
