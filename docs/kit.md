@@ -117,7 +117,7 @@ Not plugins: channels (Telegram, Feishu…) belong to the inbox, not to an agent
 Built in:
 
 - `memory({ store?, space?, index? })` gives notes as stable context, `memory_*` tools attributed to the turn, and notes readable by ref.
-- `crew({ … })` adds the lead tools and the open-tasks block, and wakes the lead for reports. Each worker is an agent (`ctx.spawn`) in chat mode on its task, with only `task_report` plus its plugins, so it has what any agent has: `approve` for its runtime's requests, observers, background work, the kit's kv and tool policies. Workers do not start workers: `crew` among the worker or profile plugins fails assembly. `crew()` returns the `Crew` for a UI. Options:
+- `crew({ … })` adds the lead tools and the open-tasks block, and wakes the lead for reports. Each worker is an agent (`ctx.spawn`) in chat mode on its task, with only `task_report` plus its plugins, so it has what any agent has: `approve` for its runtime's requests, observers, background work, the kit's kv and tool policies. Workers do not start workers: `crew` among the worker or profile plugins fails assembly. `crew()` returns the `Crew` for a UI (tasks, `timeline`, `stop`; see "Watching a task" in `run.md`). `activity(task, { actions? })` is what the worker did, from its trace: `{ plan, actions, notes, running, live }`, the runtime's own tools included; live while it runs, then as kept in the kit's store (none with contexts in memory). Live tool calls come through `tools.onEvent`, with the worker's id as `turn.agent`. Plugins read a conversation's stored trace with `ctx.trace(conversation)` (`readTrace` in `@rien7/agent-context`). Options:
 
   | Option | What it changes |
   | --- | --- |

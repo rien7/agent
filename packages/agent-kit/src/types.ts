@@ -14,7 +14,7 @@ import type {
   ContextStore,
   Ownership,
 } from "@rien7/agent-context";
-import type { ContextSource, Resolver } from "@rien7/agent-context/core";
+import type { ContextSource, Resolver, Trace } from "@rien7/agent-context/core";
 import type { Inbox, InboxEvent, InboxItem } from "@rien7/agent-inbox";
 import type { Driver, RunEvent, TurnPolicy, WakeClass } from "@rien7/agent-run";
 import type {
@@ -257,6 +257,8 @@ export interface PluginContext {
   turn(): TurnScope | null;
   /** Storage of its own, from the host's (`kv` option): the agent's and plugin's names namespace it. */
   kv(name?: string): KeyValue;
+  /** A conversation's stored trace (what its agent did), where the kit keeps contexts; null: none kept. */
+  trace(conversation: string): Promise<Trace | null>;
   /** Work for idle time: given way to when a turn is due (the agent's run); a worker runs it at once. */
   background(name: string, task: (signal: AbortSignal) => Promise<void>): void;
   /** Read the tool sets again (after a function-valued set changed). */
