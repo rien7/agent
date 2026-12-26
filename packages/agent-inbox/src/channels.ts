@@ -19,11 +19,22 @@ export interface ChannelTarget {
   thread?: string;
 }
 
+/** A quick reply offered with a message: pressing it sends `label` as a reply. */
+export interface OutAction {
+  id: string;
+  label: string;
+}
+
 /** One message as the channel sends it: a stream entry may be several. */
 export interface OutPart {
   text: string;
   /** On the first part only. */
   attachments?: Attachment[];
+  /**
+   * On the first part only: buttons where the channel has them, else
+   * ignored (the text reads without them). On an edit, `[]` takes them away.
+   */
+  actions?: OutAction[];
   /** The channel's id of the message this one answers. */
   replyTo?: string;
 }
