@@ -71,7 +71,7 @@ export async function assemble(
     agent: spec.agent,
     conversation: spec.conversation,
     inbox,
-    runtime: kit.runtime,
+    runtime: spec.runtime ?? kit.runtime,
     now,
     turn: spec.turn,
     assemble: (s) => assemble(kit, s),
@@ -98,7 +98,10 @@ export async function assemble(
     text: words,
   });
 
-  const attached = await kit.runtime.attach(spec.conversation);
+  const attached = await (spec.runtime ?? kit.runtime).attach(
+    spec.conversation,
+    spec.meta,
+  );
   const resolvers: Resolver[] = parts.flatMap((p) => p.resolvers ?? []);
   const recall = spec.recall ?? true;
   const archive = inboxArchive(inbox, {
