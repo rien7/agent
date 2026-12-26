@@ -15,9 +15,16 @@ import type {
   Ownership,
 } from "@rien7/agent-context";
 import type { ContextSource, Resolver } from "@rien7/agent-context/core";
-import type { Inbox, InboxItem } from "@rien7/agent-inbox";
-import type { Driver, TurnPolicy, WakeClass } from "@rien7/agent-run";
-import type { CallOutcome, Tool } from "@rien7/agent-tools";
+import type { Inbox, InboxEvent, InboxItem } from "@rien7/agent-inbox";
+import type { Driver, RunEvent, TurnPolicy, WakeClass } from "@rien7/agent-run";
+import type {
+  AskAnswer,
+  CallInfo,
+  CallOutcome,
+  Tool,
+  ToolEvent,
+  ToolPolicy,
+} from "@rien7/agent-tools";
 
 /** The one scope every plugin's tools are derived from: the turn running now. */
 export interface TurnScope {
@@ -30,25 +37,65 @@ export interface TurnScope {
   stream?: string;
 }
 
-/** Tools of one scope type, with how that scope comes from the turn. */
+/**
+ * Tools of one scope type, with how that scope comes from the turn. A set
+ * marked `discover` is not carried by every session: it is found through
+ * the catalog tools (search, describe, call). `tools` may be a function
+ * when the set changes (call `ctx.toolsChanged()` after it does).
+ */
 export interface ToolSet<S = unknown> {
   // biome-ignore lint/suspicious/noExplicitAny: a set of any scope type
-  tools: readonly Tool<any>[];
+  tools: readonly Tool<any>[] | (() => readonly Tool<any>[]);
+  /** Null: not available in this turn (the call is denied). */
   scope(turn: TurnScope): S | null;
+  /** Default `always`. */
+  exposure?: "always" | "discover";
 }
 
 export function toolSet<S>(
-  tools: readonly Tool<S>[],
+  tools: readonly Tool<S>[] | (() => readonly Tool<S>[]),
   scope: (turn: TurnScope) => S | null,
+  exposure?: "always" | "discover",
 ): ToolSet<S> {
-  return { tools, scope };
+  return exposure ? { tools, scope, exposure } : { tools, scope };
 }
 
-/** A tool ready to bind: its scope comes from the current turn (null between turns). */
+/**
+ * A tool as a runtime gets it: the kit has bound the call (the turn's
+ * scope, every tool policy, approval, events), so an adapter only carries
+ * it. There is no other way to run a kit tool.
+ */
 export interface BoundTool {
   tool: Tool<unknown>;
-  scope(): unknown | null;
+  call(
+    input: unknown,
+    options?: { signal?: AbortSignal; callId?: string },
+  ): Promise<CallOutcome>;
 }
+
+/** An MCP server a plugin brings, for the runtime to attach (stdio or streamable HTTP). */
+export type McpServerSpec =
+  | {
+      name: string;
+      command: string;
+      args?: readonly string[];
+      env?: Readonly<Record<string, string>>;
+    }
+  | {
+      name: string;
+      url: string;
+      headers?: Readonly<Record<string, string>>;
+    };
+
+/** What plugins want of the runtime itself, beyond the kit's tools. */
+export interface RuntimeWants {
+  mcp: readonly McpServerSpec[];
+  /** Runtime-native tool names to disable, in the runtime's vocabulary. */
+  deny: readonly string[];
+}
+
+/** A runtime's answer to one of its own permission requests. */
+export type RuntimeDecision = "allow" | "deny";
 
 /** A runtime, attached to one conversation. */
 export interface Attached {
@@ -56,8 +103,10 @@ export interface Attached {
   host: ContextHost;
   /** The driver over those sessions, once the engine exists. */
   driver(engine: ContextEngine): Driver;
-  /** The tools its sessions get (set once the engine's own tools are known; may be set again). */
+  /** The tools its sessions get (set once the engine's own tools are known; set again when they change). */
   setTools(tools: readonly BoundTool[]): Promise<void>;
+  /** Answer a permission request of the runtime's own (present when it can). */
+  answer?(requestId: string, decision: RuntimeDecision): Promise<void>;
   /** Close its sessions and whatever serves its tools. */
   close(): Promise<void>;
 }
@@ -71,18 +120,71 @@ export type AttachMeta = Readonly<Record<string, unknown>>;
 
 /** How agents reach a runtime (oar, a scripted one, your own). */
 export interface RuntimeAdapter {
-  attach(conversation: string, meta?: AttachMeta): Attached | Promise<Attached>;
+  attach(
+    conversation: string,
+    meta?: AttachMeta,
+    wants?: RuntimeWants,
+  ): Attached | Promise<Attached>;
+  /** What it can do with `wants`; a plugin wanting what is absent fails assembly instead of running without it. */
+  carries?: { mcp?: true; deny?: true };
+}
+
+/** One approval for both kinds of hold: a kit tool's policy, or the runtime's own request. */
+export type ApprovalRequest =
+  | {
+      kind: "tool";
+      turn: TurnScope;
+      tool: Tool<unknown>;
+      call: CallInfo;
+      reason: string;
+      details?: unknown;
+      signal: AbortSignal;
+    }
+  | {
+      kind: "runtime";
+      agent: string;
+      turn: TurnScope | null;
+      requestId: string;
+      /** The runtime's kind of request. */
+      type: string;
+    };
+
+/** `pending`: not now (a held tool call fails `held`; a runtime request stays open for `agent.answer`). */
+export type Approve = (request: ApprovalRequest) => Promise<AskAnswer>;
+
+/** A JSON key-value store (a `ContextStore` is one). */
+export interface KeyValue {
+  get(key: string): Promise<unknown>;
+  put(key: string, value: unknown): Promise<void>;
+}
+
+/** Observers: they see, they do not steer. A throwing observer is ignored. */
+export interface Observers {
+  inbox?(event: InboxEvent): void;
+  /** The agent's run (none for a crew's workers: the crew runs them). */
+  run?(event: RunEvent): void;
+  tool?(event: ToolEvent, turn: TurnScope | null): void;
 }
 
 /** What a plugin gets: the agent it is installed in, and ways to build more. */
 export interface PluginContext {
   agent: string;
   conversation: string;
+  /** This plugin's name. */
+  plugin: string;
   inbox: Inbox;
   runtime: RuntimeAdapter;
   now(): Date;
   /** The turn running now, null between turns. */
   turn(): TurnScope | null;
+  /** Storage of its own, from the host's (`kv` option): the agent's and plugin's names namespace it. */
+  kv(name?: string): KeyValue;
+  /** Work for idle time: given way to when a turn is due (the agent's run); a worker runs it at once. */
+  background(name: string, task: (signal: AbortSignal) => Promise<void>): void;
+  /** Read the tool sets again (after a function-valued set changed). */
+  toolsChanged(): Promise<void>;
+  /** Aborts when the agent closes. */
+  signal: AbortSignal;
   /** Build another participant on the same runtime (a worker, say). */
   assemble(spec: AssembleSpec): Promise<Assembled>;
 }
@@ -98,13 +200,22 @@ export interface PluginParts {
   /** Wake an inbox item as this class; undefined: ask the next plugin, then the default. */
   classify?(item: InboxItem): WakeClass | undefined;
   /** Turn policies, before the defaults (the first answer wins). */
-  policies?: readonly TurnPolicy[];
+  turnPolicies?: readonly TurnPolicy[];
+  /** Tool policies, over every kit tool of the agent, after the host's. */
+  toolPolicies?: readonly ToolPolicy<TurnScope>[];
+  /** MCP servers for the runtime to attach (their tools are the runtime's, outside tool policies). */
+  mcp?: readonly McpServerSpec[];
+  /** Runtime-native tools to disable. */
+  deny?: readonly string[];
+  observe?: Observers;
   start?(): Promise<void>;
   close?(): Promise<void>;
 }
 
 export interface AgentPlugin {
   name: string;
+  /** Plugins that must be installed with it (by name); checked at assembly. */
+  requires?: readonly string[];
   setup(ctx: PluginContext): PluginParts | Promise<PluginParts>;
 }
 
@@ -129,6 +240,10 @@ export interface AssembleSpec {
   recall?: boolean;
   /** The runtime trace as opening context; default true. */
   trace?: boolean;
+  /** Tool policies for this participant, after the kit's (a profile's, say). */
+  toolPolicies?: readonly ToolPolicy<TurnScope>[];
+  /** Where `ctx.background` goes; absent: run at once. */
+  background?(name: string, task: (signal: AbortSignal) => Promise<void>): void;
   contextStore?: ContextStore;
 }
 
@@ -137,11 +252,16 @@ export interface Assembled {
   driver: Driver;
   /** The inbox source: what it showed is committed when a turn starts. */
   source: { commit(conversation: string): Promise<void> };
-  tools: readonly BoundTool[];
+  /** What sessions carry now (the always tools and, with discoverable ones, the catalog tools). */
+  tools(): readonly BoundTool[];
   classify(item: InboxItem): WakeClass | undefined;
-  policies: readonly TurnPolicy[];
-  /** Call a tool as the current turn. */
+  turnPolicies: readonly TurnPolicy[];
+  /** Call any of its tools, discoverable ones too, as the current turn. */
   call(name: string, input: unknown): Promise<CallOutcome>;
+  /** The runtime's permission requests, when it can answer them. */
+  answer?(requestId: string, decision: RuntimeDecision): Promise<void>;
+  /** Tell the plugins' run observers. */
+  observeRun(event: RunEvent): void;
   start(): Promise<void>;
   close(): Promise<void>;
 }

@@ -6,7 +6,7 @@ import {
   type Inbox,
   type Stream,
 } from "@rien7/agent-inbox";
-import { defineTool, invoke, ok, s } from "@rien7/agent-tools";
+import { defineTool, ok, onlyEffects, s } from "@rien7/agent-tools";
 import { createAgent, crew } from "../src/index.ts";
 import { oarAdapter } from "../src/oar.ts";
 import { scriptedAdapter } from "../src/testing.ts";
@@ -89,9 +89,54 @@ async function rig(extra: Parameters<typeof crew>[0] = {}) {
 }
 
 describe("crew profiles", () => {
+  test("a profile's tool policies bind its workers only", async () => {
+    const save = defineTool({
+      name: "save",
+      description: "save a file",
+      input: s.object({}),
+      effect: "write",
+      run: () => ok({}, "saved"),
+    });
+    const r = await rig({
+      profiles: {
+        reader: {
+          description: "reads only",
+          plugins: [
+            {
+              name: "files",
+              setup: () => ({
+                tools: [{ tools: [web, save], scope: () => ({}) }],
+              }),
+            },
+          ],
+          toolPolicies: [
+            onlyEffects({
+              effects: ["read"],
+              reason: "this worker reads only",
+            }),
+          ],
+        },
+      },
+      choose: () => "reader",
+    });
+    const a = await r.lead.call("task_start", { title: "r", brief: "look" });
+    const t = (a.result as { value: { id: string } }).value;
+    await until(() => r.main.conversations.has(`task:${t.id}`), "worker");
+    const w = r.main.conversations.get(`task:${t.id}`);
+    await until(() => (w?.sent().length ?? 0) === 1, "worker turn");
+    expect((await w?.call("web_search", { q: "x" }))?.text).toBe("results");
+    expect((await w?.call("save", {}))?.result).toMatchObject({
+      ok: false,
+      error: { code: "denied", message: "this worker reads only" },
+    });
+    // The lead is not bound by it.
+    expect((await r.lead.call("task_list", {})).result.ok).toBe(true);
+    await r.lead.close();
+  });
+
   test("the lead picks a profile: its runtime, meta and plugins; else choose decides", async () => {
     const r = await rig();
-    const start = r.lead.tools.find((t) => t.tool.name === "task_start");
+    const start = r.lead.tools().find((t) => t.tool.name === "task_start");
     expect(start?.tool.description).toContain(
       "research (reading and searching at length)",
     );
@@ -167,7 +212,7 @@ describe("crew profiles", () => {
         ],
       },
     });
-    expect(r.lead.tools.map((t) => t.tool.name)).toEqual(
+    expect(r.lead.tools().map((t) => t.tool.name)).toEqual(
       expect.arrayContaining([
         "crew_task_start",
         "crew_task_send",
@@ -193,19 +238,11 @@ describe("crew profiles", () => {
     expect(w?.sent()[1]).toContain("report with crew_task_report, please");
     // A question does not wake the lead (wakeOn: done only); done does.
     const report = w?.tools[0];
-    await invoke(
-      report?.tool as never,
-      { status: "question", text: "?" },
-      { scope: report?.scope() },
-    );
+    await report?.call({ status: "question", text: "?" });
     await new Promise((res) => setTimeout(res, 40));
     const lc = r.main.conversations.get("agent:lead");
     expect(lc?.sent()).toHaveLength(1);
-    await invoke(
-      report?.tool as never,
-      { status: "done", text: "ok" },
-      { scope: report?.scope() },
-    );
+    await report?.call({ status: "done", text: "ok" });
     w?.driver.emit({ kind: "turn_ended", outcome: "completed" });
     await until(() => (lc?.sent().length ?? 0) === 2, "lead woken by done");
     expect(seen).toContain("follow_up");

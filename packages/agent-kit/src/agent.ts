@@ -37,18 +37,43 @@ import {
   type WakeClass,
   type WakePolicy,
 } from "@rien7/agent-run";
-import { type CallOutcome, invoke } from "@rien7/agent-tools";
+import {
+  type Ask,
+  type CallOutcome,
+  type Catalog,
+  type CatalogOptions,
+  fail,
+  invoke,
+  resultText,
+  type Tool,
+  type ToolEvent,
+  type ToolPolicy,
+  toolCatalog,
+} from "@rien7/agent-tools";
 import type {
   AgentPlugin,
+  Approve,
   Assembled,
   AssembleSpec,
   BoundTool,
+  KeyValue,
   PluginContext,
   PluginParts,
   RuntimeAdapter,
+  RuntimeDecision,
+  RuntimeWants,
   ToolSet,
   TurnScope,
 } from "./types.ts";
+
+export interface KitTools {
+  /** Over every kit tool of every participant, first. */
+  policies?: readonly ToolPolicy<TurnScope>[];
+  /** Every call's start and end. */
+  onEvent?: (event: ToolEvent, turn: TurnScope | null) => void;
+  /** The catalog over discoverable sets (prefix, budgets, ranking). */
+  catalog?: Omit<CatalogOptions<TurnScope>, "always" | "discover">;
+}
 
 export interface KitOptions {
   inbox: Inbox;
@@ -57,8 +82,50 @@ export interface KitOptions {
   contextStore?: (conversation: string) => ContextStore;
   /** The recall index; default in memory. */
   index?: () => SearchIndex;
+  /** Plugins' storage by namespace (`<agent>/<plugin>[/<name>]`); default in memory. */
+  kv?: (namespace: string) => KeyValue;
+  tools?: KitTools;
+  /** Held tool calls and the runtime's permission requests; absent: holds fail `held`, runtime requests are only reported. */
+  approve?: Approve;
   now?: () => Date;
 }
+
+const memoryKv = new WeakMap<KitOptions, Map<string, KeyValue>>();
+
+function kvOf(kit: KitOptions, namespace: string): KeyValue {
+  if (kit.kv) return kit.kv(namespace);
+  const m = memoryKv.get(kit) ?? new Map<string, KeyValue>();
+  memoryKv.set(kit, m);
+  const kv = m.get(namespace) ?? memoryContextStore();
+  m.set(namespace, kv);
+  return kv;
+}
+
+/** A set's tool on the turn's scope: the set's own scope is derived inside, so every call meets the same pipeline. */
+// biome-ignore lint/suspicious/noExplicitAny: a set of any scope type
+function scoped(tool: Tool<any>, set: ToolSet): Tool<TurnScope> {
+  return {
+    ...tool,
+    run: (input, c) => {
+      const scope = set.scope(c.scope);
+      if (scope === null)
+        return fail("denied", "this tool is not available in this turn");
+      return tool.run(input, {
+        ...c,
+        scope,
+        invoke: (inner, i) => c.invoke(scoped(inner, set), i),
+      });
+    },
+  };
+}
+
+const quiet = (f: () => void) => {
+  try {
+    f();
+  } catch {
+    // An observer does not change what happens.
+  }
+};
 
 /** Build one participant's parts on the kit's runtime. */
 export async function assemble(
@@ -67,17 +134,37 @@ export async function assemble(
 ): Promise<Assembled> {
   const { inbox } = kit;
   const now = kit.now ?? (() => new Date());
-  const ctx: PluginContext = {
-    agent: spec.agent,
-    conversation: spec.conversation,
-    inbox,
-    runtime: spec.runtime ?? kit.runtime,
-    now,
-    turn: spec.turn,
-    assemble: (s) => assemble(kit, s),
-  };
+  const plugins = spec.plugins ?? [];
+  const installed = new Set(plugins.map((p) => p.name));
+  for (const p of plugins)
+    for (const r of p.requires ?? [])
+      if (!installed.has(r))
+        throw new Error(`plugin ${p.name} requires plugin ${r}`);
+
+  const closing = new AbortController();
+  let refresh: () => Promise<void> = async () => undefined;
+  const background =
+    spec.background ??
+    ((_name: string, task: (signal: AbortSignal) => Promise<void>) => {
+      void task(closing.signal).catch(() => undefined);
+    });
   const parts: PluginParts[] = [];
-  for (const p of spec.plugins ?? []) {
+  for (const p of plugins) {
+    const ctx: PluginContext = {
+      agent: spec.agent,
+      conversation: spec.conversation,
+      plugin: p.name,
+      inbox,
+      runtime: spec.runtime ?? kit.runtime,
+      now,
+      turn: spec.turn,
+      kv: (name) =>
+        kvOf(kit, `${spec.agent}/${p.name}${name ? `/${name}` : ""}`),
+      background: (name, task) => background(`${p.name}:${name}`, task),
+      toolsChanged: () => refresh(),
+      signal: closing.signal,
+      assemble: (s) => assemble(kit, s),
+    };
     try {
       parts.push(await p.setup(ctx));
     } catch (e) {
@@ -85,6 +172,25 @@ export async function assemble(
         `plugin ${p.name}: ${e instanceof Error ? e.message : e}`,
       );
     }
+  }
+
+  // What the runtime itself must do.
+  const runtime = spec.runtime ?? kit.runtime;
+  const wants: RuntimeWants = {
+    mcp: parts.flatMap((p) => p.mcp ?? []),
+    deny: [...new Set(parts.flatMap((p) => p.deny ?? []))],
+  };
+  if (wants.mcp.length && !runtime.carries?.mcp)
+    throw new Error(
+      "a plugin brings MCP servers; the runtime cannot attach them",
+    );
+  if (wants.deny.length && !runtime.carries?.deny)
+    throw new Error("a plugin disables runtime tools; the runtime cannot");
+  const servers = new Set<string>();
+  for (const m of wants.mcp) {
+    if (servers.has(m.name))
+      throw new Error(`two MCP servers are named ${m.name}`);
+    servers.add(m.name);
   }
 
   const words: InboxText = inboxText(
@@ -98,10 +204,7 @@ export async function assemble(
     text: words,
   });
 
-  const attached = await (spec.runtime ?? kit.runtime).attach(
-    spec.conversation,
-    spec.meta,
-  );
+  const attached = await runtime.attach(spec.conversation, spec.meta, wants);
   const resolvers: Resolver[] = parts.flatMap((p) => p.resolvers ?? []);
   const recall = spec.recall ?? true;
   const archive = inboxArchive(inbox, {
@@ -154,29 +257,112 @@ export async function assemble(
       tools: theEngine.tools,
       scope: (t) => ({ conversation: t.conversation }),
     });
-  const tools: BoundTool[] = [];
-  const names = new Set<string>();
-  for (const set of sets)
-    for (const tool of set.tools) {
-      if (names.has(tool.name))
-        throw new Error(`two tools are named ${tool.name}`);
-      names.add(tool.name);
-      tools.push({
-        tool,
-        scope: () => {
-          const t = spec.turn();
-          return t ? set.scope(t) : null;
-        },
-      });
+
+  // The one call path: scope, policies, approval, events.
+  const policies: ToolPolicy<TurnScope>[] = [
+    ...(kit.tools?.policies ?? []),
+    ...(spec.toolPolicies ?? []),
+    ...parts.flatMap((p) => p.toolPolicies ?? []),
+  ];
+  const toolObservers = parts.flatMap((p) =>
+    p.observe?.tool ? [p.observe.tool] : [],
+  );
+  const approve = kit.approve;
+  const ask: Ask<TurnScope> | undefined = approve
+    ? (r) =>
+        approve({
+          kind: "tool",
+          turn: r.scope,
+          tool: r.tool as Tool<unknown>,
+          call: r.call,
+          reason: r.reason,
+          ...(r.details === undefined ? {} : { details: r.details }),
+          signal: r.signal,
+        })
+    : undefined;
+  const onEvent = (e: ToolEvent) => {
+    const t = spec.turn();
+    quiet(() => kit.tools?.onEvent?.(e, t));
+    for (const o of toolObservers) quiet(() => o(e, t));
+  };
+  const run = (
+    tool: Tool<TurnScope>,
+    input: unknown,
+    o: { signal?: AbortSignal; callId?: string } = {},
+  ): Promise<CallOutcome> => {
+    const turn = spec.turn();
+    if (!turn) {
+      const result = fail("denied", "no turn is running for this call");
+      return Promise.resolve({ result, text: resultText(result) });
     }
-  await attached.setTools(tools);
+    return invoke(tool, input, {
+      scope: turn,
+      ...(o.signal ? { signal: o.signal } : {}),
+      ...(o.callId ? { callId: o.callId } : {}),
+      policies,
+      ...(ask ? { ask } : {}),
+      onEvent,
+      ...(kit.now ? { now: () => now().getTime() } : {}),
+    });
+  };
+
+  let catalog: Catalog<TurnScope> | null = null;
+  let every = new Map<string, Tool<TurnScope>>();
+  let bound: BoundTool[] = [];
+  const build = () => {
+    const always: Tool<TurnScope>[] = [];
+    const discover: Tool<TurnScope>[] = [];
+    const all = new Map<string, Tool<TurnScope>>();
+    for (const set of sets)
+      for (const tool of typeof set.tools === "function"
+        ? set.tools()
+        : set.tools) {
+        if (all.has(tool.name))
+          throw new Error(`two tools are named ${tool.name}`);
+        const t = scoped(tool, set);
+        all.set(tool.name, t);
+        (set.exposure === "discover" ? discover : always).push(t);
+      }
+    if (discover.length && !catalog)
+      catalog = toolCatalog({ ...kit.tools?.catalog, discover });
+    else catalog?.setDiscoverable(discover);
+    const exposed = [...always, ...(catalog?.tools() ?? [])];
+    for (const t of catalog?.tools() ?? []) {
+      if (all.has(t.name)) throw new Error(`two tools are named ${t.name}`);
+      all.set(t.name, t);
+    }
+    every = all;
+    bound = exposed.map((tool) => ({
+      tool: tool as Tool<unknown>,
+      call: (input, o) => run(tool, input, o),
+    }));
+  };
+  build();
+  await attached.setTools(bound);
+  refresh = async () => {
+    build();
+    await attached.setTools(bound);
+  };
+
+  const inboxObservers = parts.flatMap((p) =>
+    p.observe?.inbox ? [p.observe.inbox] : [],
+  );
+  const runObservers = parts.flatMap((p) =>
+    p.observe?.run ? [p.observe.run] : [],
+  );
+  const unwatch = inboxObservers.length
+    ? inbox.on((e) => {
+        for (const o of inboxObservers) quiet(() => o(e));
+      })
+    : () => undefined;
 
   const classifiers = parts.flatMap((p) => (p.classify ? [p.classify] : []));
+  const answer = attached.answer?.bind(attached);
   return {
     engine: theEngine,
     driver: attached.driver(theEngine),
     source: inboxCtx,
-    tools,
+    tools: () => bound,
     classify: (item) => {
       for (const c of classifiers) {
         const r = c(item);
@@ -184,18 +370,22 @@ export async function assemble(
       }
       return undefined;
     },
-    policies: parts.flatMap((p) => p.policies ?? []),
+    turnPolicies: parts.flatMap((p) => p.turnPolicies ?? []),
     async call(name, input): Promise<CallOutcome> {
-      const b = tools.find((x) => x.tool.name === name);
-      if (!b) throw new Error(`no tool ${name}`);
-      const scope = b.scope();
-      if (scope === null) throw new Error("no turn is running");
-      return invoke(b.tool, input, { scope });
+      const t = every.get(name);
+      if (!t) throw new Error(`no tool ${name}`);
+      return run(t, input);
+    },
+    ...(answer ? { answer } : {}),
+    observeRun: (e) => {
+      for (const o of runObservers) quiet(() => o(e));
     },
     async start() {
       for (const p of parts) await p.start?.();
     },
     async close() {
+      closing.abort();
+      unwatch();
       for (const p of [...parts].reverse())
         await p.close?.().catch(() => undefined);
       await attached.close();
@@ -223,7 +413,9 @@ export interface AgentOptions extends KitOptions {
   runStore?: RunStore;
   wake?: Partial<WakePolicy>;
   /** Turn policies; default: the plugins', an answer reminder, transient retries. */
-  policies?: readonly TurnPolicy[];
+  turnPolicies?: readonly TurnPolicy[];
+  /** Tool policies for this agent only, after the kit's (`tools.policies`). */
+  toolPolicies?: readonly ToolPolicy<TurnScope>[];
   /** Anything else for the run. */
   run?: Partial<
     Omit<
@@ -248,10 +440,12 @@ export interface Agent {
   inbox: Inbox;
   run: Run;
   engine: ContextEngine;
-  /** Every tool its sessions get. */
-  tools: readonly BoundTool[];
-  /** Call a tool as the current turn (tests, or another binding). */
+  /** The tools its sessions carry now. */
+  tools(): readonly BoundTool[];
+  /** Call any of its tools as the current turn (tests, or another binding): the same path as the runtime's. */
   call(name: string, input: unknown): Promise<CallOutcome>;
+  /** Answer a runtime permission request `approve` left pending (when the runtime can). */
+  answer(requestId: string, decision: RuntimeDecision): Promise<void>;
   start(): Promise<void>;
   close(): Promise<void>;
   on(listener: (e: RunEvent) => void): () => void;
@@ -272,11 +466,17 @@ export async function createAgent(o: AgentOptions): Promise<Agent> {
         }
       : null;
   };
+  const waiting: [string, (signal: AbortSignal) => Promise<void>][] = [];
   const a = await assemble(o, {
     agent: o.id,
     conversation,
     plugins: o.plugins ?? [],
     turn,
+    background: (name, task) => {
+      if (run) run.background(name, task);
+      else waiting.push([name, task]);
+    },
+    ...(o.toolPolicies ? { toolPolicies: o.toolPolicies } : {}),
     focus: () => run?.focus() ?? [],
     ...(o.chat ? { chat: o.chat } : {}),
     ...(o.inboxTools === undefined ? {} : { inboxTools: o.inboxTools }),
@@ -302,14 +502,42 @@ export async function createAgent(o: AgentOptions): Promise<Agent> {
     ...(o.chat ? { chat: o.chat } : {}),
     ...(o.runStore ? { store: o.runStore } : {}),
     wake: { ...o.wake, classify },
-    policies: o.policies ?? [
-      ...a.policies,
+    ...(o.approve || o.run?.onApproval
+      ? {
+          onApproval: (r, t) => {
+            o.run?.onApproval?.(r, t);
+            if (o.approve && a.answer) void askRuntime(r);
+          },
+        }
+      : {}),
+    policies: o.turnPolicies ?? [
+      ...a.turnPolicies,
       answerReminder({ text: words }),
       retryTransient(),
     ],
     ...(o.now ? { now: () => (o.now as () => Date)().getTime() } : {}),
   });
   run = theRun;
+  for (const [name, task] of waiting.splice(0)) theRun.background(name, task);
+  const unobserve = theRun.on((e) => a.observeRun(e));
+  const answer = async (requestId: string, decision: RuntimeDecision) => {
+    if (!a.answer) throw new Error("the runtime cannot answer its requests");
+    await a.answer(requestId, decision);
+  };
+  async function askRuntime(r: { requestId: string; type: string }) {
+    try {
+      const d = await (o.approve as Approve)({
+        kind: "runtime",
+        agent: o.id,
+        turn: turn(),
+        requestId: r.requestId,
+        type: r.type,
+      });
+      if (d !== "pending") await answer(r.requestId, d);
+    } catch {
+      // Unanswered: the runtime's own timeout or the watchdog ends it.
+    }
+  }
   return {
     id: o.id,
     conversation,
@@ -322,7 +550,9 @@ export async function createAgent(o: AgentOptions): Promise<Agent> {
       await a.start();
       await theRun.start();
     },
+    answer,
     async close() {
+      unobserve();
       await theRun.close();
       await a.close();
     },
