@@ -12,6 +12,7 @@
  * Pure: no IO.
  */
 
+import { memoryDefaults } from "../defaults.ts";
 import { occurrences, type Snapshot, similarity } from "./lines.ts";
 
 export type Author = "owner" | "agent" | "system";
@@ -58,11 +59,7 @@ export interface LineageOptions {
   maxAnchors: number;
 }
 
-export const defaultLineageOptions: LineageOptions = {
-  derivedThreshold: 0.5,
-  maxDerived: 3,
-  maxAnchors: 8,
-};
+export const defaultLineageOptions: LineageOptions = memoryDefaults.lineage;
 
 export interface LineageResult {
   /** Metadata for every content line in `after`. */

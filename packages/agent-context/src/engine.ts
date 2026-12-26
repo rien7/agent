@@ -88,10 +88,10 @@ import {
   type TurnRecord,
   traceSession,
 } from "./core/index.ts";
+import { contextDefaults } from "./defaults.ts";
 import {
   type ContextTool,
   contextTools,
-  defaultToolBudgets,
   type Recall,
   type Resolved,
   resolverRegistry,
@@ -187,13 +187,13 @@ export interface ContextOptions {
   toolBudgets?: Partial<ToolBudgets>;
   /**
    * The host registers `engine.tools` with its sessions, so lowered blocks
-   * whose ref has a resolver lose nothing. Default: true when there are tools.
+   * whose ref has a resolver lose nothing. Default: true when there are tools (computed).
    */
   resolvable?: boolean;
   now?: () => string;
-  /** Between the context and the user's text. */
+  /** Between the context and the user's text. Default: contextDefaults.context.separator. */
   separator?: string;
-  /** Turn records kept per conversation (to replay a resend); older ones are removed. Default 20. */
+  /** Turn records kept per conversation (to replay a resend); older ones are removed. Default: contextDefaults.context.keepTurns. */
   keepTurns?: number;
 }
 
@@ -281,8 +281,11 @@ export function createContext(options: ContextOptions): ContextEngine {
   const { host, store, sources } = options;
   const owns = options.owns ?? {};
   const now = options.now ?? (() => new Date().toISOString());
-  const sep = options.separator ?? "\n\n";
-  const keepTurns = Math.max(1, options.keepTurns ?? 20);
+  const sep = options.separator ?? contextDefaults.context.separator;
+  const keepTurns = Math.max(
+    1,
+    options.keepTurns ?? contextDefaults.context.keepTurns,
+  );
   /** Keep the newest `keepTurns` turn records of a conversation (called under its lock). */
   const prune = async (conversation: string, id: string) => {
     const list = (
@@ -821,7 +824,10 @@ export function createContext(options: ContextOptions): ContextEngine {
       if (!registry) return { ok: false, error: "unknown_kind" };
       return registry.resolve(ref, {
         scope: { conversation: o.conversation },
-        budget: o.budget ?? defaultToolBudgets.card,
+        budget:
+          o.budget ??
+          options.toolBudgets?.card ??
+          contextDefaults.toolBudgets.card,
         ...(o.cursor === undefined ? {} : { cursor: o.cursor }),
       });
     },
@@ -841,4 +847,5 @@ export function createContext(options: ContextOptions): ContextEngine {
   };
 }
 
+export * from "./defaults.ts";
 export * from "./recall.ts";

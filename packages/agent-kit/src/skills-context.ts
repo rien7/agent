@@ -7,9 +7,11 @@
 
 import type { Block, ContextSource } from "@rien7/agent-context/core";
 import { defineTool, fail, ok, s, type Tool } from "@rien7/agent-tools";
+import { kitDefaults } from "./defaults.ts";
 import type { SkillSource } from "./skills.ts";
 
-export const SKILLS_CATALOG_CHARS = 16_000;
+/** Characters of catalog lines in the opening: kitDefaults.skillsCatalog.chars. */
+export const SKILLS_CATALOG_CHARS: number = kitDefaults.skillsCatalog.chars;
 
 export interface SkillsText {
   catalog(lines: string[], more: number, tool: string): string;
@@ -28,7 +30,7 @@ export function skillsCatalogSource(
   skills: SkillSource,
   o: { tool?: string; text?: SkillsText } = {},
 ): ContextSource {
-  const tool = o.tool ?? "skill_read";
+  const tool = o.tool ?? kitDefaults.skillRead.name;
   const text = o.text ?? defaultSkillsText;
   return {
     id: "skills",
@@ -64,7 +66,7 @@ export function skillReadTool(
   o: { name?: string } = {},
 ): Tool<unknown> {
   return defineTool({
-    name: o.name ?? "skill_read",
+    name: o.name ?? kitDefaults.skillRead.name,
     description:
       "Read a skill: its text, and the files beside it by path. Read one before doing what it describes.",
     input: s.object({

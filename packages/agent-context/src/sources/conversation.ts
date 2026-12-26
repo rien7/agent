@@ -10,6 +10,7 @@
 
 import type { Corpus, IndexDoc } from "@rien7/agent-index";
 import { type Card, pageText, type Resolver } from "../core/card.ts";
+import { contextDefaults } from "../defaults.ts";
 
 export interface ConversationMessage {
   /** The message id, as the engine's `send` gets it. */
@@ -69,7 +70,7 @@ export function conversationResolver(options: {
 }): Resolver {
   const { archive } = options;
   const resolver: Resolver = {
-    id: options.id ?? "conversation",
+    id: options.id ?? contextDefaults.conversationResolver.id,
     kinds: options.kinds,
     async resolve(ref, { budget, cursor }) {
       const m = await archive.get(ref.text);
@@ -100,7 +101,7 @@ export function conversationCorpus(
   archive: ConversationArchive,
   options: { source?: string } = {},
 ): Corpus {
-  const source = options.source ?? "conversation";
+  const source = options.source ?? contextDefaults.conversationCorpus.source;
   return {
     source,
     versions: (signal) => archive.versions(signal),

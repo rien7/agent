@@ -24,6 +24,7 @@ import type {
   ViewEntry,
 } from "@rien7/agent-inbox";
 import type { OutAction } from "@rien7/agent-inbox/channels";
+import { kitDefaults } from "./defaults.ts";
 
 export interface AskOption {
   id: string;
@@ -148,12 +149,12 @@ export interface AskState {
   decision: Decision;
 }
 
-/** The ask at `seq` in `stream` and what was decided on it; null: no ask there. */
+/** The ask at `seq` in `stream` and what was decided on it; null: no ask there. `scan` default: kitDefaults.asks.scan. */
 export async function askAt(
   inbox: Inbox,
   stream: string,
   seq: number,
-  scan = 200,
+  scan: number = kitDefaults.asks.scan,
 ): Promise<AskState | null> {
   const st = await inbox.stream(stream);
   if (!st) return null;
@@ -171,11 +172,11 @@ export async function askAt(
   };
 }
 
-/** The asks in a stream's recent entries, with what was decided on each. */
+/** The asks in a stream's recent entries, with what was decided on each. `limit` default: kitDefaults.asks.limit. */
 export async function asksIn(
   inbox: Inbox,
   stream: string,
-  limit = 200,
+  limit: number = kitDefaults.asks.limit,
 ): Promise<AskState[]> {
   const st = await inbox.stream(stream);
   if (!st) return [];

@@ -115,6 +115,15 @@ describe("skills on disk", () => {
     const d = await src.read("make-report");
     expect(d?.files?.["templates/t.md"]).toBe("# T");
     expect(d?.files?.["logo.png"]).toBeInstanceOf(Uint8Array);
+
+    // Unchanged folders are not read again (the same doc); an edit shows.
+    expect(await src.read("make-report")).toBe(d);
+    await writeFile(join(dir, "report", "templates", "t.md"), "# T, longer");
+    const edited = await src.read("make-report");
+    expect(edited?.files?.["templates/t.md"]).toBe("# T, longer");
+    await writeFile(join(dir, "report", "SKILL.md"), skillMd(skill("renamed")));
+    expect(await src.read("make-report")).toBeNull();
+    expect((await src.list()).map((m) => m.name)).toEqual(["renamed"]);
   });
 
   test("writeSkills changes only its own folders, rewrites only what changed", async () => {

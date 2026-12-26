@@ -22,6 +22,7 @@
  * Pure: no IO.
  */
 
+import { contextDefaults } from "../defaults.ts";
 import type { StableDelta } from "./blocks.ts";
 import type { ContextBudget } from "./budget.ts";
 import type { Ledger, RecycleReason } from "./ledger.ts";
@@ -42,14 +43,7 @@ export interface LifecyclePolicy {
   retryMs: number;
 }
 
-export const defaultLifecyclePolicy: LifecyclePolicy = {
-  compactions: 3,
-  coldIdleMs: 60 * 60_000,
-  coldIdleShortCacheMs: 12 * 60_000,
-  coldShare: 0.5,
-  compactShare: 0.6,
-  retryMs: 6 * 60 * 60_000,
-};
+export const defaultLifecyclePolicy: LifecyclePolicy = contextDefaults.policy;
 
 export type LifecycleEvent =
   /** A turn ended; `queued` says input is waiting, so this is not an idle point. */

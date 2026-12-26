@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -90,6 +90,7 @@ describe("external MCP tools", () => {
         "fx-echo",
         "fx-drop_all",
         "fx-broken",
+        "fx-crash",
       ]);
       expect(byName["fx-echo"]?.effect).toBe("read");
       expect(byName["fx-echo"]?.external).toBeUndefined();
@@ -173,6 +174,55 @@ describe("external MCP tools", () => {
 });
 
 describe("plugin directories", () => {
+  test("a server that goes away is connected to again at the next call; its stderr is told", async () => {
+    const said: string[] = [];
+    const mcp = await connectMcp(
+      { name: "fx", command: process.execPath, args: [SERVER] },
+      { onStderr: (t) => said.push(t) },
+    );
+    try {
+      const byName = Object.fromEntries(mcp.tools.map((t) => [t.name, t]));
+      const ctx = {
+        call: { id: "c", tool: "x" },
+        scope: {} as never,
+        signal: new AbortController().signal,
+        invoke: async () => ({ ok: true as const, value: null }),
+      };
+      await expect(byName.crash?.run({}, ctx)).rejects.toThrow("fx:");
+      expect(said.join("")).toContain("crashing now");
+      expect(await byName.echo?.run({ text: "back" }, ctx)).toMatchObject({
+        ok: true,
+        text: "back",
+      });
+    } finally {
+      await mcp.close();
+    }
+  });
+
+  test("a plugin with more than one server names its tools by server", async () => {
+    const dir = await pluginDir({ name: "multi" });
+    const one = {
+      command: process.execPath,
+      args: [`${v("PLUGIN_ROOT")}/server.ts`],
+    };
+    await writeFile(
+      join(dir, ".mcp.json"),
+      JSON.stringify({ mcpServers: { one, two: one } }),
+    );
+    const parts = await (await loadPlugin(dir, { env: {} })).setup?.(
+      {} as never,
+    );
+    try {
+      const names = (parts?.tools ?? []).map((t) =>
+        "name" in t ? t.name : "",
+      );
+      expect(names).toContain("multi-one-echo");
+      expect(names).toContain("multi-two-echo");
+    } finally {
+      await parts?.close?.();
+    }
+  });
+
   test("loadPlugin: manifest, prefixed skills and tools, instructions, expanded server specs", async () => {
     const dir = await pluginDir();
     const plugin = await loadPlugin(dir, { env: {} });
@@ -225,6 +275,10 @@ describe("plugin directories", () => {
     await expect(loadPlugin(bad)).rejects.toThrow("name must be");
     const outside = await pluginDir({ name: "p", skills: "../elsewhere" });
     await expect(loadPlugin(outside)).rejects.toThrow("outside the plugin");
+    // A link inside that leads outside is outside too.
+    const linked = await pluginDir({ name: "p", instructions: "link.md" });
+    await symlink(tmpdir(), join(linked, "link.md"));
+    await expect(loadPlugin(linked)).rejects.toThrow("outside the plugin");
     const needs = await pluginDir({
       name: "p",
       mcpServers: { s: { url: `https://x.test/${v("TOKEN")}` } },

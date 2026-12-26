@@ -43,6 +43,7 @@ import {
   type ViewEntry,
 } from "@rien7/agent-inbox";
 import { defineTool, fail, ok, s, type Tool } from "@rien7/agent-tools";
+import { runDefaults } from "./defaults.ts";
 import type { Driver } from "./driver.ts";
 import {
   createRun,
@@ -106,7 +107,9 @@ export interface CrewToolNames {
   report: string;
 }
 
-export function crewToolNames(prefix = ""): CrewToolNames {
+export function crewToolNames(
+  prefix: string = runDefaults.crew.prefix,
+): CrewToolNames {
   return {
     start: `${prefix}task_start`,
     send: `${prefix}task_send`,
@@ -156,7 +159,7 @@ export interface CrewOptions {
   lead: string;
   /** Start a worker, resolved once it runs. Workers do not start workers. */
   start(request: WorkerRequest): Promise<WorkerHandle>;
-  /** Workers running at once; default 3. */
+  /** Workers running at once. Default: runDefaults.crew.max. */
   max?: number;
   /** The worker member of a task; default `{ id: "worker:<task>", kind: "agent" }`. */
   worker?: (task: string) => Member;
@@ -165,7 +168,7 @@ export interface CrewOptions {
   profiles?: Readonly<Record<string, { description: string }>>;
   /** The profile when the lead names none; default none. */
   choose?: (input: { title: string; brief: string }) => string | undefined;
-  /** Tool name prefix; default none. */
+  /** Tool name prefix. Default: runDefaults.crew.prefix (none). */
   prefix?: string;
   text?: Partial<CrewText>;
 }
@@ -242,10 +245,10 @@ const reportOf = (e: { data?: Record<string, unknown> }) => {
   return typeof r === "string" ? r : undefined;
 };
 
-/** A worker's reports in `on` (default question, done, failed) wake the lead now; else as `base`. */
+/** A worker's reports in `on` wake the lead now; else as `base`. Default `on`: runDefaults.taskClassify.on. */
 export function taskClassify(
   base: (item: InboxItem) => WakeClass = defaultWakePolicy.classify,
-  on: readonly Report[] = ["question", "done", "failed"],
+  on: readonly Report[] = runDefaults.taskClassify.on,
 ): (item: InboxItem) => WakeClass {
   const wakes = new Set<string>(on);
   return (item) => {
@@ -291,7 +294,7 @@ function waitingOn(entries: readonly ViewEntry[]): Set<string> {
 
 export function createCrew(options: CrewOptions): Crew {
   const { inbox, lead } = options;
-  const max = options.max ?? 3;
+  const max = options.max ?? runDefaults.crew.max;
   const names = crewToolNames(options.prefix);
   const text: CrewText = { ...defaultCrewText, ...options.text };
   let n = 0;
@@ -666,7 +669,7 @@ export function createCrew(options: CrewOptions): Crew {
       if (!st || st.kind !== TASK_KIND) return [];
       const entries = await inbox.history(id, {
         before: o.before ?? st.seq + 1,
-        limit: o.limit ?? 50,
+        limit: o.limit ?? runDefaults.timeline.limit,
       });
       const out: TimelineItem[] = [];
       for (const e of entries) {

@@ -6,6 +6,8 @@
  *
  * - A transient judge failure holds the stream (`later`), at most
  *   `retries` times in a row; any other failure, or the last retry, skips.
+ * - Streams are judged `concurrency` at a time. Cut off by the run (its
+ *   `screenTimeoutMs`), what is decided stands and the rest is `later`.
  * - Over `perHour` / `perDay` calls, streams are skipped without asking.
  *   With `store` the count outlives the process (`prefixKv(store,
  *   "screen/")`); without, it starts again at each start.
@@ -23,22 +25,27 @@ import {
   yes,
 } from "@rien7/agent-judge";
 import type { Screen, ScreenItem, ScreenVerdict } from "@rien7/agent-run";
+import { kitDefaults } from "./defaults.ts";
 import type { KeyValue } from "./types.ts";
 
 export interface JudgeScreenOptions {
   judge: Judge;
   /** What is worth a turn for this agent. */
   instructions: string;
-  /** The probability of yes that wakes; default 0.6. */
+  /** The probability of yes that wakes. Default: kitDefaults.judgeScreen.threshold. */
   threshold?: number;
-  /** Judge calls allowed; default 60 an hour, 500 a day. */
+  /** Judge calls allowed an hour. Default: kitDefaults.judgeScreen.perHour. */
   perHour?: number;
+  /** Judge calls allowed a day. Default: kitDefaults.judgeScreen.perDay. */
   perDay?: number;
   /** Where the calls of the last day are counted; default memory. */
   store?: KeyValue;
-  /** Holds after a transient failure before skipping; default 3, each `retryMs` (default 60 s). */
+  /** Holds after a transient failure before skipping, each `retryMs`. Default: kitDefaults.judgeScreen.retries. */
   retries?: number;
+  /** Default: kitDefaults.judgeScreen.retryMs. */
   retryMs?: number;
+  /** Judge calls at once within one screening. Default: kitDefaults.judgeScreen.concurrency. */
+  concurrency?: number;
   /** The question; default asks whether the agent should look now. */
   question?: string;
   onJudged?(
@@ -76,11 +83,11 @@ export function screenEvidence(item: ScreenItem) {
 }
 
 export function judgeScreen(o: JudgeScreenOptions): Screen {
-  const threshold = o.threshold ?? 0.6;
-  const perHour = o.perHour ?? 60;
-  const perDay = o.perDay ?? 500;
-  const retries = o.retries ?? 3;
-  const retryMs = o.retryMs ?? 60_000;
+  const threshold = o.threshold ?? kitDefaults.judgeScreen.threshold;
+  const perHour = o.perHour ?? kitDefaults.judgeScreen.perHour;
+  const perDay = o.perDay ?? kitDefaults.judgeScreen.perDay;
+  const retries = o.retries ?? kitDefaults.judgeScreen.retries;
+  const retryMs = o.retryMs ?? kitDefaults.judgeScreen.retryMs;
   const now = o.now ?? Date.now;
   let calls: number[] | null = null;
   const loaded = async (): Promise<number[]> => {
@@ -102,18 +109,24 @@ export function judgeScreen(o: JudgeScreenOptions): Screen {
       // An observer that throws is ignored.
     }
   };
+  const concurrency = Math.max(
+    1,
+    o.concurrency ?? kitDefaults.judgeScreen.concurrency,
+  );
   return async (items, signal) => {
-    const out: ScreenVerdict[] = [];
     const calls = await loaded();
-    for (const item of items) {
+    // Not reached before the run cut the screening off: screened again later.
+    const out: ScreenVerdict[] = items.map(() => ({ laterMs: retryMs }));
+    const one = async (i: number) => {
+      const item = items[i] as ScreenItem;
       const stream = item.item.stream;
       const t = now();
       while (calls.length && (calls[0] ?? 0) <= t - 24 * HOUR) calls.shift();
       const lastHour = calls.filter((c) => c > t - HOUR).length;
       if (lastHour >= perHour || calls.length >= perDay) {
         tell(stream, { limit: true, verdict: "skip" });
-        out.push("skip");
-        continue;
+        out[i] = "skip";
+        return;
       }
       calls.push(t);
       await o.store?.put("calls", calls).catch(() => undefined);
@@ -137,17 +150,35 @@ export function judgeScreen(o: JudgeScreenOptions): Screen {
         const verdict: ScreenVerdict =
           p !== null && p >= threshold ? "wake" : "skip";
         tell(stream, { judgment, verdict });
-        out.push(verdict);
+        out[i] = verdict;
       } catch (error) {
+        // Cut off by the run (a timeout) counts as a transient failure.
         const n = (failures.get(stream) ?? 0) + 1;
-        const hold = transientJudgeError(error) && n <= retries;
+        const hold =
+          (signal.aborted || transientJudgeError(error)) && n <= retries;
         if (hold) failures.set(stream, n);
         else failures.delete(stream);
         const verdict: ScreenVerdict = hold ? { laterMs: retryMs } : "skip";
         tell(stream, { error, verdict });
-        out.push(verdict);
+        out[i] = verdict;
       }
-    }
-    return out;
+    };
+    // At most `concurrency` calls at once; on abort, what is decided is returned (the rest stays `later`).
+    let next = 0;
+    const lanes = Array.from(
+      { length: Math.min(concurrency, items.length) },
+      async () => {
+        while (!signal.aborted && next < items.length) await one(next++);
+      },
+    );
+    const done = Promise.all(lanes);
+    await Promise.race([
+      done,
+      new Promise<void>((r) => {
+        if (signal.aborted) r();
+        signal.addEventListener("abort", () => r(), { once: true });
+      }),
+    ]);
+    return [...out];
   };
 }

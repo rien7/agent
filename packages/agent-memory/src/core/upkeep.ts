@@ -19,6 +19,7 @@
  */
 
 import { estimateTokens, type TokenRates } from "@rien7/agent-context/core";
+import { memoryDefaults } from "../defaults.ts";
 import type { MemoryBudget } from "./budget.ts";
 import { defaultLayout, type Layout } from "./catalog.ts";
 import { type GuardPolicy, guard, type Violation } from "./guard.ts";
@@ -101,10 +102,7 @@ export interface UpkeepPolicy {
   verifyBatch: number;
 }
 
-export const defaultUpkeepPolicy: UpkeepPolicy = {
-  evidenceTokens: 12_000,
-  verifyBatch: 40,
-};
+export const defaultUpkeepPolicy: UpkeepPolicy = memoryDefaults.upkeep;
 
 export interface PlanInput {
   id: string;

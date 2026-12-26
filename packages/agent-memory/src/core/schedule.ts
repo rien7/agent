@@ -21,6 +21,7 @@
  * Pure: no IO, no clock.
  */
 
+import { memoryDefaults } from "../defaults.ts";
 import type { Finding } from "./health.ts";
 import type { Checkpoint, Trigger } from "./upkeep.ts";
 
@@ -43,11 +44,7 @@ export interface SchedulePolicy {
   hintGrowth: number;
 }
 
-export const defaultSchedulePolicy: SchedulePolicy = {
-  level: "hint",
-  hintCooldownMs: 24 * 60 * 60_000,
-  hintGrowth: 0.25,
-};
+export const defaultSchedulePolicy: SchedulePolicy = memoryDefaults.schedule;
 
 export type SkipReason =
   | "running"

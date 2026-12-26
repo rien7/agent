@@ -26,7 +26,7 @@
 5. **During a turn: notices, not content.** New entries for the reader are batched for 300 ms and steered in as one notice (which streams, how many, how many wait on you), then marked told. Without steer, they wait for the next decision.
 6. **After a turn: the engine's idle point, then policies.** The first policy that answers wins.
    - `answerReminder` (on by default) reminds once when a turn ended with focused streams that waited on the reader and got neither a post nor `inbox_done`. A follow-up is never reminded again.
-   - `retryTransient` (on by default) resends the same turn for `rate_limited`, `overloaded`, `provider` and `runtime_exited`: at most 3 sends, after 30 s, 2 min, 5 min. The same id makes the engine replay the recorded text verbatim. Auth and quota failures are not retried.
+   - `retryTransient` (on by default) resends the same turn for `rate_limited`, `overloaded`, `provider` and `runtime_exited`: at most 3 sends, after 30 s, then 2 min. The same id makes the engine replay the recorded text verbatim. Auth and quota failures are not retried.
    - Posting the agent's last text on its behalf is not a default: that text is often its reasoning.
 7. **Stuck turns.**
    - A turn quiet for 15 min is stopped as `stalled`. The watchdog pauses while the runtime waits for an approval; `onApproval` hands the request to the host.
@@ -51,7 +51,7 @@ Entries not addressed to the agent (outside events, a group's other talk) can be
 - **Gathered.** A stream's screen items wait `screenWindowMs` (default 30 s) from when they were first seen, and are screened together, in one call. Quiet hours and `autoPerHour` hold them too, because a screened-in wake is an `auto` wake.
 - **`skip` marks them read for the reader.** `seen` moves past them, so they never pile up as unread. They stay in the record: `inbox_read before=` pages back through them, and recall finds them.
 - **Told once.** The stream's next turn, whatever woke it, gets one note with how many entries were let pass, up to which `#seq` and how to page back, plus the last `screenContext` of them (default 3).
-- **Failures.** A screen that fails or takes longer than `screenTimeoutMs` (default 10 s) gives `screenOnError` (default `skip`). The run emits `screened` with each stream's verdict and the error, and the kit's journal keeps these (`journal.screens()`).
+- **Failures.** A screen that fails gives `screenOnError` (default `skip`). One that takes longer than `screenTimeoutMs` (default 30 s, past the judge's own deadline) is aborted: what it has decided by then counts, and it can mark the rest `later`. One that still has not returned after `graceMs` gives `screenOnError` for every item. `judgeScreen` judges up to `concurrency` items at once (default 4); a call cut off by the abort counts as a transient failure. The run emits `screened` with each stream's verdict and the error, and the kit's journal keeps these (`journal.screens()`).
 - **Never screened:** a direct chat, a mention, a reply to the agent's own entry. Those wake as before, because `classify` sees `waiting`.
 
 `judgeScreen` in the kit makes a screen from a judge (`judge.md`).

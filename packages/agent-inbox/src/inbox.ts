@@ -37,6 +37,7 @@ import {
   type OutPart,
   splitText,
 } from "./channels.ts";
+import { inboxDefaults } from "./defaults.ts";
 import { project, type ViewEntry, view } from "./project.ts";
 import type { InboxStore, InboxTx } from "./store/types.ts";
 import {
@@ -181,9 +182,9 @@ export interface Page {
 }
 
 export interface ReadOptions {
-  /** Most entries; default 20. */
+  /** Most entries. Default: inboxDefaults.read.limit. */
   limit?: number;
-  /** Most characters of text; default 8000. A longer entry comes alone, cut. */
+  /** Most characters of text. A longer entry comes alone, cut. Default: inboxDefaults.read.maxChars. */
   maxChars?: number;
   /** Do not move `seen` (the caller commits it with `seen` once delivered). */
   peek?: boolean;
@@ -192,9 +193,9 @@ export interface ReadOptions {
 export interface EarlierOptions {
   /** Entries before this seq; default the reader's `seen` + 1 (what was read). */
   before?: number;
-  /** Most entries; default 20. */
+  /** Most entries. Default: inboxDefaults.earlier.limit. */
   limit?: number;
-  /** Most characters of text; default 8000. A longer entry comes alone, cut. */
+  /** Most characters of text. A longer entry comes alone, cut. Default: inboxDefaults.earlier.maxChars. */
   maxChars?: number;
 }
 
@@ -216,11 +217,11 @@ export interface Changes {
 }
 
 export interface ConsumeOptions {
-  /** Where a consumer the store has no position for starts; default `now` (only what comes next). */
+  /** Where a consumer the store has no position for starts; `now`: only what comes next. Default: inboxDefaults.consume.from. */
   from?: "now" | "start";
-  /** How often to look for entries without being told (other processes, retries); default 10 s. */
+  /** How often to look for entries without being told (other processes, retries). Default: inboxDefaults.consume.everyMs. */
   everyMs?: number;
-  /** Failures in a row on one entry before it is skipped; default 5. */
+  /** Failures in a row on one entry before it is skipped. Default: inboxDefaults.consume.maxFailures. */
   maxFailures?: number;
   /** A handler failed (`skipped`: it will not be retried). */
   onError?: (error: unknown, entry: Entry, skipped: boolean) => void;
@@ -259,9 +260,9 @@ export interface InboxOptions {
   now?: () => string;
   /** New entry ids; default random. */
   id?: () => string;
-  /** Waits between sync attempts (ms); the last repeats. Default 5 s, 30 s, 2 min, 10 min. */
+  /** Waits between sync attempts (ms); the last repeats. Default: inboxDefaults.inbox.backoff. */
   backoff?: readonly number[];
-  /** Attempts before a delivery fails; default 8. */
+  /** Attempts before a delivery fails. Default: inboxDefaults.inbox.maxAttempts. */
   maxAttempts?: number;
   /** Quick replies an entry offers in channels (`OutPart.actions`), from its body. */
   actions?: (entry: Entry) => OutAction[] | undefined;
@@ -306,13 +307,13 @@ export interface Inbox {
   tell(reader: string, stream: string, upTo: number): Promise<void>;
   /** Mark the stream done (and read) up to its last entry. */
   done(reader: string, stream: string): Promise<void>;
-  /** Send what is due to the channels given (others' deliveries wait). */
+  /** Send what is due to the channels given (others' deliveries wait). `limit` default: inboxDefaults.sync.limit. */
   sync(
     channels: readonly Channel[],
     options?: { limit?: number },
   ): Promise<SyncResult>;
   on(listener: (event: InboxEvent) => void): () => void;
-  /** The whole record in rev order, for the host (not a reader's view: no membership check). */
+  /** The whole record in rev order, for the host (not a reader's view: no membership check). `limit` default: inboxDefaults.changes.limit. */
   changes(options?: { after?: number; limit?: number }): Promise<Changes>;
   /** The last rev written. */
   head(): Promise<number>;
@@ -342,8 +343,8 @@ export function createInbox(options: InboxOptions): Inbox {
   const awaits = options.awaits ?? defaultAwaits;
   const now = options.now ?? (() => new Date().toISOString());
   const newId = options.id ?? randomId;
-  const backoff = options.backoff ?? [5_000, 30_000, 120_000, 600_000];
-  const maxAttempts = options.maxAttempts ?? 8;
+  const backoff = options.backoff ?? inboxDefaults.inbox.backoff;
+  const maxAttempts = options.maxAttempts ?? inboxDefaults.inbox.maxAttempts;
   const listeners = new Set<(e: InboxEvent) => void>();
   const pollMs = options.pollMs;
   /** Polling: the rev up to which `appended` was emitted, and revs this process emitted after it. */
@@ -534,8 +535,8 @@ export function createInbox(options: InboxOptions): Inbox {
     opts: ReadOptions,
   ): Promise<Page> {
     await member(tx, stream, reader);
-    const limit = opts.limit ?? 20;
-    const maxChars = opts.maxChars ?? 8000;
+    const limit = opts.limit ?? inboxDefaults.read.limit;
+    const maxChars = opts.maxChars ?? inboxDefaults.read.maxChars;
     const c = (await tx.cursor(reader, stream)) ?? zero(reader, stream);
     const raw = await tx.entries(stream, { after: c.seen, limit });
     const taken: Entry[] = [];
@@ -571,7 +572,7 @@ export function createInbox(options: InboxOptions): Inbox {
     const st = await tx.stream(id);
     if (!st) return null;
     const c = (await tx.cursor(reader, id)) ?? zero(reader, id);
-    const settle = st.settle ?? "read";
+    const settle = st.settle ?? inboxDefaults.stream.settle;
     const unread = await tx.count(id, c.seen, reader);
     const open = settle === "done" && (await tx.count(id, c.done, reader)) > 0;
     if (unread === 0 && !open) return null;
@@ -812,7 +813,7 @@ export function createInbox(options: InboxOptions): Inbox {
             const r = await tx.external(input.channel, input.chat, externalId);
             return r && r.stream === id ? r.seq : undefined;
           };
-          const kind = input.kind ?? "message";
+          const kind = input.kind ?? inboxDefaults.ingest.kind;
           const target = await local(input.target);
           if ((kind === "edit" || kind === "retract") && target === undefined)
             return { status: "ignored", reason: "unknown_target" };
@@ -871,7 +872,7 @@ export function createInbox(options: InboxOptions): Inbox {
               );
             }
           }
-          const kind = input.kind ?? "message";
+          const kind = input.kind ?? inboxDefaults.append.kind;
           for (const [name, seq] of [
             ["replyTo", input.replyTo],
             ["target", input.target],
@@ -968,8 +969,8 @@ export function createInbox(options: InboxOptions): Inbox {
         await member(tx, stream, reader);
         const c = (await tx.cursor(reader, stream)) ?? zero(reader, stream);
         const before = opts.before ?? c.seen + 1;
-        const limit = opts.limit ?? 20;
-        const maxChars = opts.maxChars ?? 8000;
+        const limit = opts.limit ?? inboxDefaults.earlier.limit;
+        const maxChars = opts.maxChars ?? inboxDefaults.earlier.maxChars;
         const raw = await tx.entries(stream, { before, limit, desc: true });
         const taken: Entry[] = [];
         let chars = 0;
@@ -1037,7 +1038,9 @@ export function createInbox(options: InboxOptions): Inbox {
       const byId = new Map(channels.map((c) => [c.id, c]));
       // Per chat, oldest first: an earlier entry is sent before a later one.
       const due = (
-        await store.transaction((tx) => tx.due(now(), opts.limit ?? 50))
+        await store.transaction((tx) =>
+          tx.due(now(), opts.limit ?? inboxDefaults.sync.limit),
+        )
       ).sort((a, b) =>
         a.stream === b.stream ? a.seq - b.seq : a.stream < b.stream ? -1 : 1,
       );
@@ -1063,14 +1066,17 @@ export function createInbox(options: InboxOptions): Inbox {
     changes: (opts = {}) =>
       store.transaction(async (tx) => {
         const after = opts.after ?? 0;
-        const entries = await tx.changes(after, opts.limit ?? 100);
+        const entries = await tx.changes(
+          after,
+          opts.limit ?? inboxDefaults.changes.limit,
+        );
         return { entries, through: entries.at(-1)?.rev ?? after };
       }),
 
     head: () => store.transaction((tx) => tx.head()),
 
     consume(name, handler, opts = {}) {
-      const maxFailures = opts.maxFailures ?? 5;
+      const maxFailures = opts.maxFailures ?? inboxDefaults.consume.maxFailures;
       let closed = false;
       let running: Promise<void> | null = null;
       let again = false;
@@ -1080,7 +1086,10 @@ export function createInbox(options: InboxOptions): Inbox {
         let pos = await store.transaction(async (tx) => {
           const at = await tx.position(name);
           if (at !== null) return at;
-          const start = opts.from === "start" ? 0 : await tx.head();
+          const start =
+            (opts.from ?? inboxDefaults.consume.from) === "start"
+              ? 0
+              : await tx.head();
           await tx.savePosition(name, start);
           return start;
         });
@@ -1129,7 +1138,7 @@ export function createInbox(options: InboxOptions): Inbox {
       });
       const timer = setInterval(
         () => void kick().catch(report),
-        opts.everyMs ?? 10_000,
+        opts.everyMs ?? inboxDefaults.consume.everyMs,
       );
       (timer as { unref?: () => void }).unref?.();
       return {

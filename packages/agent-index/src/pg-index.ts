@@ -10,15 +10,17 @@
  * Several indexes can share one database through `prefix`.
  */
 
+import { indexDefaults } from "./defaults.ts";
 import { likeEscape, type PgClient, type PgQueryable } from "./pg-client.ts";
 import { type AttrValue, type Hit, type SearchIndex, terms } from "./types.ts";
 
 export interface PgIndexOptions {
   client: PgClient;
-  /** Table name prefix (default "idx_"). Letters, digits and `_` only. */
+  /** Table name prefix. Letters, digits and `_` only. Default: indexDefaults.pg.prefix. */
   prefix?: string;
   /** Create `pg_trgm` and a GIN index on the text (needs the extension to be installable). */
   trigram?: boolean;
+  /** Default: `pg:<prefix>`. */
   id?: string;
 }
 
@@ -28,7 +30,7 @@ export async function createPgIndex(
   options: PgIndexOptions,
 ): Promise<SearchIndex> {
   const { client } = options;
-  const p = options.prefix ?? "idx_";
+  const p = options.prefix ?? indexDefaults.pg.prefix;
   if (!/^[a-z_][a-z0-9_]*$/i.test(p)) throw new Error(`invalid prefix: ${p}`);
   const doc = `${p}doc`;
   const chunk = `${p}chunk`;

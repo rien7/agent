@@ -328,6 +328,8 @@ export function storeContract(
       await tx.savePosition("c", 2);
       await tx.savePosition("c", 3);
       eq(await tx.position("c"), 3, "position saved");
+      await tx.savePosition("c", 1);
+      eq(await tx.position("c"), 3, "a position only moves forward");
     });
   });
 
