@@ -824,7 +824,10 @@ export function createContext(options: ContextOptions): ContextEngine {
       if (!registry) return { ok: false, error: "unknown_kind" };
       return registry.resolve(ref, {
         scope: { conversation: o.conversation },
-        budget: o.budget ?? contextDefaults.toolBudgets.card,
+        budget:
+          o.budget ??
+          options.toolBudgets?.card ??
+          contextDefaults.toolBudgets.card,
         ...(o.cursor === undefined ? {} : { cursor: o.cursor }),
       });
     },

@@ -97,18 +97,24 @@ export function toolCatalog<S>(options: CatalogOptions<S>): Catalog<S> {
         .filter((x) => x.score > 0)
         .sort((a, b) => b.score - a.score || a.t.name.localeCompare(b.t.name))
         .slice(0, options.hits ?? toolDefaults.catalog.hits);
+      const tools = scored.map((x) => entry(x.t));
       const schemas: Record<string, unknown> = {};
+      // Schemas take what the list leaves under the call's own limit.
+      const room = Math.min(
+        budget,
+        toolDefaults.tool.maxChars - JSON.stringify(tools).length - 64,
+      );
       let used = 0;
       for (const { t } of scored.slice(
         0,
         options.schemas ?? toolDefaults.catalog.schemas,
       )) {
         const j = JSON.stringify(schemaOf(t));
-        if (used + j.length > budget) continue;
+        if (used + j.length > room) continue;
         used += j.length;
         schemas[t.name] = schemaOf(t);
       }
-      return ok({ tools: scored.map((x) => entry(x.t)), schemas });
+      return ok({ tools, schemas });
     },
   });
 

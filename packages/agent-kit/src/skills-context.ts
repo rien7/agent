@@ -30,7 +30,7 @@ export function skillsCatalogSource(
   skills: SkillSource,
   o: { tool?: string; text?: SkillsText } = {},
 ): ContextSource {
-  const tool = o.tool ?? kitDefaults.skillsCatalog.tool;
+  const tool = o.tool ?? kitDefaults.skillRead.name;
   const text = o.text ?? defaultSkillsText;
   return {
     id: "skills",
