@@ -8,11 +8,12 @@
  * - A worker is another agent with its own run in chat mode on the task
  *   stream: the brief and later instructions are its turns' text, steered
  *   in while it works.
- * - The worker reports with `task_report`: `progress` (an event: shown, never
- *   wakes the lead), `question`, `done` with the result, `failed`. The last
- *   three wake the lead (`taskClassify`) without waiting on it
- *   (`taskAwaits`): what to tell the person, if anything, is the lead's
- *   call, and an open question stays in its task list until answered.
+ * - The worker reports with `task_report`: `progress`, `question`, `done`
+ *   with the result, `failed`. Reports are events, so they never wait on
+ *   anyone (any `awaits` works); `taskClassify` wakes the lead for the last
+ *   three. What to tell the person, if anything, is the lead's call, and an
+ *   open question stays in its task list until answered. A report other
+ *   than progress is held when the lead wrote since the worker last read.
  * - A worker whose turns end without a report is reminded once, then the
  *   task is failed for it. Done, failed and stopped tasks release their
  *   worker; at most `max` run at once, the rest queue.
@@ -25,8 +26,6 @@ import type {
   ContextSource,
 } from "@rien7/agent-context/core";
 import {
-  type Awaits,
-  defaultAwaits,
   type Inbox,
   type InboxItem,
   type InboxScope,
@@ -144,14 +143,6 @@ const reportOf = (e: { data?: Record<string, unknown> }) => {
   const r = e.data?.task;
   return typeof r === "string" ? r : undefined;
 };
-
-/** Reports never wait on the reader; other entries as `base` says. */
-export function taskAwaits(base: Awaits = defaultAwaits): Awaits {
-  return (entry, stream, reader) =>
-    stream.kind === TASK_KIND && reportOf(entry.body) !== undefined
-      ? false
-      : base(entry, stream, reader);
-}
 
 /** A worker's question, result or failure wakes the lead now; else as `base`. */
 export function taskClassify(
@@ -598,22 +589,37 @@ export function createCrew(options: CrewOptions): Crew {
               return fail("denied", "not working on a task");
             if (FINISHED.has(t.status))
               return fail("conflict", `${t.ref} is ${t.status}`);
-            const r = await inbox.append(t.id, {
-              author: t.worker,
-              kind: input.status === "progress" ? "event" : "message",
-              body: { text: input.text, data: { task: input.status } },
-            });
-            if (r.status === "held")
-              return fail(
-                "held",
-                "new instructions came since you last read; nothing was sent",
-                {
-                  retry: "fix_input",
-                  details: { entries: r.entries.map((e) => e.text) },
-                },
-              );
+            if (input.status !== "progress") {
+              const c = await inbox.cursor(t.worker, t.id);
+              const newer = (
+                await inbox.history(t.id, { after: c.seen, limit: 50 })
+              ).filter((e) => e.author.id !== t.worker && e.kind === "message");
+              if (newer.length > 0) {
+                await inbox.seen(t.worker, t.id, newer.at(-1)?.seq ?? c.seen);
+                return fail(
+                  "held",
+                  "new instructions came since you last read; nothing was sent",
+                  {
+                    retry: "fix_input",
+                    details: { entries: newer.map((e) => e.text) },
+                  },
+                );
+              }
+            }
+            const r = await inbox.append(
+              t.id,
+              {
+                author: t.worker,
+                kind: "event",
+                body: { text: input.text, data: { task: input.status } },
+              },
+              { basis: null },
+            );
             void changed(t.id);
-            return ok({ seq: r.entry.seq }, "Reported.");
+            return ok(
+              { seq: r.status === "held" ? null : r.entry.seq },
+              "Reported.",
+            );
           },
         }),
       ];

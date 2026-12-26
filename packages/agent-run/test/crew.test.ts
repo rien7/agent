@@ -9,12 +9,7 @@ import {
   type Stream,
 } from "@rien7/agent-inbox";
 import { invoke } from "@rien7/agent-tools";
-import {
-  type Crew,
-  createCrew,
-  taskAwaits,
-  taskClassify,
-} from "../src/crew.ts";
+import { type Crew, createCrew, taskClassify } from "../src/crew.ts";
 import { createRun, type Run } from "../src/index.ts";
 import { type ScriptedDriver, scriptedDriver } from "../src/testing.ts";
 
@@ -51,9 +46,7 @@ interface Worker {
 function rig(
   opts: { max?: number; inbox?: Inbox; workers?: Map<string, Worker> } = {},
 ) {
-  const inbox =
-    opts.inbox ??
-    createInbox({ store: createMemoryStore(), awaits: taskAwaits() });
+  const inbox = opts.inbox ?? createInbox({ store: createMemoryStore() });
   const workers = opts.workers ?? new Map<string, Worker>();
   const crew: Crew = createCrew({
     inbox,
@@ -263,7 +256,6 @@ describe("crew", () => {
   test("after a restart unfinished tasks get a worker again", async () => {
     const inbox = createInbox({
       store: createMemoryStore(),
-      awaits: taskAwaits(),
     });
     const first = rig({ inbox });
     await first.crew.start();
