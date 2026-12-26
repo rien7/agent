@@ -62,9 +62,16 @@ export interface Attached {
   close(): Promise<void>;
 }
 
+/**
+ * What the assembler knows about a conversation when it attaches it: a
+ * worker's task and profile, and whatever a profile adds (`session` for the
+ * oar adapter's session options, say). Adapters read what they understand.
+ */
+export type AttachMeta = Readonly<Record<string, unknown>>;
+
 /** How agents reach a runtime (oar, a scripted one, your own). */
 export interface RuntimeAdapter {
-  attach(conversation: string): Attached | Promise<Attached>;
+  attach(conversation: string, meta?: AttachMeta): Attached | Promise<Attached>;
 }
 
 /** What a plugin gets: the agent it is installed in, and ways to build more. */
@@ -105,6 +112,10 @@ export interface AgentPlugin {
 export interface AssembleSpec {
   agent: string;
   conversation: string;
+  /** Its own runtime; default the kit's. */
+  runtime?: RuntimeAdapter;
+  /** Passed to the runtime when it is attached. */
+  meta?: AttachMeta;
   plugins?: readonly AgentPlugin[];
   /** The turn running now, for tool scopes. */
   turn(): TurnScope | null;

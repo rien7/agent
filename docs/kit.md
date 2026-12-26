@@ -36,7 +36,17 @@ interface AgentPlugin { name: string; setup(ctx: PluginContext): PluginParts }
 Built in:
 
 - `memory({ store?, space?, index? })` gives notes as stable context, `memory_*` tools attributed to the turn, and notes readable by ref.
-- `crew({ max?, worker: { plugins? } })` adds the lead tools and the open-tasks block, and wakes the lead for reports. Each worker is assembled on the same runtime with only `task_report` plus its own plugins; `crew()` returns the `Crew` for a UI.
+- `crew({ … })` adds the lead tools and the open-tasks block, and wakes the lead for reports. Each worker is assembled with only `task_report` plus its plugins; `crew()` returns the `Crew` for a UI. Options:
+
+  | Option | What it changes |
+  | --- | --- |
+  | `profiles: { name: { description, runtime?, meta?, plugins?, recall? } }` | Kinds of worker. The lead picks one with `task_start({ profile })`; their descriptions are listed in the tool's description. A profile can run on its own runtime and pass `meta` to it, such as `session: { model }` for oar. The chosen profile is kept in the task's record. |
+  | `choose(input)` | the profile when the lead names none |
+  | `worker: { plugins?, recall?, member? }` | what every worker gets; its member in the task |
+  | `max` | workers at once (default 3); the rest queue |
+  | `wakeOn` | reports that wake the lead (default question, done, failed) |
+  | `prefix`, `text` | tool names; the reminder, resume and worker texts |
+  | `run` | worker run options; their `policies` come after the crew's report reminder, which always stays |
 - `reminders({ store?, stream?, clock? })` adds `remind`, `reminder_list` and `reminder_cancel`. A due reminder is written into the stream the turn was about, as a `system` clock, which wakes the agent. Reminders are kept in a `ReminderStore` (`memoryReminderStore`, `kvReminderStore`), so they survive restarts; overdue ones fire at start.
 
 Always on, and configurable:
@@ -58,9 +68,9 @@ agent.start() / close() / call(name, input) / tools / run / engine / on(listener
 assemble(kit, spec)   // the parts without a run: { engine, driver, source, tools, classify, policies, call, start, close }
 ```
 
-A `RuntimeAdapter` attaches a conversation: `{ host, driver(engine), setTools(tools), close() }`.
+A `RuntimeAdapter` attaches a conversation with optional `meta` (a worker's task and profile, plus what the profile adds): `{ host, driver(engine), setTools(tools), close() }`. `assemble` takes its own `runtime` and `meta`, so participants of one agent can run on different runtimes.
 
-- `oarAdapter` shares one `oarHost`, serves each conversation's tools over MCP (`serve: serveMcpTools`) into its session options, and closes the session and server on `close`.
+- `oarAdapter` passes `meta` to `sessionOptions(conversation, meta)` and lays `meta.session` over the result (a shallow merge). It shares one `oarHost`, serves each conversation's tools over MCP (`serve: serveMcpTools`) into its session options, and closes the session and server on `close`.
 - Tool names must be unique across plugins; a clash throws at assembly.
 
 See `examples/personal-agent`, about 110 lines on the kit: a chat, memory, reminders and a crew.
