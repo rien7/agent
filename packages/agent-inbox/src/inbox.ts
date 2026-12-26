@@ -26,6 +26,7 @@ import {
   type Channel,
   ChannelError,
   type ChannelTarget,
+  type OutAction,
   type OutPart,
   splitText,
 } from "./channels.ts";
@@ -45,13 +46,29 @@ import {
 } from "./types.ts";
 
 /** Whether `entry` expects an answer from `reader`. */
-export type Awaits = (entry: Entry, stream: Stream, reader: string) => boolean;
+/** Does `entry` expect `reader`? `replied`: the entry it replies to. */
+export type Awaits = (
+  entry: Entry,
+  stream: Stream,
+  reader: string,
+  replied?: Entry,
+) => boolean;
 
-export const defaultAwaits: Awaits = (entry, stream, reader) =>
-  entry.kind === "message" &&
-  entry.author.id !== reader &&
-  (stream.members.filter((m) => m.kind !== "system").length <= 2 ||
-    (entry.mentions ?? []).includes(reader));
+/**
+ * A message that mentions the reader, or, mentioning nobody, one in a
+ * two-party stream. A reply to a system member's entry (a card it posted)
+ * is for that member and whoever the entry mentions, unless the reply
+ * mentions the reader.
+ */
+export const defaultAwaits: Awaits = (entry, stream, reader, replied) => {
+  if (entry.kind !== "message" || entry.author.id === reader) return false;
+  const mentioned = (entry.mentions ?? []).includes(reader);
+  if (mentioned) return true;
+  if (replied?.author.kind === "system" && replied.author.id !== reader)
+    return (replied.mentions ?? []).includes(reader);
+  if (entry.mentions?.length) return false;
+  return stream.members.filter((m) => m.kind !== "system").length <= 2;
+};
 
 export type InboxErrorCode =
   | "not_found"
@@ -215,6 +232,8 @@ export interface InboxOptions {
   backoff?: readonly number[];
   /** Attempts before a delivery fails; default 8. */
   maxAttempts?: number;
+  /** Quick replies an entry offers in channels (`OutPart.actions`), from its body. */
+  actions?: (entry: Entry) => OutAction[] | undefined;
 }
 
 export interface Inbox {
@@ -435,7 +454,20 @@ export function createInbox(options: InboxOptions): Inbox {
     const recent = (await tx.entries(id, { after: c.seen, limit: 200 })).filter(
       (e) => e.author.id !== reader,
     );
-    const waitingOn = recent.filter((e) => awaits(e, st, reader));
+    const replied = new Map<number, Entry | null>();
+    for (const e of recent)
+      if (e.replyTo !== undefined && !replied.has(e.replyTo))
+        replied.set(e.replyTo, await tx.entry(id, e.replyTo));
+    const waitingOn = recent.filter((e) =>
+      awaits(
+        e,
+        st,
+        reader,
+        e.replyTo === undefined
+          ? undefined
+          : (replied.get(e.replyTo) ?? undefined),
+      ),
+    );
     let latest = recent.at(-1);
     if (!latest)
       latest = (
@@ -514,6 +546,8 @@ export function createInbox(options: InboxOptions): Inbox {
           const parts = splitText(entry.body.text, channel.limits.maxChars).map(
             (text): OutPart => ({ text }),
           );
+          if (options.actions && parts[0])
+            parts[0].actions = options.actions(entry) ?? [];
           await channel.edit(target, prep.targets, parts);
         } else {
           if (!channel.retract) return fail("unsupported");
@@ -534,6 +568,8 @@ export function createInbox(options: InboxOptions): Inbox {
         if (i === 0 && entry.body.attachments?.length)
           part.attachments = entry.body.attachments;
         if (i === 0 && prep.reply !== undefined) part.replyTo = prep.reply;
+        const actions = i === 0 ? options.actions?.(entry) : undefined;
+        if (actions?.length) part.actions = actions;
         const { externalId } = await channel.send(target, part, {
           key: `${entry.id}:${i}`,
         });

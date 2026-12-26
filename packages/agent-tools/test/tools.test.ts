@@ -490,3 +490,40 @@ describe("types", () => {
     });
   });
 });
+
+describe("holds", () => {
+  const send = defineTool({
+    name: "send",
+    description: "d",
+    input: s.object({}),
+    effect: "write",
+    run: () => ok("sent"),
+  });
+  test("a deny anywhere wins over a hold before it; the pending text is what the model reads; everyTime reaches the ask", async () => {
+    const asked: unknown[] = [];
+    const ask = async (r: { everyTime?: true }) => {
+      asked.push(r.everyTime);
+      return { pending: "asked a person" };
+    };
+    const hold = holdWhen<object>({
+      match: () => true,
+      reason: "confirm",
+      everyTime: true,
+    });
+    const deny = denyNames<object>([{ match: /send/, reason: "no sending" }]);
+    expect(
+      (await invoke(send, {}, { scope: {}, policies: [hold, deny], ask }))
+        .result,
+    ).toMatchObject({
+      ok: false,
+      error: { code: "denied", message: "no sending" },
+    });
+    expect(asked).toEqual([]);
+    const out = await invoke(send, {}, { scope: {}, policies: [hold], ask });
+    expect(out.result).toMatchObject({
+      ok: false,
+      error: { code: "held", message: "asked a person", retry: "later" },
+    });
+    expect(asked).toEqual([true]);
+  });
+});

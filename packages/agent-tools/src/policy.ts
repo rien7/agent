@@ -1,7 +1,8 @@
 /**
- * Policies: checks around every call, in order. `before` may let a call
- * through, deny it, or hold it for someone's answer (a confirmation); the
- * host's `ask` decides what holding means. `after` sees every outcome.
+ * Policies: checks around every call. `before` may let a call through, deny
+ * it, or hold it for someone's answer (a confirmation); the host's `ask`
+ * decides what holding means. A deny from any policy wins: holds are asked
+ * only when none denies, in order. `after` sees every outcome.
  *
  * Pure: no IO.
  */
@@ -20,7 +21,14 @@ export interface CallInfo {
 export type Verdict =
   | { allow: true }
   | { deny: string }
-  | { hold: { reason: string; details?: unknown } };
+  | {
+      hold: {
+        reason: string;
+        details?: unknown;
+        /** Ask every time: no lasting grant answers it. */
+        everyTime?: boolean;
+      };
+    };
 
 export interface ToolPolicy<S> {
   readonly id: string;
@@ -72,12 +80,19 @@ export function holdWhen<S>(options: {
   match: (tool: Tool<S>, call: CallInfo) => boolean;
   when?: (scope: S) => boolean;
   reason: string;
+  /** Ask every time: no lasting grant answers it. */
+  everyTime?: boolean;
 }): ToolPolicy<S> {
   return {
     id: "hold-when",
     before: (call, tool, scope) =>
       (!options.when || options.when(scope)) && options.match(tool, call)
-        ? { hold: { reason: options.reason } }
+        ? {
+            hold: {
+              reason: options.reason,
+              ...(options.everyTime ? { everyTime: true } : {}),
+            },
+          }
         : allow,
   };
 }

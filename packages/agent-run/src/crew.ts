@@ -18,9 +18,9 @@
  *   open question stays in its task list until answered. A report other
  *   than progress is held when the lead wrote since the worker last read.
  * - A worker whose turns end without a report is reminded once, then the
- *   task is failed for it. Not while it waits on a person's answer (an
- *   approval asked for it elsewhere, `ask_pending` in its stream): the task
- *   is `waiting` until the answer or the close. Done, failed and stopped tasks release their
+ * *   task is failed for it. Not while it waits on a person's answer asked
+ *   for it elsewhere (`taskWaiting` in its stream, until `taskResumed`):
+ *   the task is `waiting` meanwhile. Done, failed and stopped tasks release their
  *   worker; at most `max` run at once, the rest queue.
  * - After a restart, `start` picks up every unfinished task from the record.
  */
@@ -31,9 +31,6 @@ import type {
   ContextSource,
 } from "@rien7/agent-context/core";
 import {
-  answerOf,
-  askClosedOf,
-  askPendingOf,
   type Inbox,
   type InboxItem,
   type InboxScope,
@@ -226,14 +223,27 @@ export function taskClassify(
 
 const conversationOf = (task: string) => `task:${task}`;
 
-/** Asks for the worker still open, by the task stream's entries (oldest first). */
+/**
+ * Data for an entry in a task stream: its worker waits on an answer asked
+ * elsewhere (`id` names what it waits on), and when that wait is over.
+ * Whoever asks for it writes them; the crew only reads them.
+ */
+export const taskWaiting = (id: string) => ({ task_waiting: { id } });
+export const taskResumed = (id: string) => ({ task_resumed: { id } });
+
+const waitOf = (e: { data?: Record<string, unknown> }) =>
+  (e.data?.task_waiting as { id?: string } | undefined)?.id;
+const resumeOf = (e: { data?: Record<string, unknown> }) =>
+  (e.data?.task_resumed as { id?: string } | undefined)?.id;
+
+/** What the worker still waits on, by the task stream's entries (oldest first). */
 function waitingOn(entries: readonly ViewEntry[]): Set<string> {
   const open = new Set<string>();
   for (const e of entries) {
-    const p = askPendingOf(e);
-    if (p) open.add(p.ask);
-    const s = answerOf(e)?.ask ?? askClosedOf(e)?.ask;
-    if (s) open.delete(s);
+    const w = waitOf(e);
+    if (w) open.add(w);
+    const r = resumeOf(e);
+    if (r) open.delete(r);
   }
   return open;
 }
@@ -347,10 +357,10 @@ export function createCrew(options: CrewOptions): Crew {
     const off = inbox.on((ev) => {
       if (ev.kind !== "appended" || ev.stream.id !== id) return;
       const body = ev.entry.body;
-      const pending = askPendingOf(body);
-      const settled = answerOf(body)?.ask ?? askClosedOf(body)?.ask;
+      const pending = waitOf(body);
+      const settled = resumeOf(body);
       if (pending || settled) {
-        if (pending) asks.add(pending.ask);
+        if (pending) asks.add(pending);
         if (settled) asks.delete(settled);
         if (asks.size > 0) pendingStatus = "waiting";
         else if (pendingStatus === "waiting") pendingStatus = "running";

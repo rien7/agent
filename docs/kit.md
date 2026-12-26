@@ -38,15 +38,28 @@ A `BoundTool` is `{ tool, call(input, { signal?, callId? }) }` with all of that 
 
 ## Approvals through the inbox
 
-`inboxApprove({ inbox, who?, store?, onceMs?, member?, text? })` returns `{ approve, open(), close() }`, an `approve` that asks people through inbox asks (see "Asks are entries" in `inbox.md`):
+The inbox has no approvals (see decision 11 in `inbox.md`). An ask is an ordinary entry and the answer an ordinary reply; what was decided is read off the record when it is needed.
 
+**Asks** (`asks.ts`):
+- The ask is an `event` by a system member with `data.ask` (`AskData { id, for, kind, title, options, text?, who?, done?, tool?, home? }`). It mentions the member it is for, and its text lists the options, so it reads without buttons. `askActions` is the `createInbox({ actions })` that shows them as buttons.
+- The answer is a person's reply to it: an option's id or label (any case), or free text when the ask takes it (`readChoice`). `answerAsk` writes one for a button or a host's UI.
+- Who may answer: the ask's `who`, else the stream's people (`mayAnswer`). Agents never answer.
+- `decisionOf(ask, after, members)` is the first reply, in stream order, that is an answer by someone who may give it; else `closed` when the ask was edited closed, else `open`. Since the stream is ordered, the first answer wins without anyone holding a lock. `askAt(inbox, stream, seq)` and `asksIn(inbox, stream)` read it from an inbox.
+- The asker edits the ask when it ends: `done: "closed"` when nobody waits for it any more, `done: "answered"` with the outcome as its last line (display only). The edit takes the buttons away.
+
+**`inboxApprove({ inbox, who?, store?, onceMs?, waitMs?, member?, text? })`** returns `{ approve, open(), close() }`:
 - **Where.** In `request.where`, else the turn's stream. If nobody may answer there, the request is denied.
-- **Who.** `who(request, stream)`, else the stream's people. An approval is a person's call: agents never answer.
-- **Held tool calls do not wait.** A held call gets `pending` and fails `held`. The answer allows or refuses that same call once (for `onceMs`, default 1 h). The answer wakes the agent, which calls again. A second hold of the same call before the answer reuses the open ask. "Always" grants the tool to the request's `principal`, which defaults to the agent. Grants live in `store`.
-- **Runtime requests wait in the runtime.** The answer goes to the runtime. A request the runtime stops waiting on is closed.
-- **Asked elsewhere.** When the ask is not in the requester's own stream, that stream gets `ask_pending`, then the answer (which wakes the requester for a held call) or the close.
+- **Who.** `who(request, stream)`, else the stream's people.
+- **Held tool calls do not wait.** A held call fails `held`, and the model reads `text.held(reason)`: a person was asked; do not call again or work around it; you are told when they answer. The reply wakes the requester when the ask is in its own stream (a reply to a card is for whoever the card mentions). The agent calls again, and the decision is read from the record then: allowed or refused once, for `onceMs` (default 1 h). A second hold of the same call before the answer reuses the open ask. "Always" grants the tool to the request's `principal`, which defaults to the agent.
+- **`waitMs`** (default 0): wait this long for an answer before failing `held`, for when someone is right there. An answer inside the window lets the call through; a later one goes the usual way.
+- **`everyTime`** holds (`holdWhen({ everyTime: true })`): no "always" option, and no lasting grant answers them.
+- **Runtime requests wait in the runtime.** The decision goes to it as it arrives. A request the runtime stops waiting on is closed.
+- **Asked elsewhere.** When the ask is not in the requester's own stream, it records `home`. That stream gets a note while it waits and another when it is over: a message mentioning the requester for a held call, which wakes it; an event otherwise. A request's `waitMarks` adds data to both notes (a crew passes `taskWaiting` / `taskResumed`).
+- **State.** `store` keeps lasting grants and which ask stands for each held call: an index into the record. If it is lost, the call is asked again. Pass a durable one, such as the kit's `kv`. The runtime requests being waited on live in memory, as the runtime's wait does.
 
 Every ask is written by the `approvals` system member. Its text describes the mechanism (who asks, which tool, the masked input, the policy's reason) and every text can be replaced.
+
+**Deny wins.** `invoke` runs every policy's `before` first. A deny from any of them refuses the call, and holds are asked only when none denies.
 
 ## Plugins
 
@@ -94,7 +107,7 @@ Built in:
   | `profiles: { name: { description, runtime?, meta?, plugins?, recall?, toolPolicies? } }` | Kinds of worker. The lead picks one with `task_start({ profile })`; their descriptions are listed in the tool's description. A profile can run on its own runtime, pass `meta` to it (`session: { model }` for oar) and bind its workers with policies (`onlyEffects` for a read-only kind). The chosen profile is kept in the task's record. |
   | `choose(input)` | the profile when the lead names none |
   | `worker: { plugins?, recall?, toolPolicies?, approvals?, member? }` | what every worker gets; its member in the task |
-  | `approvals: "owner" \| "deny"` (worker or profile) | `owner` (default): the worker's holds and runtime requests go to the kit's `approve`, with the task's origin as `where`, `<lead>/crew/<profile>` as `principal` and the task as `context`. People decide in the stream the task came from, the worker waits (its task is `waiting`), and the lead sees the ask there. `deny`: refused without asking. There is no "lead" mode: an agent's approval is no approval. |
+  | `approvals: "owner" \| "deny"` (worker or profile) | `owner` (default): the worker's holds and runtime requests go to the kit's `approve`, with the task's origin as `where`, `<lead>/crew/<profile>` as `principal` and the task as `context`. People decide in the stream the task came from. The worker waits (its task is `waiting`, by `taskWaiting` / `taskResumed` in its stream), and the lead sees the ask there without being woken by it. `deny`: refused without asking. There is no "lead" mode: an agent's approval is no approval. |
   | `max` | workers at once (default 3); the rest queue |
   | `wakeOn` | reports that wake the lead (default question, done, failed) |
   | `prefix`, `text` | tool names; the reminder, resume and worker texts |

@@ -71,7 +71,7 @@ The numbers are defaults, carried over from agent-center and Raft; each is an op
   - At most `max` workers (default 3) run at once; the rest queue.
   - Done, failed and stopped tasks release their worker.
   - A worker whose turn ends without a report is reminded once; if it still has not reported, or its turn failed for good, the crew fails the task (an event by `crew`).
-  - Not while it waits on a person: an `ask_pending` in the task stream makes the task `waiting` (no reminder, no failure, `[waiting, …]` in the lead's list) until the answer or the close arrives there.
+  - Not while it waits on a person: an entry with `taskWaiting(id)` as its data in the task stream makes the task `waiting` (no reminder, no failure, `[waiting, …]` in the lead's list) until one with `taskResumed(id)` arrives there. Whoever asks for the worker writes them (the kit's approvals do); the crew only reads them.
   - `start()` picks up unfinished tasks after a restart. A worker with nothing to wake it is told the task was interrupted.
 
 Options:

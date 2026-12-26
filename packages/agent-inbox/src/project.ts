@@ -62,6 +62,7 @@ export function project(entries: readonly Entry[]): ViewEntry[] {
           t.text = e.body.text;
           t.edited = true;
           if (e.body.attachments) t.attachments = e.body.attachments;
+          if (e.body.data) t.data = e.body.data;
         } else {
           t.text = "";
           t.retracted = true;
