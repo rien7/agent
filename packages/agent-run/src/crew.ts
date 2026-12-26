@@ -71,7 +71,46 @@ export interface Task {
   lastAt: string;
   /** The last report's text. */
   last?: string;
+  /** The worker profile it was started with. */
+  profile?: string;
 }
+
+/** What the crew says; every text can be replaced. */
+export interface CrewText {
+  /** A worker's turn ended without a report. */
+  reminder(names: CrewToolNames): string;
+  /** A worker resumes after a restart. */
+  resume: string;
+  /** A worker's stable context: its task and how to report. */
+  worker(task: Task, names: CrewToolNames): string;
+}
+
+export interface CrewToolNames {
+  start: string;
+  send: string;
+  stop: string;
+  list: string;
+  report: string;
+}
+
+export function crewToolNames(prefix = ""): CrewToolNames {
+  return {
+    start: `${prefix}task_start`,
+    send: `${prefix}task_send`,
+    stop: `${prefix}task_stop`,
+    list: `${prefix}task_list`,
+    report: `${prefix}task_report`,
+  };
+}
+
+export const defaultCrewText: CrewText = {
+  reminder: (n) =>
+    `The turn ended without a report. Report with ${n.report}: done with the result, failed if it cannot be done, question if you need an answer, or progress and go on.`,
+  resume:
+    "This task was interrupted (a restart). Continue it: check what is already done before doing anything again.",
+  worker: (t, n) =>
+    `You work on one task, ${t.ref}: ${t.title}. The task's messages are your instructions; they come from the agent that gave it. You reach nobody else, and nobody else reaches you. Report with ${n.report}: progress as you go, question when you need an answer (then end your turn), done with the complete result, failed when it cannot be done.`,
+};
 
 /** What the host builds for one worker: its runtime side. */
 export interface WorkerParts {
@@ -100,7 +139,7 @@ export interface CrewOptions {
   max?: number;
   /** The worker member of a task; default `{ id: "worker:<task>", kind: "agent" }`. */
   worker?: (task: string) => Member;
-  /** More options for worker runs (wake, watchdog…). */
+  /** More options for worker runs (wake, watchdog…). Their `policies` come after the crew's own reminder. */
   run?: Partial<
     Omit<
       RunOptions,
@@ -108,6 +147,13 @@ export interface CrewOptions {
     >
   >;
   id?: () => string;
+  /** Worker profiles the lead may choose from at `task_start` (name → what it is good for). */
+  profiles?: Readonly<Record<string, { description: string }>>;
+  /** The profile when the lead names none; default none. */
+  choose?: (input: { title: string; brief: string }) => string | undefined;
+  /** Tool name prefix; default none. */
+  prefix?: string;
+  text?: Partial<CrewText>;
 }
 
 export type CrewEvent =
@@ -119,7 +165,11 @@ export interface Crew {
   start(): Promise<void>;
   /** Stop every worker (tasks stay as they are, for the next start). */
   close(): Promise<void>;
-  create(input: { title: string; brief: string }): Promise<Task>;
+  create(input: {
+    title: string;
+    brief: string;
+    profile?: string;
+  }): Promise<Task>;
   /** A message from the lead to the worker. */
   send(task: string, text: string): ReturnType<Inbox["append"]>;
   stop(task: string, reason?: string): Promise<void>;
@@ -144,14 +194,16 @@ const reportOf = (e: { data?: Record<string, unknown> }) => {
   return typeof r === "string" ? r : undefined;
 };
 
-/** A worker's question, result or failure wakes the lead now; else as `base`. */
+/** A worker's reports in `on` (default question, done, failed) wake the lead now; else as `base`. */
 export function taskClassify(
   base: (item: InboxItem) => WakeClass = defaultWakePolicy.classify,
+  on: readonly Report[] = ["question", "done", "failed"],
 ): (item: InboxItem) => WakeClass {
+  const wakes = new Set<string>(on);
   return (item) => {
     if (item.kind === TASK_KIND && item.unread > 0 && item.latest) {
       const r = reportOf(item.latest);
-      if (r === "question" || r === "done" || r === "failed") return "person";
+      if (r !== undefined && wakes.has(r)) return "person";
     }
     return base(item);
   };
@@ -162,6 +214,8 @@ const conversationOf = (task: string) => `task:${task}`;
 export function createCrew(options: CrewOptions): Crew {
   const { inbox, lead } = options;
   const max = options.max ?? 3;
+  const names = crewToolNames(options.prefix);
+  const text: CrewText = { ...defaultCrewText, ...options.text };
   let n = 0;
   const newId =
     options.id ??
@@ -224,6 +278,8 @@ export function createCrew(options: CrewOptions): Crew {
       lastAt: st.lastAt ?? first?.at ?? "",
     };
     if (last !== undefined) task.last = last;
+    const profile = first?.data?.profile;
+    if (typeof profile === "string") task.profile = profile;
     return task;
   }
 
@@ -267,7 +323,7 @@ export function createCrew(options: CrewOptions): Crew {
       end.outcome === "completed" &&
       end.turn.reason !== "follow_up" &&
       pendingStatus === "running"
-        ? { note: REPORT_REMINDER }
+        ? { note: text.reminder(names) }
         : null;
     let pendingStatus: TaskStatus = task.status;
     run = createRun({
@@ -280,7 +336,7 @@ export function createCrew(options: CrewOptions): Crew {
       chat: id,
       ...(parts.source ? { source: parts.source } : {}),
       ...(parts.store ? { store: parts.store } : {}),
-      policies: options.run?.policies ?? [remind, retryTransient()],
+      policies: [remind, ...(options.run?.policies ?? [retryTransient()])],
     });
     const r = run;
     // The status reports move, for the reminder.
@@ -338,7 +394,7 @@ export function createCrew(options: CrewOptions): Crew {
       if (st && c.seen >= st.seq)
         await inbox.append(
           id,
-          { author: CREW.id, body: { text: RESUME } },
+          { author: CREW.id, body: { text: text.resume } },
           { basis: null },
         );
     }
@@ -426,7 +482,14 @@ export function createCrew(options: CrewOptions): Crew {
       }
     },
 
-    async create({ title, brief }) {
+    async create({ title, brief, profile: asked }) {
+      const profile = asked ?? options.choose?.({ title, brief });
+      if (
+        profile !== undefined &&
+        options.profiles &&
+        !Object.hasOwn(options.profiles, profile)
+      )
+        throw new Error(`no profile ${profile}`);
       const id = `task-${newId()}`;
       const worker = workerOf(id);
       await inbox.saveStream({
@@ -438,7 +501,13 @@ export function createCrew(options: CrewOptions): Crew {
       });
       await inbox.append(
         id,
-        { author: lead, body: { text: brief } },
+        {
+          author: lead,
+          body: {
+            text: brief,
+            ...(profile === undefined ? {} : { data: { profile } }),
+          },
+        },
         { basis: null },
       );
       queue.push(id);
@@ -486,27 +555,69 @@ export function createCrew(options: CrewOptions): Crew {
     get: (task) => get(taskId(task)),
 
     leadTools() {
+      const profiles = options.profiles ?? {};
+      const listed = Object.entries(profiles);
+      const description = `Hand a piece of work to a new worker. It runs on its own while you go on; you are told when it asks something, finishes or fails, and tell the person what they need to know. The brief is all the worker knows: include what it needs. Returns the task ref.${
+        listed.length
+          ? ` Workers come in profiles: ${listed.map(([k, v]) => `${k} (${v.description})`).join("; ")}.`
+          : ""
+      }`;
+      const start = async (
+        input: { title: string; brief: string; profile?: string },
+        scope: InboxScope,
+      ) => {
+        const denied = leadOnly(scope);
+        if (denied) return denied;
+        if (
+          input.profile !== undefined &&
+          !Object.hasOwn(profiles, input.profile)
+        )
+          return fail("invalid_input", `no profile ${input.profile}`, {
+            issues: [
+              {
+                path: "profile",
+                message: `one of ${Object.keys(profiles).join(", ")}`,
+              },
+            ],
+          });
+        const t = await crew.create(input);
+        return ok(t, `Started ${t.ref} (${t.status}).`);
+      };
+      const title = s.string({ min: 1 }).describe("A short name for the task.");
+      const brief = s
+        .string({ min: 1 })
+        .describe("What to do, with everything needed to do it.");
+      const startTool = () =>
+        listed.length
+          ? defineTool({
+              name: names.start,
+              description,
+              input: s.object({
+                title,
+                brief,
+                profile: s
+                  .enum(Object.keys(profiles) as [string, ...string[]])
+                  .describe(
+                    "Which kind of worker; default as the host decides.",
+                  )
+                  .optional(),
+              }),
+              effect: "write",
+              run: (input, ctx: { scope: InboxScope }) =>
+                start(input, ctx.scope),
+            })
+          : defineTool({
+              name: names.start,
+              description,
+              input: s.object({ title, brief }),
+              effect: "write",
+              run: (input, ctx: { scope: InboxScope }) =>
+                start(input, ctx.scope),
+            });
       return [
+        startTool(),
         defineTool({
-          name: "task_start",
-          description:
-            "Hand a piece of work to a new worker. It runs on its own while you go on; you are told when it asks something, finishes or fails, and tell the person what they need to know. The brief is all the worker knows: include what it needs. Returns the task ref.",
-          input: s.object({
-            title: s.string({ min: 1 }).describe("A short name for the task."),
-            brief: s
-              .string({ min: 1 })
-              .describe("What to do, with everything needed to do it."),
-          }),
-          effect: "write",
-          run: async (input, ctx) => {
-            const denied = leadOnly(ctx.scope);
-            if (denied) return denied;
-            const t = await crew.create(input);
-            return ok(t, `Started ${t.ref} (${t.status}).`);
-          },
-        }),
-        defineTool({
-          name: "task_send",
+          name: names.send,
           description:
             "Send a task's worker more instructions, or the answer to its question.",
           input: s.object({
@@ -531,7 +642,7 @@ export function createCrew(options: CrewOptions): Crew {
           },
         }),
         defineTool({
-          name: "task_stop",
+          name: names.stop,
           description: "Stop a task: its worker is ended.",
           input: s.object({
             task: s.string().describe("The task ref (inbox:stream/<id>)."),
@@ -549,7 +660,7 @@ export function createCrew(options: CrewOptions): Crew {
           },
         }),
         defineTool({
-          name: "task_list",
+          name: names.list,
           description:
             "List tasks: open ones, or all with `all`. A task's whole exchange reads with inbox_read on its ref.",
           input: s.object({ all: s.boolean().optional() }),
@@ -574,7 +685,7 @@ export function createCrew(options: CrewOptions): Crew {
     workerTools() {
       return [
         defineTool({
-          name: "task_report",
+          name: names.report,
           description:
             "Report on your task to the one who gave it. `progress`: where you are (does not interrupt). `question`: something you need answered; then end your turn, the answer comes as a message. `done`: the result, complete: it is all they get. `failed`: why it cannot be done.",
           input: s.object({
@@ -665,7 +776,7 @@ export function createCrew(options: CrewOptions): Crew {
               id: "crew.task",
               source: "crew",
               delivery: "stable",
-              text: `You work on one task, ${t.ref}: ${t.title}. The task's messages are your instructions; they come from the agent that gave it. You reach nobody else, and nobody else reaches you. Report with task_report: progress as you go, question when you need an answer (then end your turn), done with the complete result, failed when it cannot be done.`,
+              text: text.worker(t, names),
               ref: t.ref,
             },
           ];
@@ -680,12 +791,6 @@ export function createCrew(options: CrewOptions): Crew {
   };
   return crew;
 }
-
-const RESUME =
-  "This task was interrupted (a restart). Continue it: check what is already done before doing anything again.";
-
-const REPORT_REMINDER =
-  "The turn ended without a report. Report with task_report: done with the result, failed if it cannot be done, question if you need an answer, or progress and go on.";
 
 function duration(ms: number): string {
   const m = Math.max(0, Math.round(ms / 60_000));

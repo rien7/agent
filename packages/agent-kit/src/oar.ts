@@ -15,14 +15,19 @@ import type { ContextEngine } from "@rien7/agent-context";
 import { oarHost } from "@rien7/agent-context/oar";
 import { oarDriver } from "@rien7/agent-run/oar";
 import { toHostTools } from "@rien7/agent-tools/oar";
-import type { Attached, BoundTool, RuntimeAdapter } from "./types.ts";
+import type {
+  Attached,
+  AttachMeta,
+  BoundTool,
+  RuntimeAdapter,
+} from "./types.ts";
 
 export interface OarAdapterOptions {
   runtime: Runtime;
   installation: AvailableInstallation;
   declaration: SessionCapabilityDeclaration;
-  /** A conversation's session options (cwd, model…); its MCP servers are added. */
-  sessionOptions(conversation: string): SessionOptions;
+  /** A conversation's session options (cwd, model…); `meta.session` (a profile's) is laid over them, then its MCP servers are added. */
+  sessionOptions(conversation: string, meta?: AttachMeta): SessionOptions;
   /** Serve tools over MCP; absent: sessions get none (tools are still callable). */
   serve?: (o: { name: string; tools: HostTool[] }) => Promise<ServedMcpTools>;
   /** The MCP server's name in sessions; default "agent". */
@@ -33,6 +38,7 @@ export interface OarAdapterOptions {
 
 export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
   const served = new Map<string, ServedMcpTools>();
+  const metas = new Map<string, AttachMeta | undefined>();
   const host = oarHost({
     runtime: o.runtime,
     installation: o.installation,
@@ -40,7 +46,12 @@ export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
     ...(o.prefer ? { prefer: o.prefer } : {}),
     ...(o.window === undefined ? {} : { window: o.window }),
     options: (conversation) => {
-      const base = o.sessionOptions(conversation);
+      const meta = metas.get(conversation);
+      const over = meta?.session;
+      const base: SessionOptions = {
+        ...o.sessionOptions(conversation, meta),
+        ...(over && typeof over === "object" ? (over as SessionOptions) : {}),
+      };
       const s = served.get(conversation);
       return s
         ? { ...base, mcpServers: [...(base.mcpServers ?? []), s.server] }
@@ -50,7 +61,8 @@ export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
   const hostTools = (tools: readonly BoundTool[]): HostTool[] =>
     tools.flatMap((b) => toHostTools([b.tool], { scope: () => b.scope() }));
   return {
-    attach(conversation): Attached {
+    attach(conversation, meta): Attached {
+      metas.set(conversation, meta);
       let engine: ContextEngine | null = null;
       return {
         host,
@@ -76,6 +88,7 @@ export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
           if (session) await host.close(session).catch(() => undefined);
           await served.get(conversation)?.close();
           served.delete(conversation);
+          metas.delete(conversation);
         },
       };
     },

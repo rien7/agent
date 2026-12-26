@@ -7,12 +7,14 @@
 import type { Surface } from "@rien7/agent-context/core";
 import { type ScriptedHost, scriptedHost } from "@rien7/agent-context/testing";
 import { type ScriptedDriver, scriptedDriver } from "@rien7/agent-run/testing";
-import type { BoundTool, RuntimeAdapter } from "./types.ts";
+import type { AttachMeta, BoundTool, RuntimeAdapter } from "./types.ts";
 
 export interface ScriptedConversation {
   host: ScriptedHost;
   driver: ScriptedDriver;
   tools: readonly BoundTool[];
+  /** What it was attached with. */
+  meta: AttachMeta | undefined;
   closed: boolean;
   /** Texts sent to the runtime, in order. */
   sent(): string[];
@@ -33,12 +35,13 @@ const SURFACE: Surface = {
 export function scriptedAdapter(surface: Surface = SURFACE): ScriptedAdapter {
   const a: ScriptedAdapter = {
     conversations: new Map(),
-    attach(conversation) {
+    attach(conversation, meta) {
       const host = scriptedHost(surface);
       const c: ScriptedConversation = {
         host,
         driver: scriptedDriver(),
         tools: [],
+        meta,
         closed: false,
         sent: () => host.sends.map((x) => x.text),
       };
