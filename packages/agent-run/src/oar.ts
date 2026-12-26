@@ -6,6 +6,9 @@
  *
  * On binding to a new session the driver replays that session's retained
  * events first, so a turn that ended before the bind is not missed.
+ *
+ * A turn the runtime runs without a send of ours shows as `turn_active`
+ * while no turn is open: the driver reports it as `runtime_turn`.
  */
 
 import type { Event, Session } from "@botiverse/oar";
@@ -53,6 +56,31 @@ export function driverEvent(e: Event): DriverEvent | null {
       return e.reason === undefined
         ? { kind: "exited" }
         : { kind: "exited", reason: e.reason };
+    // Only background work matters: a foreground task ends inside its own turn.
+    case "task_started":
+      return e.background && !e.ambient
+        ? {
+            kind: "task_started",
+            taskId: e.taskId,
+            type: e.taskType,
+            ...(e.description ? { title: e.description } : {}),
+          }
+        : { kind: "activity" };
+    case "task_updated":
+      return e.background
+        ? {
+            kind: "task_started",
+            taskId: e.taskId,
+            ...(e.description ? { title: e.description } : {}),
+          }
+        : { kind: "activity" };
+    case "task_ended":
+      return {
+        kind: "task_ended",
+        taskId: e.taskId,
+        status: e.status,
+        ...(e.summary ? { summary: e.summary } : {}),
+      };
     case "turn_started":
     case "control_rejected":
       return null;
@@ -95,9 +123,19 @@ export function oarDriver(options: OarDriverOptions): Driver {
       if (!id) return;
       const session = options.live(id);
       if (!session) return;
+      // Whether a turn is open in this session: ours from its prompt, else the runtime's own.
+      let open = false;
       const off = session.events(
         (e) => {
+          if (e.agentPath.length === 0) {
+            if (e.kind === "turn_started") open = true;
+            else if (e.kind === "turn_active" && !open) {
+              open = true;
+              emit({ kind: "runtime_turn" });
+            }
+          }
           const d = driverEvent(e);
+          if (d?.kind === "turn_ended" || d?.kind === "exited") open = false;
           if (d) emit(d.kind === "usage" ? { ...d, session: id } : d);
         },
         { cursor: { sessionId: session.id, afterSeq: -1 } },

@@ -11,7 +11,7 @@
 
 ## Decisions
 
-1. **One way in.** Everything that wakes the agent is an inbox entry: people's messages, a worker's report, a rule firing, a card's answer. The run has no `deliver(text)`, so waking is decided in one place, and every input is in the record and survives a restart.
+1. **One way in.** Everything that reaches the agent from outside is an inbox entry: people's messages, a worker's report, a rule firing, a card's answer. The run has no `deliver(text)`, so waking is decided in one place, and every input is in the record and survives a restart. The agent's own unfinished work is not outside and does not go through the inbox. The run carries it, in its store: a follow-up a turn policy asks for, the resend of a failed turn, and background work in the runtime (decision 10).
 2. **One run per agent.** One reader, one context conversation, one session at a time, so context across streams is continuous. A worker is another agent, with its own run.
 3. **Waking is a pure function.** `decide(items, state, now, policy)` returns a wake (its focus and reason), when to decide again, and the streams it parks.
    - Each item is `person`, `auto` or `never` by `classify`. Default: waiting on you → `person`, otherwise `never`.
@@ -32,9 +32,16 @@
    - A turn quiet for 15 min is stopped as `stalled`. The watchdog pauses while the runtime waits for an approval; `onApproval` hands the request to the host.
    - `stop()` aborts. An abort that does not end the turn within 3 s replaces the session, as does a runtime that exited.
 8. **Recovery.**
-   - Only the turn in flight and the wake memory are stored (`RunStore`); everything else is in the inbox.
+   - Only the turn in flight, the wake memory and the runtime's background work are stored (`RunStore`); everything else is in the inbox.
    - After a restart, a committed turn is resent once with its id. An unconfirmed one is dropped: its entries are still unread.
 9. **Background work.** `background(name, task)` runs while idle, such as memory upkeep. A due turn aborts it, gives it 3 s, then replaces the session.
+10. **The runtime's own work.** A runtime can work beside a turn: a command or sub-agent in the background that outlives the turn that started it.
+    - **A turn is whatever the runtime runs.** A turn the runtime begins itself, without a send (`runtime_turn` from the driver; oar's `turn_active` while no turn is open), is the run's turn like any other: `reason: "runtime"`, `native: true`, with the tools' scope, the watchdog, the policies and the journal. It is never resent, because there is no text of ours to send again.
+    - **Ending work owes a turn.** The run tracks the background tasks it saw start (`task_started`; foreground and ambient ones are left out, since they end inside their turn). When one ends (`task_ended`), a turn is owed for it. **Any turn that begins after that pays it.** If the runtime brings the work back itself, its own turn pays it. If it does not, after `quietMs` the run begins a `runtime` turn that says what ended (`runtimeText`). A turn begun for something else also says it. The results themselves come from the runtime's own tools.
+    - **A restart loses running work.** The tasks and what is owed are in the run's store. Tasks still running when the run starts again died with the runtime process, so the next turn says they were lost.
+    - **Limits.**
+      - Work that ends while a turn is running is still owed afterwards: whether the runtime told the model in that turn differs by runtime, so the run cannot tell. At worst there is one extra turn; nothing is missed.
+      - A runtime that reports neither its own turns nor its tasks gets none of this: what it does on its own is invisible to the run.
 
 The numbers are defaults, carried over from agent-center and Raft; each is an option.
 
@@ -112,7 +119,7 @@ run.focus()        // for inboxSource({ focus: () => run.focus() })
 run.background(name, task) / current() / on(listener)
 ```
 
-- **Driver port:** `{ bind, events, steer(text, images?), abort, close }`. It reports `activity`, `turn_ended`, `approval`, `approval_answered`, `exited` and `usage` for the root agent. `usage` is a running total since the session was opened here, tagged with the `session`. oar's `total` is used where the runtime has one, because it covers sub-agents; otherwise the root's `tokens`.
+- **Driver port:** `{ bind, events, steer(text, images?), abort, close }`. It reports `activity`, `turn_ended`, `approval`, `approval_answered`, `exited`, `usage`, `runtime_turn`, `task_started` and `task_ended` for the root agent. `usage` is a running total since the session was opened here, tagged with the `session`. oar's `total` is used where the runtime has one, because it covers sub-agents; otherwise the root's `tokens`.
 - **Usage and time.** The run takes each session's growth past its last total. It emits that as `usage` events (`turn: null` between turns), and sums it per turn into `TurnEnd.usage`. `TurnEnd.ms` is the time from the send to the end. `addUsage(a, b)` adds two counts.
   - `/oar` has `oarDriver({ engine, live, conversation })`. It follows the engine's current session, and on a new session it replays that session's retained events, so a turn that ended before the bind is not missed.
   - `/testkit` has `driverContract`; `/testing` has `scriptedDriver`.

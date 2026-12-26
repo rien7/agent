@@ -2,7 +2,9 @@
  * The run: one agent's loop. It reads as one inbox reader, through one
  * context conversation, one runtime session at a time, one turn at a time.
  *
- * Everything that wakes the agent is an inbox entry; there is no side door.
+ * Everything that reaches the agent from outside is an inbox entry; there is
+ * no side door. Its own unfinished work (a follow-up, a resend, background
+ * work in the runtime) is the run's, kept in its store.
  *
  * 1. Wake: on new entries and on timers, `decide` (pure) says whether to
  *    start a turn and which streams it is about (its focus).
@@ -35,6 +37,7 @@ import {
   memoryRunStore,
   type RunRecord,
   type RunStore,
+  type TaskEnd,
   type Turn,
 } from "./store.ts";
 import {
@@ -189,6 +192,14 @@ export type RunEvent =
   | { kind: "turn_ended"; end: TurnEnd; next: FollowUp | null }
   | { kind: "stalled"; turn: Turn }
   | { kind: "parked"; streams: string[] }
+  /** The runtime's background work: `ended` owes the agent a turn about it (any turn that begins after it pays it). */
+  | {
+      kind: "task";
+      state: "started" | "ended";
+      taskId: string;
+      status?: TaskEnd["status"];
+      summary?: string;
+    }
   /** Tokens used since the last report: in a turn, or between turns (`turn` null: a compaction, a background job). */
   | { kind: "usage"; turn: Turn | null; tokens: Tokens }
   | { kind: "recovered"; turn: Turn; action: "resend" | "dropped" | "gave_up" }
@@ -260,6 +271,8 @@ export interface RunOptions {
     request: { requestId: string; type: string },
     turn: Turn | null,
   ) => void;
+  /** What a turn is told about background work that ended (or was lost to a restart). */
+  runtimeText?: (ended: readonly TaskEnd[]) => string;
   /** A turn quiet this long is stopped as stalled; default 15 min. */
   watchdogMs?: number;
   /** New entries during a turn are told after this long, together; default 300 ms. */
@@ -293,6 +306,14 @@ export interface Run {
 }
 
 type Timer = ReturnType<typeof setTimeout>;
+
+export const defaultRuntimeText = (ended: readonly TaskEnd[]): string => {
+  const lines = ended.map(
+    (e) =>
+      `- ${e.taskId}: ${e.status === "lost" ? "lost: the runtime restarted while it ran, so its result is gone" : e.status}${e.summary ? `: ${e.summary}` : ""}`,
+  );
+  return `Background work you started has ended:\n${lines.join("\n")}\nIts results are with your runtime's own tools.`;
+};
 
 const defaultImage = (a: Attachment): RunImage | null =>
   a.mediaType?.startsWith("image/") && a.uri.startsWith("/")
@@ -392,7 +413,17 @@ export function createRun(options: RunOptions): Run {
       Math.max(0, ms),
     );
   };
-  const save = () => store.put({ turn, wake } satisfies RunRecord);
+  // The runtime's background work, and what ended since the last turn began.
+  const tasks: NonNullable<RunRecord["tasks"]> = {};
+  let owed: RunRecord["owed"];
+  const save = () =>
+    store.put({
+      turn,
+      wake,
+      ...(Object.keys(tasks).length > 0 ? { tasks } : {}),
+      ...(owed ? { owed } : {}),
+    } satisfies RunRecord);
+  const runtimeText = options.runtimeText ?? defaultRuntimeText;
 
   function pump() {
     if (closed || !started) return;
@@ -440,6 +471,26 @@ export function createRun(options: RunOptions): Run {
       wake = park(wake, d.park);
       emit({ kind: "parked", streams: d.park.map((p) => p.stream) });
       await save();
+    }
+    if (!d.wake && owed) {
+      const at = owed.since + policy.quietMs;
+      if (at <= t) {
+        await preempt();
+        await begin(
+          {
+            id: newId(),
+            focus: [],
+            reason: "runtime",
+            attempt: 1,
+            startedAt: t,
+            state: "starting",
+            note: runtimeText(owed.ended),
+          },
+          items,
+        );
+        return;
+      }
+      d.nextAt = d.nextAt === undefined ? at : Math.min(d.nextAt, at);
     }
     if (d.wake) {
       await preempt();
@@ -615,6 +666,12 @@ export function createRun(options: RunOptions): Run {
       });
     const others = t.focus.filter((s) => s !== chat);
     const told = t.attempt === 1 ? await screenedNote(t.focus) : "";
+    // Any turn that begins pays what is owed; one about it says so itself.
+    const work =
+      t.attempt === 1 && owed && t.reason !== "runtime"
+        ? runtimeText(owed.ended)
+        : "";
+    if (t.attempt === 1) owed = undefined;
     const text =
       (t.note ??
         options.text?.(t) ??
@@ -622,7 +679,9 @@ export function createRun(options: RunOptions): Run {
           ? others.length > 0
             ? `${said.text}\n\n${words.turn(others)}`
             : said.text
-          : words.turn(t.focus))) + (told ? `\n\n${told}` : "");
+          : words.turn(t.focus))) +
+      (told ? `\n\n${told}` : "") +
+      (work ? `\n\n${work}` : "");
     sentAt = now();
     try {
       if (engine.open) await engine.open(conversation);
@@ -678,6 +737,39 @@ export function createRun(options: RunOptions): Run {
       emit({ kind: "stalled", turn: { ...turn } });
       void halt();
     });
+  }
+
+  /** A turn the runtime began itself, while idle: it is the run's turn like any other. */
+  function adopt() {
+    if (turn || closed) return;
+    const t = now();
+    turn = {
+      id: newId(),
+      focus: [],
+      reason: "runtime",
+      attempt: 1,
+      startedAt: t,
+      state: "active",
+      native: true,
+    };
+    stalled = false;
+    pendingEnd = null;
+    used = null;
+    sentAt = t;
+    posted.clear();
+    approvals.clear();
+    atStart = { waiting: new Set(), done: new Map() };
+    // It pays what is owed: the runtime brought the work back itself.
+    owed = undefined;
+    clear("wake");
+    // Idle work gives way; the session is the runtime's, so it is not replaced.
+    if (bg) {
+      bg.ctrl.abort();
+      emit({ kind: "background", name: bg.name, state: "preempted" });
+    }
+    void save().catch(report);
+    emit({ kind: "turn_started", turn: { ...turn } });
+    watch();
   }
 
   /** Abort the turn; replace the session when the abort does not end it in time. */
@@ -755,6 +847,8 @@ export function createRun(options: RunOptions): Run {
         break;
       }
     }
+    // A turn the runtime began has no text of ours to send again.
+    if (next?.resend && t.native) next = null;
     if (next) {
       const at = now() + (next.delayMs ?? 0);
       follow = next.resend
@@ -879,6 +973,41 @@ export function createRun(options: RunOptions): Run {
       case "activity":
         if (turn?.state === "active") watch();
         return;
+      case "runtime_turn":
+        adopt();
+        return;
+      case "task_started": {
+        tasks[e.taskId] = {
+          startedAt: tasks[e.taskId]?.startedAt ?? now(),
+          ...(e.type ? { type: e.type } : {}),
+          ...(e.title
+            ? { title: e.title }
+            : tasks[e.taskId]?.title
+              ? { title: tasks[e.taskId]?.title as string }
+              : {}),
+        };
+        emit({ kind: "task", state: "started", taskId: e.taskId });
+        void save().catch(report);
+        return;
+      }
+      case "task_ended": {
+        // Only background work this run saw start (a foreground task ends inside its turn).
+        if (!tasks[e.taskId]) return;
+        delete tasks[e.taskId];
+        const end: TaskEnd = {
+          taskId: e.taskId,
+          status: e.status,
+          ...(e.summary ? { summary: e.summary } : {}),
+        };
+        owed = {
+          since: owed?.since ?? now(),
+          ended: [...(owed?.ended ?? []), end],
+        };
+        emit({ kind: "task", state: "ended", ...end });
+        void save().catch(report);
+        if (!turn) pump();
+        return;
+      }
       case "usage": {
         const key = e.session ?? "";
         const delta = growth(e.tokens, totals.get(key));
@@ -946,8 +1075,23 @@ export function createRun(options: RunOptions): Run {
       const rec = await store.get();
       if (rec) {
         wake = rec.wake;
+        owed = rec.owed;
+        // Background work dies with the runtime process: what was running is lost.
+        const lost = Object.keys(rec.tasks ?? {});
+        if (lost.length > 0) {
+          owed = {
+            since: owed?.since ?? now(),
+            ended: [
+              ...(owed?.ended ?? []),
+              ...lost.map((taskId) => ({ taskId, status: "lost" as const })),
+            ],
+          };
+          for (const taskId of lost)
+            emit({ kind: "task", state: "ended", taskId, status: "lost" });
+        }
         const t = rec.turn;
-        if (t) {
+        if (t?.native) emit({ kind: "recovered", turn: t, action: "dropped" });
+        else if (t) {
           if (t.state === "starting")
             emit({ kind: "recovered", turn: t, action: "dropped" });
           else if (t.attempt >= recoverAttempts) {
@@ -964,8 +1108,8 @@ export function createRun(options: RunOptions): Run {
             };
             emit({ kind: "recovered", turn: t, action: "resend" });
           }
-          await store.put({ turn: null, wake });
         }
+        await save();
       }
       pump();
     },
