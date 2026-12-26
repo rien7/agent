@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { scriptedRuntime } from "@botiverse/oar/testing";
 import {
   createInbox,
   createMemoryStore,
@@ -8,7 +7,6 @@ import {
 } from "@rien7/agent-inbox";
 import { defineTool, ok, onlyEffects, s } from "@rien7/agent-tools";
 import { type ApprovalRequest, createAgent, withPrefix } from "../src/index.ts";
-import { oarAdapter } from "../src/oar.ts";
 import { crew } from "../src/plugins/crew.ts";
 import { scriptedAdapter } from "../src/testing.ts";
 
@@ -246,54 +244,6 @@ describe("crew profiles", () => {
     expect(seen).toContain("follow_up");
     lc?.driver.emit({ kind: "turn_ended", outcome: "completed" });
     await r.lead.close();
-  });
-
-  test("oar: a profile's meta.session is laid over the session options", async () => {
-    const options: Record<string, unknown>[] = [];
-    const runtime = scriptedRuntime({
-      turn: async (t) => {
-        options.push(t.options as unknown as Record<string, unknown>);
-        t.say("ok");
-      },
-    });
-    const adapter = oarAdapter({
-      runtime,
-      installation: (await runtime.installation?.()) as never,
-      declaration: { refusedSessionOptions: {} },
-      sessionOptions: (_c, meta) => ({
-        cwd: process.cwd(),
-        env: {
-          BASE: "1",
-          TASK: String((meta?.task as { id?: string })?.id ?? ""),
-        },
-      }),
-    });
-    const inbox = createInbox({ store: createMemoryStore() });
-    await inbox.saveStream(CHAT);
-    const lead = await createAgent({
-      id: "lead",
-      inbox,
-      runtime: adapter,
-      chat: "chat",
-      ...fast,
-    });
-    const { assemble } = await import("../src/agent.ts");
-    const w = await assemble(
-      { inbox, runtime: adapter },
-      {
-        agent: "w",
-        conversation: "task:x",
-        turn: () => null,
-        meta: { session: { env: { OVER: "2" } }, task: { id: "x" } },
-        inboxTools: false,
-        recall: false,
-      },
-    );
-    await w.engine.send("task:x", { id: "m1", text: "hi" });
-    await until(() => options.length === 1, "turn");
-    expect(options[0]?.env).toEqual({ OVER: "2" });
-    await w.close();
-    await lead.close();
   });
 });
 

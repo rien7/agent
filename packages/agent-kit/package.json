@@ -12,7 +12,6 @@
     "./journal": "./src/plugins/journal.ts",
     "./asks": "./src/plugins/asks.ts",
     "./screen": "./src/plugins/screen.ts",
-    "./oar": "./src/oar.ts",
     "./testing": "./src/testing.ts",
     "./testkit": "./src/testkit.ts",
     "./skills-fs": "./src/skills-fs.ts",
@@ -26,15 +25,11 @@
     "@rien7/agent-tools": "workspace:*"
   },
   "peerDependencies": {
-    "@botiverse/oar": ">=0.159.0",
     "@rien7/agent-judge": "*",
     "@rien7/agent-memory": "*",
     "@modelcontextprotocol/sdk": ">=1.32.0"
   },
   "peerDependenciesMeta": {
-    "@botiverse/oar": {
-      "optional": true
-    },
     "@rien7/agent-judge": {
       "optional": true
     },

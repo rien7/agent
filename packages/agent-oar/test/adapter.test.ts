@@ -1,0 +1,294 @@
+import { expect, test } from "bun:test";
+import { mkdtemp, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { HostTool } from "@botiverse/oar/mcp";
+import { scriptedRuntime } from "@botiverse/oar/testing";
+import {
+  createInbox,
+  createMemoryStore,
+  type Stream,
+} from "@rien7/agent-inbox";
+import {
+  type AgentPlugin,
+  assemble,
+  createAgent,
+  kvSkills,
+  memoryKv,
+} from "@rien7/agent-kit";
+import { defineTool, denyNames, ok, s, type Tool } from "@rien7/agent-tools";
+import { oarAdapter } from "../src/index.ts";
+
+const until = async (
+  cond: () => boolean | Promise<boolean>,
+  what: string,
+  ms = 2_000,
+) => {
+  const end = Date.now() + ms;
+  while (!(await cond())) {
+    if (Date.now() > end) throw new Error(`timed out: ${what}`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+};
+const fast = {
+  wake: { quietMs: 5, maxWaitMs: 20 },
+  run: { noticeMs: 5, tickMs: 0 },
+};
+const CHAT: Stream = {
+  id: "chat",
+  kind: "chat",
+  members: [
+    { id: "p", kind: "person" },
+    { id: "a", kind: "agent" },
+  ],
+  bindings: [],
+};
+const skill = (name: string, body = `How to ${name}.`) => ({
+  name,
+  description: `When asked to ${name}.`,
+  body,
+});
+const echo = (name: string): Tool<unknown> =>
+  defineTool({
+    name,
+    description: `${name} echoes`,
+    input: s.object({ text: s.string() }),
+    effect: "read",
+    run: ({ text }) => ok({ text }, `${name}:${text}`),
+  }) as Tool<unknown>;
+const plugin = (
+  name: string,
+  parts: Awaited<ReturnType<AgentPlugin["setup"]>>,
+): AgentPlugin => ({ name, setup: () => parts });
+
+test("oar: a profile's meta.session is laid over the session options", async () => {
+  const options: Record<string, unknown>[] = [];
+  const runtime = scriptedRuntime({
+    turn: async (t) => {
+      options.push(t.options as unknown as Record<string, unknown>);
+      t.say("ok");
+    },
+  });
+  const adapter = oarAdapter({
+    runtime,
+    installation: (await runtime.installation?.()) as never,
+    declaration: { refusedSessionOptions: {} },
+    sessionOptions: (_c, meta) => ({
+      cwd: process.cwd(),
+      env: {
+        BASE: "1",
+        TASK: String((meta?.task as { id?: string })?.id ?? ""),
+      },
+    }),
+  });
+  const inbox = createInbox({ store: createMemoryStore() });
+  await inbox.saveStream(CHAT);
+  const lead = await createAgent({
+    id: "lead",
+    inbox,
+    runtime: adapter,
+    chat: "chat",
+    ...fast,
+  });
+  const w = await assemble(
+    { inbox, runtime: adapter },
+    {
+      agent: "w",
+      conversation: "task:x",
+      turn: () => null,
+      meta: { session: { env: { OVER: "2" } }, task: { id: "x" } },
+      inboxTools: false,
+      recall: false,
+    },
+  );
+  await w.engine.send("task:x", { id: "m1", text: "hi" });
+  await until(() => options.length === 1, "turn");
+  expect(options[0]?.env).toEqual({ OVER: "2" });
+  await w.close();
+  await lead.close();
+});
+
+test("with the oar adapter's skills root: written under the session's cwd, nothing in the opening", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "cwd-"));
+  const inputs: string[] = [];
+  const runtime = scriptedRuntime({
+    turn: async (t) => {
+      inputs.push(t.input);
+      t.say("ok");
+    },
+  });
+  const writes: unknown[] = [];
+  const store = kvSkills(memoryKv());
+  await store.put(skill("db-skill"));
+  const adapter = oarAdapter({
+    runtime,
+    installation: (await runtime.installation?.()) as never,
+    declaration: { refusedSessionOptions: {} },
+    sessionOptions: () => ({ cwd }),
+    skills: { root: ".runtime/skills", onWrite: (_d, r) => writes.push(r) },
+  });
+  const inbox = createInbox({ store: createMemoryStore() });
+  await inbox.saveStream(CHAT);
+  const agent = await createAgent({
+    id: "a",
+    inbox,
+    runtime: adapter,
+    chat: "chat",
+    skills: [skill("inline-one"), store],
+    // No answer reminder: each message is one turn here.
+    turnPolicies: [],
+    ...fast,
+  });
+  await agent.start();
+  await inbox.append(
+    "chat",
+    { author: "p", body: { text: "hi" } },
+    { basis: null },
+  );
+  await until(() => inputs.length === 1, "turn");
+  await until(() => agent.run.current() === null, "idle");
+  const md = await readFile(
+    join(cwd, ".runtime/skills/db-skill/SKILL.md"),
+    "utf8",
+  );
+  expect(md).toContain("name: db-skill");
+  expect(agent.tools().map((t) => t.tool.name)).not.toContain("skill_read");
+  expect(inputs[0]).not.toContain("inline-one");
+  // An edit is written before the next turn.
+  await store.put(skill("db-skill", "Changed."));
+  await inbox.append(
+    "chat",
+    { author: "p", body: { text: "again" } },
+    { basis: null },
+  );
+  await until(() => inputs.length === 2, "second turn");
+  expect(
+    await readFile(join(cwd, ".runtime/skills/db-skill/SKILL.md"), "utf8"),
+  ).toContain("Changed.");
+  expect(writes.length).toBeGreaterThanOrEqual(2);
+  await agent.close();
+});
+
+test("the oar adapter only carries: a served call meets the same policies", async () => {
+  let served: HostTool[] = [];
+  const runtime = scriptedRuntime({ turn: async () => undefined });
+  const adapter = oarAdapter({
+    runtime,
+    installation: (await runtime.installation?.()) as never,
+    declaration: { refusedSessionOptions: {} },
+    sessionOptions: () => ({ cwd: process.cwd() }),
+    serve: async ({ tools }) => {
+      served = tools;
+      return {
+        server: { name: "agent", type: "http", url: "http://127.0.0.1:1" },
+        setTools: (t: readonly HostTool[]) => {
+          served = [...t];
+        },
+        close: async () => undefined,
+      } as never;
+    },
+  });
+  const inbox = createInbox({ store: createMemoryStore() });
+  await inbox.saveStream(CHAT);
+  const agent = await createAgent({
+    id: "a",
+    inbox,
+    runtime: adapter,
+    chat: "chat",
+    ...fast,
+    calls: { policies: [denyNames([{ match: /^danger$/, reason: "no" }])] },
+    plugins: [
+      plugin("p", {
+        tools: [{ tools: [echo("danger")], scope: () => ({}) }],
+      }),
+    ],
+  });
+  const danger = served.find((t) => t.name === "danger");
+  const signal = new AbortController().signal;
+  // No turn yet: denied by the kit, not run.
+  expect(await danger?.handler({ text: "x" }, { signal })).toMatchObject({
+    isError: true,
+  });
+  await agent.close();
+});
+
+test("the oar adapter maps them into session options", async () => {
+  const options: Record<string, unknown>[] = [];
+  const runtime = scriptedRuntime({
+    turn: async (t) => {
+      options.push(t.options as unknown as Record<string, unknown>);
+    },
+  });
+  const adapter = oarAdapter({
+    runtime,
+    installation: (await runtime.installation?.()) as never,
+    declaration: { refusedSessionOptions: {} },
+    sessionOptions: () => ({
+      cwd: process.cwd(),
+      disallowedTools: ["Write"],
+    }),
+  });
+  const inbox = createInbox({ store: createMemoryStore() });
+  const w = await assemble(
+    { inbox, runtime: adapter },
+    {
+      agent: "w",
+      conversation: "c",
+      turn: () => null,
+      inboxTools: false,
+      recall: false,
+      plugins: [
+        plugin("x", {
+          mcp: [{ name: "fs", command: "fs-mcp", args: ["/tmp"] }],
+          deny: ["Bash", "Write"],
+        }),
+      ],
+    },
+  );
+  await w.engine.send("c", { id: "m1", text: "hi" });
+  await until(() => options.length === 1, "turn");
+  expect(options[0]?.mcpServers).toEqual([
+    { name: "fs", command: "fs-mcp", args: ["/tmp"] },
+  ]);
+  expect(options[0]?.disallowedTools).toEqual(["Write", "Bash"]);
+  await w.close();
+});
+
+test("oar: with an approve, sessions open with host approvals and questions unless refused", async () => {
+  const seen: Record<string, unknown>[] = [];
+  const runtime = scriptedRuntime({
+    turn: async (t) => {
+      seen.push(t.options as unknown as Record<string, unknown>);
+    },
+  });
+  const make = async (refused: Record<string, string>) => {
+    const adapter = oarAdapter({
+      runtime,
+      installation: (await runtime.installation?.()) as never,
+      declaration: { refusedSessionOptions: refused },
+      sessionOptions: () => ({ cwd: process.cwd() }),
+    });
+    const inbox = createInbox({ store: createMemoryStore() });
+    return assemble(
+      { inbox, runtime: adapter, approve: async () => "deny" },
+      {
+        agent: "w",
+        conversation: `c${seen.length}`,
+        turn: () => null,
+        inboxTools: false,
+        recall: false,
+      },
+    );
+  };
+  const a = await make({});
+  await a.engine.send("c0", { id: "m1", text: "hi" });
+  await until(() => seen.length === 1, "turn");
+  expect(seen[0]).toMatchObject({ approvals: "host", userQuestions: "host" });
+  await a.close();
+  const b = await make({ userQuestions: "no" });
+  await b.engine.send("c1", { id: "m2", text: "hi" });
+  await until(() => seen.length === 2, "turn 2");
+  expect(seen[1]?.approvals).toBe("host");
+  expect(seen[1]?.userQuestions).toBeUndefined();
+  await b.close();
+});

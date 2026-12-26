@@ -33,7 +33,7 @@
 
 ## Binding to oar
 
-`@rien7/agent-tools/oar` (oar is an optional peer dependency):
+`@rien7/agent-oar` (the oar adapter, its own package; agent-tools does not depend on oar):
 
 - `hostTool(tool, call)` is the transport alone: the tool's name, description, schema and annotations, with `call(input, { signal })` running it and `hostResult` mapping the outcome (text, image parts as MCP image content, failures as `isError`). It binds nothing; a host that binds calls itself (the kit) uses this.
 - `toHostTools(tools, { scope, policies?, ask?, onEvent? })` is the plain binding on top of it, returning oar `HostTool`s.

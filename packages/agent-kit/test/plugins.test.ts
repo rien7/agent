@@ -1,6 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import type { HostTool } from "@botiverse/oar/mcp";
-import { scriptedRuntime } from "@botiverse/oar/testing";
 import { memoryContextStore } from "@rien7/agent-context";
 import {
   createInbox,
@@ -27,7 +25,6 @@ import {
   type KeyValue,
   withPrefix,
 } from "../src/index.ts";
-import { oarAdapter } from "../src/oar.ts";
 import { reminders } from "../src/plugins/reminders.ts";
 import { scriptedAdapter } from "../src/testing.ts";
 
@@ -160,49 +157,6 @@ describe("one call path", () => {
     expect(observed).toContain("started:danger");
     await r.end();
     await r.agent.close();
-  });
-
-  test("the oar adapter only carries: a served call meets the same policies", async () => {
-    let served: HostTool[] = [];
-    const runtime = scriptedRuntime({ turn: async () => undefined });
-    const adapter = oarAdapter({
-      runtime,
-      installation: (await runtime.installation?.()) as never,
-      declaration: { refusedSessionOptions: {} },
-      sessionOptions: () => ({ cwd: process.cwd() }),
-      serve: async ({ tools }) => {
-        served = tools;
-        return {
-          server: { name: "agent", type: "http", url: "http://127.0.0.1:1" },
-          setTools: (t: readonly HostTool[]) => {
-            served = [...t];
-          },
-          close: async () => undefined,
-        } as never;
-      },
-    });
-    const inbox = createInbox({ store: createMemoryStore() });
-    await inbox.saveStream(CHAT);
-    const agent = await createAgent({
-      id: "a",
-      inbox,
-      runtime: adapter,
-      chat: "chat",
-      ...fast,
-      calls: { policies: [denyNames([{ match: /^danger$/, reason: "no" }])] },
-      plugins: [
-        plugin("p", {
-          tools: [{ tools: [echo("danger")], scope: () => ({}) }],
-        }),
-      ],
-    });
-    const danger = served.find((t) => t.name === "danger");
-    const signal = new AbortController().signal;
-    // No turn yet: denied by the kit, not run.
-    expect(await danger?.handler({ text: "x" }, { signal })).toMatchObject({
-      isError: true,
-    });
-    await agent.close();
   });
 });
 
@@ -412,49 +366,6 @@ describe("runtime wants", () => {
         plugins: [plugin("gh", { mcp: [{ name: "g", command: "gh-mcp" }] })],
       }),
     ).rejects.toThrow("cannot attach them");
-  });
-
-  test("the oar adapter maps them into session options", async () => {
-    const options: Record<string, unknown>[] = [];
-    const runtime = scriptedRuntime({
-      turn: async (t) => {
-        options.push(t.options as unknown as Record<string, unknown>);
-      },
-    });
-    const adapter = oarAdapter({
-      runtime,
-      installation: (await runtime.installation?.()) as never,
-      declaration: { refusedSessionOptions: {} },
-      sessionOptions: () => ({
-        cwd: process.cwd(),
-        disallowedTools: ["Write"],
-      }),
-    });
-    const inbox = createInbox({ store: createMemoryStore() });
-    const { assemble } = await import("../src/agent.ts");
-    const w = await assemble(
-      { inbox, runtime: adapter },
-      {
-        agent: "w",
-        conversation: "c",
-        turn: () => null,
-        inboxTools: false,
-        recall: false,
-        plugins: [
-          plugin("x", {
-            mcp: [{ name: "fs", command: "fs-mcp", args: ["/tmp"] }],
-            deny: ["Bash", "Write"],
-          }),
-        ],
-      },
-    );
-    await w.engine.send("c", { id: "m1", text: "hi" });
-    await until(() => options.length === 1, "turn");
-    expect(options[0]?.mcpServers).toEqual([
-      { name: "fs", command: "fs-mcp", args: ["/tmp"] },
-    ]);
-    expect(options[0]?.disallowedTools).toEqual(["Write", "Bash"]);
-    await w.close();
   });
 });
 

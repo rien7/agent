@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { scriptedRuntime } from "@botiverse/oar/testing";
 import {
   createInbox,
   createMemoryStore,
@@ -16,7 +15,6 @@ import {
   type InboxApproveOptions,
   inboxApprove,
 } from "../src/index.ts";
-import { oarAdapter } from "../src/oar.ts";
 import { crew } from "../src/plugins/crew.ts";
 import { scriptedAdapter } from "../src/testing.ts";
 
@@ -565,44 +563,4 @@ describe("workers' approvals go to people", () => {
     await r.lead.close();
     r.approvals.close();
   });
-});
-
-test("oar: with an approve, sessions open with host approvals and questions unless refused", async () => {
-  const seen: Record<string, unknown>[] = [];
-  const runtime = scriptedRuntime({
-    turn: async (t) => {
-      seen.push(t.options as unknown as Record<string, unknown>);
-    },
-  });
-  const make = async (refused: Record<string, string>) => {
-    const adapter = oarAdapter({
-      runtime,
-      installation: (await runtime.installation?.()) as never,
-      declaration: { refusedSessionOptions: refused },
-      sessionOptions: () => ({ cwd: process.cwd() }),
-    });
-    const inbox = createInbox({ store: createMemoryStore() });
-    const { assemble } = await import("../src/agent.ts");
-    return assemble(
-      { inbox, runtime: adapter, approve: async () => "deny" },
-      {
-        agent: "w",
-        conversation: `c${seen.length}`,
-        turn: () => null,
-        inboxTools: false,
-        recall: false,
-      },
-    );
-  };
-  const a = await make({});
-  await a.engine.send("c0", { id: "m1", text: "hi" });
-  await until(() => seen.length === 1, "turn");
-  expect(seen[0]).toMatchObject({ approvals: "host", userQuestions: "host" });
-  await a.close();
-  const b = await make({ userQuestions: "no" });
-  await b.engine.send("c1", { id: "m2", text: "hi" });
-  await until(() => seen.length === 2, "turn 2");
-  expect(seen[1]?.approvals).toBe("host");
-  expect(seen[1]?.userQuestions).toBeUndefined();
-  await b.close();
 });

@@ -9,7 +9,7 @@ An agent is **a member of inbox streams with one run**. It is woken by entries, 
 | Choice | Where it is made |
 | --- | --- |
 | The product's shape (one chat, a team group, many customers, a crew) | Which streams the host creates and who is in them; `chat` puts one stream's messages straight into the turn's text |
-| Which runtime | A `RuntimeAdapter`: `oarAdapter` (`/oar`), `scriptedAdapter` (`/testing`), or your own |
+| Which runtime | A `RuntimeAdapter`: `oarAdapter` (`@rien7/agent-oar`), `scriptedAdapter` (`/testing`), or your own |
 | Where state lives | The inbox, plus one `store` for the rest (see "Persistence"); `contextStore`, `kv` and `runStore` override parts of it |
 | What the agent can do and knows | Capabilities: given directly (`tools`, `mcp`, `sources`…) or by plugins |
 | What its tools may do | Tool policies and `approve` |
@@ -252,6 +252,8 @@ assemble(kit, spec)   // the parts without a run: { engine, driver, source, tool
 
 A `RuntimeAdapter` is `attach(conversation, meta?, wants?)` returning `{ host, driver(engine), setTools(tools), answer?, close() }`, and `carries?: { mcp?, deny?, skills? }`. `meta` is a worker's task and profile plus what the profile adds; `wants` is the plugins' `mcp` and `deny`. An agent's `runtime` and `meta` are its own, so a spawned worker can run elsewhere.
 
-- `oarAdapter` passes `meta` to `sessionOptions(conversation, meta)` and lays `meta.session` over the result (a shallow merge). It shares one `oarHost`, serves each conversation's tools over MCP (`serve: serveMcpTools`), adds the plugins' servers to `mcpServers` and their denials to `disallowedTools`, writes skills under `skills.root` when given (see "Instructions and skills"), answers approvals through `Session.answerApproval`, and closes the session and server on `close`.
+Adapters are packages of their own; the kit and the packages under it name no runtime. `@rien7/agent-oar` is the oar one (a test there keeps any other package from naming oar). Another runtime (pi directly, say) is a package giving the same pieces: a `ContextHost` (open, resume, send, steer, compact over its sessions), a `Driver` (its events as the run's; `driverContract` in `@rien7/agent-run/testkit`), a way to serve the kit's bound tools to its sessions (`setTools`), and, where it can, `answer` / `answerQuestion` for its own requests and the `carries` it supports.
+
+- `oarAdapter` (`@rien7/agent-oar`) passes `meta` to `sessionOptions(conversation, meta)` and lays `meta.session` over the result (a shallow merge). It shares one `oarHost`, serves each conversation's tools over MCP (`serve: serveMcpTools`), adds the plugins' servers to `mcpServers` and their denials to `disallowedTools`, writes skills under `skills.root` when given (see "Instructions and skills"), answers approvals through `Session.answerApproval`, and closes the session and server on `close`.
 
 See `examples/personal-agent`, about 200 lines on the kit: a chat, memory, reminders, a crew, asks, the journal and screening.

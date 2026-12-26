@@ -14,10 +14,14 @@
     "@rien7/agent-judge": "workspace:*",
     "@rien7/agent-kit": "workspace:*",
     "@rien7/agent-memory": "workspace:*",
+    "@rien7/agent-oar": "workspace:*",
     "@rien7/agent-run": "workspace:*",
     "@rien7/agent-tools": "workspace:*"
   },
   "peerDependencies": {
     "@botiverse/oar": ">=0.159.0"
+  },
+  "devDependencies": {
+    "@botiverse/oar": "0.159.1"
   }
 }
