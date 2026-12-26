@@ -127,6 +127,13 @@ export interface ContextHost {
   open(request: OpenRequest): Promise<string>;
   /** Resume a session with a new opening (a refresh). Absent: refreshes become recycles. */
   resume?(request: OpenRequest & { session: string }): Promise<void>;
+  /**
+   * Whether this process holds the session (it opened or resumed it).
+   * Absent: every recorded session is held. A recorded session it does not
+   * hold (the process restarted) is resumed before use, or replaced by a
+   * new one (a `restart` recycle) when it cannot be.
+   */
+  holds?(session: string): boolean;
   /** Start a turn with this exact text (and images). */
   send(request: {
     conversation: string;
@@ -485,7 +492,24 @@ export function createContext(options: ContextOptions): ContextEngine {
     trigger?: string,
   ): Promise<State> {
     const st = await load(conversation);
-    if (st) return st;
+    if (st) {
+      if (!host.holds || host.holds(st.session)) return st;
+      const resumed = host.resume
+        ? await resumeIn(conversation, st, {})
+        : { ok: false as const, failed: "no resume" };
+      if (resumed.ok) return (await load(conversation)) ?? st;
+      const r = await recycleNow(conversation, st, "restart", true, {
+        action: "recycle",
+        reason: "restart",
+        warm: true,
+      });
+      const next = r.outcome === "done" ? await load(conversation) : null;
+      if (!next)
+        throw new Error(
+          `could not reopen a session: ${typeof r.failed === "string" ? r.failed : JSON.stringify(r.failed ?? null)}`,
+        );
+      return next;
+    }
     const opened = await openSession(conversation, "new", {
       warm: false,
       ...(trigger ? { trigger } : {}),
@@ -527,6 +551,40 @@ export function createContext(options: ContextOptions): ContextEngine {
     return { decision, outcome: "done", session: opened.state.session };
   }
 
+  /** Resume the recorded session with the current opening (a refresh, or after a restart). */
+  async function resumeIn(
+    conversation: string,
+    st: State,
+    observed: ReturnType<ContextHost["observed"]>,
+  ): Promise<
+    { ok: true } | { ok: false; failed: NonNullable<IdleResult["failed"]> }
+  > {
+    if (!host.resume) return { ok: false, failed: "no resume" };
+    const built = await buildOpening(conversation, undefined, observed, true);
+    if (!built.ok) return { ok: false, failed: built.failed };
+    try {
+      await host.resume({
+        conversation,
+        session: st.session,
+        opening: built.plan,
+        owns,
+        sink: sink(conversation, st.session),
+      });
+    } catch (e) {
+      return { ok: false, failed: String(e) };
+    }
+    await save(conversation, {
+      ...st,
+      ledger: ledgerToJson(
+        recordResume(ledgerFromJson(st.ledger), host.surface, built.snapshot),
+      ),
+      first: built.plan.kind === "first_message" ? built.plan.block : null,
+      stableFrom: built.stableFrom,
+      drift: NO_DRIFT,
+    });
+    return { ok: true };
+  }
+
   async function apply(
     conversation: string,
     st: State,
@@ -552,45 +610,15 @@ export function createContext(options: ContextOptions): ContextEngine {
       case "refresh": {
         if (!host.resume)
           return recycleNow(conversation, st, "drift", true, decision);
-        const built = await buildOpening(
-          conversation,
-          undefined,
-          host.observed(st.session),
-          true,
-        );
-        if (!built.ok)
-          return {
-            decision,
-            outcome: "failed",
-            session: st.session,
-            failed: built.failed,
-          };
-        try {
-          await host.resume({
-            conversation,
-            session: st.session,
-            opening: built.plan,
-            owns,
-            sink: sink(conversation, st.session),
-          });
-        } catch (e) {
-          return {
-            decision,
-            outcome: "failed",
-            session: st.session,
-            failed: String(e),
-          };
-        }
-        await save(conversation, {
-          ...st,
-          ledger: ledgerToJson(
-            recordResume(ledger, host.surface, built.snapshot),
-          ),
-          first: built.plan.kind === "first_message" ? built.plan.block : null,
-          stableFrom: built.stableFrom,
-          drift: NO_DRIFT,
-        });
-        return { decision, outcome: "done", session: st.session };
+        const r = await resumeIn(conversation, st, host.observed(st.session));
+        return r.ok
+          ? { decision, outcome: "done", session: st.session }
+          : {
+              decision,
+              outcome: "failed",
+              session: st.session,
+              failed: r.failed,
+            };
       }
       case "recycle":
         return recycleNow(

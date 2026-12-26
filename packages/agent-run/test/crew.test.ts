@@ -10,10 +10,13 @@ import {
 } from "@rien7/agent-inbox";
 import { invoke } from "@rien7/agent-tools";
 import {
+  CREW,
   type Crew,
   createCrew,
   startWorkerRun,
   taskClassify,
+  taskResumed,
+  taskWaiting,
 } from "../src/crew.ts";
 import { createRun, type Run } from "../src/index.ts";
 import { type ScriptedDriver, scriptedDriver } from "../src/testing.ts";
@@ -326,6 +329,44 @@ describe("crew", () => {
     const w = second.workers.get(t.id) as Worker;
     await until(() => w.sends.length === 1, "resumed");
     expect(w.sends[0]).toContain("interrupted");
+    await second.crew.close();
+  });
+
+  test("after a restart a task still waiting stays waiting until every ask it waits on is over", async () => {
+    const inbox = createInbox({ store: createMemoryStore() });
+    const first = rig({ inbox });
+    await first.crew.start();
+    const t = await first.crew.create({ title: "x", brief: "do x" });
+    const w1 = first.workers.get(t.id) as Worker;
+    await until(() => w1.sends.length === 1, "runs");
+    const mark = (data: Record<string, unknown>) =>
+      inbox.append(
+        t.id,
+        { author: CREW.id, kind: "event", body: { text: "", data } },
+        { basis: null },
+      );
+    await mark(taskWaiting("q1"));
+    await mark(taskWaiting("q2"));
+    await first.crew.close();
+
+    const second = rig({ inbox });
+    await second.crew.start();
+    expect((await second.crew.get(t.id))?.status).toBe("waiting");
+    const w = second.workers.get(t.id) as Worker;
+    await mark(taskResumed("q1"));
+    expect((await second.crew.get(t.id))?.status).toBe("waiting");
+    // A turn that ends while still waiting is not reminded to report.
+    await inbox.append(
+      t.id,
+      { author: "lead", body: { text: "how is it going?" } },
+      { basis: null },
+    );
+    await until(() => w.sends.length === 1, "woken");
+    w.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await sleep(60);
+    expect(w.sends.length).toBe(1);
+    await mark(taskResumed("q2"));
+    expect((await second.crew.get(t.id))?.status).toBe("running");
     await second.crew.close();
   });
 
