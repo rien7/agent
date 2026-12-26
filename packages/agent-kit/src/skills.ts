@@ -1,0 +1,344 @@
+/**
+ * Skills: ways of doing things, as text the model reads when it does what
+ * one describes. A skill grants nothing: what the agent may do is still its
+ * tools and their policies.
+ *
+ * A skill is `SKILL.md` (frontmatter `name`, `description`; a markdown
+ * body) and files beside it, the common layout runtimes read. Where it is
+ * kept does not matter: a `SkillSource` lists them (`name`, `description`,
+ * `hash`) and reads one. Sources here:
+ *
+ * - `inlineSkills(skills)`: written in code (a plugin's own);
+ * - `kvSkills(kv)`: in any key-value store (the kit's: SQLite, Postgres),
+ *   writable by the host (`SkillStore`);
+ * - `dirSkills(dir)` (`/skills-fs`): a directory of skill folders.
+ *
+ * How they reach the runtime is the adapter's: written where the runtime
+ * finds skills itself (`carries.skills`), or else a catalog in the opening
+ * and `skill_read`.
+ *
+ * Pure: no IO.
+ */
+
+import { hashKey } from "@rien7/agent-inbox";
+import type { KeyValue } from "./types.ts";
+
+export interface SkillInput {
+  /** Lowercase words joined by `-`, at most 64 characters. */
+  name: string;
+  /** When to use it: what the catalog shows. */
+  description: string;
+  /** The text after the frontmatter. */
+  body: string;
+  /** Files beside `SKILL.md`, by path relative to the skill's folder. */
+  files?: Readonly<Record<string, string | Uint8Array>>;
+}
+
+export interface SkillMeta {
+  name: string;
+  description: string;
+  /** Changes when anything in the skill does. */
+  hash: string;
+}
+
+export interface SkillDoc extends SkillInput, SkillMeta {}
+
+export interface SkillSource {
+  list(): Promise<SkillMeta[]>;
+  read(name: string): Promise<SkillDoc | null>;
+}
+
+/** Skills the host keeps and edits (an app's, say). The agent has no tool to write them. */
+export interface SkillStore extends SkillSource {
+  /** `base`: the hash it was edited from (null: must be new); a skill changed since fails `SkillConflict`. */
+  put(
+    skill: SkillInput,
+    options?: { base?: string | null },
+  ): Promise<SkillMeta>;
+  remove(name: string): Promise<void>;
+}
+
+export class SkillConflict extends Error {
+  constructor(
+    readonly name: string,
+    readonly current: string | null,
+  ) {
+    super(`skill ${name} changed (now ${current ?? "absent"})`);
+    this.name = "SkillConflict";
+  }
+}
+
+export const skillLimits = {
+  name: 64,
+  description: 1024,
+  /** Bytes of SKILL.md and its files together. */
+  bytes: 512 * 1024,
+  files: 64,
+} as const;
+
+const NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+/** Problems with a skill; empty when it is good. */
+export function checkSkill(s: SkillInput): string[] {
+  const out: string[] = [];
+  if (!NAME.test(s.name) || s.name.length > skillLimits.name)
+    out.push(
+      `name ${JSON.stringify(s.name)}: lowercase words joined by "-", at most ${skillLimits.name} characters`,
+    );
+  const d = s.description.trim();
+  if (!d || d.length > skillLimits.description || /\n/.test(d))
+    out.push(
+      `description: one line of 1 to ${skillLimits.description} characters`,
+    );
+  const files = Object.keys(s.files ?? {});
+  if (files.length > skillLimits.files)
+    out.push(`at most ${skillLimits.files} files`);
+  for (const p of files)
+    if (!safePath(p) || p === "SKILL.md")
+      out.push(`file ${JSON.stringify(p)}: a relative path inside the skill`);
+  let bytes = utf8(s.body);
+  for (const v of Object.values(s.files ?? {}))
+    bytes += typeof v === "string" ? utf8(v) : v.byteLength;
+  if (bytes > skillLimits.bytes)
+    out.push(`at most ${skillLimits.bytes} bytes in all`);
+  return out;
+}
+
+const utf8 = (s: string) => new TextEncoder().encode(s).byteLength;
+
+function safePath(p: string): boolean {
+  if (!p || p.startsWith("/") || p.includes("\\") || /^[a-z]:/i.test(p))
+    return false;
+  return p.split("/").every((seg) => seg !== "" && seg !== "." && seg !== "..");
+}
+
+/** A skill as checked and hashed; throws on what `checkSkill` finds. */
+export function skillDoc(s: SkillInput): SkillDoc {
+  const problems = checkSkill(s);
+  if (problems.length)
+    throw new Error(`skill ${s.name}: ${problems.join("; ")}`);
+  const files = Object.entries(s.files ?? {}).sort(([a], [b]) =>
+    a < b ? -1 : 1,
+  );
+  const hash = hashKey(
+    JSON.stringify([
+      s.name,
+      s.description.trim(),
+      s.body,
+      files.map(([p, v]) => [p, typeof v === "string" ? v : b64(v)]),
+    ]),
+  );
+  return {
+    name: s.name,
+    description: s.description.trim(),
+    body: s.body,
+    ...(files.length ? { files: Object.fromEntries(files) } : {}),
+    hash,
+  };
+}
+
+const meta = (d: SkillDoc): SkillMeta => ({
+  name: d.name,
+  description: d.description,
+  hash: d.hash,
+});
+
+/** `SKILL.md`'s text: frontmatter, then the body. */
+export function skillMd(s: Pick<SkillInput, "name" | "description" | "body">) {
+  return `---\nname: ${s.name}\ndescription: ${JSON.stringify(s.description.trim())}\n---\n\n${s.body.replace(/^\n+/, "")}`;
+}
+
+/** A `SKILL.md`'s name, description and body; null without frontmatter. Other keys are kept in `extra`. */
+export function parseSkillMd(text: string): {
+  name: string;
+  description: string;
+  body: string;
+  extra: Record<string, string>;
+} | null {
+  const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(text);
+  if (!m) return null;
+  const fields: Record<string, string> = {};
+  let key: string | null = null;
+  for (const line of (m[1] ?? "").split(/\r?\n/)) {
+    const kv = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line);
+    if (kv) {
+      key = kv[1] as string;
+      fields[key] = unquote((kv[2] ?? "").trim());
+    } else if (key && /^\s+\S/.test(line)) {
+      // A folded continuation of the last value.
+      const prev = fields[key] ?? "";
+      fields[key] =
+        `${prev && !/^[>|]$/.test(prev) ? `${prev} ` : ""}${line.trim()}`;
+    }
+  }
+  const { name, description, ...extra } = fields;
+  if (!name || !description) return null;
+  return {
+    name,
+    description,
+    body: text.slice(m[0].length).replace(/^\r?\n/, ""),
+    extra,
+  };
+}
+
+function unquote(v: string): string {
+  if (v.length >= 2 && v.startsWith('"') && v.endsWith('"')) {
+    try {
+      return JSON.parse(v) as string;
+    } catch {
+      return v.slice(1, -1);
+    }
+  }
+  if (v.length >= 2 && v.startsWith("'") && v.endsWith("'"))
+    return v.slice(1, -1).replace(/''/g, "'");
+  return v;
+}
+
+/** Skills written in code. Checked at once. */
+export function inlineSkills(skills: readonly SkillInput[]): SkillSource {
+  const docs = new Map<string, SkillDoc>();
+  for (const s of skills) {
+    const d = skillDoc(s);
+    if (docs.has(d.name)) throw new Error(`two skills are named ${d.name}`);
+    docs.set(d.name, d);
+  }
+  return {
+    list: async () => [...docs.values()].map(meta),
+    read: async (name) => docs.get(name) ?? null,
+  };
+}
+
+interface Stored {
+  description: string;
+  body: string;
+  files?: Record<string, string | { b64: string }>;
+  hash: string;
+}
+
+/** Skills in a key-value store: `index` lists them, `skill/<name>` holds each. */
+export function kvSkills(kv: KeyValue): SkillStore {
+  const index = async () =>
+    ((await kv.get("index")) as SkillMeta[] | undefined) ?? [];
+  let chain: Promise<unknown> = Promise.resolve();
+  const serial = <T>(f: () => Promise<T>): Promise<T> => {
+    const run = chain.then(f);
+    chain = run.catch(() => undefined);
+    return run;
+  };
+  return {
+    list: async () => (await index()).map((m) => ({ ...m })),
+    async read(name) {
+      const s = (await kv.get(`skill/${name}`)) as Stored | undefined;
+      if (!s) return null;
+      const files = s.files
+        ? Object.fromEntries(
+            Object.entries(s.files).map(([p, v]) => [
+              p,
+              typeof v === "string" ? v : unb64(v.b64),
+            ]),
+          )
+        : undefined;
+      return {
+        name,
+        description: s.description,
+        body: s.body,
+        ...(files ? { files } : {}),
+        hash: s.hash,
+      };
+    },
+    put: (skill, o = {}) =>
+      serial(async () => {
+        const d = skillDoc(skill);
+        const list = await index();
+        const current = list.find((m) => m.name === d.name)?.hash ?? null;
+        if (o.base !== undefined && o.base !== current)
+          throw new SkillConflict(d.name, current);
+        const stored: Stored = {
+          description: d.description,
+          body: d.body,
+          hash: d.hash,
+          ...(d.files
+            ? {
+                files: Object.fromEntries(
+                  Object.entries(d.files).map(([p, v]) => [
+                    p,
+                    typeof v === "string" ? v : { b64: b64(v) },
+                  ]),
+                ),
+              }
+            : {}),
+        };
+        await kv.put(`skill/${d.name}`, stored);
+        await kv.put("index", [
+          ...list.filter((m) => m.name !== d.name),
+          meta(d),
+        ]);
+        return meta(d);
+      }),
+    remove: (name) =>
+      serial(async () => {
+        await kv.put(`skill/${name}`, undefined);
+        await kv.put(
+          "index",
+          (await index()).filter((m) => m.name !== name),
+        );
+      }),
+  };
+}
+
+/**
+ * Several sources as one. `prefix` names a source's skills `<prefix>-<name>`
+ * (an outside plugin's, so they cannot take another's name). Two skills
+ * with one name fail `list`.
+ */
+export function combineSkills(
+  parts: readonly { source: SkillSource; prefix?: string }[],
+): SkillSource {
+  const named = (p: { prefix?: string }, name: string) =>
+    p.prefix ? `${p.prefix}-${name}` : name;
+  const all = async () => {
+    const out = new Map<
+      string,
+      { meta: SkillMeta; part: number; own: string }
+    >();
+    for (const [i, p] of parts.entries())
+      for (const m of await p.source.list()) {
+        const name = named(p, m.name);
+        if (out.has(name)) throw new Error(`two skills are named ${name}`);
+        out.set(name, { meta: { ...m, name }, part: i, own: m.name });
+      }
+    return out;
+  };
+  return {
+    list: async () => [...(await all()).values()].map((x) => x.meta),
+    async read(name) {
+      const hit = (await all()).get(name);
+      if (!hit) return null;
+      const d = await parts[hit.part]?.source.read(hit.own);
+      return d ? { ...d, name } : null;
+    },
+  };
+}
+
+/** One hash for a set of skills: changes when any of them does. */
+export const skillsHash = (list: readonly SkillMeta[]) =>
+  hashKey(
+    JSON.stringify(
+      [...list]
+        .sort((a, b) => (a.name < b.name ? -1 : 1))
+        .map((m) => [m.name, m.hash]),
+    ),
+  );
+
+function b64(bytes: Uint8Array): string {
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s);
+}
+
+function unb64(s: string): Uint8Array {
+  const bin = atob(s);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}

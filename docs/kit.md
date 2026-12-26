@@ -82,11 +82,11 @@ Every approval ask is written by the `approvals` system member. Its text describ
 
 ## Capabilities and plugins
 
-A capability is something an agent is given: tools, MCP servers, runtime tools to disable, context sources, resolvers (`Capabilities`). They come from three places, in this order, and go through the same assembly:
+A capability is something an agent is given: instructions, skills, tools, MCP servers, runtime tools to disable, context sources, resolvers (`Capabilities`). They come from three places, in this order, and go through the same assembly:
 
 | From | How |
 | --- | --- |
-| The host | `createAgent({ tools, mcp, deny, sources, resolvers })`. `tools` takes sets (`{ tools, scope(turn), exposure? }`) or single tools, which run on the turn's own scope |
+| The host | `createAgent({ instructions, skills, tools, mcp, deny, sources, resolvers })`. `tools` takes sets (`{ tools, scope(turn), exposure? }`) or single tools, which run on the turn's own scope |
 | A crew's worker | `worker` and each profile take the same fields, besides `plugins` |
 | Plugins | `setup(ctx)` returns them, with hooks only code can give |
 
@@ -153,6 +153,34 @@ Always on, and configurable:
 - recall over the agent's streams plus every plugin's resolvers (`recall: false`);
 - the runtime trace (`trace: false`).
 
+## Instructions and skills
+
+Text reaches the model in layers, each when it is needed:
+
+| Layer | What | When |
+| --- | --- | --- |
+| `instructions` | how things work: the host's, then each plugin's (one stable block each, first in the opening) | every session |
+| skills | a way of doing something, read when the agent does it | its name and description always; its text on demand |
+| tool descriptions | what each action does | every turn (or found through the catalog) |
+| the turn's text | what happened | each turn |
+
+Instructions describe mechanisms; the longer how-to is a skill. `instructions` is a string or a function (read at each opening, so a host's edit shows as drift).
+
+**Skills** are the common `SKILL.md` layout (frontmatter `name`, `description`; a markdown body; files beside it). A skill grants nothing: what the agent may do is still its tools and their policies. Where one is kept does not matter (`SkillSource { list, read }`):
+
+- written in place: `skills: [{ name, description, body, files? }]`, or `inlineSkills([...])`;
+- `kvSkills(kv)`: in any key-value store, the kit's included (SQLite, Postgres), editable by the host (`SkillStore { put(skill, { base }), remove }`; `base` is the hash it was edited from, and a skill changed since fails `SkillConflict`);
+- `dirSkills(dir)` (`/skills-fs`): a directory of skill folders, read again on each `list`.
+
+The host's, the profiles' and the plugins' skills are combined; two with one name fail assembly. `skillStoreContract` (`/testkit`) is the store contract. The agent has no tool to write skills: what people teach it goes into its notes.
+
+How they reach the runtime is the adapter's:
+
+- **The runtime finds them itself** (`carries.skills`): the adapter gets them in `wants.skills`. `oarAdapter({ skills: { root } })` writes them under `<cwd>/<root>` (where that runtime looks, which the host knows) before each session opens and each turn starts, when they changed. A manifest (`.agent-skills.json`) records what it wrote; it changes and removes only that, and leaves another folder of the same name alone (reported through `onWrite`). Conversations sharing a cwd share the folder.
+- **Otherwise**, the kit puts a catalog in the opening (one line per skill, at most 16,000 characters) and adds `skill_read({ name, file? })`. An edited skill changes the catalog, which the context engine handles as drift.
+
+`crew` gives the lead its instructions and the `crew-delegation` skill; `memory` gives `memory-notes`. Each takes `instructions` and `skill` (`false` for none, or a replacement).
+
 ## Persistence
 
 What must outlive the process is the inbox (its own SQLite or Postgres store) and one key-value table beside it: `createAgent({ store })` with `sqliteKv({ db })` or `pgKv({ client })` (`memoryKv()` by default). The kit splits it by key prefix (`prefixKv`):
@@ -188,7 +216,7 @@ Helpers for a host on one machine:
 ```ts
 const agent = await createAgent({
   id, inbox, runtime, conversation?, plugins?, chat?,
-  tools?, mcp?, deny?, sources?, resolvers?,              // capabilities, before the plugins'
+  instructions?, skills?, tools?, mcp?, deny?, sources?, resolvers?,  // capabilities, before the plugins'
   inboxTools?, files?, recall?, trace?, store?, contextStore?, index?, kv?, runStore?,
   calls?: { policies?, onEvent?, catalog? }, toolPolicies?, approve?,
   meta?, wake?, turnPolicies?, run?, now?,
@@ -200,8 +228,8 @@ assemble(kit, spec)   // the parts without a run: { engine, driver, source, tool
 
 `turnPolicies` come after the plugins' (always first); the default is an answer reminder and transient retries.
 
-A `RuntimeAdapter` is `attach(conversation, meta?, wants?)` returning `{ host, driver(engine), setTools(tools), answer?, close() }`, and `carries?: { mcp?, deny? }`. `meta` is a worker's task and profile plus what the profile adds; `wants` is the plugins' `mcp` and `deny`. An agent's `runtime` and `meta` are its own, so a spawned worker can run elsewhere.
+A `RuntimeAdapter` is `attach(conversation, meta?, wants?)` returning `{ host, driver(engine), setTools(tools), answer?, close() }`, and `carries?: { mcp?, deny?, skills? }`. `meta` is a worker's task and profile plus what the profile adds; `wants` is the plugins' `mcp` and `deny`. An agent's `runtime` and `meta` are its own, so a spawned worker can run elsewhere.
 
-- `oarAdapter` passes `meta` to `sessionOptions(conversation, meta)` and lays `meta.session` over the result (a shallow merge). It shares one `oarHost`, serves each conversation's tools over MCP (`serve: serveMcpTools`), adds the plugins' servers to `mcpServers` and their denials to `disallowedTools`, answers approvals through `Session.answerApproval`, and closes the session and server on `close`.
+- `oarAdapter` passes `meta` to `sessionOptions(conversation, meta)` and lays `meta.session` over the result (a shallow merge). It shares one `oarHost`, serves each conversation's tools over MCP (`serve: serveMcpTools`), adds the plugins' servers to `mcpServers` and their denials to `disallowedTools`, writes skills under `skills.root` when given (see "Instructions and skills"), answers approvals through `Session.answerApproval`, and closes the session and server on `close`.
 
 See `examples/personal-agent`, about 200 lines on the kit: a chat, memory, reminders, a crew, asks, the journal and screening.

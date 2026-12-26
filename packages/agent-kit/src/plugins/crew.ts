@@ -18,7 +18,9 @@ import {
 import {
   type Crew,
   type CrewText,
+  type CrewToolNames,
   createCrew,
+  crewToolNames,
   type Report,
   type Task,
   taskClassify,
@@ -27,6 +29,7 @@ import {
 } from "@rien7/agent-run/crew";
 import type { ToolPolicy } from "@rien7/agent-tools";
 import { capabilitiesOf, mergeCapabilities } from "../agent.ts";
+import type { SkillInput } from "../skills.ts";
 import type {
   AgentPlugin,
   Approve,
@@ -84,6 +87,10 @@ export interface CrewPluginOptions {
   /** Tool name prefix; default none. */
   prefix?: string;
   text?: Partial<CrewText>;
+  /** What the lead's sessions are told about tasks; false: nothing. */
+  instructions?: false | string;
+  /** How to hand work off, as a skill for the lead; false: none. */
+  skill?: false | SkillInput;
   /** More options for worker runs (wake, watchdog…); their `policies` come after the report reminder (default: transient retries). */
   run?: Partial<
     Omit<
@@ -276,6 +283,20 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
       made = c;
       const wakes = taskClassify(() => "never", options.wakeOn);
       return {
+        ...(options.instructions === false
+          ? {}
+          : {
+              instructions:
+                options.instructions ??
+                crewInstructions(crewToolNames(options.prefix)),
+            }),
+        ...(options.skill === false
+          ? {}
+          : {
+              skills: [
+                options.skill ?? crewSkill(crewToolNames(options.prefix)),
+              ],
+            }),
         sources: [c.leadSource()],
         tools: [
           {
@@ -294,3 +315,45 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
     },
   };
 }
+
+/** What the lead's sessions are told about tasks, naming the tools. */
+export const crewInstructions = (n: CrewToolNames) =>
+  `Work that takes long or many steps can go to a task: ${n.start} gives it to a worker with a brief. The worker reports in the task's stream; done, failed and question reports wake you. ${n.send} adds to a task or reopens a finished one, ${n.stop} ends one, ${n.list} lists them. Workers reach nobody but you: what people should know, you tell them. How to hand work off well: the skill crew-delegation.`;
+
+/** How to hand work off: read before starting or steering tasks. */
+export const crewSkill = (n: CrewToolNames): SkillInput => ({
+  name: "crew-delegation",
+  description:
+    "Handing work to tasks: when to, how to write the brief, and what to do with reports and results.",
+  body: `# Handing work off
+
+## When
+
+- A task suits work that takes long, many steps, or reading at length, while you stay free to answer.
+- Do it yourself when it is quick, or when you would spend longer writing the brief than doing it.
+- Independent pieces can run as tasks at once; dependent ones go one after another, or in one task.
+
+## The brief (${n.start})
+
+The worker sees only the brief and its task's stream: nothing you were told, no other stream. Write it so it can be done from the brief alone:
+
+- the goal, in one sentence;
+- what is already known, and where it is;
+- what must not be done, or how far it may go;
+- what done looks like, and what the report should contain.
+
+Choose a profile when the work fits one.
+
+## While it runs
+
+- A question report waits for you: answer it with ${n.send}.
+- Progress reports need no answer.
+- Add what you learn that changes the work with ${n.send}; stop what is no longer needed with ${n.stop}.
+
+## Results
+
+- Check a result against the brief before passing it on; send it back with ${n.send} when it falls short.
+- Tell the people who asked what they need, in their stream, in your own words.
+- More work on the same thing: ${n.send} to the finished task reopens it with its history; a new task starts from nothing.
+`,
+});
