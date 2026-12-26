@@ -51,6 +51,7 @@ import {
   type ToolPolicy,
   toolCatalog,
 } from "@rien7/agent-tools";
+import { createReceipts, hasReceipts, type Receipts } from "./receipts.ts";
 import { prefixKv } from "./stores.ts";
 import type {
   AgentPlugin,
@@ -114,19 +115,28 @@ function kvOf(kit: KitOptions, namespace: string): KeyValue {
 }
 
 /** A set's tool on the turn's scope: the set's own scope is derived inside, so every call meets the same pipeline. */
-// biome-ignore lint/suspicious/noExplicitAny: a set of any scope type
-function scoped(tool: Tool<any>, set: ToolSet): Tool<TurnScope> {
+function scoped(
+  // biome-ignore lint/suspicious/noExplicitAny: a set of any scope type
+  tool: Tool<any>,
+  set: ToolSet,
+  receipts?: Receipts,
+): Tool<TurnScope> {
+  const keep = receipts && hasReceipts(tool as Tool<never>);
   return {
     ...tool,
     run: (input, c) => {
       const scope = set.scope(c.scope);
       if (scope === null)
         return fail("denied", "this tool is not available in this turn");
-      return tool.run(input, {
+      const ctx = {
         ...c,
         scope,
-        invoke: (inner, i) => c.invoke(scoped(inner, set), i),
-      });
+        invoke: (inner: Tool<TurnScope>, i: unknown) =>
+          c.invoke(scoped(inner, set, receipts), i),
+      };
+      return keep
+        ? receipts.run(tool, input, ctx, c.scope)
+        : tool.run(input, ctx);
     },
   };
 }
@@ -245,9 +255,18 @@ export async function assemble(
   for (const p of parts) Object.assign(owns, p.owns ?? {});
 
   let engine: ContextEngine | null = null;
+  // Writes done in a turn are not done again when it is resumed.
+  const receipts =
+    spec.receipts === false
+      ? undefined
+      : createReceipts(kvOf(kit, `${spec.agent}/receipts`), {
+          agent: spec.agent,
+          now,
+        });
   const sources: ContextSource[] = [
     inboxCtx,
     ...parts.flatMap((p) => p.sources ?? []),
+    ...(receipts ? [receipts.source(spec.turn)] : []),
   ];
   if (spec.trace ?? true)
     sources.push(
@@ -350,7 +369,7 @@ export async function assemble(
         : set.tools) {
         if (all.has(tool.name))
           throw new Error(`two tools are named ${tool.name}`);
-        const t = scoped(tool, set);
+        const t = scoped(tool, set, receipts);
         all.set(tool.name, t);
         (set.exposure === "discover" ? discover : always).push(t);
       }
@@ -445,6 +464,8 @@ export interface AgentOptions extends KitOptions {
   inboxTools?: false | { prefix?: string };
   recall?: boolean;
   trace?: boolean;
+  /** Receipts for writes within a turn; default true. */
+  receipts?: boolean;
   runStore?: RunStore;
   wake?: Partial<WakePolicy>;
   /** Turn policies after the plugins' (which always come first); default: an answer reminder, transient retries. */
@@ -520,6 +541,7 @@ export async function createAgent(o: AgentOptions): Promise<Agent> {
     ...(o.inboxTools === undefined ? {} : { inboxTools: o.inboxTools }),
     ...(o.recall === undefined ? {} : { recall: o.recall }),
     ...(o.trace === undefined ? {} : { trace: o.trace }),
+    ...(o.receipts === undefined ? {} : { receipts: o.receipts }),
   });
   const words = inboxText(
     o.inboxTools === false ? "" : (o.inboxTools?.prefix ?? ""),
