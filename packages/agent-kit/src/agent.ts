@@ -17,7 +17,9 @@ import {
   traceSource,
 } from "@rien7/agent-context/sources";
 import {
+  type Attachment,
   type Inbox,
+  type InboxFiles,
   type InboxItem,
   type InboxText,
   inboxArchive,
@@ -32,6 +34,7 @@ import {
   kvRunStore,
   type Run,
   type RunEvent,
+  type RunImage,
   type RunOptions,
   type RunStore,
   retryTransient,
@@ -52,6 +55,7 @@ import {
   type ToolPolicy,
   toolCatalog,
 } from "@rien7/agent-tools";
+import { askPersonTool, watchAgentAsks } from "./ask-person.ts";
 import { createReceipts, hasReceipts, type Receipts } from "./receipts.ts";
 import { prefixKv } from "./stores.ts";
 import type {
@@ -307,13 +311,24 @@ export async function assemble(
 
   // Every tool set, each with its scope from the turn.
   const sets: ToolSet[] = [];
-  if (spec.inboxTools !== false)
+  let unwatchAsks = () => {};
+  if (spec.inboxTools !== false) {
+    const prefix = spec.inboxTools?.prefix;
     sets.push({
-      tools: inboxTools(inbox, {
-        ...(spec.inboxTools?.prefix ? { prefix: spec.inboxTools.prefix } : {}),
-      }),
+      tools: [
+        ...inboxTools(inbox, {
+          ...(prefix ? { prefix } : {}),
+          ...(spec.files ? { files: spec.files } : {}),
+        }),
+        ...(spec.inboxTools?.ask === false
+          ? []
+          : [askPersonTool(inbox, { ...(prefix ? { prefix } : {}), now })]),
+      ],
       scope: inboxScope,
     });
+    if (spec.inboxTools?.ask !== false)
+      unwatchAsks = watchAgentAsks(inbox, spec.agent);
+  }
   for (const p of parts) sets.push(...(p.tools ?? []));
   if (theEngine.tools)
     sets.push({
@@ -455,12 +470,22 @@ export async function assemble(
     async close() {
       closing.abort();
       unwatch();
+      unwatchAsks();
       for (const p of [...parts].reverse())
         await p.close?.().catch(() => undefined);
       await attached.close();
     },
   };
 }
+
+/** An image attachment through the host's `open`. */
+const imageOf =
+  (reader: string, open: NonNullable<InboxFiles["open"]>) =>
+  async (a: Attachment): Promise<RunImage | null> => {
+    if (!a.mediaType?.startsWith("image/")) return null;
+    const path = await open(a, reader).catch(() => null);
+    return path ? { path, mediaType: a.mediaType } : null;
+  };
 
 const inboxScope = (t: TurnScope) => ({
   reader: t.agent,
@@ -476,7 +501,10 @@ export interface AgentOptions extends KitOptions {
   plugins?: readonly AgentPlugin[];
   /** A stream it is texted in (chat mode); absent: every stream through the inbox view. */
   chat?: string;
-  inboxTools?: false | { prefix?: string };
+  /** The inbox tools (with `ask_person`, unless `ask: false`); false: none. */
+  inboxTools?: false | { prefix?: string; ask?: false };
+  /** Files the agent sends and opens; `open` also brings images to the runtime unless `run.image` is given. */
+  files?: InboxFiles;
   recall?: boolean;
   trace?: boolean;
   /** Receipts for writes within a turn; default true. */
@@ -554,6 +582,7 @@ export async function createAgent(o: AgentOptions): Promise<Agent> {
     focus: () => run?.focus() ?? [],
     ...(o.chat ? { chat: o.chat } : {}),
     ...(o.inboxTools === undefined ? {} : { inboxTools: o.inboxTools }),
+    ...(o.files ? { files: o.files } : {}),
     ...(o.recall === undefined ? {} : { recall: o.recall }),
     ...(o.trace === undefined ? {} : { trace: o.trace }),
     ...(o.receipts === undefined ? {} : { receipts: o.receipts }),
@@ -575,6 +604,9 @@ export async function createAgent(o: AgentOptions): Promise<Agent> {
     source: a.source,
     words,
     ...(o.chat ? { chat: o.chat } : {}),
+    ...(o.files?.open && !o.run?.image
+      ? { image: imageOf(o.id, o.files.open) }
+      : {}),
     ...(o.runStore
       ? { store: o.runStore }
       : o.store
