@@ -16,7 +16,8 @@
  *     .mcp.json                  ({ "mcpServers": { <server>: { command, args, env } | { url, headers } } })
  *     INSTRUCTIONS.md
  *
- * Its skills and tools are named `<plugin>-<name>`. The manifest can point
+ * Its skills are named `<plugin>-<name>`, its tools `<plugin>-<tool>` (with
+ * more than one server, `<plugin>-<server>-<tool>`). The manifest can point
  * elsewhere: `skills` (a path or paths), `mcpServers` (a path or the servers
  * themselves), `instructions` (a path). In server specs `${PLUGIN_ROOT}`
  * (and `${CLAUDE_PLUGIN_ROOT}`) is the plugin's directory; `${VAR}` and
@@ -25,8 +26,8 @@
  * Needs `@modelcontextprotocol/sdk` for the servers.
  */
 
-import { readdir, readFile, stat } from "node:fs/promises";
-import { isAbsolute, join, resolve } from "node:path";
+import { readdir, readFile, realpath, stat } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -60,6 +61,8 @@ export interface McpToolsOptions {
   /** A stdio server's working directory. */
   cwd?: string;
   timeoutMs?: number;
+  /** A stdio server's stderr, as it comes; without it, stderr is dropped. */
+  onStderr?: (text: string) => void;
 }
 
 /** A connected server: its tools as kit tools. */
@@ -134,30 +137,66 @@ const resultOf = (r: Record<string, unknown>) => {
   return ok(r.structuredContent ?? text, text, parts);
 };
 
-const transportOf = (spec: McpServerSpec, cwd: string | undefined) =>
-  "command" in spec
-    ? new StdioClientTransport({
-        command: spec.command,
-        args: [...(spec.args ?? [])],
-        ...(spec.env ? { env: { ...spec.env } } : {}),
-        ...(cwd ? { cwd } : {}),
-        stderr: "ignore",
-      })
-    : new StreamableHTTPClientTransport(new URL(spec.url), {
-        requestInit: { headers: { ...(spec.headers ?? {}) } },
-      });
+function transportOf(spec: McpServerSpec, o: McpToolsOptions) {
+  if (!("command" in spec))
+    return new StreamableHTTPClientTransport(new URL(spec.url), {
+      requestInit: { headers: { ...(spec.headers ?? {}) } },
+    });
+  const t = new StdioClientTransport({
+    command: spec.command,
+    args: [...(spec.args ?? [])],
+    ...(spec.env ? { env: { ...spec.env } } : {}),
+    ...(o.cwd ? { cwd: o.cwd } : {}),
+    stderr: o.onStderr ? "pipe" : "ignore",
+  });
+  const tell = o.onStderr;
+  if (tell) t.stderr?.on("data", (chunk: Buffer) => tell(chunk.toString()));
+  return t;
+}
 
 /**
  * Connect to an MCP server and take its tools as kit tools. The tools are
- * read once; a server that changes its list is read again on the next
- * connection.
+ * read once, at connection. A server that goes away is connected to again
+ * at the next call; the call that failed is not repeated (it may have run).
  */
 export async function connectMcp(
   spec: McpServerSpec,
   o: McpToolsOptions = {},
 ): Promise<McpTools> {
-  const client = new Client({ name: "agent-kit", version: "0" });
-  await client.connect(transportOf(spec, o.cwd));
+  let closing = false;
+  let reconnecting: Promise<Client> | null = null;
+  const connect = async () => {
+    const c = new Client({ name: "agent-kit", version: "0" });
+    await c.connect(transportOf(spec, o));
+    c.onclose = () => {
+      if (current === c) current = null;
+    };
+    return c;
+  };
+  let current: Client | null = null;
+  const client = await connect();
+  current = client;
+  /** The live connection, or a new one. */
+  const live = async (): Promise<Client> => {
+    if (closing) throw new Error("the connection is closed");
+    if (current) return current;
+    reconnecting ??= connect().then(
+      (c) => {
+        reconnecting = null;
+        if (closing) {
+          void c.close();
+          throw new Error("the connection is closed");
+        }
+        current = c;
+        return c;
+      },
+      (e: unknown) => {
+        reconnecting = null;
+        throw e;
+      },
+    );
+    return reconnecting;
+  };
   try {
     const listed: {
       name: string;
@@ -198,7 +237,7 @@ export async function connectMcp(
           ...(o.timeoutMs ? { timeoutMs: o.timeoutMs } : {}),
           async run(input, ctx) {
             try {
-              const r = await client.callTool(
+              const r = await (await live()).callTool(
                 { name: t.name, arguments: input },
                 undefined,
                 {
@@ -217,7 +256,16 @@ export async function connectMcp(
           },
         });
       });
-    return { server: spec.name, tools, close: () => client.close() };
+    return {
+      server: spec.name,
+      tools,
+      async close() {
+        closing = true;
+        const c = current;
+        current = null;
+        await c?.close();
+      },
+    };
   } catch (e) {
     await client.close();
     throw e;
@@ -228,6 +276,8 @@ export interface McpPluginOptions {
   /** Effects by server name, then the server's tool name. */
   effects?: Readonly<Record<string, Readonly<Record<string, Effect>>>>;
   timeoutMs?: number;
+  /** A stdio server's stderr, as it comes; without it, stderr is dropped. */
+  onStderr?: (server: string, text: string) => void;
 }
 
 /**
@@ -244,8 +294,7 @@ export function mcpPlugin(
     async setup() {
       return toolsOf(
         servers.map((s) => ({ spec: s, prefix: s.name })),
-        o.effects ?? {},
-        o.timeoutMs,
+        o,
       );
     },
   };
@@ -253,9 +302,10 @@ export function mcpPlugin(
 
 async function toolsOf(
   servers: readonly { spec: McpServerSpec; prefix: string; cwd?: string }[],
-  effects: Readonly<Record<string, Readonly<Record<string, Effect>>>>,
-  timeoutMs: number | undefined,
+  o: McpPluginOptions,
 ): Promise<Pick<PluginParts, "tools" | "close">> {
+  const effects = o.effects ?? {};
+  const { timeoutMs, onStderr } = o;
   const open: McpTools[] = [];
   const closeAll = () => Promise.allSettled(open.map((c) => c.close()));
   try {
@@ -267,6 +317,9 @@ async function toolsOf(
           ...(fx ? { effects: fx } : {}),
           ...(s.cwd ? { cwd: s.cwd } : {}),
           ...(timeoutMs ? { timeoutMs } : {}),
+          ...(onStderr
+            ? { onStderr: (text: string) => onStderr(s.spec.name, text) }
+            : {}),
         }),
       );
     }
@@ -310,6 +363,8 @@ export interface LoadPluginOptions {
   /** Effects by server name, then the server's tool name. */
   effects?: Readonly<Record<string, Readonly<Record<string, Effect>>>>;
   timeoutMs?: number;
+  /** A stdio server's stderr, as it comes; without it, stderr is dropped. */
+  onStderr?: (server: string, text: string) => void;
   /** A skill folder that was not loaded, and why. */
   onSkip?: (folder: string, reason: string) => void;
 }
@@ -417,9 +472,17 @@ function serversOf(
   });
 }
 
-const inside = (root: string, p: string) => {
+const within = (root: string, full: string) => {
+  const r = relative(root, full);
+  return r !== "" && !r.startsWith("..") && !isAbsolute(r);
+};
+
+/** A manifest's path, inside the plugin (links followed). */
+const inside = async (root: string, p: string) => {
   const full = resolve(root, p);
-  if (isAbsolute(p) || !full.startsWith(`${root}/`))
+  const real = await realpath(full).catch(() => full);
+  const realRoot = await realpath(root).catch(() => root);
+  if (isAbsolute(p) || !within(root, full) || !within(realRoot, real))
     throw new Error(`${p} is outside the plugin`);
   return full;
 };
@@ -458,7 +521,7 @@ export async function loadPlugin(
   else {
     const path =
       typeof raw.mcpServers === "string"
-        ? inside(root, raw.mcpServers)
+        ? await inside(root, raw.mcpServers)
         : join(root, ".mcp.json");
     if (typeof raw.mcpServers === "string" || (await exists(path)))
       servers = serversOf(await readJson(path), root, env, path);
@@ -467,10 +530,12 @@ export async function loadPlugin(
   const skillDirs =
     raw.skills === undefined
       ? [join(root, "skills")]
-      : (typeof raw.skills === "string"
-          ? [raw.skills]
-          : strings(raw.skills, `${manifestPath} skills`)
-        ).map((p) => inside(root, p));
+      : await Promise.all(
+          (typeof raw.skills === "string"
+            ? [raw.skills]
+            : strings(raw.skills, `${manifestPath} skills`)
+          ).map((p) => inside(root, p)),
+        );
   const onSkip = o.onSkip;
   const skills: SkillSource = combineSkills(
     skillDirs.map((d) => ({
@@ -481,7 +546,7 @@ export async function loadPlugin(
 
   const instructionsPath =
     typeof raw.instructions === "string"
-      ? inside(root, raw.instructions)
+      ? await inside(root, raw.instructions)
       : join(root, "INSTRUCTIONS.md");
   const hasInstructions =
     typeof raw.instructions === "string" || (await exists(instructionsPath));
@@ -493,9 +558,15 @@ export async function loadPlugin(
     servers,
     async setup() {
       const served = await toolsOf(
-        servers.map((s) => ({ spec: s, prefix: name, cwd: root })),
-        o.effects ?? {},
-        o.timeoutMs,
+        servers.map((s) => ({
+          spec: s,
+          prefix:
+            servers.length > 1
+              ? `${name}-${s.name.replace(TOOL_NAME, "_")}`
+              : name,
+          cwd: root,
+        })),
+        o,
       );
       return {
         ...served,

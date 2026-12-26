@@ -31,6 +31,8 @@ export interface PiAdapterOptions {
   /** Where transcripts are kept, so sessions resume after a restart (the kit's `kv`); default in memory. */
   store?: PiStore;
   now?: () => number;
+  /** A transcript that could not be saved (the run goes on). Default: piDefaults.host.onError. */
+  onError?: (error: unknown) => void;
 }
 
 /** A kit tool as a pi tool: its schema, and its outcome as the model reads it. */
@@ -84,6 +86,7 @@ export function piAdapter(o: PiAdapterOptions): PiAdapter {
     tools: (conversation) => tools.get(conversation) ?? [],
     ...(o.store ? { store: o.store } : {}),
     ...(o.now ? { now: o.now } : {}),
+    ...(o.onError ? { onError: o.onError } : {}),
   });
   return {
     host,
