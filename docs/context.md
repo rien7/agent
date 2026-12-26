@@ -18,9 +18,9 @@ Discussed and built in this order; each depends only on the ones above it.
 | --- | --- | --- | --- |
 | 1 | blocks + delivery | The unit of context and how each unit is delivered | done (`core/blocks`) |
 | 2 | budget + pack | Budgets from the window; which blocks go out at which level | done (`core/budget`, `core/pack`, `core/render`) |
-| 3 | surface | What a runtime can do, by presence, filled from oar declarations | done (`core/surface`, `/oar`) |
+| 3 | surface | What a runtime can do, by presence, filled from oar declarations | done (`core/surface`; oar in `@rien7/agent-oar`) |
 | 4 | ledger + lifecycle | What the session's context still holds; when to refresh or recycle | done (`core/ledger`, `core/lifecycle`) |
-| 5 | sources + engine | Where context comes from; the pieces run together, a recycled session opening from the same sources | done (`core/source`, `core/plan`, `core/trace`, engine, `/sources`, `/oar` host, `/testkit`, `/testing`) |
+| 5 | sources + engine | Where context comes from; the pieces run together, a recycled session opening from the same sources | done (`core/source`, `core/plan`, `core/trace`, engine, `/sources`, `/testkit`, `/testing`) |
 | 6 | references + recall | Resolve refs to cards; search old conversation after compaction (over `@rien7/agent-index`) | done (`core/card`, `recall`, conversation resolver + corpus, `memoryResolver`) |
 
 ## Decisions
@@ -75,7 +75,7 @@ The stable delta keeps full priority; if it ever does not fit, removed and chang
 - `planTools`: tool changes that apply now and those that wait.
 - `windowOf` / `budgetFor`: the reported window, else the declared one, else 128k.
 
-`@rien7/agent-context/oar` (oar is an optional peer dependency): `surfaceFromOar({ runtime, declaration, prefer })` reads `refusedSessionOptions`, `resumedSessionOptions`, `mcpToolsListChanged` and `manualCompaction`, never runtime names; `openingOptions(plan)`, `composeInput(context, text)`, `onCompaction(session, listener)` (completed only), `observe(session)` (context usage). Tools bind through `@rien7/agent-tools/oar`.
+`@rien7/agent-oar` (the oar adapter, its own package; agent-context does not depend on oar): `surfaceFromOar({ runtime, declaration, prefer })` reads `refusedSessionOptions`, `resumedSessionOptions`, `mcpToolsListChanged` and `manualCompaction`, never runtime names; `openingOptions(plan)`, `composeInput(context, text)`, `onCompaction(session, listener)` (completed only), `observe(session)` (context usage). Tools bind through the same package (`toHostTools`).
 
 Measured in oar 0.159.1 (pinned by `test/oar.test.ts`):
 
@@ -131,7 +131,7 @@ A reference is `domain:noun/id`. In a link target the id may be a path (`[旅行
 
 The host's `ConversationArchive { versions, messages, get, around?, find? }` (read-only, one agent's conversations) also feeds `conversationCorpus`: one search document per conversation, one chunk per message (`from`, `ref`), synced into a `SearchIndex` at every idle point.
 
-With `resolvers` or `recall`, the engine has `tools` (absent otherwise); the host registers them with every session (`toHostTools` from `@rien7/agent-tools/oar`, scope `{ conversation }`). Their presence makes lowered blocks whose ref has a resolver retrievable, so the ledger holds them; with `aliases`, such refs are shown short.
+With `resolvers` or `recall`, the engine has `tools` (absent otherwise); the host registers them with every session (`toHostTools` from `@rien7/agent-oar` on oar, scope `{ conversation }`). Their presence makes lowered blocks whose ref has a resolver retrievable, so the ledger holds them; with `aliases`, such refs are shown short.
 
 | Tool | Does |
 | --- | --- |

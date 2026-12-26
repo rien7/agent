@@ -3,7 +3,6 @@ import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { scriptedRuntime } from "@botiverse/oar/testing";
 import { PGlite } from "@electric-sql/pglite";
 import {
   createInbox,
@@ -21,7 +20,6 @@ import {
   skillMd,
   sqliteKv,
 } from "../src/index.ts";
-import { oarAdapter } from "../src/oar.ts";
 import { crew } from "../src/plugins/crew.ts";
 import { memory } from "../src/plugins/memory.ts";
 import { dirSkills, SKILLS_MANIFEST, writeSkills } from "../src/skills-fs.ts";
@@ -279,66 +277,5 @@ describe("skills and instructions in an agent", () => {
         plugins: [giving("p", { skills: [skill("same")] })],
       }),
     ).rejects.toThrow("two skills are named same");
-  });
-
-  test("with the oar adapter's skills root: written under the session's cwd, nothing in the opening", async () => {
-    const cwd = await mkdtemp(join(tmpdir(), "cwd-"));
-    const inputs: string[] = [];
-    const runtime = scriptedRuntime({
-      turn: async (t) => {
-        inputs.push(t.input);
-        t.say("ok");
-      },
-    });
-    const writes: unknown[] = [];
-    const store = kvSkills(memoryKv());
-    await store.put(skill("db-skill"));
-    const adapter = oarAdapter({
-      runtime,
-      installation: (await runtime.installation?.()) as never,
-      declaration: { refusedSessionOptions: {} },
-      sessionOptions: () => ({ cwd }),
-      skills: { root: ".runtime/skills", onWrite: (_d, r) => writes.push(r) },
-    });
-    const inbox = createInbox({ store: createMemoryStore() });
-    await inbox.saveStream(CHAT);
-    const agent = await createAgent({
-      id: "a",
-      inbox,
-      runtime: adapter,
-      chat: "chat",
-      skills: [skill("inline-one"), store],
-      // No answer reminder: each message is one turn here.
-      turnPolicies: [],
-      ...fast,
-    });
-    await agent.start();
-    await inbox.append(
-      "chat",
-      { author: "p", body: { text: "hi" } },
-      { basis: null },
-    );
-    await until(() => inputs.length === 1, "turn");
-    await until(() => agent.run.current() === null, "idle");
-    const md = await readFile(
-      join(cwd, ".runtime/skills/db-skill/SKILL.md"),
-      "utf8",
-    );
-    expect(md).toContain("name: db-skill");
-    expect(agent.tools().map((t) => t.tool.name)).not.toContain("skill_read");
-    expect(inputs[0]).not.toContain("inline-one");
-    // An edit is written before the next turn.
-    await store.put(skill("db-skill", "Changed."));
-    await inbox.append(
-      "chat",
-      { author: "p", body: { text: "again" } },
-      { basis: null },
-    );
-    await until(() => inputs.length === 2, "second turn");
-    expect(
-      await readFile(join(cwd, ".runtime/skills/db-skill/SKILL.md"), "utf8"),
-    ).toContain("Changed.");
-    expect(writes.length).toBeGreaterThanOrEqual(2);
-    await agent.close();
   });
 });

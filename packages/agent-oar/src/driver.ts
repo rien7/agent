@@ -12,7 +12,7 @@
  */
 
 import type { Event, Session } from "@botiverse/oar";
-import type { Driver, DriverEvent, Tokens } from "./driver.ts";
+import type { Driver, DriverEvent, Tokens } from "@rien7/agent-run";
 
 export interface OarDriverOptions {
   engine: {

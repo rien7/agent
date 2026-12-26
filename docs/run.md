@@ -122,7 +122,7 @@ run.background(name, task) / current() / on(listener)
 
 - **Driver port:** `{ bind, events, steer(text, images?), abort, close }`. It reports `activity`, `turn_ended`, `approval`, `approval_answered`, `exited`, `usage`, `runtime_turn`, `task_started` and `task_ended` for the root agent. `usage` is a running total since the session was opened here, tagged with the `session`. oar's `total` is used where the runtime has one, because it covers sub-agents; otherwise the root's `tokens`.
 - **Usage and time.** The run takes each session's growth past its last total. It emits that as `usage` events (`turn: null` between turns), and sums it per turn into `TurnEnd.usage`. `TurnEnd.ms` is the time from the send to the end. `addUsage(a, b)` adds two counts.
-  - `/oar` has `oarDriver({ engine, live, conversation })`. It follows the engine's current session, and on a new session it replays that session's retained events, so a turn that ended before the bind is not missed.
+  - `@rien7/agent-oar` has `oarDriver({ engine, live, conversation })`. It follows the engine's current session, and on a new session it replays that session's retained events, so a turn that ended before the bind is not missed.
   - `/testkit` has `driverContract`; `/testing` has `scriptedDriver`.
 - **Words:** what the run says (a turn's text, notices, the default reminder) comes from `inboxText()` of `@rien7/agent-inbox`; pass `words: inboxText(prefix)` (and `answerReminder({ text })` in your own policies) when the tools have a prefix.
 - **Stores:** `memoryRunStore()`, and `kvRunStore(kv, key)` over any JSON key-value store, such as a `ContextStore`.
