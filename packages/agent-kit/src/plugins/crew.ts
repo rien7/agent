@@ -10,8 +10,12 @@
 
 import type { Member } from "@rien7/agent-inbox";
 import {
+  type RunOptions,
+  retryTransient,
+  type WakePolicy,
+} from "@rien7/agent-run";
+import {
   type Crew,
-  type CrewOptions,
   type CrewText,
   createCrew,
   type Report,
@@ -63,8 +67,21 @@ export interface CrewPluginOptions {
   /** Tool name prefix; default none. */
   prefix?: string;
   text?: Partial<CrewText>;
-  /** More options for worker runs; their policies come after the report reminder. */
-  run?: CrewOptions["run"];
+  /** More options for worker runs (wake, watchdog…); their `policies` come after the report reminder (default: transient retries). */
+  run?: Partial<
+    Omit<
+      RunOptions,
+      | "reader"
+      | "conversation"
+      | "inbox"
+      | "engine"
+      | "driver"
+      | "chat"
+      | "source"
+      | "store"
+      | "wake"
+    >
+  > & { wake?: Partial<WakePolicy> };
   id?: () => string;
 }
 
@@ -87,11 +104,21 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
       return made;
     },
     setup(ctx) {
+      // One level: a worker does not start workers.
+      const nested = [
+        ...(options.worker?.plugins ?? []).map((p) => ["worker", p] as const),
+        ...Object.entries(profiles).flatMap(([name, pr]) =>
+          (pr.plugins ?? []).map((p) => [`profile ${name}`, p] as const),
+        ),
+      ].find(([, p]) => p.name === "crew");
+      if (nested)
+        throw new Error(
+          `workers do not start workers: the ${nested[0]} plugins include crew`,
+        );
       const c: Crew = createCrew({
         inbox: ctx.inbox,
         lead: ctx.agent,
         ...(options.max === undefined ? {} : { max: options.max }),
-        ...(options.run ? { run: options.run } : {}),
         ...(options.id ? { id: options.id } : {}),
         ...(options.worker?.member ? { worker: options.worker.member } : {}),
         ...(options.prefix ? { prefix: options.prefix } : {}),
@@ -107,25 +134,13 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
               ),
             }
           : {}),
-        spawn: async ({ task, conversation, scope }) => {
+        start: async ({ task, conversation, policy, observe }) => {
           const profile = profileOf(task);
-          const turn = (): TurnScope | null => {
-            const s = scope();
-            return s
-              ? {
-                  agent: task.worker,
-                  conversation,
-                  turn: s.turn,
-                  ...(s.stream === undefined ? {} : { stream: s.stream }),
-                }
-              : null;
-          };
-          const w = await ctx.assemble({
-            agent: task.worker,
+          const { wake, policies, ...run } = options.run ?? {};
+          const w = await ctx.spawn({
+            id: task.worker,
             conversation,
-            turn,
             chat: task.id,
-            focus: () => [task.id],
             inboxTools: false,
             recall: profile?.recall ?? options.worker?.recall ?? false,
             ...(profile?.runtime ? { runtime: profile.runtime } : {}),
@@ -153,19 +168,20 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
                       }),
                     },
                   ],
+                  turnPolicies: [policy],
+                  observe: { run: observe },
                 }),
               },
               ...(options.worker?.plugins ?? []),
               ...(profile?.plugins ?? []),
             ],
+            // No answer reminder: a worker answers by reporting.
+            turnPolicies: policies ?? [retryTransient()],
+            ...(wake ? { wake } : {}),
+            run,
           });
           await w.start();
-          return {
-            engine: w.engine,
-            driver: w.driver,
-            source: w.source,
-            close: () => w.close(),
-          };
+          return { stop: () => w.run.stop(), close: () => w.close() };
         },
       });
       made = c;

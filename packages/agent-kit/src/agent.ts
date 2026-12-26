@@ -55,6 +55,7 @@ import type {
   Approve,
   Assembled,
   AssembleSpec,
+  AttachMeta,
   BoundTool,
   KeyValue,
   PluginContext,
@@ -127,6 +128,19 @@ const quiet = (f: () => void) => {
   }
 };
 
+/** The kit's part of an agent's options. */
+const kitOf = (k: KitOptions): KitOptions => ({
+  inbox: k.inbox,
+  runtime: k.runtime,
+  ...(k.contextStore ? { contextStore: k.contextStore } : {}),
+  ...(k.index ? { index: k.index } : {}),
+  // Spawned agents share the spawner's storage, its default included.
+  kv: k.kv ?? ((namespace) => kvOf(k, namespace)),
+  ...(k.tools ? { tools: k.tools } : {}),
+  ...(k.approve ? { approve: k.approve } : {}),
+  ...(k.now ? { now: k.now } : {}),
+});
+
 /** Build one participant's parts on the kit's runtime. */
 export async function assemble(
   kit: KitOptions,
@@ -163,7 +177,7 @@ export async function assemble(
       background: (name, task) => background(`${p.name}:${name}`, task),
       toolsChanged: () => refresh(),
       signal: closing.signal,
-      assemble: (s) => assemble(kit, s),
+      spawn: (s) => createAgent({ ...kitOf(kit), ...s }),
     };
     try {
       parts.push(await p.setup(ctx));
@@ -412,8 +426,10 @@ export interface AgentOptions extends KitOptions {
   trace?: boolean;
   runStore?: RunStore;
   wake?: Partial<WakePolicy>;
-  /** Turn policies; default: the plugins', an answer reminder, transient retries. */
+  /** Turn policies after the plugins' (which always come first); default: an answer reminder, transient retries. */
   turnPolicies?: readonly TurnPolicy[];
+  /** Passed to the runtime when it is attached (a profile's `session`, say). */
+  meta?: AttachMeta;
   /** Tool policies for this agent only, after the kit's (`tools.policies`). */
   toolPolicies?: readonly ToolPolicy<TurnScope>[];
   /** Anything else for the run. */
@@ -477,6 +493,7 @@ export async function createAgent(o: AgentOptions): Promise<Agent> {
       else waiting.push([name, task]);
     },
     ...(o.toolPolicies ? { toolPolicies: o.toolPolicies } : {}),
+    ...(o.meta ? { meta: o.meta } : {}),
     focus: () => run?.focus() ?? [],
     ...(o.chat ? { chat: o.chat } : {}),
     ...(o.inboxTools === undefined ? {} : { inboxTools: o.inboxTools }),
@@ -510,10 +527,12 @@ export async function createAgent(o: AgentOptions): Promise<Agent> {
           },
         }
       : {}),
-    policies: o.turnPolicies ?? [
+    policies: [
       ...a.turnPolicies,
-      answerReminder({ text: words }),
-      retryTransient(),
+      ...(o.turnPolicies ?? [
+        answerReminder({ text: words }),
+        retryTransient(),
+      ]),
     ],
     ...(o.now ? { now: () => (o.now as () => Date)().getTime() } : {}),
   });
