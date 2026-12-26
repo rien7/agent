@@ -255,6 +255,8 @@ export function inboxTools(
           .optional(),
       }),
       effect: "write",
+      // Each read moves on: the same input reads the next page.
+      callKey: false,
       run: async (input, ctx) => {
         const stream = streamOf(input.target, ctx.scope);
         if (!stream) return noTarget();
@@ -298,6 +300,8 @@ export function inboxTools(
       }),
       effect: "write",
       external: true,
+      // The append is keyed by turn, stream and text, and atomic: done again, it returns the entry.
+      callKey: false,
       run: async (input, ctx) => {
         const reader = ctx.scope.reader;
         const proposal =
