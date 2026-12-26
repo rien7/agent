@@ -7,4 +7,5 @@ export * from "./plugins/memory.ts";
 export * from "./plugins/reminders.ts";
 export * from "./post.ts";
 export * from "./prefix.ts";
+export * from "./stores.ts";
 export * from "./types.ts";
