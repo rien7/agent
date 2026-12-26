@@ -7,6 +7,16 @@
  * Every driver must pass `driverContract` (`/testkit`).
  */
 
+/** Token counts, as oar's `TokenTotals`. */
+export interface Tokens {
+  /** All input, cache reads and writes included. */
+  input: number;
+  output: number;
+  reasoning?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+}
+
 export type DriverEvent =
   /** Anything the root agent did: text, a tool call, usage. Keeps the watchdog quiet. */
   | { kind: "activity" }
@@ -21,7 +31,12 @@ export type DriverEvent =
   | { kind: "approval"; requestId: string; type: string }
   | { kind: "approval_answered"; requestId: string }
   /** The runtime process ended. */
-  | { kind: "exited"; reason?: string };
+  | { kind: "exited"; reason?: string }
+  /**
+   * What the session has used: a running total since it was opened here.
+   * `session` tells totals of different sessions apart (each counts from 0).
+   */
+  | { kind: "usage"; tokens: Tokens; session?: string };
 
 export interface Driver {
   /** Follow the conversation's current session (called before and after each send). */

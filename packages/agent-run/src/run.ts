@@ -30,7 +30,7 @@ import {
   inboxText,
   type ViewEntry,
 } from "@rien7/agent-inbox";
-import type { Driver, DriverEvent } from "./driver.ts";
+import type { Driver, DriverEvent, Tokens } from "./driver.ts";
 import {
   memoryRunStore,
   type RunRecord,
@@ -82,6 +82,32 @@ export interface TurnEnd {
   posted: string[];
   /** Focused streams that waited on the reader when the turn began and got neither a post nor done. */
   unanswered: string[];
+  /** From the send to the end. */
+  ms: number;
+  /** What the runtime reported using during the turn; absent: it reported nothing. */
+  usage?: Tokens;
+}
+
+/** `a` + `b`; a part only one of them has is kept as it is. */
+export function addUsage(a: Tokens, b: Tokens): Tokens {
+  const out: Tokens = { input: a.input + b.input, output: a.output + b.output };
+  for (const k of ["reasoning", "cacheRead", "cacheWrite"] as const)
+    if (a[k] !== undefined || b[k] !== undefined)
+      out[k] = (a[k] ?? 0) + (b[k] ?? 0);
+  return out;
+}
+
+/** `total` less `base` (a running total's growth), never below 0. */
+function growth(total: Tokens, base: Tokens | undefined): Tokens {
+  if (!base) return { ...total };
+  const out: Tokens = {
+    input: Math.max(0, total.input - base.input),
+    output: Math.max(0, total.output - base.output),
+  };
+  for (const k of ["reasoning", "cacheRead", "cacheWrite"] as const)
+    if (total[k] !== undefined)
+      out[k] = Math.max(0, (total[k] ?? 0) - (base[k] ?? 0));
+  return out;
 }
 
 export interface FollowUp {
@@ -145,6 +171,8 @@ export type RunEvent =
   | { kind: "turn_ended"; end: TurnEnd; next: FollowUp | null }
   | { kind: "stalled"; turn: Turn }
   | { kind: "parked"; streams: string[] }
+  /** Tokens used since the last report: in a turn, or between turns (`turn` null: a compaction, a background job). */
+  | { kind: "usage"; turn: Turn | null; tokens: Tokens }
   | { kind: "recovered"; turn: Turn; action: "resend" | "dropped" | "gave_up" }
   | { kind: "approval"; turn: Turn | null; requestId: string; type: string }
   | {
@@ -259,6 +287,10 @@ export function createRun(options: RunOptions): Run {
   let follow: { turn: Turn; at: number } | null = null;
   let pendingEnd: DriverEvent | null = null;
   let stalled = false;
+  let sentAt = 0;
+  let used: Tokens | null = null;
+  // Each session's last running total: what is new is the growth past it.
+  const totals = new Map<string, Tokens>();
   let started = false;
   let closed = false;
   let pumping = false;
@@ -381,6 +413,7 @@ export function createRun(options: RunOptions): Run {
     turn = { ...t, state: "starting" };
     stalled = false;
     pendingEnd = null;
+    used = null;
     posted.clear();
     approvals.clear();
     const fresh = t.reason === "person" || t.reason === "auto";
@@ -416,6 +449,7 @@ export function createRun(options: RunOptions): Run {
           ? `${said.text}\n\n${words.turn(others)}`
           : said.text
         : words.turn(t.focus));
+    sentAt = now();
     try {
       if (engine.open) await engine.open(conversation);
       await driver.bind();
@@ -531,6 +565,8 @@ export function createRun(options: RunOptions): Run {
       ...(reason === undefined ? {} : { reason }),
       posted: t.focus.filter((s) => posted.has(s)),
       unanswered,
+      ms: Math.max(0, now() - sentAt),
+      ...(used ? { usage: used } : {}),
     };
     if (outcome === "exited") await driver.close().catch(report);
     if (engine.idle)
@@ -669,6 +705,19 @@ export function createRun(options: RunOptions): Run {
       case "activity":
         if (turn?.state === "active") watch();
         return;
+      case "usage": {
+        const key = e.session ?? "";
+        const delta = growth(e.tokens, totals.get(key));
+        totals.delete(key);
+        totals.set(key, { ...e.tokens });
+        if (totals.size > 8)
+          totals.delete(totals.keys().next().value as string);
+        if (turn?.state === "active") watch();
+        if (delta.input === 0 && delta.output === 0) return;
+        if (turn) used = used ? addUsage(used, delta) : delta;
+        emit({ kind: "usage", turn: turn ? { ...turn } : null, tokens: delta });
+        return;
+      }
       case "approval":
         approvals.add(e.requestId);
         clear("watchdog");

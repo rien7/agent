@@ -22,6 +22,9 @@
  *   for it elsewhere (`taskWaiting` in its stream, until `taskResumed`):
  *   the task is `waiting` meanwhile. Done, failed and stopped tasks release their
  *   worker; at most `max` run at once, the rest queue.
+ * - A message to a finished task reopens it (`data.task: "reopened"`): it
+ *   queues again, and its worker comes back on the same conversation, so it
+ *   picks up where it left off.
  * - After a restart, `start` picks up every unfinished task from the record.
  */
 
@@ -182,7 +185,7 @@ export interface Crew {
     profile?: string;
     origin?: string;
   }): Promise<Task>;
-  /** A message from the lead to the worker. */
+  /** A message from the lead to the worker; to a finished task, it reopens it. */
   send(task: string, text: string): ReturnType<Inbox["append"]>;
   /** Stop a task; `by`: who stopped it (a person from a UI), for the timeline. */
   stop(task: string, reason?: string, options?: { by?: string }): Promise<void>;
@@ -225,7 +228,8 @@ export interface TimelineItem {
     | "waiting"
     | "resumed"
     | "stopped"
-    | "restarted";
+    | "restarted"
+    | "reopened";
   text: string;
   /** Who: the lead, the worker, the crew, or whoever stopped it. */
   by: string;
@@ -595,8 +599,21 @@ export function createCrew(options: CrewOptions): Crew {
       return t;
     },
 
-    send: (task, text) =>
-      inbox.append(taskId(task), { author: lead, body: { text } }),
+    async send(task, text) {
+      const id = taskId(task);
+      const t = await get(id);
+      const reopen = t !== null && FINISHED.has(t.status);
+      const r = await inbox.append(id, {
+        author: lead,
+        body: { text, ...(reopen ? { data: { task: "reopened" } } : {}) },
+      });
+      if (reopen && r.status === "added" && !queue.includes(id)) {
+        queue.push(id);
+        await fill();
+        await changed(id);
+      }
+      return r;
+    },
 
     async stop(task, reason, o = {}) {
       const id = taskId(task);
@@ -638,7 +655,8 @@ export function createCrew(options: CrewOptions): Crew {
         if (r === "cancelled") {
           const by = e.data?.by;
           item("stopped", typeof by === "string" ? by : e.author.id);
-        } else if (r !== undefined && (REPORTS as string[]).includes(r))
+        } else if (r === "reopened") item("reopened");
+        else if (r !== undefined && (REPORTS as string[]).includes(r))
           item(r as TimelineItem["kind"]);
         else if (waitOf(e)) item("waiting");
         else if (resumeOf(e)) item("resumed");
@@ -729,7 +747,7 @@ export function createCrew(options: CrewOptions): Crew {
         defineTool({
           name: names.send,
           description:
-            "Send a task's worker more instructions, or the answer to its question.",
+            "Send a task's worker more instructions, or the answer to its question. Sent to a finished task, it reopens it: the same worker picks up where it left off.",
           input: s.object({
             task: s.string().describe("The task ref (inbox:stream/<id>)."),
             text: s.string({ min: 1 }),
@@ -740,15 +758,17 @@ export function createCrew(options: CrewOptions): Crew {
             if (denied) return denied;
             const t = await crew.get(input.task);
             if (!t) return fail("not_found", `no task ${input.task}`);
-            if (FINISHED.has(t.status))
-              return fail("conflict", `${t.ref} is ${t.status}`);
+            const reopened = FINISHED.has(t.status);
             const r = await crew.send(t.id, input.text);
             if (r.status === "held")
               return fail("held", "the worker reported since you last read", {
                 retry: "fix_input",
                 details: { entries: r.entries.map((e) => e.text) },
               });
-            return ok({ seq: r.entry.seq }, "Sent.");
+            return ok(
+              { seq: r.entry.seq, ...(reopened ? { reopened: true } : {}) },
+              reopened ? `Reopened ${t.ref}.` : "Sent.",
+            );
           },
         }),
         defineTool({

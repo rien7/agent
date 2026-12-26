@@ -288,6 +288,7 @@ describe("plugin services", () => {
       "a/x/more",
       "a/reminders",
       "a/receipts",
+      "a/journal",
     ]);
     await r.turn();
     await r.agent.call("remind", {

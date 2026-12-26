@@ -31,6 +31,7 @@ import type {
   ToolPolicy,
 } from "@rien7/agent-tools";
 import type { Agent, AgentOptions, KitOptions } from "./agent.ts";
+import type { Journal } from "./journal.ts";
 
 /** The one scope every plugin's tools are derived from: the turn running now. */
 export interface TurnScope {
@@ -338,6 +339,8 @@ export interface AssembleSpec {
   trace?: boolean;
   /** Receipts for writes, so a resumed turn does not do them again; default true. */
   receipts?: boolean;
+  /** The journal of recent turns; default the last 50. */
+  journal?: false | { keep?: number };
   /** Tool policies for this participant, after the kit's (a profile's, say). */
   toolPolicies?: readonly ToolPolicy<TurnScope>[];
   /** Where `ctx.background` goes; absent: run at once. */
@@ -360,7 +363,9 @@ export interface Assembled {
   answer?(requestId: string, decision: RuntimeDecision): Promise<void>;
   describe?(requestId: string): Promise<RuntimeAsk | null>;
   answerQuestion?(requestId: string, answer: QuestionAnswer): Promise<void>;
-  /** Tell the plugins' run observers. */
+  /** Its recent turns. */
+  journal?: Journal;
+  /** Tell the plugins' run observers (and the journal). */
   observeRun(event: RunEvent): void;
   start(): Promise<void>;
   close(): Promise<void>;

@@ -253,6 +253,50 @@ describe("run", () => {
     expect(run.scope()).toBeNull();
   });
 
+  test("usage: the growth of each session's running total, summed per turn, with the turn's time", async () => {
+    const { inbox, driver, run, say, ends, events } = setup();
+    await inbox.saveStream(S1);
+    await run.start();
+    await say("hi");
+    await until(() => run.current()?.state === "active", "active");
+    driver.emit({
+      kind: "usage",
+      session: "x",
+      tokens: { input: 100, output: 10, cacheRead: 40 },
+    });
+    driver.emit({
+      kind: "usage",
+      session: "x",
+      tokens: { input: 150, output: 30, cacheRead: 40 },
+    });
+    // Another session counts from 0.
+    driver.emit({
+      kind: "usage",
+      session: "y",
+      tokens: { input: 5, output: 1 },
+    });
+    await inbox.append("s1", { author: "a", body: { text: "ok" } });
+    driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => ends().length === 1, "end");
+    const end = ends()[0]?.end;
+    expect(end?.usage).toEqual({ input: 155, output: 31, cacheRead: 40 });
+    expect(end?.ms).toBeGreaterThanOrEqual(0);
+    expect(
+      events.filter((e) => e.kind === "usage").map((e) => e.tokens),
+    ).toEqual([
+      { input: 100, output: 10, cacheRead: 40 },
+      { input: 50, output: 20, cacheRead: 0 },
+      { input: 5, output: 1 },
+    ]);
+    // Between turns: reported, with no turn.
+    driver.emit({
+      kind: "usage",
+      session: "x",
+      tokens: { input: 160, output: 30 },
+    });
+    expect(events.at(-1)).toMatchObject({ kind: "usage", turn: null });
+  });
+
   test("a reply (or done) means no reminder", async () => {
     const { inbox, driver, run, sends, say, ends } = setup();
     await inbox.saveStream(S1);

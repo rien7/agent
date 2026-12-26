@@ -118,7 +118,9 @@ Not plugins: channels (Telegram, Feishu…) belong to the inbox, not to an agent
 
 Built in:
 
-- `memory({ store?, space?, index? })` gives notes as stable context, `memory_*` tools attributed to the turn, and notes readable by ref.
+- `memory({ store?, space?, index?, upkeep? })` gives notes as stable context, `memory_*` tools attributed to the turn, and notes readable by ref. Upkeep is decided by the memory's schedule (`upkeep: false` turns it off):
+  - **Hints** (on by default): when the agent goes idle and its notes have health findings, they are written into its own `memory:<agent>` stream by the `memory` system member, mentioning the agent, which wakes it. A hint is not repeated for a day unless a finding is new or the entry note grew. When it went out last is kept in the plugin's kv.
+  - **Jobs** (`upkeep.job`): the host's `execute(stage, signal)` edits a staged copy, for example an LLM session with `stageTools(stage)`. The memory verifies it and commits all or nothing. Jobs run as idle work once a local day after `dailyAt` (minutes after midnight in `timeZone`; at most `maxFailures` failed runs a day), and when `memory().upkeep()` is called. Evidence is what the agent's streams said since the last job; `evidence(cursors)` replaces it. A job cut short by a restart is recorded as failed at start.
 - `crew({ … })` adds the lead tools and the open-tasks block, and wakes the lead for reports. Each worker is an agent (`ctx.spawn`) in chat mode on its task, with only `task_report` plus its plugins, so it has what any agent has: `approve` for its runtime's requests, observers, background work, the kit's kv and tool policies. Workers do not start workers: `crew` among the worker or profile plugins fails assembly. `crew()` returns the `Crew` for a UI (tasks, `timeline`, `stop`; see "Watching a task" in `run.md`). `activity(task, { actions? })` is what the worker did, from its trace: `{ plan, actions, notes, running, live }`, the runtime's own tools included; live while it runs, then as kept in the kit's store (none with contexts in memory). Live tool calls come through `tools.onEvent`, with the worker's id as `turn.agent`. Plugins read a conversation's stored trace with `ctx.trace(conversation)` (`readTrace` in `@rien7/agent-context`). Options:
 
   | Option | What it changes |
@@ -157,6 +159,10 @@ Not kept, since it ends with the process: the runtime's session, a runtime's wai
 
 `kvContract` (`/testkit`) is what every store passes: JSON values by key, copies out, `undefined` deletes.
 
+## Journal
+
+`agent.journal` keeps the newest 50 turns (`journal: { keep }`, or `false` for none) in the kit's kv. Each `TurnJournal` records why the turn ran (`reason`, `focus`, `parent`, a follow-up's `note`), its steps (tool calls with outcome, masked summary and time; notices; approvals; stalls; recoveries), how it ended (`outcome`, `failure`, `why`, `next`), `ms` and `usage`. A resend adds to the same record. `list({ limit? })` returns the newest first, and `get(turn)` returns one record. It holds no model text, which is the runtime's own record.
+
 ## Files
 
 `files: InboxFiles` is the host's say over files, and both members are optional:
@@ -172,7 +178,7 @@ Helpers for a host on one machine:
 ```ts
 const agent = await createAgent({
   id, inbox, runtime, conversation?, plugins?, chat?,
-  inboxTools?, files?, recall?, trace?, store?, contextStore?, index?, kv?, runStore?,
+  inboxTools?, files?, journal?, recall?, trace?, store?, contextStore?, index?, kv?, runStore?,
   tools?: { policies?, onEvent?, catalog? }, toolPolicies?, approve?,
   meta?, wake?, turnPolicies?, run?, now?,
 })
