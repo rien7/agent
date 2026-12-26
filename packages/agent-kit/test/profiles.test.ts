@@ -7,7 +7,12 @@ import {
   type Stream,
 } from "@rien7/agent-inbox";
 import { defineTool, ok, onlyEffects, s } from "@rien7/agent-tools";
-import { createAgent, crew } from "../src/index.ts";
+import {
+  type ApprovalRequest,
+  createAgent,
+  crew,
+  withPrefix,
+} from "../src/index.ts";
 import { oarAdapter } from "../src/oar.ts";
 import { scriptedAdapter } from "../src/testing.ts";
 
@@ -296,5 +301,113 @@ describe("crew profiles", () => {
     expect(options[0]?.env).toEqual({ OVER: "2" });
     await w.close();
     await lead.close();
+  });
+});
+
+describe("workers are agents", () => {
+  test("a worker gets what an agent gets: approve, observers, background work, the kit's kv", async () => {
+    const inbox: Inbox = createInbox({ store: createMemoryStore() });
+    await inbox.saveStream(CHAT);
+    const runtime = scriptedAdapter();
+    const asked: ApprovalRequest[] = [];
+    const runSeen: string[] = [];
+    const spaces: string[] = [];
+    let ranIn = "";
+    const team = crew({
+      run: { wake: { quietMs: 5, maxWaitMs: 20 }, noticeMs: 5, tickMs: 0 },
+      worker: {
+        plugins: [
+          {
+            name: "probe",
+            setup: (ctx) => {
+              ctx.kv();
+              ctx.background("warm", async () => {
+                ranIn = ctx.agent;
+              });
+              return { observe: { run: (e) => runSeen.push(e.kind) } };
+            },
+          },
+        ],
+      },
+    });
+    const lead = await createAgent({
+      id: "lead",
+      inbox,
+      runtime,
+      chat: "chat",
+      plugins: [team],
+      kv: (ns) => {
+        spaces.push(ns);
+        const m = new Map<string, unknown>();
+        return {
+          get: async (k) => m.get(k),
+          put: async (k, v) => void m.set(k, v),
+        };
+      },
+      approve: async (r) => {
+        asked.push(r);
+        return "deny";
+      },
+      ...fast,
+    });
+    await lead.start();
+    await inbox.append(
+      "chat",
+      { author: "p", body: { text: "go" } },
+      { basis: null },
+    );
+    await until(() => lead.run.current()?.state === "active", "lead turn");
+    const a = await lead.call("task_start", { title: "t", brief: "do it" });
+    const t = (a.result as { value: { id: string; worker: string } }).value;
+    await until(() => runtime.conversations.has(`task:${t.id}`), "worker");
+    const w = runtime.conversations.get(`task:${t.id}`);
+    await until(() => (w?.sent().length ?? 0) === 1, "worker turn");
+    expect(runSeen).toContain("turn_started");
+    expect(spaces).toContain(`${t.worker}/probe`);
+    w?.driver.emit({ kind: "approval", requestId: "r9", type: "permission" });
+    await until(
+      () => (w?.answers.length ?? 0) === 1,
+      "worker approval answered",
+    );
+    expect(asked[0]).toMatchObject({
+      kind: "runtime",
+      agent: t.worker,
+      requestId: "r9",
+    });
+    expect(w?.answers[0]).toEqual({ requestId: "r9", decision: "deny" });
+    w?.driver.emit({ kind: "approval_answered", requestId: "r9" });
+    await w?.call("task_report", { status: "progress", text: "half" });
+    w?.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    // Idle now: its background work runs in its own run.
+    await until(() => ranIn === t.worker, "worker background");
+    await lead.close();
+  });
+
+  test("workers do not start workers: crew among worker or profile plugins fails", async () => {
+    const inbox: Inbox = createInbox({ store: createMemoryStore() });
+    await expect(
+      createAgent({
+        id: "lead",
+        inbox,
+        runtime: scriptedAdapter(),
+        plugins: [crew({ worker: { plugins: [crew()] } })],
+      }),
+    ).rejects.toThrow(
+      "workers do not start workers: the worker plugins include crew",
+    );
+    await expect(
+      createAgent({
+        id: "lead",
+        inbox,
+        runtime: scriptedAdapter(),
+        plugins: [
+          crew({
+            profiles: {
+              deep: { description: "d", plugins: [withPrefix(crew(), "x_")] },
+            },
+          }),
+        ],
+      }),
+    ).rejects.toThrow("the profile deep plugins include crew");
   });
 });

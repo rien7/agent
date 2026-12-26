@@ -9,7 +9,12 @@ import {
   type Stream,
 } from "@rien7/agent-inbox";
 import { invoke } from "@rien7/agent-tools";
-import { type Crew, createCrew, taskClassify } from "../src/crew.ts";
+import {
+  type Crew,
+  createCrew,
+  startWorkerRun,
+  taskClassify,
+} from "../src/crew.ts";
 import { createRun, type Run } from "../src/index.ts";
 import { type ScriptedDriver, scriptedDriver } from "../src/testing.ts";
 
@@ -52,19 +57,26 @@ function rig(
     inbox,
     lead: "lead",
     ...(opts.max ? { max: opts.max } : {}),
-    run: { wake: { quietMs: 5, maxWaitMs: 20 }, noticeMs: 5, tickMs: 0 },
-    spawn: ({ task, scope }) => {
+    start: async (request) => {
+      let run: Run | null = null;
       const w: Worker = {
         driver: scriptedDriver(),
         sends: [],
         closed: false,
-        scope,
+        scope: () => run?.scope() ?? null,
       };
-      workers.set(task.id, w);
-      return {
+      workers.set(request.task.id, w);
+      const h = await startWorkerRun(request, {
+        inbox,
         driver: w.driver,
         engine: { send: async (_c, m) => void w.sends.push(m.text) },
+        run: { wake: { quietMs: 5, maxWaitMs: 20 }, noticeMs: 5, tickMs: 0 },
+      });
+      run = h.run;
+      return {
+        stop: h.stop,
         close: async () => {
+          await h.close();
           w.closed = true;
         },
       };
