@@ -36,7 +36,17 @@ export type DriverEvent =
    * What the session has used: a running total since it was opened here.
    * `session` tells totals of different sessions apart (each counts from 0).
    */
-  | { kind: "usage"; tokens: Tokens; session?: string };
+  | { kind: "usage"; tokens: Tokens; session?: string }
+  /** The runtime began a turn of its own, without a send (its background work came back, say). */
+  | { kind: "runtime_turn" }
+  /** Background work the runtime runs beside the turn that started it (a shell command, a sub-agent). */
+  | { kind: "task_started"; taskId: string; type?: string; title?: string }
+  | {
+      kind: "task_ended";
+      taskId: string;
+      status: "completed" | "failed" | "stopped";
+      summary?: string;
+    };
 
 export interface Driver {
   /** Follow the conversation's current session (called before and after each send). */

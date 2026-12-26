@@ -9,7 +9,7 @@ import {
   type Stream,
 } from "@rien7/agent-inbox";
 import { createRun, type RunEvent } from "../src/index.ts";
-import { oarDriver } from "../src/oar.ts";
+import { driverEvent, oarDriver } from "../src/oar.ts";
 import { driverContract } from "../src/testkit.ts";
 
 const until = async (
@@ -148,5 +148,67 @@ describe("a run over a scripted runtime", () => {
       await run.close();
       await r.stop();
     }
+  });
+});
+
+describe("driverEvent", () => {
+  const ev = (body: Record<string, unknown>, agentPath: string[] = []) =>
+    ({ agentPath, ...body }) as never;
+  test("background tasks start and end; foreground and ambient ones are only activity", () => {
+    expect(
+      driverEvent(
+        ev({
+          kind: "task_started",
+          taskId: "t",
+          taskType: "shell",
+          description: "tests",
+          background: true,
+        }),
+      ),
+    ).toEqual({
+      kind: "task_started",
+      taskId: "t",
+      type: "shell",
+      title: "tests",
+    });
+    expect(
+      driverEvent(ev({ kind: "task_started", taskId: "t", taskType: "shell" })),
+    ).toEqual({ kind: "activity" });
+    expect(
+      driverEvent(
+        ev({
+          kind: "task_started",
+          taskId: "t",
+          taskType: "other",
+          background: true,
+          ambient: true,
+        }),
+      ),
+    ).toEqual({ kind: "activity" });
+    // Moved to the background later.
+    expect(
+      driverEvent(ev({ kind: "task_updated", taskId: "t", background: true })),
+    ).toEqual({ kind: "task_started", taskId: "t" });
+    expect(
+      driverEvent(
+        ev({
+          kind: "task_ended",
+          taskId: "t",
+          status: "completed",
+          summary: "ok",
+        }),
+      ),
+    ).toEqual({
+      kind: "task_ended",
+      taskId: "t",
+      status: "completed",
+      summary: "ok",
+    });
+    // A sub-agent's own events are activity.
+    expect(
+      driverEvent(
+        ev({ kind: "task_ended", taskId: "t", status: "completed" }, ["x"]),
+      ),
+    ).toEqual({ kind: "activity" });
   });
 });
