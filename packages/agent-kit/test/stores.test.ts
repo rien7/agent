@@ -1,0 +1,169 @@
+import { Database } from "bun:sqlite";
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PGlite } from "@electric-sql/pglite";
+import {
+  createInbox,
+  createSqliteStore,
+  type Stream,
+} from "@rien7/agent-inbox";
+import { ok, s } from "@rien7/agent-tools";
+import {
+  type AgentPlugin,
+  asksIn,
+  asyncTool,
+  createAgent,
+  inboxApprove,
+  memoryKv,
+  pgKv,
+  prefixKv,
+  reminders,
+  sqliteKv,
+} from "../src/index.ts";
+import { scriptedAdapter } from "../src/testing.ts";
+import { kvContract } from "../src/testkit.ts";
+
+const pglite = new PGlite();
+let pgN = 0;
+
+describe.each([
+  ["memory", async () => memoryKv()],
+  ["sqlite", async () => sqliteKv({ db: new Database(":memory:") })],
+  ["pg", async () => pgKv({ client: pglite, prefix: `k${pgN++}_` })],
+] as const)("kv contract: %s", (_name, make) => {
+  kvContract((name, fn) => test(name, fn), make);
+});
+
+const until = async (
+  cond: () => boolean | Promise<boolean>,
+  what: string,
+  ms = 3_000,
+) => {
+  const end = Date.now() + ms;
+  while (!(await cond())) {
+    if (Date.now() > end) throw new Error(`timed out: ${what}`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+};
+const fast = {
+  wake: { quietMs: 5, maxWaitMs: 20 },
+  run: { noticeMs: 5, tickMs: 0 },
+};
+const chat: Stream = {
+  id: "chat",
+  kind: "chat",
+  members: [
+    { id: "p", kind: "person" },
+    { id: "a", kind: "agent" },
+  ],
+  bindings: [],
+};
+const slow: AgentPlugin = {
+  name: "work",
+  setup: (ctx) => ({
+    tools: [
+      asyncTool(ctx, {
+        name: "slow",
+        description: "Slow work.",
+        input: s.object({}),
+        effect: "read",
+        run: () => new Promise(() => undefined).then(() => ok(1)),
+      }),
+    ],
+  }),
+};
+
+test("a restart over the same database: the turn is resumed, reminders fire, jobs and runtime asks left behind are settled", async () => {
+  // Each boot is a new process: its own connection to the same file.
+  const file = join(mkdtempSync(join(tmpdir(), "kit-")), "agent.db");
+  const boot = async () => {
+    const db = new Database(file);
+    const store = sqliteKv({ db });
+    const inbox = createInbox({ store: createSqliteStore({ db }) });
+    const approvals = inboxApprove({
+      inbox,
+      store: prefixKv(store, "approvals/"),
+    });
+    await approvals.ready;
+    const runtime = scriptedAdapter();
+    const agent = await createAgent({
+      id: "a",
+      inbox,
+      runtime,
+      chat: "chat",
+      store,
+      plugins: [reminders(), slow],
+      approve: approvals.approve,
+      ...fast,
+    });
+    return { db, store, inbox, approvals, runtime, agent };
+  };
+
+  const first = await boot();
+  await first.inbox.saveStream(chat);
+  await first.agent.start();
+  await first.inbox.append(
+    "chat",
+    { author: "p", body: { text: "remind me, then think" } },
+    { basis: null },
+  );
+  await until(() => first.agent.run.current()?.state === "active", "turn");
+  await first.agent.call("remind", {
+    at: new Date(Date.now() + 300).toISOString(),
+    text: "time to go",
+  });
+  // The runtime asks for a permission nobody answers before the crash.
+  const c1 = first.runtime.conversations.get("agent:a");
+  c1?.requests.set("q1", { kind: "approval", tool: "Bash", text: "run ls" });
+  c1?.driver.emit({ kind: "approval", requestId: "q1", type: "permission" });
+  await until(
+    async () =>
+      (await asksIn(first.inbox, "chat")).some(
+        (x) => x.decision.state === "open",
+      ),
+    "asked",
+  );
+  // A job the crashed process was running.
+  await first.store.put("kv/a/work/jobs/slow/running", {
+    "job-old": { stream: "chat", at: new Date().toISOString() },
+  });
+  // The process goes away mid-turn (close leaves the run's record as a crash
+  // would; closing the connection stands for the process exiting).
+  first.approvals.close();
+  await first.agent.close();
+  const keys = (
+    first.db.query("SELECT key FROM kit_kv ORDER BY key").all() as {
+      key: string;
+    }[]
+  ).map((r) => r.key);
+  expect(keys).toContain("run/a");
+  expect(keys.some((k) => k.startsWith("ctx/agent:a/"))).toBe(true);
+  expect(keys.some((k) => k.startsWith("kv/a/reminders/"))).toBe(true);
+  first.db.close(true);
+
+  const second = await boot();
+  await second.agent.start();
+  const c2 = second.runtime.conversations.get("agent:a");
+  // The interrupted turn goes again; the reminder still fires.
+  await until(() => (c2?.sent().length ?? 0) >= 1, "resumed");
+  c2?.driver.emit({ kind: "turn_ended", outcome: "completed" });
+  await until(
+    async () =>
+      (await second.inbox.history("chat", { limit: 50 })).some(
+        (e) => e.text === "time to go",
+      ),
+    "reminder",
+  );
+  const texts = (await second.inbox.history("chat", { limit: 50 })).map(
+    (e) => e.text,
+  );
+  expect(texts.some((t) => t.includes("interrupted by a restart"))).toBe(true);
+  expect(
+    (await asksIn(second.inbox, "chat")).map((x) => x.decision.state),
+  ).toEqual(["closed"]);
+  expect(await second.store.get("kv/a/work/jobs/slow/running")).toEqual({});
+  second.approvals.close();
+  await second.agent.close();
+});
