@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   createFauxCore,
   type FauxResponseStep,
@@ -15,7 +18,7 @@ import { createAgent, memoryKv, prefixKv } from "@rien7/agent-kit";
 import { runtimeAdapterContract } from "@rien7/agent-kit/testkit";
 import { driverContract } from "@rien7/agent-run/testkit";
 import { defineTool, denyNames, ok, s } from "@rien7/agent-tools";
-import { piAdapter, piDriver, piHost } from "../src/index.ts";
+import { piAdapter, piDriver, piHost, userMessage } from "../src/index.ts";
 
 const until = async (
   cond: () => boolean | Promise<boolean>,
@@ -217,6 +220,107 @@ describe("pi host", () => {
     expect(await store.get(`pi/session/${id}`)).toBeUndefined();
     expect(await store.get(`pi/session/${next}`)).toBeDefined();
     await two.close(next);
+  });
+
+  test("usage totals carry over a resume; a failing store is told and the run goes on; a second send while one starts is refused; image types come from the extension", async () => {
+    const m = fauxModel();
+    const sink = { record: () => {}, compacted: () => {} };
+    const opening = {
+      kind: "option" as const,
+      mode: "replace" as const,
+      text: "SYS",
+    };
+    const failures: unknown[] = [];
+    let broken = false;
+    const kv = memoryKv();
+    const store = {
+      get: (k: string) => kv.get(k),
+      put: async (k: string, v: unknown) => {
+        if (broken) throw new Error("disk full");
+        await kv.put(k, v);
+      },
+    };
+    const turn = async (host: ReturnType<typeof piHost>, id: string) => {
+      const totals: number[] = [];
+      const ended = new Promise<void>((r) =>
+        host.live(id)?.events((e) => {
+          if (e.kind === "usage") totals.push(e.tokens.input + e.tokens.output);
+          if (e.kind === "turn_ended") r();
+        }),
+      );
+      await host.send({
+        conversation: "c",
+        session: id,
+        messageId: "x",
+        text: "hi",
+      });
+      await ended;
+      return totals.at(-1) ?? 0;
+    };
+    const one = piHost({ options: m.session, tools: () => [], store });
+    const id = await one.open({ conversation: "c", opening, owns: {}, sink });
+    const first = await turn(one, id);
+    expect(first).toBeGreaterThan(0);
+    await one.close(id);
+
+    const two = piHost({
+      options: m.session,
+      tools: () => [],
+      store,
+      onError: (e) => failures.push(e),
+    });
+    await two.resume?.({
+      conversation: "c",
+      session: id,
+      opening,
+      owns: {},
+      sink,
+    });
+    broken = true;
+    const second = await turn(two, id);
+    expect(second).toBeGreaterThan(first);
+    expect(failures.length).toBeGreaterThan(0);
+    broken = false;
+
+    // The first send is still reading its image when the second comes.
+    const sent = two.send({
+      conversation: "c",
+      session: id,
+      messageId: "y",
+      text: "look",
+      images: [{ path: `${import.meta.dir}/missing.jpg` }],
+    });
+    await expect(
+      two.send({
+        conversation: "c",
+        session: id,
+        messageId: "z",
+        text: "again",
+      }),
+    ).rejects.toThrow("already running");
+    await expect(sent).rejects.toThrow();
+    await two.close(id);
+  });
+
+  test("an image without a media type gets one by its extension", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-img-"));
+    await writeFile(join(dir, "a.JPG"), "x");
+    await writeFile(join(dir, "b.unknown"), "x");
+    const msg = await userMessage(
+      "see",
+      [
+        { path: join(dir, "a.JPG") },
+        { path: join(dir, "b.unknown") },
+        { path: join(dir, "a.JPG"), mediaType: "image/webp" },
+      ],
+      0,
+    );
+    const types = (
+      msg as { content: { type: string; mimeType?: string }[] }
+    ).content
+      .filter((c) => c.type === "image")
+      .map((c) => c.mimeType);
+    expect(types).toEqual(["image/jpeg", "image/png", "image/webp"]);
   });
 });
 

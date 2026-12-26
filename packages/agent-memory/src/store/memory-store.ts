@@ -4,6 +4,7 @@
  */
 
 import type { LineMeta } from "../core/lineage.ts";
+import { memoryDefaults } from "../defaults.ts";
 import type {
   CommitResult,
   Doc,
@@ -22,6 +23,7 @@ interface Entry {
 }
 
 export interface MemoryStoreOptions {
+  /** Default: memoryDefaults.memoryStore.id. */
   id?: string;
   clock?: () => Date;
 }
@@ -82,7 +84,7 @@ export function createMemoryStore(
   };
 
   return {
-    id: options.id ?? "memory",
+    id: options.id ?? memoryDefaults.memoryStore.id,
     async list() {
       return [...docs.values()]
         .map((e) => ({ ...e.info }))

@@ -5,6 +5,7 @@
  * Pure: no IO.
  */
 
+import { toolDefaults } from "./defaults.ts";
 import type { Schema } from "./schema.ts";
 
 export const MASK = "•••";
@@ -49,8 +50,11 @@ function matches(secret: string[], path: string[]): boolean {
   return flat.length === path.length && flat.every((s, i) => s === path[i]);
 }
 
-/** One line of at most `max` characters. */
-export function summary(value: unknown, max = 120): string {
+/** One line of at most `max` characters. Default `max`: toolDefaults.summary.max. */
+export function summary(
+  value: unknown,
+  max: number = toolDefaults.summary.max,
+): string {
   const text = (
     typeof value === "string" ? value : (JSON.stringify(value) ?? "")
   )

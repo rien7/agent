@@ -6,12 +6,13 @@
  */
 
 import type { PgClient, PgQueryable } from "@rien7/agent-index/pg";
+import { inboxDefaults } from "../defaults.ts";
 import { checkPrefix, type Exec, schema, sqlTx } from "./sql.ts";
 import type { InboxStore } from "./types.ts";
 
 export interface PgInboxOptions {
   client: PgClient;
-  /** Table name prefix (default "inbox_"). */
+  /** Table name prefix. Default: inboxDefaults.pgStore.prefix. */
   prefix?: string;
 }
 
@@ -30,7 +31,7 @@ const execOf =
 
 export async function createPgStore({
   client,
-  prefix = "inbox_",
+  prefix = inboxDefaults.pgStore.prefix,
 }: PgInboxOptions): Promise<InboxStore> {
   const p = checkPrefix(prefix);
   await client.transaction(async (tx) => {

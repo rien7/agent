@@ -11,9 +11,9 @@ import type { AgentPlugin } from "../types.ts";
 export * from "../journal.ts";
 
 export interface JournalPluginOptions {
-  /** Turns kept; default 50. */
+  /** Turns kept. Default: kitDefaults.journal.keep. */
   keep?: number;
-  /** Steps kept per turn; default 200. */
+  /** Steps kept per turn. Default: kitDefaults.journal.maxSteps. */
   maxSteps?: number;
 }
 

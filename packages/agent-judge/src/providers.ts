@@ -11,6 +11,7 @@
  * (`Retry-After` wins, up to 10 s). The key is never logged.
  */
 
+import { judgeDefaults } from "./defaults.ts";
 import {
   type Answer,
   checkChoice,
@@ -28,18 +29,20 @@ import {
 
 export interface HttpJudgeOptions {
   apiKey: string;
+  /** Default: judgeDefaults.openaiDecisions.model / judgeDefaults.systemOne.model. */
   model?: string;
+  /** Default: judgeDefaults.openaiDecisions.url / judgeDefaults.systemOne.url. */
   url?: string;
   fetch?: typeof fetch;
-  /** Before the caller's instructions; default `judgePreamble`. */
+  /** Before the caller's instructions. Default: judgeDefaults.http.preamble (`judgePreamble`). */
   preamble?: string;
-  /** Per attempt; default 10 s. */
+  /** Per attempt. Default: judgeDefaults.http.timeoutMs. */
   timeoutMs?: number;
-  /** Retries; default 2. */
+  /** Retries. Default: judgeDefaults.http.retries. */
   retries?: number;
-  /** Before each retry; default [1 s, 4 s]. */
+  /** Before each retry. Default: judgeDefaults.http.backoffMs. */
   backoffMs?: readonly number[];
-  /** All attempts together; default 25 s. */
+  /** All attempts together. Default: judgeDefaults.http.deadlineMs. */
   deadlineMs?: number;
 }
 
@@ -234,9 +237,9 @@ function judgment(
 // ---- HTTP ----
 
 export function openaiDecisions(o: HttpJudgeOptions): Judge {
-  const model = o.model ?? "gpt-6-luna";
+  const model = o.model ?? judgeDefaults.openaiDecisions.model;
   return httpJudge(o, {
-    url: o.url ?? "https://api.openai.com/v1/decisions",
+    url: o.url ?? judgeDefaults.openaiDecisions.url,
     model,
     request: (input) =>
       decisionsRequest(model, input, o.preamble ?? judgePreamble),
@@ -246,9 +249,9 @@ export function openaiDecisions(o: HttpJudgeOptions): Judge {
 
 /** TypeSafe by default; pass OpenRouter's url (`https://openrouter.ai/api/alpha/decisions`) and model to use it there. */
 export function systemOne(o: HttpJudgeOptions): Judge {
-  const model = o.model ?? "jev-latest";
+  const model = o.model ?? judgeDefaults.systemOne.model;
   return httpJudge(o, {
-    url: o.url ?? "https://api.typesafe.ai/v1/systemone",
+    url: o.url ?? judgeDefaults.systemOne.url,
     model,
     request: (input) =>
       systemOneRequest(model, input, o.preamble ?? judgePreamble),
@@ -271,10 +274,11 @@ function httpJudge(
   },
 ): Judge {
   const doFetch = o.fetch ?? fetch;
-  const timeoutMs = o.timeoutMs ?? 10_000;
-  const retries = o.retries ?? 2;
-  const backoff = o.backoffMs ?? [1_000, 4_000];
-  const deadlineMs = o.deadlineMs ?? 25_000;
+  const timeoutMs = o.timeoutMs ?? judgeDefaults.http.timeoutMs;
+  const retries = o.retries ?? judgeDefaults.http.retries;
+  const backoff: readonly number[] =
+    o.backoffMs ?? judgeDefaults.http.backoffMs;
+  const deadlineMs = o.deadlineMs ?? judgeDefaults.http.deadlineMs;
   return {
     model: w.model,
     async judge(input, signal) {

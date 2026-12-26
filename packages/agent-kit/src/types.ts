@@ -66,7 +66,7 @@ export interface ToolSet<S = unknown> {
   tools: readonly Tool<any>[] | (() => readonly Tool<any>[]);
   /** Null: not available in this turn (the call is denied). */
   scope(turn: TurnScope): S | null;
-  /** Default `always`. */
+  /** Default: kitDefaults.toolSet.exposure. */
   exposure?: "always" | "discover";
 }
 
@@ -380,11 +380,11 @@ export interface AssembleSpec {
   inboxTools?: false | { prefix?: string };
   /** Files the agent sends and opens (`message_post` files, `attachment_open`); absent: none. */
   files?: InboxFiles;
-  /** Recall over the agent's streams and plugins' resolvers; default true. */
+  /** Recall over the agent's streams and plugins' resolvers. Default: kitDefaults.agent.recall. */
   recall?: boolean;
-  /** The runtime trace as opening context; default true. */
+  /** The runtime trace as opening context. Default: kitDefaults.agent.trace. */
   trace?: boolean;
-  /** Receipts for writes, so a resumed turn does not do them again; default true. */
+  /** Receipts for writes, so a resumed turn does not do them again. Default: kitDefaults.agent.receipts. */
   receipts?: boolean;
   /** Tool policies for this participant, after the kit's (a profile's, say). */
   toolPolicies?: readonly ToolPolicy<TurnScope>[];

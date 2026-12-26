@@ -86,6 +86,7 @@ export interface InboxTx {
 
   /** A consumer's position: the last rev it handled. */
   position(name: string): Promise<number | null>;
+  /** Moves a position forward only: an older rev (a slower copy of the consumer) leaves it. */
   savePosition(name: string, rev: number): Promise<void>;
 }
 

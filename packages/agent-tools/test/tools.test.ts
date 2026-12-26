@@ -430,6 +430,25 @@ describe("catalog", () => {
       (await invoke(callTool as never, { name: "nope" }, { scope })).result,
     ).toMatchObject({ ok: false, error: { code: "not_found" } });
   });
+
+  test("a search with long entries and big schemas still fits the call's limit", async () => {
+    const big = Array.from({ length: 30 }, (_, i) =>
+      defineTool({
+        name: `wide${i}_${"x".repeat(50)}`,
+        title: "t".repeat(100),
+        description: `${"w".repeat(199)}.`,
+        input: s.object({
+          q: s.string().describe("d".repeat(7_000)),
+        }),
+        effect: "read",
+        run: () => ok(i),
+      }),
+    );
+    const [first] = toolCatalog<Scope>({ discover: big as never }).tools();
+    const r = await invoke(first as never, {}, { scope });
+    expect(r.result.ok).toBe(true);
+    expect(r.text.length).toBeLessThanOrEqual(24_000);
+  });
 });
 
 describe("oar binding", () => {});

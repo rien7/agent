@@ -7,6 +7,7 @@
  * and safe to run at startup. Dropping the index and syncing again rebuilds it.
  */
 
+import { indexDefaults } from "./defaults.ts";
 import type { IndexDoc, SearchIndex } from "./types.ts";
 
 export interface Corpus {
@@ -24,9 +25,13 @@ export interface SyncResult {
 export async function syncIndex(
   index: SearchIndex,
   corpus: Corpus,
-  options: { batch?: number; signal?: AbortSignal } = {},
+  options: {
+    /** Documents loaded at a time. Default: indexDefaults.sync.batch. */
+    batch?: number;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<SyncResult> {
-  const batch = options.batch ?? 100;
+  const batch = options.batch ?? indexDefaults.sync.batch;
   const [live, held] = await Promise.all([
     corpus.versions(options.signal),
     index.versions(corpus.source),

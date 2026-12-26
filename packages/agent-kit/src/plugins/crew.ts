@@ -30,6 +30,7 @@ import {
 } from "@rien7/agent-run/crew";
 import type { ToolPolicy } from "@rien7/agent-tools";
 import { capabilitiesOf, mergeCapabilities } from "../agent.ts";
+import { kitDefaults } from "../defaults.ts";
 import type { SkillInput } from "../skills.ts";
 import type {
   AgentPlugin,
@@ -49,43 +50,43 @@ export interface WorkerProfile extends Capabilities {
   meta?: AttachMeta;
   /** On top of the common worker plugins. */
   plugins?: readonly AgentPlugin[];
-  /** Recall over its task; default as `worker.recall`. */
+  /** Recall over its task. Default: `worker.recall`. */
   recall?: boolean;
   /** Tool policies for its workers, after the common ones (`onlyEffects` for a read-only kind, say). */
   toolPolicies?: readonly ToolPolicy<TurnScope>[];
-  /** Its workers' approvals; default as `worker.approvals`. */
+  /** Its workers' approvals. Default: `worker.approvals`. */
   approvals?: WorkerApprovals;
 }
 
 /**
- * A worker's approvals: `owner` (default) asks the kit's approve with the
+ * A worker's approvals: `owner` (kitDefaults.crew.approvals) asks the kit's approve with the
  * task's origin as `where`, so people decide; `deny` refuses them all (work
  * nobody watches). Never the lead: an approval is a person's call.
  */
 export type WorkerApprovals = "owner" | "deny";
 
 export interface CrewPluginOptions {
-  /** Workers at once; default 3. */
+  /** Workers at once. Default: runDefaults.crew.max (`@rien7/agent-run`). */
   max?: number;
   /** What every worker gets on top of reporting (tools, MCP servers… given directly, or plugins). */
   worker?: Capabilities & {
     plugins?: readonly AgentPlugin[];
-    /** Recall over its task; default false. */
+    /** Recall over its task. Default: kitDefaults.crew.recall. */
     recall?: boolean;
     /** Tool policies for every worker, after the kit's. */
     toolPolicies?: readonly ToolPolicy<TurnScope>[];
-    /** Default `owner`. */
+    /** Default: kitDefaults.crew.approvals. */
     approvals?: WorkerApprovals;
-    /** Its member in the task; default `{ id: "worker:<task>", kind: "agent" }`. */
+    /** Its member in the task; default `createCrew`'s (`@rien7/agent-run/crew`): `{ id: "worker:<task>", kind: "agent" }`. */
     member?: (task: string) => Member;
   };
   /** Kinds of worker the lead may choose from. */
   profiles?: Readonly<Record<string, WorkerProfile>>;
   /** The profile when the lead names none. */
   choose?: (input: { title: string; brief: string }) => string | undefined;
-  /** Reports that wake the lead; default question, done, failed. */
+  /** Reports that wake the lead. Default: runDefaults.taskClassify.on (`@rien7/agent-run`). */
   wakeOn?: readonly Report[];
-  /** Tool name prefix; default none. */
+  /** Tool name prefix. Default: runDefaults.crew.prefix (`@rien7/agent-run`). */
   prefix?: string;
   text?: Partial<CrewText>;
   /** What the lead's sessions are told about tasks; false: nothing. */
@@ -127,7 +128,7 @@ export interface TaskActivity {
 export interface CrewPlugin extends AgentPlugin {
   /** The crew, once set up (tasks, `timeline`, `stop` for a UI). */
   crew(): Crew;
-  /** What a task's worker did (live, or as kept in the kit's store); null: nothing kept. */
+  /** What a task's worker did (live, or as kept in the kit's store); null: nothing kept. `actions` default: kitDefaults.crew.actions. */
   activity(
     task: string,
     options?: { actions?: number },
@@ -165,7 +166,7 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
       if (!trace) return null;
       return {
         plan: trace.plan,
-        actions: trace.actions.slice(-(o.actions ?? 30)),
+        actions: trace.actions.slice(-(o.actions ?? kitDefaults.crew.actions)),
         notes: trace.notes,
         running: Object.values(trace.open).map((c) => ({ ...c })),
         live: w !== undefined,
@@ -207,7 +208,9 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
           const profile = profileOf(task);
           const { wake, policies, ...run } = options.run ?? {};
           const mode =
-            profile?.approvals ?? options.worker?.approvals ?? "owner";
+            profile?.approvals ??
+            options.worker?.approvals ??
+            kitDefaults.crew.approvals;
           const kitApprove = ctx.approve;
           const approve: Approve | undefined =
             mode === "deny" || (kitApprove && !task.origin)
@@ -232,7 +235,10 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
             conversation,
             chat: task.id,
             inboxTools: false,
-            recall: profile?.recall ?? options.worker?.recall ?? false,
+            recall:
+              profile?.recall ??
+              options.worker?.recall ??
+              kitDefaults.crew.recall,
             ...(profile?.runtime ? { runtime: profile.runtime } : {}),
             toolPolicies: [
               ...(options.worker?.toolPolicies ?? []),

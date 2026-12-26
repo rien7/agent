@@ -736,6 +736,89 @@ describe("screen", () => {
     expect((await inbox.cursor("a", "g")).seen).toBe(0);
     await bare.close();
   });
+
+  test("a screen past its timeout is cut off; what it decided still counts, the rest gets screenOnError", async () => {
+    const inbox = createInbox({ store: createMemoryStore() });
+    const H: Stream = { ...G, id: "h" };
+    await inbox.saveStream(G);
+    await inbox.saveStream(H);
+    const events: RunEvent[] = [];
+    const run = createRun({
+      reader: "a",
+      conversation: "c",
+      inbox,
+      driver: scriptedDriver(),
+      engine: { send: async () => {} },
+      wake: {
+        quietMs: 5,
+        maxWaitMs: 20,
+        screenWindowMs: 20,
+        classify: () => "screen",
+      },
+      // Decides the first item at once, then hangs until cut off.
+      screen: (items, signal) =>
+        new Promise((resolve) =>
+          signal.addEventListener("abort", () =>
+            resolve(items.map((_, i) => (i === 0 ? "skip" : { laterMs: 1 }))),
+          ),
+        ),
+      screenTimeoutMs: 20,
+      tickMs: 0,
+    });
+    run.on((e) => events.push(e));
+    await run.start();
+    await inbox.append(
+      "g",
+      { author: "p", body: { text: "x" } },
+      { basis: null },
+    );
+    await inbox.append(
+      "h",
+      { author: "p", body: { text: "y" } },
+      { basis: null },
+    );
+    await until(() => events.some((e) => e.kind === "screened"), "screened");
+    const e = events.find((x) => x.kind === "screened");
+    expect(e?.kind === "screened" && e.results.map((r) => r.verdict)).toEqual([
+      "skip",
+      "later",
+    ]);
+    expect(e?.kind === "screened" && e.results[0]?.error).toBe(
+      "the screen timed out",
+    );
+    await run.close();
+
+    const hung = createRun({
+      reader: "a",
+      conversation: "c2",
+      inbox,
+      driver: scriptedDriver(),
+      engine: { send: async () => {} },
+      wake: {
+        quietMs: 5,
+        maxWaitMs: 20,
+        screenWindowMs: 5,
+        classify: () => "screen",
+      },
+      screen: () => new Promise(() => {}),
+      screenTimeoutMs: 10,
+      graceMs: 10,
+      tickMs: 0,
+    });
+    const seen: RunEvent[] = [];
+    hung.on((x) => seen.push(x));
+    await hung.start();
+    await until(() => seen.some((x) => x.kind === "screened"), "hung screened");
+    const cut = seen.find((x) => x.kind === "screened");
+    const results = cut?.kind === "screened" ? cut.results : [];
+    expect(results.length).toBeGreaterThan(0);
+    for (const r of results)
+      expect(r).toMatchObject({
+        verdict: "skip",
+        error: "the screen timed out",
+      });
+    await hung.close();
+  });
 });
 
 describe("the runtime's own work", () => {

@@ -6,6 +6,8 @@
  * Pure: no IO.
  */
 
+import { contextDefaults } from "../defaults.ts";
+
 export interface ContextShares {
   /** Opening (stable) context, of the window. */
   stable: number;
@@ -17,12 +19,7 @@ export interface ContextShares {
   drift: number;
 }
 
-export const defaultContextShares: ContextShares = {
-  stable: 0.1,
-  turnCap: 0.012,
-  turnTotal: 0.12,
-  drift: 0.5,
-};
+export const defaultContextShares: ContextShares = contextDefaults.shares;
 
 export interface ContextBudget {
   window: number;
@@ -32,7 +29,7 @@ export interface ContextBudget {
   drift: number;
 }
 
-export const DEFAULT_WINDOW = 128_000;
+export const DEFAULT_WINDOW = contextDefaults.budget.window;
 
 export function deriveContextBudget(
   window: number = DEFAULT_WINDOW,

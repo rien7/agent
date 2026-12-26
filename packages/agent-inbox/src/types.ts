@@ -27,9 +27,9 @@ export interface Binding {
  * Where things are said or happen: a direct chat, a group, a thread, or one
  * object (a job, a rule, a reminder). `kind` is the product's word.
  *
- * `settle`: when the stream leaves a reader's inbox. `read` (default): once
- * nothing is unread. `done`: only once marked done; new activity brings it
- * back.
+ * `settle`: when the stream leaves a reader's inbox. `read`: once nothing
+ * is unread. `done`: only once marked done; new activity brings it back.
+ * Default: inboxDefaults.stream.settle.
  */
 export interface Stream {
   id: string;

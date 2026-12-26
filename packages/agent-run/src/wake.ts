@@ -22,6 +22,7 @@
  */
 
 import type { InboxItem } from "@rien7/agent-inbox";
+import { runDefaults } from "./defaults.ts";
 
 export type WakeClass = "person" | "auto" | "never" | "screen";
 
@@ -40,13 +41,8 @@ export interface WakePolicy {
 
 export const defaultWakePolicy: WakePolicy = {
   classify: (item) => (item.waiting > 0 ? "person" : "never"),
-  quietMs: 2_000,
-  maxWaitMs: 8_000,
-  autoPerHour: 6,
   quietHours: () => null,
-  loopStrikes: 3,
-  focus: 3,
-  screenWindowMs: 30_000,
+  ...runDefaults.wake,
 };
 
 export interface StreamMemo {

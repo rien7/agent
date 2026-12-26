@@ -33,6 +33,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       description: "Always fails.",
       inputSchema: { type: "object", properties: {} },
     },
+    {
+      name: "crash",
+      description: "Says why on stderr, then exits.",
+      inputSchema: { type: "object", properties: {} },
+    },
   ],
 }));
 server.setRequestHandler(CallToolRequestSchema, async (req) => {
@@ -43,6 +48,11 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         { type: "text", text: `${process.env.GREETING ?? ""}${args.text}` },
       ],
     };
+  if (req.params.name === "crash") {
+    process.stderr.write("crashing now\n");
+    setTimeout(() => process.exit(1), 5);
+    return new Promise<never>(() => {});
+  }
   if (req.params.name === "drop.all")
     return { content: [{ type: "text", text: "dropped" }] };
   return { content: [{ type: "text", text: "no such thing" }], isError: true };

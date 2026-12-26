@@ -56,6 +56,7 @@ import {
   type ToolPolicy,
   toolCatalog,
 } from "@rien7/agent-tools";
+import { kitDefaults } from "./defaults.ts";
 import { createReceipts, hasReceipts, type Receipts } from "./receipts.ts";
 import {
   combineSkills,
@@ -279,7 +280,7 @@ export async function assemble(
   }
 
   const words: InboxText = inboxText(
-    spec.inboxTools === false ? "" : (spec.inboxTools?.prefix ?? ""),
+    spec.inboxTools === false ? undefined : spec.inboxTools?.prefix,
   );
   const inboxCtx = inboxSource({
     inbox,
@@ -291,7 +292,7 @@ export async function assemble(
 
   const attached = await runtime.attach(spec.conversation, spec.meta, wants);
   const resolvers: Resolver[] = parts.flatMap((p) => p.resolvers ?? []);
-  const recall = spec.recall ?? true;
+  const recall = spec.recall ?? kitDefaults.agent.recall;
   const archive = inboxArchive(inbox, {
     reader: spec.agent,
     streams: async () => (await inbox.streams(spec.agent)).map((s) => s.id),
@@ -303,13 +304,12 @@ export async function assemble(
 
   let engine: ContextEngine | null = null;
   // Writes done in a turn are not done again when it is resumed.
-  const receipts =
-    spec.receipts === false
-      ? undefined
-      : createReceipts(kvOf(kit, `${spec.agent}/receipts`), {
-          agent: spec.agent,
-          now,
-        });
+  const receipts = !(spec.receipts ?? kitDefaults.agent.receipts)
+    ? undefined
+    : createReceipts(kvOf(kit, `${spec.agent}/receipts`), {
+        agent: spec.agent,
+        now,
+      });
   const said = parts.flatMap((p, i) =>
     p.instructions === undefined
       ? []
@@ -322,7 +322,7 @@ export async function assemble(
     ...parts.flatMap((p) => p.sources ?? []),
     ...(receipts ? [receipts.source(spec.turn)] : []),
   ];
-  if (spec.trace ?? true)
+  if (spec.trace ?? kitDefaults.agent.trace)
     sources.push(
       traceSource({
         read: (c) => (engine ? engine.trace(c) : Promise.resolve(null)),
@@ -429,7 +429,10 @@ export async function assemble(
           throw new Error(`two tools are named ${tool.name}`);
         const t = scoped(tool, set, receipts);
         all.set(tool.name, t);
-        (set.exposure === "discover" ? discover : always).push(t);
+        ((set.exposure ?? kitDefaults.toolSet.exposure) === "discover"
+          ? discover
+          : always
+        ).push(t);
       }
     if (discover.length && !catalog)
       catalog = toolCatalog({ ...kit.calls?.catalog, discover });
@@ -565,7 +568,7 @@ export const inboxScope = (t: TurnScope) => ({
 export interface AgentOptions extends KitOptions, Capabilities {
   /** Its member id in the inbox. */
   id: string;
-  /** Its context conversation; default `agent:<id>`. */
+  /** Its context conversation. Default: kitDefaults.agent.conversation(id). */
   conversation?: string;
   plugins?: readonly AgentPlugin[];
   /** A stream it is texted in (chat mode); absent: every stream through the inbox view. */
@@ -574,9 +577,11 @@ export interface AgentOptions extends KitOptions, Capabilities {
   inboxTools?: false | { prefix?: string };
   /** Files the agent sends and opens; `open` also brings images to the runtime unless `run.image` is given. */
   files?: InboxFiles;
+  /** Recall over its streams and plugins' resolvers. Default: kitDefaults.agent.recall. */
   recall?: boolean;
+  /** The runtime trace as opening context. Default: kitDefaults.agent.trace. */
   trace?: boolean;
-  /** Receipts for writes within a turn; default true. */
+  /** Receipts for writes within a turn. Default: kitDefaults.agent.receipts. */
   receipts?: boolean;
   runStore?: RunStore;
   wake?: Partial<WakePolicy>;
@@ -642,7 +647,7 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
           ),
       }
     : options;
-  const conversation = o.conversation ?? `agent:${o.id}`;
+  const conversation = o.conversation ?? kitDefaults.agent.conversation(o.id);
   const turn = (): TurnScope | null => {
     const s = run?.scope();
     return s
@@ -676,7 +681,7 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
     ...(o.receipts === undefined ? {} : { receipts: o.receipts }),
   });
   const words = inboxText(
-    o.inboxTools === false ? "" : (o.inboxTools?.prefix ?? ""),
+    o.inboxTools === false ? undefined : o.inboxTools?.prefix,
   );
   const base = o.wake?.classify;
   const classify = (item: InboxItem): WakeClass =>

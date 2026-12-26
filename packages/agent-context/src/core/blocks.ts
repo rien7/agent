@@ -63,7 +63,7 @@ export interface Block {
   source: string;
   delivery: Delivery;
   text: string;
-  /** Kept at full level first when over budget; default 0. */
+  /** Kept at full level first when over budget. Default: contextDefaults.block.priority. */
   priority?: number;
   /** One line saying what the full text is, for when it does not fit. Bounded (`checkBlocks`). */
   summary?: string;

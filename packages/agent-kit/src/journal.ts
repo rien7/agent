@@ -12,6 +12,7 @@
 import type { RunEvent, Tokens } from "@rien7/agent-run";
 import { addUsage } from "@rien7/agent-run";
 import type { ToolEvent } from "@rien7/agent-tools";
+import { kitDefaults } from "./defaults.ts";
 import type { KeyValue, TurnScope } from "./types.ts";
 
 export type JournalStep =
@@ -84,8 +85,8 @@ export function createJournal(
   kv: KeyValue,
   o: { keep?: number; maxSteps?: number; now?: () => Date } = {},
 ): Journal {
-  const keep = o.keep ?? 50;
-  const maxSteps = o.maxSteps ?? 200;
+  const keep = o.keep ?? kitDefaults.journal.keep;
+  const maxSteps = o.maxSteps ?? kitDefaults.journal.maxSteps;
   const now = () => (o.now ? o.now() : new Date()).toISOString();
   const live = new Map<string, TurnJournal>();
   let chain: Promise<void> = Promise.resolve();
