@@ -737,3 +737,91 @@ describe("screen", () => {
     await bare.close();
   });
 });
+
+describe("the runtime's own work", () => {
+  const quiet = async (r: ReturnType<typeof setup>) => {
+    await r.inbox.append("s1", { author: "a", body: { text: "ok" } });
+    r.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => r.run.current() === null, "idle");
+  };
+
+  test("background work that ends while idle owes a turn, told what ended", async () => {
+    const r = setup();
+    await r.inbox.saveStream(S1);
+    await r.run.start();
+    await r.say("run the tests");
+    await until(() => r.run.current()?.state === "active", "turn");
+    r.driver.emit({ kind: "task_started", taskId: "t1", type: "shell" });
+    await quiet(r);
+    // Not one this run saw start: nothing owed.
+    r.driver.emit({ kind: "task_ended", taskId: "other", status: "completed" });
+    r.driver.emit({
+      kind: "task_ended",
+      taskId: "t1",
+      status: "completed",
+      summary: "412 passed",
+    });
+    await until(() => r.sends.length === 2, "owed turn");
+    expect(r.run.current()).toMatchObject({ reason: "runtime", focus: [] });
+    expect(r.sends[1]?.text).toContain("t1: completed: 412 passed");
+    expect(r.sends[1]?.text).not.toContain("other");
+    expect(
+      r.events
+        .filter((e) => e.kind === "task")
+        .map((e) => e.kind === "task" && e.state),
+    ).toEqual(["started", "ended"]);
+    r.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => r.run.current() === null, "idle");
+    await sleep(40);
+    expect(r.sends).toHaveLength(2);
+  });
+
+  test("a turn the runtime begins itself is the run's turn, and pays what is owed", async () => {
+    const r = setup();
+    await r.inbox.saveStream(S1);
+    await r.run.start();
+    await r.say("start it");
+    await until(() => r.run.current()?.state === "active", "turn");
+    r.driver.emit({ kind: "task_started", taskId: "t1" });
+    await quiet(r);
+    r.driver.emit({ kind: "task_ended", taskId: "t1", status: "failed" });
+    r.driver.emit({ kind: "runtime_turn" });
+    expect(r.run.current()).toMatchObject({
+      reason: "runtime",
+      state: "active",
+      native: true,
+    });
+    expect(r.run.scope()).toMatchObject({ reader: "a" });
+    // A failed native turn is not resent: there is no text of ours.
+    r.driver.emit({
+      kind: "turn_ended",
+      outcome: "failed",
+      failure: "rate_limited",
+    });
+    await until(() => r.run.current() === null, "idle");
+    await sleep(60);
+    expect(r.sends).toHaveLength(1);
+    expect(r.ends().at(-1)).toMatchObject({
+      end: { turn: { reason: "runtime" } },
+      next: null,
+    });
+  });
+
+  test("work still running at a restart is lost, and the next run says so", async () => {
+    const store = memoryRunStore();
+    const first = setup({ store });
+    await first.inbox.saveStream(S1);
+    await first.run.start();
+    await first.say("go");
+    await until(() => first.run.current()?.state === "active", "turn");
+    first.driver.emit({ kind: "task_started", taskId: "t9", title: "build" });
+    await quiet(first);
+    await first.run.close();
+
+    const second = setup({ store });
+    await second.run.start();
+    await until(() => second.sends.length === 1, "owed turn after restart");
+    expect(second.sends[0]?.text).toContain("t9: lost");
+    expect(second.run.current()).toMatchObject({ reason: "runtime" });
+  });
+});

@@ -28,6 +28,13 @@ export type JournalStep =
   | { at: string; kind: "stalled" }
   | {
       at: string;
+      kind: "task";
+      state: "started" | "ended";
+      taskId: string;
+      status?: string;
+    }
+  | {
+      at: string;
       kind: "recovered";
       action: "resend" | "dropped" | "gave_up";
     };
@@ -174,6 +181,17 @@ export function createJournal(
             await kv.put("screens", all.slice(-keep));
           });
           return;
+        case "task": {
+          // Background work: noted in the turn running now (between turns, the owed turn says it).
+          const cur = [...live.values()].find((j) => !j.endedAt);
+          return step(cur?.turn, {
+            at,
+            kind: "task",
+            state: e.state,
+            taskId: e.taskId,
+            ...(e.status ? { status: e.status } : {}),
+          });
+        }
         case "stalled":
           return step(e.turn.id, { at, kind: "stalled" });
         case "recovered":
