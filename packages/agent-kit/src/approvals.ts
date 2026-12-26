@@ -18,8 +18,10 @@
  *   arrives; one it no longer waits on is closed (an edit of the ask).
  *
  * `store` keeps lasting grants and which ask stands for a held call (an
- * index into the record; lost, the call is asked again); the runtime
- * requests being waited on live in memory, as the runtime's wait does.
+ * index into the record; lost, the call is asked again): pass a durable
+ * one (`prefixKv(store, "approvals/")`). The runtime requests being waited
+ * on live in memory, as the runtime's wait does; those a previous process
+ * left open are closed at creation (`ready`).
  */
 
 import type { Inbox, Member, StreamState } from "@rien7/agent-inbox";
@@ -29,6 +31,7 @@ import {
   type AskOption,
   askAt,
   askBody,
+  asksIn,
   type Decision,
 } from "./asks.ts";
 import { postAs } from "./post.ts";
@@ -109,6 +112,8 @@ export interface InboxApprover {
   approve: Approve;
   /** Asks something in this process waits on (runtime requests, calls inside `waitMs`), by id. */
   open(): string[];
+  /** Settles once the runtime requests a previous process left open are closed (nobody can answer them now). */
+  ready: Promise<void>;
   close(): void;
 }
 
@@ -178,6 +183,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
   async function post(
     r: ApprovalRequest,
     ask: Omit<AskData, "id" | "for" | "who" | "home">,
+    id = newId(),
   ): Promise<Posted | null> {
     const stream = r.where ?? r.turn?.stream;
     if (!stream) return null;
@@ -186,7 +192,6 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     const who = options.who?.(r, st);
     if (who ? who.length === 0 : !st.members.some((m) => m.kind === "person"))
       return null;
-    const id = newId();
     const home = r.turn?.stream;
     const away = home !== undefined && home !== stream ? home : undefined;
     const data: AskData = {
@@ -332,17 +337,22 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     const principal = r.principal ?? r.agent;
     const what = `runtime:${r.ask.tool ?? r.type}`;
     if (await store.get(grantKey(principal, what))) return "allow" as const;
-    const p = await post(r, {
-      kind: "approval",
-      title: text.runtime(r),
-      options: choices(),
-    });
-    if (!p) return "deny" as const;
-    live.set(p.ask.id, async (d) => {
+    // Waited on from before it is posted, so the start-up sweep leaves it.
+    const id = newId();
+    live.set(id, async (d) => {
       if (d.choice === "always")
         await store.put(grantKey(principal, what), true);
       await r.answer(d.choice === "deny" ? "deny" : "allow");
     });
+    const p = await post(
+      r,
+      { kind: "approval", title: text.runtime(r), options: choices() },
+      id,
+    );
+    if (!p) {
+      live.delete(id);
+      return "deny" as const;
+    }
     closeOn(r.signal, p);
     return "pending" as const;
   }
@@ -355,14 +365,8 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
       id: String(i + 1),
       label: o.label,
     }));
-    const p = await post(r, {
-      kind: "question",
-      title: text.question(r),
-      options: opts,
-      ...(opts.length === 0 || only?.allowOther ? { text: true } : {}),
-    });
-    if (!p) return "deny" as const;
-    live.set(p.ask.id, async (d) => {
+    const id = newId();
+    live.set(id, async (d) => {
       const label = opts.find((o) => o.id === d.choice)?.label;
       const answer: QuestionAnswer = {
         answers: Object.fromEntries(
@@ -376,6 +380,20 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
       };
       await r.answer(answer);
     });
+    const p = await post(
+      r,
+      {
+        kind: "question",
+        title: text.question(r),
+        options: opts,
+        ...(opts.length === 0 || only?.allowOther ? { text: true } : {}),
+      },
+      id,
+    );
+    if (!p) {
+      live.delete(id);
+      return "deny" as const;
+    }
     closeOn(r.signal, p);
     return "pending" as const;
   }
@@ -411,7 +429,20 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     void onReply(ev.stream.id, e.seq, e.replyTo).catch(() => undefined);
   });
 
+  // A runtime's wait does not survive its process: what an earlier one left open is closed.
+  const ready = (async () => {
+    for (const st of await inbox.streams(member.id))
+      for (const s of await asksIn(inbox, st.id)) {
+        if (s.by !== member.id || s.ask.kind === "tool") continue;
+        if (s.decision.state !== "open" || live.has(s.ask.id)) continue;
+        const p: Posted = { ask: s.ask, stream: st.id, seq: s.seq };
+        await mark(p, "closed", text.closed);
+        await tellHome(s.ask, text.closed, false);
+      }
+  })().catch(() => undefined);
+
   return {
+    ready,
     approve: async (r) =>
       r.kind === "tool"
         ? tool(r)

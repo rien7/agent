@@ -10,7 +10,7 @@ An agent is **a member of inbox streams with one run**. It is woken by entries, 
 | --- | --- |
 | The product's shape (one chat, a team group, many customers, a crew) | Which streams the host creates and who is in them; `chat` puts one stream's messages straight into the turn's text |
 | Which runtime | A `RuntimeAdapter`: `oarAdapter` (`/oar`), `scriptedAdapter` (`/testing`), or your own |
-| Where state lives | The stores the host passes: inbox, context (`contextStore(conversation)`), run, plugins' `kv(namespace)` |
+| Where state lives | The inbox, plus one `store` for the rest (see "Persistence"); `contextStore`, `kv` and `runStore` override parts of it |
 | What the agent can do and knows | Plugins |
 | What its tools may do | Tool policies and `approve` |
 
@@ -29,7 +29,7 @@ A `BoundTool` is `{ tool, call(input, { signal?, callId? }) }` with all of that 
 | --- | --- |
 | Many tools | a set with `exposure: "discover"` is behind the catalog (`tools_search`, `tool_describe`, `tool_call`; options in `tools.catalog`); inner calls meet the policies |
 | Tools that change | a set's `tools` may be a function; the plugin calls `ctx.toolsChanged()`. Discoverable ones change at once; carried ones go to `setTools` (a runtime may only see them in its next session) |
-| Work longer than a call | `asyncTool(ctx, spec)`: a receipt at once; the result is written into the turn's stream by a `system` member and wakes the agent. Aborted at close or past `jobTimeoutMs` (30 min); not kept across restarts |
+| Work longer than a call | `asyncTool(ctx, spec)`: a receipt at once; the result is written into the turn's stream by a `system` member and wakes the agent. Aborted at close or past `jobTimeoutMs` (30 min). The work does not survive a restart; the record of it does, and the next start writes that it was interrupted |
 | Images in a result | `ok(value, text, [{ kind: "image", data, mediaType }])` |
 | Two plugins with the same names | `withPrefix(plugin, "gh_")`; a plugin's own `prefix` option is better when it has one (its texts name its tools) |
 | Names | unique across the agent; a clash throws at assembly |
@@ -72,7 +72,7 @@ interface AgentPlugin { name: string; requires?: string[]; setup(ctx: PluginCont
 | Member | What it is |
 | --- | --- |
 | `agent`, `conversation`, `plugin`, `inbox`, `runtime`, `now()`, `turn()` | where it is installed |
-| `kv(name?)` | its own storage: `kv("<agent>/<plugin>[/<name>]")` from the host, in memory by default |
+| `kv(name?)` | its own storage, under `kv/<agent>/<plugin>[/<name>]/` in the kit's `store` |
 | `background(name, task)` | idle-time work: the run gives way to a turn (`task(signal)` is aborted) |
 | `toolsChanged()` | read the tool sets again |
 | `signal` | aborts at close |
@@ -122,12 +122,28 @@ Always on, and configurable:
 - recall over the agent's streams plus every plugin's resolvers (`recall: false`);
 - the runtime trace (`trace: false`).
 
+## Persistence
+
+What must outlive the process is the inbox (its own SQLite or Postgres store) and one key-value table beside it: `createAgent({ store })` with `sqliteKv({ db })` or `pgKv({ client })` (`memoryKv()` by default). The kit splits it by key prefix (`prefixKv`):
+
+| Prefix | What | Lost, it would mean |
+| --- | --- | --- |
+| `run/<agent>` | the turn in flight and the wake counts | a message already marked read never answered |
+| `ctx/<conversation>/` | the context: sessions, compaction, blocks sent once, turn records | the summaries and hand-over gone; the context rebuilt from scratch |
+| `kv/<agent>/<plugin>/…` | plugins' storage: reminders, jobs | reminders never fire; an agent waits for a job forever |
+
+Pass `inboxApprove` a part of it too (`prefixKv(store, "approvals/")`) for lasting grants. Spawned agents (workers) share the store under their own ids.
+
+Not kept, since it ends with the process: the runtime's session, a runtime's wait for an approval, timers, inbox listeners. A restart recovers from the record: the run resends an interrupted turn (`recover`), the context sends its blocks again to a new session, jobs left running are written as interrupted, and `inboxApprove` closes the runtime asks an earlier process left open (`ready`).
+
+`kvContract` (`/testkit`) is what every store passes: JSON values by key, copies out, `undefined` deletes.
+
 ## API
 
 ```ts
 const agent = await createAgent({
   id, inbox, runtime, conversation?, plugins?, chat?,
-  inboxTools?, recall?, trace?, contextStore?, index?, kv?, runStore?,
+  inboxTools?, recall?, trace?, store?, contextStore?, index?, kv?, runStore?,
   tools?: { policies?, onEvent?, catalog? }, toolPolicies?, approve?,
   meta?, wake?, turnPolicies?, run?, now?,
 })

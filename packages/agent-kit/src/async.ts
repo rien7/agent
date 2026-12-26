@@ -5,7 +5,9 @@
  * call; nothing is a second way in.
  *
  * A job is aborted when the agent closes or past `jobTimeoutMs`; either
- * way its outcome is written. Jobs are not kept across a restart.
+ * way its outcome is written. The work does not survive a restart, but the
+ * job's record does (in the plugin's kv): the next start writes that it was
+ * interrupted, so the agent is not left waiting.
  */
 
 import type { Member } from "@rien7/agent-inbox";
@@ -55,6 +57,46 @@ export function asyncTool<Sh extends Shape>(
   const newId =
     spec.id ?? (() => `job-${Date.now().toString(36)}${(++n).toString(36)}`);
   const limit = spec.jobTimeoutMs ?? 30 * 60_000;
+  const kv = ctx.kv(`jobs/${spec.name}`);
+  type Running = Record<string, { stream: string; at: string }>;
+  // One update at a time to the record of running jobs; first, the jobs a
+  // previous process left: they were interrupted.
+  let chain: Promise<unknown> = Promise.resolve();
+  const update = (f: (r: Running) => Running | Promise<Running>) => {
+    const next = chain.then(async () => {
+      const r = ((await kv.get("running")) as Running | undefined) ?? {};
+      await kv.put("running", await f(r));
+    });
+    chain = next.catch(() => undefined);
+    return next;
+  };
+  void update(async (left) => {
+    for (const [id, job] of Object.entries(left))
+      await report(
+        id,
+        job.stream,
+        fail("unavailable", "the job was interrupted by a restart"),
+      );
+    return {};
+  });
+
+  /** Write a job's outcome; a second outcome for the same job is dropped. */
+  const report = (id: string, stream: string, result: ToolResult) =>
+    postAs(
+      ctx.inbox,
+      stream,
+      author,
+      {
+        text: `${spec.name} ${id}: ${resultText(result)}`,
+        data: {
+          job: id,
+          tool: spec.name,
+          ok: result.ok,
+          ...(result.ok ? {} : { error: result.error.code }),
+        },
+      },
+      `job:${id}`,
+    ).catch(() => undefined);
 
   async function work(id: string, input: InferShape<Sh>, turn: TurnScope) {
     const stream = turn.stream as string;
@@ -70,21 +112,11 @@ export function asyncTool<Sh extends Shape>(
       result = fail("timeout", `the job took longer than ${limit} ms`);
     else if (ctx.signal.aborted)
       result = fail("cancelled", "the job was stopped when the agent closed");
-    await postAs(
-      ctx.inbox,
-      stream,
-      author,
-      {
-        text: `${spec.name} ${id}: ${resultText(result)}`,
-        data: {
-          job: id,
-          tool: spec.name,
-          ok: result.ok,
-          ...(result.ok ? {} : { error: result.error.code }),
-        },
-      },
-      `job:${id}`,
-    ).catch(() => undefined);
+    await report(id, stream, result);
+    await update((r) => {
+      delete r[id];
+      return r;
+    }).catch(() => undefined);
   }
 
   const tool = defineTool<Sh, TurnScope>({
@@ -98,7 +130,14 @@ export function asyncTool<Sh extends Shape>(
       if (c.scope.stream === undefined)
         return fail("unavailable", "this turn has no stream for the result");
       const id = newId();
-      void work(id, input, { ...c.scope });
+      const stream = c.scope.stream;
+      const turn = { ...c.scope };
+      void update((r) => ({
+        ...r,
+        [id]: { stream, at: new Date().toISOString() },
+      }))
+        .catch(() => undefined)
+        .then(() => work(id, input, turn));
       return ok(
         { job: id, status: "started" },
         `started ${id}; its result will arrive in this stream as a message from ${author.name ?? author.id}`,
