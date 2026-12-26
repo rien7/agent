@@ -7,7 +7,10 @@
  *   lead. The lead's messages there are the worker's instructions.
  * - A worker is another agent with its own run in chat mode on the task
  *   stream: the brief and later instructions are its turns' text, steered
- *   in while it works.
+ *   in while it works. The host starts it (`start`: the kit builds an
+ *   agent, `startWorkerRun` a bare run); the crew only says when, and
+ *   gives it the report reminder and what to watch. One level: workers
+ *   do not start workers.
  * - The worker reports with `task_report`: `progress`, `question`, `done`
  *   with the result, `failed`. Reports are events, so they never wait on
  *   anyone (any `awaits` works); `taskClassify` wakes the lead for the last
@@ -40,6 +43,7 @@ import {
   createRun,
   type Run,
   type RunEngine,
+  type RunEvent,
   type RunOptions,
   retryTransient,
   type TurnPolicy,
@@ -112,40 +116,41 @@ export const defaultCrewText: CrewText = {
     `You work on one task, ${t.ref}: ${t.title}. The task's messages are your instructions; they come from the agent that gave it. You reach nobody else, and nobody else reaches you. Report with ${n.report}: progress as you go, question when you need an answer (then end your turn), done with the complete result, failed when it cannot be done.`,
 };
 
-/** What the host builds for one worker: its runtime side. */
-export interface WorkerParts {
-  engine: RunEngine;
-  driver: Driver;
-  source?: { commit(conversation: string): Promise<void> };
-  store?: RunStore;
-  /** Release what was set up (the runtime session, say). */
-  close?(): Promise<void>;
-}
-
-export interface SpawnRequest {
+/**
+ * What the crew asks of the host to start one worker: an agent in chat mode
+ * on the task stream (`chat: task.id`) with the report tool
+ * (`workerTools`), the worker source, `policy` first among its turn
+ * policies and `observe` on its run's events. How it is built (kit, by
+ * hand with `startWorkerRun`) is the host's.
+ */
+export interface WorkerRequest {
   task: Task;
   /** The worker's context conversation. */
   conversation: string;
-  /** The worker run's tool scope, for `workerTools` and the host's own tools. */
-  scope(): { reader: string; stream?: string; turn: string } | null;
+  /** The report reminder: first among the worker's turn policies. */
+  policy: TurnPolicy;
+  /** Every event of the worker's run, for the crew to release or fail it. */
+  observe(event: RunEvent): void;
+}
+
+/** A started worker. */
+export interface WorkerHandle {
+  /** Stop its running turn. */
+  stop(): Promise<void>;
+  /** Release it (its run, its runtime session). */
+  close(): Promise<void>;
 }
 
 export interface CrewOptions {
   inbox: Inbox;
   /** The lead's inbox reader. */
   lead: string;
-  spawn(request: SpawnRequest): WorkerParts | Promise<WorkerParts>;
+  /** Start a worker, resolved once it runs. Workers do not start workers. */
+  start(request: WorkerRequest): Promise<WorkerHandle>;
   /** Workers running at once; default 3. */
   max?: number;
   /** The worker member of a task; default `{ id: "worker:<task>", kind: "agent" }`. */
   worker?: (task: string) => Member;
-  /** More options for worker runs (wake, watchdog…). Their `policies` come after the crew's own reminder. */
-  run?: Partial<
-    Omit<
-      RunOptions,
-      "reader" | "conversation" | "inbox" | "engine" | "driver" | "chat"
-    >
-  >;
   id?: () => string;
   /** Worker profiles the lead may choose from at `task_start` (name → what it is good for). */
   profiles?: Readonly<Record<string, { description: string }>>;
@@ -224,7 +229,7 @@ export function createCrew(options: CrewOptions): Crew {
     options.worker ??
     ((task: string): Member => ({ id: `worker:${task}`, kind: "agent" }));
   const listeners = new Set<(e: CrewEvent) => void>();
-  const live = new Map<string, { run: Run; parts: WorkerParts }>();
+  const live = new Map<string, WorkerHandle>();
   const queue: string[] = [];
   const retiring = new Set<string>();
   let closed = false;
@@ -305,40 +310,13 @@ export function createCrew(options: CrewOptions): Crew {
   async function launch(id: string, resumed = false) {
     const task = await get(id);
     if (!task || FINISHED.has(task.status) || live.has(id)) return;
-    let run: Run | null = null;
-    let parts: WorkerParts;
-    try {
-      parts = await options.spawn({
-        task,
-        conversation: conversationOf(id),
-        scope: () => run?.scope() ?? null,
-      });
-    } catch (e) {
-      await fileReport(id, "failed", `could not start: ${e}`, {
-        reason: "spawn",
-      });
-      return;
-    }
-    const remind: TurnPolicy = (end) =>
+    let pendingStatus: TaskStatus = task.status;
+    const policy: TurnPolicy = (end) =>
       end.outcome === "completed" &&
       end.turn.reason !== "follow_up" &&
       pendingStatus === "running"
         ? { note: text.reminder(names) }
         : null;
-    let pendingStatus: TaskStatus = task.status;
-    run = createRun({
-      ...options.run,
-      reader: task.worker,
-      conversation: conversationOf(id),
-      inbox,
-      engine: parts.engine,
-      driver: parts.driver,
-      chat: id,
-      ...(parts.source ? { source: parts.source } : {}),
-      ...(parts.store ? { store: parts.store } : {}),
-      policies: [remind, ...(options.run?.policies ?? [retryTransient()])],
-    });
-    const r = run;
     // The status reports move, for the reminder.
     const off = inbox.on((ev) => {
       if (ev.kind !== "appended" || ev.stream.id !== id) return;
@@ -350,17 +328,11 @@ export function createCrew(options: CrewOptions): Crew {
       else if (rep === "question" || rep === "done" || rep === "failed")
         pendingStatus = rep;
     });
-    live.set(id, {
-      run: r,
-      parts: {
-        ...parts,
-        close: async () => {
-          off();
-          await parts.close?.();
-        },
-      },
-    });
-    r.on((e) => {
+    let recovering = false;
+    let started = false;
+    const observe = (e: RunEvent) => {
+      if (!started && e.kind === "recovered" && e.action === "resend")
+        recovering = true;
       if (e.kind !== "turn_ended" || e.next) return;
       void (async () => {
         const t = await get(id);
@@ -381,13 +353,34 @@ export function createCrew(options: CrewOptions): Crew {
           await retire(id);
         }
       })().catch((err) => report(id, err));
+    };
+    // Known before it starts, so a turn that ends at once still releases it.
+    const pending = options.start({
+      task,
+      conversation: conversationOf(id),
+      policy,
+      observe,
     });
-    let recovering = false;
-    const offRecovered = r.on((e) => {
-      if (e.kind === "recovered" && e.action === "resend") recovering = true;
+    pending.catch(() => undefined);
+    live.set(id, {
+      stop: async () => (await pending).stop(),
+      close: async () => {
+        off();
+        await (await pending).close();
+      },
     });
-    await r.start();
-    offRecovered();
+    try {
+      await pending;
+    } catch (e) {
+      off();
+      live.delete(id);
+      await fileReport(id, "failed", `could not start: ${e}`, {
+        reason: "spawn",
+      });
+      await changed(id);
+      return;
+    }
+    started = true;
     if (resumed && !recovering) {
       const c = await inbox.cursor(task.worker, id);
       const st = await inbox.stream(id);
@@ -408,8 +401,7 @@ export function createCrew(options: CrewOptions): Crew {
     retiring.add(id);
     try {
       live.delete(id);
-      await w.run.close().catch((e) => report(id, e));
-      await w.parts.close?.().catch((e) => report(id, e));
+      await w.close().catch((e) => report(id, e));
     } finally {
       retiring.delete(id);
     }
@@ -477,8 +469,7 @@ export function createCrew(options: CrewOptions): Crew {
       queue.length = 0;
       for (const [id, w] of [...live]) {
         live.delete(id);
-        await w.run.close().catch((e) => report(id, e));
-        await w.parts.close?.().catch((e) => report(id, e));
+        await w.close().catch((e) => report(id, e));
       }
     },
 
@@ -538,7 +529,7 @@ export function createCrew(options: CrewOptions): Crew {
       );
       const w = live.get(id);
       if (w) {
-        await w.run.stop().catch((e) => report(id, e));
+        await w.stop().catch((e) => report(id, e));
         await retire(id);
       } else await changed(id);
     },
@@ -797,4 +788,49 @@ function duration(ms: number): string {
   if (m < 60) return `${m}m`;
   const h = Math.floor(m / 60);
   return h < 48 ? `${h}h ${m % 60}m` : `${Math.floor(h / 24)}d`;
+}
+
+/** What `startWorkerRun` needs besides the request: the worker's runtime side. */
+export interface WorkerRunParts {
+  inbox: Inbox;
+  engine: RunEngine;
+  driver: Driver;
+  source?: { commit(conversation: string): Promise<void> };
+  store?: RunStore;
+  /** More run options; `policies` come after the crew's reminder (default: transient retries). */
+  run?: Partial<
+    Omit<
+      RunOptions,
+      "reader" | "conversation" | "inbox" | "engine" | "driver" | "chat"
+    >
+  >;
+}
+
+/** A worker by hand (no kit): a run in chat mode on the task, wired as the request asks. */
+export async function startWorkerRun(
+  request: WorkerRequest,
+  parts: WorkerRunParts,
+): Promise<WorkerHandle & { run: Run }> {
+  const run = createRun({
+    ...parts.run,
+    reader: request.task.worker,
+    conversation: request.conversation,
+    inbox: parts.inbox,
+    engine: parts.engine,
+    driver: parts.driver,
+    chat: request.task.id,
+    ...(parts.source ? { source: parts.source } : {}),
+    ...(parts.store ? { store: parts.store } : {}),
+    policies: [request.policy, ...(parts.run?.policies ?? [retryTransient()])],
+  });
+  const off = run.on(request.observe);
+  await run.start();
+  return {
+    run,
+    stop: () => run.stop(),
+    close: async () => {
+      off();
+      await run.close();
+    },
+  };
 }

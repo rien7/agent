@@ -48,10 +48,10 @@ interface AgentPlugin { name: string; requires?: string[]; setup(ctx: PluginCont
 | --- | --- |
 | `agent`, `conversation`, `plugin`, `inbox`, `runtime`, `now()`, `turn()` | where it is installed |
 | `kv(name?)` | its own storage: `kv("<agent>/<plugin>[/<name>]")` from the host, in memory by default |
-| `background(name, task)` | idle-time work: the run gives way to a turn (`task(signal)` is aborted); a worker runs it at once |
+| `background(name, task)` | idle-time work: the run gives way to a turn (`task(signal)` is aborted) |
 | `toolsChanged()` | read the tool sets again |
 | `signal` | aborts at close |
-| `assemble(spec)` | build another participant on the same runtime (a crew's workers) |
+| `spawn(options)` | another agent on the same kit (stores, runtime, kv, tool policies, `approve`), not started; `runtime` may be its own. A crew's workers are spawned agents |
 
 `PluginParts`, every part optional:
 
@@ -75,7 +75,7 @@ Not plugins: channels (Telegram, Feishu…) belong to the inbox, not to an agent
 Built in:
 
 - `memory({ store?, space?, index? })` gives notes as stable context, `memory_*` tools attributed to the turn, and notes readable by ref.
-- `crew({ … })` adds the lead tools and the open-tasks block, and wakes the lead for reports. Each worker is assembled with only `task_report` plus its plugins; `crew()` returns the `Crew` for a UI. Options:
+- `crew({ … })` adds the lead tools and the open-tasks block, and wakes the lead for reports. Each worker is an agent (`ctx.spawn`) in chat mode on its task, with only `task_report` plus its plugins, so it has what any agent has: `approve` for its runtime's requests, observers, background work, the kit's kv and tool policies. Workers do not start workers: `crew` among the worker or profile plugins fails assembly. `crew()` returns the `Crew` for a UI. Options:
 
   | Option | What it changes |
   | --- | --- |
@@ -85,7 +85,7 @@ Built in:
   | `max` | workers at once (default 3); the rest queue |
   | `wakeOn` | reports that wake the lead (default question, done, failed) |
   | `prefix`, `text` | tool names; the reminder, resume and worker texts |
-  | `run` | worker run options; their `policies` come after the crew's report reminder, which always stays |
+  | `run` | worker run options (`wake`, watchdog…); their `policies` come after the crew's report reminder (default transient retries; no answer reminder: a worker answers by reporting) |
 - `reminders({ store?, stream?, clock? })` adds `remind`, `reminder_list` and `reminder_cancel`. A due reminder is written into the stream the turn was about, as a `system` clock, which wakes the agent. Reminders are kept in the plugin's `kv` by default (or a `ReminderStore`), so they survive restarts when the host's `kv` does; overdue ones fire at start.
 
 `postAs(inbox, stream, member, body)` writes as a system member, adding it to the stream first: how reminders and async tools wake the agent.
@@ -103,14 +103,16 @@ const agent = await createAgent({
   id, inbox, runtime, conversation?, plugins?, chat?,
   inboxTools?, recall?, trace?, contextStore?, index?, kv?, runStore?,
   tools?: { policies?, onEvent?, catalog? }, toolPolicies?, approve?,
-  wake?, turnPolicies?, run?, now?,
+  meta?, wake?, turnPolicies?, run?, now?,
 })
 agent.start() / close() / call(name, input) / tools() / answer(id, decision) / run / engine / on(listener)
 
 assemble(kit, spec)   // the parts without a run: { engine, driver, source, tools(), classify, turnPolicies, call, answer?, observeRun, start, close }
 ```
 
-A `RuntimeAdapter` is `attach(conversation, meta?, wants?)` returning `{ host, driver(engine), setTools(tools), answer?, close() }`, and `carries?: { mcp?, deny? }`. `meta` is a worker's task and profile plus what the profile adds; `wants` is the plugins' `mcp` and `deny`. `assemble` takes its own `runtime` and `meta`, so participants of one agent can run on different runtimes.
+`turnPolicies` come after the plugins' (always first); the default is an answer reminder and transient retries.
+
+A `RuntimeAdapter` is `attach(conversation, meta?, wants?)` returning `{ host, driver(engine), setTools(tools), answer?, close() }`, and `carries?: { mcp?, deny? }`. `meta` is a worker's task and profile plus what the profile adds; `wants` is the plugins' `mcp` and `deny`. An agent's `runtime` and `meta` are its own, so a spawned worker can run elsewhere.
 
 - `oarAdapter` passes `meta` to `sessionOptions(conversation, meta)` and lays `meta.session` over the result (a shallow merge). It shares one `oarHost`, serves each conversation's tools over MCP (`serve: serveMcpTools`), adds the plugins' servers to `mcpServers` and their denials to `disallowedTools`, answers approvals through `Session.answerApproval`, and closes the session and server on `close`.
 
