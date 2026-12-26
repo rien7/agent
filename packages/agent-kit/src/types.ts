@@ -199,7 +199,15 @@ export interface ApprovalRouting {
   waitMarks?: {
     waiting(id: string): Record<string, unknown>;
     resumed(id: string): Record<string, unknown>;
+    /** Data for the entry in the requester's own stream that stops its work there (a crew's task), on "deny and stop". Kept with the ask, so it holds across restarts. */
+    stopped?(id: string): Record<string, unknown>;
   };
+  /**
+   * Stop the requester's work, on "deny and stop" (`by`: who answered). The
+   * kit sets it to the agent's running turn; in memory only (after a
+   * restart, the requester reads the answer on the ask).
+   */
+  stop?(by: string): Promise<void>;
 }
 
 /**

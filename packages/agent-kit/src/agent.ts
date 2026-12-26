@@ -622,9 +622,27 @@ export interface Agent {
 }
 
 /** An agent: a participant with its own run. */
-export async function createAgent(o: AgentOptions): Promise<Agent> {
-  const conversation = o.conversation ?? `agent:${o.id}`;
+export async function createAgent(options: AgentOptions): Promise<Agent> {
   let run: Run | null = null;
+  const given = options.approve;
+  // "Deny and stop" stops this agent's turn, unless whoever routes the request stops something else.
+  const o: AgentOptions = given
+    ? {
+        ...options,
+        approve: (r) =>
+          given(
+            r.stop
+              ? r
+              : {
+                  ...r,
+                  stop: async () => {
+                    await run?.stop();
+                  },
+                },
+          ),
+      }
+    : options;
+  const conversation = o.conversation ?? `agent:${o.id}`;
   const turn = (): TurnScope | null => {
     const s = run?.scope();
     return s

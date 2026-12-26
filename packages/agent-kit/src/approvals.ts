@@ -14,6 +14,9 @@
  *   asked in its own stream; asked elsewhere, it is told in its own stream.
  *   It calls again: the decision is read from the record then, once. "Always"
  *   grants the tool to the principal (not for `everyTime` holds).
+ * - "Deny and stop" refuses and stops the requester's work: asked elsewhere
+ *   with a stop mark (a crew's task), an entry in its own stream (the record,
+ *   so it holds across restarts); else its `stop` (its running turn).
  * - Runtime requests wait in the runtime: the decision goes to it as it
  *   arrives; one it no longer waits on is closed (an edit of the ask).
  *
@@ -66,7 +69,9 @@ export interface ApprovalText {
   waiting(title: string): string;
   /** In the requester's stream: a runtime request or question asked elsewhere was answered. */
   replied(label: string): string;
-  options: { once: string; always: string; deny: string };
+  /** In the requester's stream: what it asked for was refused and its work there stopped. */
+  stopped(title: string): string;
+  options: { once: string; always: string; deny: string; stop: string };
 }
 
 const where = (r: ApprovalRequest) =>
@@ -89,7 +94,13 @@ export const defaultApprovalText: ApprovalText = {
   closed: "No longer waiting for an answer.",
   waiting: (t) => `Waiting for a person's answer: ${t}`,
   replied: (l) => `Answered: ${l}`,
-  options: { once: "Allow", always: "Always allow", deny: "Deny" },
+  stopped: (t) => `Refused, and stopped: ${t}`,
+  options: {
+    once: "Allow",
+    always: "Always allow",
+    deny: "Deny",
+    stop: "Deny and stop",
+  },
 };
 
 export interface InboxApproveOptions {
@@ -170,17 +181,47 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     options.id ?? (() => `ask-${Date.now().toString(36)}${(++n).toString(36)}`);
   /** Who acts on a decision as it arrives: runtime requests, and held calls inside `waitMs`. */
   const live = new Map<string, (d: Answered) => Promise<void>>();
+  /** Who stops the requester of a held call, while this process remembers it. */
+  const stoppers = new Map<string, (by: string) => Promise<void>>();
 
   const grantKey = (principal: string, what: string) =>
     `always|${principal}|${what}`;
   const heldKey = (r: ToolRequest) =>
     `held|${r.principal ?? r.agent}|${r.tool.name}|${hash(stable(r.call.input))}`;
 
-  const choices = (lasting = true): AskOption[] => [
+  const choices = (lasting: boolean, stoppable: boolean): AskOption[] => [
     { id: "allow", label: text.options.once },
     ...(lasting ? [{ id: "always", label: text.options.always }] : []),
     { id: "deny", label: text.options.deny },
+    ...(stoppable ? [{ id: "stop", label: text.options.stop }] : []),
   ];
+  const stoppable = (r: ApprovalRequest) =>
+    r.stop !== undefined || r.waitMarks?.stopped !== undefined;
+  const refused = (d: Answered) => d.choice === "deny" || d.choice === "stop";
+
+  /** "Deny and stop": the mark in the requester's stream when it has one, else its `stop`. */
+  async function stopFor(
+    ask: AskData,
+    d: Answered,
+    stop: ((by: string) => Promise<void>) | undefined,
+  ) {
+    if (ask.home?.stopped)
+      await postAs(
+        inbox,
+        ask.home.stream,
+        member,
+        {
+          text: text.stopped(ask.title),
+          data: { ...ask.home.stopped, by: d.by },
+        },
+        undefined,
+        { kind: "event" },
+      );
+    else {
+      if (ask.home) await tellHome(ask, text.stopped(ask.title), false);
+      await stop?.(d.by);
+    }
+  }
   const labelOf = (ask: AskData, d: Answered) =>
     ask.options.find((o) => o.id === d.choice)?.label ?? d.text ?? "";
 
@@ -208,6 +249,9 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
             home: {
               stream: away,
               ...(r.waitMarks ? { resumed: r.waitMarks.resumed(id) } : {}),
+              ...(r.waitMarks?.stopped
+                ? { stopped: r.waitMarks.stopped(id) }
+                : {}),
             },
           }
         : {}),
@@ -265,7 +309,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     d: Answered,
   ): Promise<"allow" | "deny"> {
     await store.put(heldKey(r), null);
-    if (d.choice === "deny") return "deny";
+    if (refused(d)) return "deny";
     if (d.choice === "always" && !r.everyTime)
       await store.put(
         grantKey(r.principal ?? r.agent, `tool:${r.tool.name}`),
@@ -314,14 +358,19 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
       kind: "tool",
       tool: r.tool.name,
       title: text.tool(r, input),
-      options: choices(!r.everyTime),
+      options: choices(!r.everyTime, stoppable(r)),
     });
     if (!p) return "deny";
     await store.put(heldKey(r), { stream: p.stream, seq: p.seq });
     if (waitMs > 0) {
       const d = await within(p.ask.id, waitMs, r.signal);
-      if (d) return settleTool(r, d);
+      if (d) {
+        const decided = await settleTool(r, d);
+        if (d.choice === "stop") await stopFor(p.ask, d, r.stop);
+        return decided;
+      }
     }
+    if (r.stop) stoppers.set(p.ask.id, r.stop);
     return held;
   }
 
@@ -346,11 +395,16 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     live.set(id, async (d) => {
       if (d.choice === "always")
         await store.put(grantKey(principal, what), true);
-      await r.answer(d.choice === "deny" ? "deny" : "allow");
+      await r.answer(refused(d) ? "deny" : "allow");
+      if (d.choice === "stop" && p) await stopFor(p.ask, d, r.stop);
     });
     const p = await post(
       r,
-      { kind: "approval", title: text.runtime(r), options: choices() },
+      {
+        kind: "approval",
+        title: text.runtime(r),
+        options: choices(true, stoppable(r)),
+      },
       id,
     );
     if (!p) {
@@ -413,16 +467,23 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     await mark(p, "answered", text.outcome(label, d.by));
     const act = live.get(s.ask.id);
     live.delete(s.ask.id);
+    const stop = stoppers.get(s.ask.id);
+    stoppers.delete(s.ask.id);
     await act?.(d);
-    if (s.ask.kind !== "tool")
-      await tellHome(s.ask, text.replied(label), false);
+    if (s.ask.kind !== "tool") {
+      if (d.choice !== "stop")
+        await tellHome(s.ask, text.replied(label), false);
+    }
     // A held call that waited for it went through already.
-    else if (!act)
-      await tellHome(
-        s.ask,
-        text.answered(s.ask.tool ?? "", d.choice === "deny" ? "deny" : "allow"),
-        true,
-      );
+    else if (!act) {
+      if (d.choice === "stop") await stopFor(s.ask, d, stop);
+      else
+        await tellHome(
+          s.ask,
+          text.answered(s.ask.tool ?? "", refused(d) ? "deny" : "allow"),
+          true,
+        );
+    }
   }
 
   const replies = inbox.consume(`approvals/${member.id}`, async (e) => {
