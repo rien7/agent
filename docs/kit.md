@@ -252,7 +252,21 @@ assemble(kit, spec)   // the parts without a run: { engine, driver, source, tool
 
 A `RuntimeAdapter` is `attach(conversation, meta?, wants?)` returning `{ host, driver(engine), setTools(tools), answer?, close() }`, and `carries?: { mcp?, deny?, skills? }`. `meta` is a worker's task and profile plus what the profile adds; `wants` is the plugins' `mcp` and `deny`. An agent's `runtime` and `meta` are its own, so a spawned worker can run elsewhere.
 
-Adapters are packages of their own; the kit and the packages under it name no runtime. `@rien7/agent-oar` is the oar one (a test there keeps any other package from naming oar). Another runtime (pi directly, say) is a package giving the same pieces: a `ContextHost` (open, resume, send, steer, compact over its sessions), a `Driver` (its events as the run's; `driverContract` in `@rien7/agent-run/testkit`), a way to serve the kit's bound tools to its sessions (`setTools`), and, where it can, `answer` / `answerQuestion` for its own requests and the `carries` it supports.
+Adapters are packages of their own, and the kit and the packages under it name no runtime. Two adapters exist: `@rien7/agent-oar` (oar, and through it the runtimes oar runs) and `@rien7/agent-pi` (pi's agent loop, in this process). A root test (`test/runtimes.test.ts`) keeps any other package from naming a runtime's SDK. An adapter gives:
+
+- a `ContextHost`: open, resume, send, `holds`, `observed`, and `compact` where the runtime can, over its sessions, with the `Surface` it really has;
+- a `Driver`: the runtime's events as the run's, steer, abort (`driverContract` in `@rien7/agent-run/testkit`);
+- `setTools`: the kit's bound tools, served to its sessions the way that runtime takes tools (an MCP server for oar, in-process tools for pi);
+- where it can, `describe`, `answer` and `answerQuestion` for the runtime's own requests, and the `carries` it really supports.
+
+Every adapter passes `runtimeAdapterContract` (`/testkit`). Its fixture gives the adapter over a model that runs until aborted on "wait" and answers otherwise, and a `callTool` that calls a tool the way the runtime's model would. The contract checks that a message runs a turn to its end, that tools reach the runtime and run through the kit's policies (a denied call and an invalid input are refused), that a stop ends the turn, and that what the adapter does not carry fails assembly.
+
+- `piAdapter({ session(conversation, meta) => ({ model, streamFn, thinkingLevel?, getApiKey? }), store? })` (`@rien7/agent-pi`). One pi `Agent` is one session.
+  - The opening is the system prompt's `opening` section. A refresh appends a system message that replaces that section, so the transcript and the provider's cache of it stay.
+  - pi keeps no transcript, so the adapter keeps one per session in `store` (pass the kit's kv, `prefixKv(kv, "pi/")`). A session recorded there resumes after a restart; with the default in-memory store a restart opens a new one. A session that a newer one replaced is forgotten when it is closed.
+  - pi has no compaction, so the engine recycles instead.
+  - It carries only `deny`, since pi has no tools of its own to disable. MCP servers go through the kit (`mcpPlugin`), and skills are listed in the opening with `skill_read`.
+  - `meta.session` is laid over the session options, for example a profile's model. `adapter.host` gives the live pi sessions.
 
 - `oarAdapter` (`@rien7/agent-oar`) passes `meta` to `sessionOptions(conversation, meta)` and lays `meta.session` over the result (a shallow merge). It shares one `oarHost`, serves each conversation's tools over MCP (`serve: serveMcpTools`), adds the plugins' servers to `mcpServers` and their denials to `disallowedTools`, writes skills under `skills.root` when given (see "Instructions and skills"), answers approvals through `Session.answerApproval`, and closes the session and server on `close`.
 

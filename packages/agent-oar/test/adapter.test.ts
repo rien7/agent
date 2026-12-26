@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,6 +16,7 @@ import {
   kvSkills,
   memoryKv,
 } from "@rien7/agent-kit";
+import { runtimeAdapterContract } from "@rien7/agent-kit/testkit";
 import { defineTool, denyNames, ok, s, type Tool } from "@rien7/agent-tools";
 import { oarAdapter } from "../src/index.ts";
 
@@ -291,4 +292,56 @@ test("oar: with an approve, sessions open with host approvals and questions unle
   expect(seen[1]?.approvals).toBe("host");
   expect(seen[1]?.userQuestions).toBeUndefined();
   await b.close();
+});
+
+describe("oar adapter contract", () => {
+  runtimeAdapterContract(
+    (name, fn) => test(name, fn),
+    async () => {
+      const runtime = scriptedRuntime({
+        turn: async (t) => {
+          if (t.input.includes("wait"))
+            await new Promise<void>((r) =>
+              t.signal.addEventListener("abort", () => r()),
+            );
+          else t.say("ok");
+        },
+      });
+      let served: HostTool[] = [];
+      const adapter = oarAdapter({
+        runtime,
+        installation: (await runtime.installation?.()) as never,
+        declaration: { refusedSessionOptions: {} },
+        sessionOptions: () => ({ cwd: process.cwd() }),
+        serve: async ({ tools }) => {
+          served = tools;
+          return {
+            server: { name: "agent", type: "http", url: "http://127.0.0.1:1" },
+            setTools: (t: readonly HostTool[]) => {
+              served = [...t];
+            },
+            close: async () => undefined,
+          } as never;
+        },
+      });
+      return {
+        adapter,
+        // As the runtime's model does: through the MCP server's handler.
+        async callTool(_conversation, name, input) {
+          const tool = served.find((t) => t.name === name);
+          if (!tool) throw new Error(`no tool ${name}`);
+          const r = await tool.handler(input, {
+            signal: new AbortController().signal,
+          });
+          if (typeof r === "string") return { text: r, isError: false };
+          return {
+            text: r.content
+              .map((c) => (c.type === "text" ? c.text : ""))
+              .join(""),
+            isError: r.isError === true,
+          };
+        },
+      };
+    },
+  );
 });
