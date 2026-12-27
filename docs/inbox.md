@@ -102,6 +102,7 @@ inbox.consume(name, handler, { from?, everyMs?, maxFailures?, onError? })  // { 
 - **Tools** (`@rien7/agent-tools`): `inboxTools(inbox, { prefix?, files? })` gives `inbox_check`, `inbox_read`, `message_post` and `inbox_done`, with scope `{ reader, stream?, turn? }`. With `files.attach`, `message_post` takes `files`. With `files.open`, `attachment_open` gives an entry's files as local paths.
   - The scope's stream is the default target.
   - `inbox_read({ before })` pages back through history (newest that fit, oldest first) and marks nothing read.
+  - Entries are shown one per line (`entryLine`, a chat's `inboxText().chat`): every line of an entry's text after the first is indented (`entryText`), and names, titles and previews stay on one line (`oneLine`). A line at the margin is always the start of an entry, so what someone writes cannot pass for another entry, author or time.
   - `inboxText(prefix)` gives what hosts say about the inbox (a turn's text, the reminder, notices, "more" lines) naming the tools under the same prefix; `inboxToolNames(prefix)` gives the names.
   - A held post fails `held`, with the newer entries and a proposal id to `resend`.
   - A post within a turn is keyed by turn, stream and text.

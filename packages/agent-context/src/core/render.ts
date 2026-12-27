@@ -3,6 +3,11 @@
  * framing and copy; the default is a neutral tag format with no wording,
  * measured by the packer exactly as it will be sent.
  *
+ * A renderer keeps a block's text inside its frame: text that would close
+ * the block or open another (a message quoting the format, say) must not
+ * read as framing. The default escapes the `<` of any `<context` or
+ * `</context` in text and summaries and leaves all other text as it is.
+ *
  * Pure: no IO.
  */
 
@@ -31,6 +36,10 @@ const attr = (v: string) =>
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;");
 
+/** Text made unable to close or open a `<context>` tag. */
+export const framedText = (text: string) =>
+  text.replace(/<(?=\s*\/?\s*context\b)/gi, "&lt;");
+
 const open = (b: Block, extra = "") => {
   let a = `id="${attr(b.id)}" source="${attr(b.source)}"`;
   if (b.ref) a += ` ref="${attr(b.ref)}"`;
@@ -40,8 +49,9 @@ const open = (b: Block, extra = "") => {
 };
 
 export const defaultRenderer: Renderer = {
-  full: (b) => `${open(b)}\n${b.text}\n</context>`,
-  summary: (b) => `${open(b, ' level="summary"')}${b.summary ?? ""}</context>`,
+  full: (b) => `${open(b)}\n${framedText(b.text)}\n</context>`,
+  summary: (b) =>
+    `${open(b, ' level="summary"')}${framedText(b.summary ?? "")}</context>`,
   group: (g) =>
     `<context source="${attr(g.source)}" level="count" count="${g.ids.length}"${
       g.refs.length ? ` refs="${attr(g.refs.join(" "))}"` : ""
