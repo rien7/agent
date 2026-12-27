@@ -30,6 +30,7 @@ import {
   type InboxItem,
   type InboxText,
   inboxText,
+  type ReadSpan,
   type ViewEntry,
 } from "@rien7/agent-inbox";
 import { runDefaults } from "./defaults.ts";
@@ -235,8 +236,8 @@ export interface RunOptions {
   inbox: Inbox;
   engine: RunEngine;
   driver: Driver;
-  /** The inbox context source: what it showed is committed once a turn starts. */
-  source?: { commit(conversation: string): Promise<void> };
+  /** The inbox context source: what it showed is committed once a turn starts; the spans it returns (an array of `ReadSpan`, as `inboxSource`'s) are the turn's `read`. */
+  source?: { commit(conversation: string): Promise<unknown> };
   wake?: Partial<WakePolicy>;
   /** Default: an answer reminder, then retries of transient failures. */
   policies?: readonly TurnPolicy[];
@@ -291,14 +292,38 @@ export interface RunOptions {
   id?: () => string;
 }
 
+export interface RunScope {
+  reader: string;
+  stream?: string;
+  turn: string;
+  read?: readonly ReadSpan[];
+}
+
+/** `spans` with `more` added: one span per stream, from the lowest to the highest seq given. */
+function addRead(
+  spans: readonly ReadSpan[] | undefined,
+  more: readonly ReadSpan[],
+): ReadSpan[] {
+  const out = (spans ?? []).map((x) => ({ ...x }));
+  for (const m of more) {
+    if (m.to < m.from) continue;
+    const at = out.find((x) => x.stream === m.stream);
+    if (at) {
+      at.from = Math.min(at.from, m.from);
+      at.to = Math.max(at.to, m.to);
+    } else out.push({ stream: m.stream, from: m.from, to: m.to });
+  }
+  return out;
+}
+
 export interface Run {
   start(): Promise<void>;
   /** Stop the running turn. */
   stop(): Promise<void>;
   /** Stop everything and detach. */
   close(): Promise<void>;
-  /** The tools' scope while a turn runs; null between turns. */
-  scope(): { reader: string; stream?: string; turn: string } | null;
+  /** The tools' scope while a turn runs; null between turns. `read`: the entries the turn was given (`Turn.read`). */
+  scope(): RunScope | null;
   /** The streams the current turn is about (for the inbox source's `focus`). */
   focus(): readonly string[];
   current(): Turn | null;
@@ -673,8 +698,12 @@ export function createRun(options: RunOptions): Run {
     await save();
     const id = turn.id;
     // Chat mode: the chat's new messages are the turn's text (a resend replays the record).
-    let said: { text: string; images: RunImage[]; through: number } | null =
-      null;
+    let said: {
+      text: string;
+      images: RunImage[];
+      from: number;
+      through: number;
+    } | null = null;
     if (chat && t.attempt === 1 && !t.note && t.focus.includes(chat))
       said = await heard().catch((e) => {
         report(e);
@@ -721,8 +750,19 @@ export function createRun(options: RunOptions): Run {
     if (turn?.id !== id) return;
     turn.state = "active";
     try {
-      await options.source?.commit(conversation);
+      const committed = await options.source?.commit(conversation);
+      const shown = Array.isArray(committed)
+        ? (committed as ReadSpan[])
+        : undefined;
       if (chat && said) await inbox.seen(reader, chat, said.through);
+      const spans = [
+        ...(shown ?? []),
+        ...(chat && said
+          ? [{ stream: chat, from: said.from, to: said.through }]
+          : []),
+      ];
+      if (spans.length > 0 && turn?.id === id)
+        turn.read = addRead(turn.read, spans);
     } catch (e) {
       report(e);
     }
@@ -879,6 +919,7 @@ export function createRun(options: RunOptions): Run {
               state: "starting",
               ...(next.note === undefined ? {} : { note: next.note }),
               parent: t.id,
+              ...(t.read ? { read: t.read } : {}),
             },
             at,
           };
@@ -906,7 +947,12 @@ export function createRun(options: RunOptions): Run {
         const img = await toImage(a);
         if (img) images.push(img);
       }
-    return { text: words.chat(entries), images, through: page.through };
+    return {
+      text: words.chat(entries),
+      images,
+      from: (entries[0] as ViewEntry).seq,
+      through: page.through,
+    };
   }
 
   async function notify() {
@@ -921,7 +967,13 @@ export function createRun(options: RunOptions): Run {
         const steered = await driver
           .steer(said.text, said.images)
           .catch(() => false);
-        if (steered) await inbox.seen(reader, chat, said.through);
+        if (steered) {
+          await inbox.seen(reader, chat, said.through);
+          if (turn?.id === t.id)
+            turn.read = addRead(turn.read, [
+              { stream: chat, from: said.from, to: said.through },
+            ]);
+        }
         emit({ kind: "notice", turn: { ...t }, streams: [chat], steered });
       }
     }
@@ -1145,9 +1197,12 @@ export function createRun(options: RunOptions): Run {
     scope() {
       if (!turn) return null;
       const stream = chat ?? turn.focus[0];
-      return stream === undefined
-        ? { reader, turn: turn.id }
-        : { reader, stream, turn: turn.id };
+      return {
+        reader,
+        turn: turn.id,
+        ...(stream === undefined ? {} : { stream }),
+        ...(turn.read?.length ? { read: turn.read } : {}),
+      };
     },
 
     focus: () => turn?.focus ?? [],

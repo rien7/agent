@@ -10,7 +10,8 @@
  *
  * A source reads and never writes, so nothing is marked read here: `commit`
  * moves each shown stream's `seen` once the host knows the turn started
- * (a turn that never reached the runtime leaves them unread).
+ * (a turn that never reached the runtime leaves them unread), and returns
+ * the unread entries it showed.
  */
 
 import type {
@@ -21,7 +22,7 @@ import type {
 import { inboxDefaults } from "./defaults.ts";
 import type { Inbox } from "./inbox.ts";
 import { entryLine, type InboxText, inboxText, itemLine } from "./tools.ts";
-import { ref } from "./types.ts";
+import { type ReadSpan, ref } from "./types.ts";
 
 export interface InboxSourceOptions {
   inbox: Inbox;
@@ -46,15 +47,18 @@ export interface InboxSourceOptions {
 }
 
 export interface InboxSource extends ContextSource {
-  /** Mark what the last blocks for this conversation showed as seen. */
-  commit(conversation: string): Promise<void>;
+  /** Mark what the last blocks for this conversation showed as seen; returns the unread entries they showed, per stream. */
+  commit(conversation: string): Promise<ReadSpan[]>;
 }
 
 export function inboxSource(options: InboxSourceOptions): InboxSource {
   const id = options.id ?? inboxDefaults.inboxSource.id;
   const say = options.text ?? inboxText();
   const recent = options.recent ?? inboxDefaults.inboxSource.recent;
-  const shown = new Map<string, { stream: string; through: number }[]>();
+  const shown = new Map<
+    string,
+    { stream: string; from: number; through: number }[]
+  >();
   return {
     id,
     async blocks(scope: ContextScope): Promise<Block[]> {
@@ -62,7 +66,7 @@ export function inboxSource(options: InboxSourceOptions): InboxSource {
       const focus = [...(options.focus?.(scope.conversation) ?? [])];
       const inline = new Set(options.inline?.(scope.conversation) ?? []);
       const blocks: Block[] = [];
-      const marks: { stream: string; through: number }[] = [];
+      const marks: { stream: string; from: number; through: number }[] = [];
       for (const [i, stream] of focus.entries()) {
         if (recent > 0) {
           const back = await options.inbox.earlier(reader, stream, {
@@ -94,8 +98,9 @@ export function inboxSource(options: InboxSourceOptions): InboxSource {
           maxChars: options.maxChars ?? inboxDefaults.inboxSource.maxChars,
           limit: 50,
         });
-        if (page.entries.length === 0) continue;
-        marks.push({ stream, through: page.through });
+        const first = page.entries[0];
+        if (!first) continue;
+        marks.push({ stream, from: first.seq, through: page.through });
         const st = await options.inbox.stream(stream);
         const lines = page.entries.map(entryLine);
         if (page.remaining > 0) lines.push(say.moreUnread(page.remaining));
@@ -143,6 +148,11 @@ export function inboxSource(options: InboxSourceOptions): InboxSource {
       const reader = options.reader(conversation);
       for (const m of marks)
         await options.inbox.seen(reader, m.stream, m.through);
+      return marks.map((m) => ({
+        stream: m.stream,
+        from: m.from,
+        to: m.through,
+      }));
     },
   };
 }

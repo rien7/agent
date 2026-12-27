@@ -124,7 +124,13 @@ describe("watching a worker", () => {
       "resumed",
       "done",
     ]);
-    expect(items[0]).toMatchObject({ text: "do it", by: "lead" });
+    expect(items[0]).toMatchObject({
+      by: "lead",
+      quoted: { stream: "chat", seqs: [1] },
+    });
+    expect(items[0]?.text).toStartWith(
+      "do it\n\nAs written in inbox:stream/chat:",
+    );
     expect(items.at(-1)?.text).toBe("all done");
     await r.lead.close();
     r.approvals.close();

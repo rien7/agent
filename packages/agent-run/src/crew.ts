@@ -34,16 +34,26 @@ import type {
   ContextSource,
 } from "@rien7/agent-context/core";
 import {
+  type Attachment,
+  entryText,
   type Inbox,
   type InboxItem,
   type InboxScope,
   type Member,
   oneLine,
+  type ReadSpan,
   ref,
   type StreamState,
   type ViewEntry,
 } from "@rien7/agent-inbox";
-import { defineTool, fail, ok, s, type Tool } from "@rien7/agent-tools";
+import {
+  defineTool,
+  fail,
+  ok,
+  s,
+  type Tool,
+  type ToolResult,
+} from "@rien7/agent-tools";
 import { runDefaults } from "./defaults.ts";
 import type { Driver } from "./driver.ts";
 import {
@@ -98,6 +108,19 @@ export interface CrewText {
   resume: string;
   /** A worker's stable context: its task and how to report. */
   worker(task: Task, names: CrewToolNames): string;
+  /** What was said in `stream`, as written, after a brief or an instruction; `left`: older entries left out. */
+  quoted(stream: string, entries: readonly ViewEntry[], left: number): string;
+}
+
+/** Entries of a stream (by seq) to go with a brief or an instruction as written, with their files. */
+export interface Quote {
+  stream: string;
+  seqs: readonly number[];
+}
+
+/** The lead's tools' scope: the inbox scope and the entries its turn was given (the run's `scope().read`). */
+export interface LeadScope extends InboxScope {
+  read?: readonly ReadSpan[];
 }
 
 export interface CrewToolNames {
@@ -127,6 +150,16 @@ export const defaultCrewText: CrewText = {
     "This task was interrupted (a restart). Continue it: check what is already done before doing anything again.",
   worker: (t, n) =>
     `You work on one task, ${t.ref}: ${t.title}. The task's messages are your instructions; they come from the agent that gave it. You reach nobody else, and nobody else reaches you. Report with ${n.report}: progress as you go, question when you need an answer (then end your turn), done with the complete result, failed when it cannot be done.`,
+  quoted: (stream, entries, left) =>
+    [
+      `As written in ${ref.stream(stream)}${left > 0 ? ` (${left} earlier left out)` : ""}:`,
+      ...entries.map((e) => {
+        const files = e.attachments?.length
+          ? ` [files: ${e.attachments.map((a) => oneLine(a.name)).join(", ")}]`
+          : "";
+        return `#${e.seq} ${e.at} ${oneLine(e.author.name ?? e.author.id)}: ${entryText(e.text)}${files}`;
+      }),
+    ].join("\n"),
 };
 
 /**
@@ -172,6 +205,8 @@ export interface CrewOptions {
   /** Tool name prefix. Default: runDefaults.crew.prefix (none). */
   prefix?: string;
   text?: Partial<CrewText>;
+  /** How much goes with a brief or an instruction as written. Default: runDefaults.quote. */
+  quote?: { max?: number; maxChars?: number };
 }
 
 export type CrewEvent =
@@ -183,14 +218,20 @@ export interface Crew {
   start(): Promise<void>;
   /** Stop every worker (tasks stay as they are, for the next start). */
   close(): Promise<void>;
+  /**
+   * Start a task. `quote`: entries of a stream the lead is in, given to the
+   * worker as written after the brief, with their files (the newest within
+   * runDefaults.quote); throws when one is not there.
+   */
   create(input: {
     title: string;
     brief: string;
     profile?: string;
     origin?: string;
+    quote?: Quote;
   }): Promise<Task>;
-  /** A message from the lead to the worker; to a finished task, it reopens it. */
-  send(task: string, text: string): ReturnType<Inbox["append"]>;
+  /** A message from the lead to the worker, `quote` as at `create`; to a finished task, it reopens it. */
+  send(task: string, text: string, quote?: Quote): ReturnType<Inbox["append"]>;
   /** Stop a task; `by`: who stopped it (a person from a UI), for the timeline. */
   stop(task: string, reason?: string, options?: { by?: string }): Promise<void>;
   /** What happened in a task, oldest first: for a UI (metadata and text, no tool calls). */
@@ -201,8 +242,13 @@ export interface Crew {
   /** Unfinished tasks; `all`: finished ones too. Oldest first. */
   list(options?: { all?: boolean }): Promise<Task[]>;
   get(task: string): Promise<Task | null>;
-  /** `task_start`, `task_send`, `task_stop`, `task_list`, scope = the lead's run. */
-  leadTools(): Tool<InboxScope>[];
+  /**
+   * `task_start`, `task_send`, `task_stop`, `task_list`, scope = the lead's
+   * run. `task_start` and `task_send` take `from`, seqs in the turn's stream
+   * to quote; without it, what people said there in this turn (`read`) and
+   * the task has not been given yet.
+   */
+  leadTools(): Tool<LeadScope>[];
   /** `task_report`, scope = a worker's run. */
   workerTools(): Tool<InboxScope>[];
   /** The lead's open tasks, one line each (turn, live). */
@@ -237,10 +283,28 @@ export interface TimelineItem {
   text: string;
   /** Who: the lead, the worker, the crew, or whoever stopped it. */
   by: string;
+  /** A brief or an instruction: the entries its text quotes as written (after the lead's own words). */
+  quoted?: Quote;
 }
 
 const REPORTS: readonly Report[] = ["progress", "question", "done", "failed"];
 const FINISHED = new Set<TaskStatus>(["done", "failed", "cancelled"]);
+
+/** A quote naming entries that are not there (or not the lead's to quote). */
+class QuoteError extends Error {}
+
+/** The entries an entry of the lead's quoted, from its data (`data.quoted`). */
+function quotedOf(
+  data: Record<string, unknown> | undefined,
+): Quote | undefined {
+  const q = data?.quoted as { stream?: unknown; seqs?: unknown } | undefined;
+  return typeof q?.stream === "string" && Array.isArray(q.seqs)
+    ? {
+        stream: q.stream,
+        seqs: q.seqs.filter((n): n is number => typeof n === "number"),
+      }
+    : undefined;
+}
 const reportOf = (e: { data?: Record<string, unknown> }) => {
   const r = e.data?.task;
   return typeof r === "string" ? r : undefined;
@@ -298,6 +362,104 @@ export function createCrew(options: CrewOptions): Crew {
   const max = options.max ?? runDefaults.crew.max;
   const names = crewToolNames(options.prefix);
   const text: CrewText = { ...defaultCrewText, ...options.text };
+  const quoteMax = options.quote?.max ?? runDefaults.quote.max;
+  const quoteChars = options.quote?.maxChars ?? runDefaults.quote.maxChars;
+
+  /** The entries `seqs` of `stream`, oldest first: one read for a short span, else one per seq. */
+  async function entriesAt(stream: string, seqs: readonly number[]) {
+    const lo = seqs[0] as number;
+    const hi = seqs.at(-1) as number;
+    const want = new Set(seqs);
+    const got =
+      hi - lo < 200
+        ? await inbox.history(stream, { after: lo - 1, limit: hi - lo + 1 })
+        : (
+            await Promise.all(
+              seqs.map((n) =>
+                inbox.history(stream, { after: n - 1, limit: 1 }),
+              ),
+            )
+          ).flat();
+    return got.filter((e) => want.has(e.seq));
+  }
+
+  /** A quote resolved: the text after the brief, the files, the seqs kept. Null for none. */
+  async function quoting(q: Quote | undefined) {
+    if (!q) return null;
+    const seqs = [...new Set(q.seqs)].sort((a, b) => a - b);
+    if (seqs.length === 0) return null;
+    const st = await inbox.stream(q.stream);
+    if (!st) throw new QuoteError(`no stream ${q.stream}`);
+    if (!st.members.some((m) => m.id === lead))
+      throw new QuoteError(`the lead is not in ${q.stream}`);
+    for (const n of seqs)
+      if (!Number.isInteger(n) || n < 1 || n > st.seq)
+        throw new QuoteError(`no entry #${n} in ${q.stream}`);
+    const found = new Map(
+      (await entriesAt(q.stream, seqs)).map((e) => [e.seq, e]),
+    );
+    const said: ViewEntry[] = [];
+    for (const n of seqs) {
+      const e = found.get(n);
+      if (!e || (e.kind !== "message" && e.kind !== "event") || e.retracted)
+        throw new QuoteError(`#${n} in ${q.stream} is not a message or event`);
+      said.push(e);
+    }
+    const kept: ViewEntry[] = [];
+    let chars = 0;
+    for (let i = said.length - 1; i >= 0 && kept.length < quoteMax; i--) {
+      const e = said[i] as ViewEntry;
+      if (kept.length > 0 && chars + e.text.length > quoteChars) break;
+      kept.unshift(
+        e.text.length > quoteChars
+          ? { ...e, text: `${e.text.slice(0, quoteChars)}…` }
+          : e,
+      );
+      chars += Math.min(e.text.length, quoteChars);
+    }
+    const left = said.length - kept.length;
+    return {
+      text: text.quoted(q.stream, kept, left),
+      attachments: kept.flatMap((e): Attachment[] => e.attachments ?? []),
+      data: { stream: q.stream, seqs: kept.map((e) => e.seq) },
+      left,
+    };
+  }
+
+  /** What people said in the turn's stream in this turn (its `read`), less what `task` was already given from there. */
+  async function heardIn(scope: LeadScope, task?: string): Promise<number[]> {
+    const stream = scope.stream;
+    if (stream === undefined) return [];
+    const spans = (scope.read ?? []).filter((r) => r.stream === stream);
+    if (spans.length === 0) return [];
+    const given = new Set<number>();
+    if (task !== undefined) {
+      const st = await inbox.stream(task);
+      if (st)
+        for (const e of await inbox.history(task, {
+          before: st.seq + 1,
+          limit: 200,
+        })) {
+          const q = quotedOf(e.data);
+          if (q?.stream === stream) for (const n of q.seqs) given.add(n);
+        }
+    }
+    const out: number[] = [];
+    for (const sp of spans)
+      for (const e of await inbox.history(stream, {
+        after: sp.from - 1,
+        limit: sp.to - sp.from + 1,
+      }))
+        if (
+          e.seq <= sp.to &&
+          e.kind === "message" &&
+          e.author.kind === "person" &&
+          !e.retracted &&
+          !given.has(e.seq)
+        )
+          out.push(e.seq);
+    return out;
+  }
   let n = 0;
   const newId =
     options.id ??
@@ -587,7 +749,7 @@ export function createCrew(options: CrewOptions): Crew {
       }
     },
 
-    async create({ title, brief, profile: asked, origin }) {
+    async create({ title, brief, profile: asked, origin, quote }) {
       const profile = asked ?? options.choose?.({ title, brief });
       if (
         profile !== undefined &&
@@ -595,6 +757,7 @@ export function createCrew(options: CrewOptions): Crew {
         !Object.hasOwn(options.profiles, profile)
       )
         throw new Error(`no profile ${profile}`);
+      const q = await quoting(quote);
       const id = `task-${newId()}`;
       const worker = workerOf(id);
       await inbox.saveStream({
@@ -609,13 +772,15 @@ export function createCrew(options: CrewOptions): Crew {
         {
           author: lead,
           body: {
-            text: brief,
-            ...(profile === undefined && origin === undefined
+            text: q ? `${brief}\n\n${q.text}` : brief,
+            ...(q?.attachments.length ? { attachments: q.attachments } : {}),
+            ...(profile === undefined && origin === undefined && !q
               ? {}
               : {
                   data: {
                     ...(profile === undefined ? {} : { profile }),
                     ...(origin === undefined ? {} : { origin }),
+                    ...(q ? { quoted: q.data } : {}),
                   },
                 }),
           },
@@ -629,13 +794,25 @@ export function createCrew(options: CrewOptions): Crew {
       return t;
     },
 
-    async send(task, text) {
+    async send(task, said, quote) {
       const id = taskId(task);
       const t = await get(id);
       const reopen = t !== null && FINISHED.has(t.status);
+      const q = await quoting(quote);
       const r = await inbox.append(id, {
         author: lead,
-        body: { text, ...(reopen ? { data: { task: "reopened" } } : {}) },
+        body: {
+          text: q ? `${said}\n\n${q.text}` : said,
+          ...(q?.attachments.length ? { attachments: q.attachments } : {}),
+          ...(reopen || q
+            ? {
+                data: {
+                  ...(reopen ? { task: "reopened" } : {}),
+                  ...(q ? { quoted: q.data } : {}),
+                },
+              }
+            : {}),
+        },
       });
       if (reopen && r.status === "added" && !queue.includes(id)) {
         queue.push(id);
@@ -675,8 +852,20 @@ export function createCrew(options: CrewOptions): Crew {
       });
       const out: TimelineItem[] = [];
       for (const e of entries) {
-        const item = (kind: TimelineItem["kind"], by = e.author.id) =>
-          out.push({ seq: e.seq, at: e.at, kind, text: e.text, by });
+        const item = (kind: TimelineItem["kind"], by = e.author.id) => {
+          const quoted =
+            e.author.id === lead && e.kind === "message"
+              ? quotedOf(e.data)
+              : undefined;
+          out.push({
+            seq: e.seq,
+            at: e.at,
+            kind,
+            text: e.text,
+            by,
+            ...(quoted ? { quoted } : {}),
+          });
+        };
         const r = reportOf(e);
         if (r === "cancelled") {
           const by = e.data?.by;
@@ -708,14 +897,56 @@ export function createCrew(options: CrewOptions): Crew {
     leadTools() {
       const profiles = options.profiles ?? {};
       const listed = Object.entries(profiles);
-      const description = `Hand a piece of work to a new worker. It runs on its own while you go on; you are told when it asks something, finishes or fails, and tell the person what they need to know. The brief is all the worker knows: include what it needs. Returns the task ref.${
+      const description = `Hand a piece of work to a new worker. It runs on its own while you go on; you are told when it asks something, finishes or fails, and tell the person what they need to know. The worker knows only the brief and what goes with it: what people said in this stream in this turn goes as written, with their files (\`from\` picks other entries, or none with []). Returns the task ref.${
         listed.length
           ? ` Workers come in profiles: ${listed.map(([k, v]) => `${k} (${v.description})`).join("; ")}.`
           : ""
       }`;
+      /** The quote for a call: `from` as given, else what people said in the turn's stream (less what `task` already has). */
+      const quoteFor = async (
+        from: readonly number[] | undefined,
+        scope: LeadScope,
+        task?: string,
+      ): Promise<{ quote?: Quote; failed?: ToolResult }> => {
+        const stream = scope.stream;
+        if (from !== undefined && from.length > 0 && stream === undefined)
+          return {
+            failed: fail(
+              "invalid_input",
+              "no stream to quote from in this turn",
+              {
+                issues: [{ path: "from", message: "this turn has no stream" }],
+              },
+            ),
+          };
+        if (stream === undefined) return {};
+        const seqs = from ?? (await heardIn(scope, task));
+        return seqs.length > 0 ? { quote: { stream, seqs } } : {};
+      };
+      const quoteFailed = (e: unknown) => {
+        if (!(e instanceof QuoteError)) throw e;
+        return fail("invalid_input", e.message, {
+          issues: [{ path: "from", message: e.message }],
+        });
+      };
+      /** What the result says about the quote written (`data`) out of the one asked for. */
+      const quotedNote = (
+        data: Record<string, unknown> | undefined,
+        asked: Quote | undefined,
+      ) => {
+        const q = quotedOf(data);
+        if (!q) return "";
+        const left = new Set(asked?.seqs).size - q.seqs.length;
+        return ` ${q.seqs.length} entr${q.seqs.length === 1 ? "y" : "ies"} of ${ref.stream(q.stream)} went with it as written${left > 0 ? `; ${left} older left out` : ""}.`;
+      };
       const start = async (
-        input: { title: string; brief: string; profile?: string },
-        scope: InboxScope,
+        input: {
+          title: string;
+          brief: string;
+          profile?: string;
+          from?: number[];
+        },
+        scope: LeadScope,
       ) => {
         const denied = leadOnly(scope);
         if (denied) return denied;
@@ -731,16 +962,37 @@ export function createCrew(options: CrewOptions): Crew {
               },
             ],
           });
-        const t = await crew.create({
-          ...input,
-          ...(scope.stream === undefined ? {} : { origin: scope.stream }),
-        });
-        return ok(t, `Started ${t.ref} (${t.status}).`);
+        const { quote, failed } = await quoteFor(input.from, scope);
+        if (failed) return failed;
+        const { from: _, ...rest } = input;
+        let t: Task;
+        try {
+          t = await crew.create({
+            ...rest,
+            ...(scope.stream === undefined ? {} : { origin: scope.stream }),
+            ...(quote ? { quote } : {}),
+          });
+        } catch (e) {
+          return quoteFailed(e);
+        }
+        const brief = quote
+          ? (await inbox.history(t.id, { limit: 1 }))[0]
+          : undefined;
+        return ok(
+          t,
+          `Started ${t.ref} (${t.status}).${quotedNote(brief?.data, quote)}`,
+        );
       };
       const title = s.string({ min: 1 }).describe("A short name for the task.");
       const brief = s
         .string({ min: 1 })
         .describe("What to do, with everything needed to do it.");
+      const from = s
+        .array(s.integer({ min: 1 }), { max: 50 })
+        .describe(
+          "Seqs (#n) of entries in this turn's stream to give the worker as written, with their files. Default: what people said there in this turn. [] for none.",
+        )
+        .optional();
       const startTool = () =>
         listed.length
           ? defineTool({
@@ -755,17 +1007,18 @@ export function createCrew(options: CrewOptions): Crew {
                     "Which kind of worker; default as the host decides.",
                   )
                   .optional(),
+                from,
               }),
               effect: "write",
-              run: (input, ctx: { scope: InboxScope }) =>
+              run: (input, ctx: { scope: LeadScope }) =>
                 start(input, ctx.scope),
             })
           : defineTool({
               name: names.start,
               description,
-              input: s.object({ title, brief }),
+              input: s.object({ title, brief, from }),
               effect: "write",
-              run: (input, ctx: { scope: InboxScope }) =>
+              run: (input, ctx: { scope: LeadScope }) =>
                 start(input, ctx.scope),
             });
       return [
@@ -773,19 +1026,31 @@ export function createCrew(options: CrewOptions): Crew {
         defineTool({
           name: names.send,
           description:
-            "Send a task's worker more instructions, or the answer to its question. Sent to a finished task, it reopens it: the same worker picks up where it left off.",
+            "Send a task's worker more instructions, or the answer to its question. Sent to a finished task, it reopens it: the same worker picks up where it left off. What people said in this stream in this turn that the task does not have yet goes with it as written, with their files (`from` picks other entries, or none with []).",
           input: s.object({
             task: s.string().describe("The task ref (inbox:stream/<id>)."),
             text: s.string({ min: 1 }),
+            from,
           }),
           effect: "write",
-          run: async (input, ctx) => {
+          run: async (input, ctx: { scope: LeadScope }) => {
             const denied = leadOnly(ctx.scope);
             if (denied) return denied;
             const t = await crew.get(input.task);
             if (!t) return fail("not_found", `no task ${input.task}`);
             const reopened = FINISHED.has(t.status);
-            const r = await crew.send(t.id, input.text);
+            const { quote, failed } = await quoteFor(
+              input.from,
+              ctx.scope,
+              t.id,
+            );
+            if (failed) return failed;
+            let r: Awaited<ReturnType<Crew["send"]>>;
+            try {
+              r = await crew.send(t.id, input.text, quote);
+            } catch (e) {
+              return quoteFailed(e);
+            }
             if (r.status === "held")
               return fail("held", "the worker reported since you last read", {
                 retry: "fix_input",
@@ -793,7 +1058,7 @@ export function createCrew(options: CrewOptions): Crew {
               });
             return ok(
               { seq: r.entry.seq, ...(reopened ? { reopened: true } : {}) },
-              reopened ? `Reopened ${t.ref}.` : "Sent.",
+              `${reopened ? `Reopened ${t.ref}.` : "Sent."}${quotedNote(r.entry.body.data, quote)}`,
             );
           },
         }),
@@ -960,7 +1225,7 @@ export interface WorkerRunParts {
   inbox: Inbox;
   engine: RunEngine;
   driver: Driver;
-  source?: { commit(conversation: string): Promise<void> };
+  source?: RunOptions["source"];
   store?: RunStore;
   /** More run options; `policies` come after the crew's reminder (default: transient retries). */
   run?: Partial<

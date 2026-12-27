@@ -57,6 +57,13 @@ export const runDefaults = {
     /** Tool name prefix (`crewToolNames`). */
     prefix: "",
   },
+  /** What goes with a brief or an instruction as written (`CrewOptions.quote`, `task_start` / `task_send` `from`). */
+  quote: {
+    /** Most entries; the newest are kept. */
+    max: 10,
+    /** Most characters of their text; the newest are kept, one too long alone is cut. */
+    maxChars: 4_000,
+  },
   /** `Crew.timeline`. */
   timeline: {
     /** Items per page. */
