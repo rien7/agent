@@ -21,7 +21,8 @@
    - Focus: at most 3 streams per turn, person ones first, which keeps the context budget and the agent's attention.
 4. **A turn commits only what the runtime took.**
    - The engine sends the turn; the inbox source puts the focused streams' new entries in its context.
-   - Once the runtime accepted the turn, the source's `commit` marks them seen, and the turn becomes the tools' scope: `scope()` returns `{ reader, stream, turn }`, or null between turns.
+   - Once the runtime accepted the turn, the source's `commit` marks them seen, and the turn becomes the tools' scope: `scope()` returns `{ reader, stream, turn, read? }`, or null between turns.
+   - `read` is what the turn was given, one span of seqs per stream (`Turn.read`): the focused streams' unread entries the source showed (its `commit` returns them), a chat's messages in the turn's text and those steered in later. It is stored with the turn, so a resend after a restart has the same; a follow-up carries its parent's.
    - A send the runtime refused commits nothing, so the entries stay unread and wake it again; the loop guard bounds that.
 5. **During a turn: notices, not content.** New entries for the reader are batched for 300 ms and steered in as one notice (which streams, how many, how many wait on you), then marked told. Without steer, they wait for the next decision.
 6. **After a turn: the engine's idle point, then policies.** The first policy that answers wins.
@@ -84,7 +85,12 @@ Entries not addressed to the agent (outside events, a group's other talk) can be
   | `failed` | event | yes |
 
   Reports are events, so they never wait on anyone and any inbox `awaits` works; `taskClassify` wakes the lead for the last three. A report other than progress is held when the lead wrote since the worker last read. Whether to tell the person, and what, is the lead's call. An open question stays in the lead's task list (`leadSource()`, `[question, …] · asks: …`) until the lead answers it with `task_send`.
-- **The lead's tools:** `task_start({ title, brief })`, `task_send({ task, text })`, `task_stop({ task, reason? })` and `task_list({ all? })`. A task's whole exchange reads with `inbox_read` on its ref.
+- **The lead's tools:** `task_start({ title, brief, from? })`, `task_send({ task, text, from? })`, `task_stop({ task, reason? })` and `task_list({ all? })`. A task's whole exchange reads with `inbox_read` on its ref.
+- **People's words go as written.** The worker is not in the origin, so a brief that retells what people asked loses their words and their files. `task_start` and `task_send` add the entries they come from after the lead's text, as written (`text.quoted`), with their attachments:
+  - by default, what people said in the turn's stream in this turn (the run's `read`), less what the task was already given from there, so a `task_send` in the same turn does not repeat the brief's;
+  - `from: [seq, …]` picks other entries of that stream (messages or events, not retracted), `from: []` none; an entry that is not there fails `invalid_input`;
+  - the newest within `quote` (default 10 entries, 4000 characters; one too long alone is cut) go, and the result says how many were left out;
+  - the entry keeps `data.quoted: { stream, seqs }`. `crew.create({ …, quote })` and `crew.send(task, text, quote)` do the same for a host, which names the entries itself.
 - **Lifecycle:**
   - At most `max` workers (default 3) run at once; the rest queue.
   - Done, failed and stopped tasks release their worker.
@@ -95,13 +101,14 @@ Entries not addressed to the agent (outside events, a group's other talk) can be
 
 **Reopening.** A message to a finished task (done, failed or stopped) reopens it. `task_send` to it, or `crew.send`, writes the message with `data.task: "reopened"`. The task queues again, and its worker comes back on the same conversation, so it picks up where it left off and reports as before.
 
-**Watching a task.** The task stream is its record, so a UI reads it without being a member (`history` asks for no reader; who may see a task is the host's rule, such as whoever sees its `origin`). `crew.timeline(task, { before?, limit? })` reads it as items `{ seq, at, kind, text, by }`: `brief`, `instruction` (the lead's later messages), `progress`, `question`, `done`, `failed`, `waiting` / `resumed`, `stopped`, `restarted`, `reopened`. Metadata and text only, no tool calls. A person stops a task with `crew.stop(task, reason, { by })`, which the timeline shows. There is no way for people to talk to a worker: what they want goes to the lead, in the origin, and the lead says it with `task_send`.
+**Watching a task.** The task stream is its record, so a UI reads it without being a member (`history` asks for no reader; who may see a task is the host's rule, such as whoever sees its `origin`). `crew.timeline(task, { before?, limit? })` reads it as items `{ seq, at, kind, text, by, quoted? }` (`quoted`: the entries a brief or instruction quotes): `brief`, `instruction` (the lead's later messages), `progress`, `question`, `done`, `failed`, `waiting` / `resumed`, `stopped`, `restarted`, `reopened`. Metadata and text only, no tool calls. A person stops a task with `crew.stop(task, reason, { by })`, which the timeline shows. There is no way for people to talk to a worker: what they want goes to the lead, in the origin, and the lead says it with `task_send`.
 
 Options:
 - `profiles` (name → description): the lead picks one at `task_start({ profile })`, and it is kept in the brief's data;
 - `choose`: the profile when the lead names none;
 - `prefix`: the tool names;
-- `text`: the reminder, resume and worker texts;
+- `text`: the reminder, resume, worker and quoted texts;
+- `quote`: `{ max?, maxChars? }`, how much of what people said goes with a brief or an instruction;
 - `taskClassify(base, on)`: which reports wake the lead.
 
 Wiring: give the lead's run `wake: { classify: taskClassify() }`, its tools `crew.leadTools()`, its context `crew.leadSource()`, and each worker, in `start`, `crew.workerTools()` with `crew.workerSource()`, `chat: task.id` and the request's `policy` and `observe`.

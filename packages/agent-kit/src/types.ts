@@ -25,10 +25,12 @@ import type {
   InboxEvent,
   InboxFiles,
   InboxItem,
+  ReadSpan,
 } from "@rien7/agent-inbox";
 import type {
   Driver,
   RunEvent,
+  RunOptions,
   Screen,
   TurnPolicy,
   WakeClass,
@@ -53,6 +55,8 @@ export interface TurnScope {
   turn: string;
   /** The stream the turn is about (the default target). */
   stream?: string;
+  /** The entries the turn was given, per stream (`Turn.read` in `@rien7/agent-run`). */
+  read?: readonly ReadSpan[];
 }
 
 /**
@@ -397,7 +401,7 @@ export interface Assembled {
   engine: ContextEngine;
   driver: Driver;
   /** The inbox source: what it showed is committed when a turn starts. */
-  source: { commit(conversation: string): Promise<void> };
+  source: NonNullable<RunOptions["source"]>;
   /** What sessions carry now (the always tools and, with discoverable ones, the catalog tools). */
   tools(): readonly BoundTool[];
   classify(item: InboxItem): WakeClass | undefined;

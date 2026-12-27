@@ -506,8 +506,11 @@ describe("tools, source, archive", () => {
     expect(blocks[0]?.text).toContain("订酒店");
     expect(blocks[1]?.text).toContain("inbox:stream/s2 [job: report] 1 unread");
     expect((await inbox.cursor("a", "s1")).seen).toBe(0);
-    await source.commit("a-main");
+    expect(await source.commit("a-main")).toEqual([
+      { stream: "s1", from: 1, to: 1 },
+    ]);
     expect((await inbox.cursor("a", "s1")).seen).toBe(1);
+    expect(await source.commit("a-main")).toEqual([]);
   });
 
   test("earlier pages back from what was read and moves nothing; history with before takes the newest", async () => {
