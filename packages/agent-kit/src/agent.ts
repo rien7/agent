@@ -656,6 +656,7 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
           conversation,
           turn: s.turn,
           ...(s.stream === undefined ? {} : { stream: s.stream }),
+          ...(s.read ? { read: s.read } : {}),
         }
       : null;
   };

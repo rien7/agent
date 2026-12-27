@@ -110,6 +110,13 @@ export interface Cursor {
   done: number;
 }
 
+/** Entries `from` … `to` (seqs, both included) of one stream: what a reader was given to read at once. */
+export interface ReadSpan {
+  stream: string;
+  from: number;
+  to: number;
+}
+
 /** An entry's id in an outside channel; unique per (channel, chat). */
 export interface ExternalRef {
   channel: string;

@@ -584,6 +584,13 @@ Every value a package uses when an option is not given, by package. Each package
 | `max` | `3` | Workers running at once; the rest queue. |
 | `prefix` | `""` | Tool name prefix (`crewToolNames`). |
 
+### `quote`: What goes with a brief or an instruction as written (`CrewOptions.quote`, `task_start` / `task_send` `from`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `max` | `10` | Most entries; the newest are kept. |
+| `maxChars` | `4_000` | Most characters of their text; the newest are kept, one too long alone is cut. |
+
 ### `timeline`: `Crew.timeline`.
 
 | Key | Default | What |

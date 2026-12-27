@@ -234,10 +234,16 @@ describe("run", () => {
       async () => (await inbox.cursor("a", "s1")).seen === 2,
       "committed",
     );
-    expect(run.scope()).toMatchObject({ reader: "a", stream: "s1" });
+    expect(run.scope()).toMatchObject({
+      reader: "a",
+      stream: "s1",
+      read: [{ stream: "s1", from: 1, to: 2 }],
+    });
 
     driver.emit({ kind: "turn_ended", outcome: "completed" });
     await until(() => sends.length === 2, "reminder turn");
+    // A follow-up carries what its parent was given.
+    expect(run.scope()?.read).toEqual([{ stream: "s1", from: 1, to: 2 }]);
     expect(ends()[0]).toMatchObject({
       end: { outcome: "completed", unanswered: ["s1"] },
     });
@@ -420,6 +426,7 @@ describe("run", () => {
       attempt: 1,
       startedAt: 0,
       state: "active" as const,
+      read: [{ stream: "s1", from: 1, to: 3 }],
     };
     store.record = { turn, wake: emptyWakeState() };
     const a = setup({ store });
@@ -428,6 +435,9 @@ describe("run", () => {
     await until(() => a.sends.length === 1, "resent");
     expect(a.sends[0]?.id).toBe("t-old");
     expect(a.run.current()).toMatchObject({ reason: "recover", attempt: 2 });
+    // What the turn was given is kept with it, so its tools see the same.
+    await until(() => a.run.current()?.state === "active", "resent active");
+    expect(a.run.scope()?.read).toEqual([{ stream: "s1", from: 1, to: 3 }]);
     expect(a.events[0]).toMatchObject({ kind: "recovered", action: "resend" });
 
     const store2 = memoryRunStore();

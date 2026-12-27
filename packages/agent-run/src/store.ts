@@ -4,6 +4,7 @@
  * Everything else (what was read, what was said) is in the inbox already.
  */
 
+import type { ReadSpan } from "@rien7/agent-inbox";
 import type { WakeState } from "./wake.ts";
 
 /** `runtime`: for the agent's own background work (begun by the runtime, or owed to it). */
@@ -30,6 +31,12 @@ export interface Turn {
   parent?: string;
   /** Begun by the runtime itself, not sent: there is nothing to resend. */
   native?: true;
+  /**
+   * The entries the turn was given, per stream: a chat's messages in its
+   * text and steered in, the focused streams' unread entries. A resend keeps
+   * them; a follow-up carries its parent's.
+   */
+  read?: ReadSpan[];
 }
 
 /** Background work of the runtime's that ended or was lost. */

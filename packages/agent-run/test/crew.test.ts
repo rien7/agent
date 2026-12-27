@@ -52,7 +52,12 @@ interface Worker {
 }
 
 function rig(
-  opts: { max?: number; inbox?: Inbox; workers?: Map<string, Worker> } = {},
+  opts: {
+    max?: number;
+    inbox?: Inbox;
+    workers?: Map<string, Worker>;
+    quote?: { max?: number; maxChars?: number };
+  } = {},
 ) {
   const inbox = opts.inbox ?? createInbox({ store: createMemoryStore() });
   const workers = opts.workers ?? new Map<string, Worker>();
@@ -60,6 +65,7 @@ function rig(
     inbox,
     lead: "lead",
     ...(opts.max ? { max: opts.max } : {}),
+    ...(opts.quote ? { quote: opts.quote } : {}),
     start: async (request) => {
       let run: Run | null = null;
       const w: Worker = {
@@ -131,10 +137,13 @@ function rig(
     invoke(report as InboxTool, args, {
       scope: w.scope() ?? { reader: "nobody" },
     });
-  const text = (body: string) =>
+  const text = (body: string, attachments?: { name: string; uri: string }[]) =>
     inbox.append(
       "chat",
-      { author: "p", body: { text: body } },
+      {
+        author: "p",
+        body: { text: body, ...(attachments ? { attachments } : {}) },
+      },
       { basis: null },
     );
   return {
@@ -417,6 +426,201 @@ describe("crew", () => {
       ref: t.ref,
     });
     expect(b?.text).toContain("task_report");
+    await r.crew.close();
+  });
+});
+
+describe("what people said goes with the work as written", () => {
+  const startTurn = async (r: ReturnType<typeof rig>, n: number) =>
+    until(
+      () => r.lead.current()?.state === "active" && r.sends.length === n,
+      `lead turn ${n}`,
+    );
+  const briefOf = async (r: ReturnType<typeof rig>, task: string) =>
+    (await r.inbox.history(task, { limit: 1 }))[0];
+
+  test("task_start gives the worker this turn's messages and their files; task_send only what it lacks", async () => {
+    const r = rig();
+    await r.inbox.saveStream(CHAT);
+    await r.crew.start();
+    await r.lead.start();
+
+    await r.text("把这份表按月汇总\n只要 2026 年", [
+      { name: "sales.csv", uri: "/tmp/sales.csv" },
+    ]);
+    await startTurn(r, 1);
+    expect(r.lead.scope()?.read).toEqual([{ stream: "chat", from: 1, to: 1 }]);
+    const started = await r.leadCall(r.tools.start, {
+      title: "汇总",
+      brief: "按月汇总销售表",
+    });
+    expect(started.result).toMatchObject({ ok: true });
+    expect((started.result as { text: string }).text).toContain(
+      "1 entry of inbox:stream/chat went with it as written",
+    );
+    const task = (started.result as { value: { id: string; ref: string } })
+      .value;
+    const brief = await briefOf(r, task.id);
+    expect(brief?.text).toContain("按月汇总销售表");
+    expect(brief?.text).toContain("P: 把这份表按月汇总\n  只要 2026 年");
+    expect(brief?.attachments).toEqual([
+      { name: "sales.csv", uri: "/tmp/sales.csv" },
+    ]);
+    expect(brief?.data).toMatchObject({
+      origin: "chat",
+      quoted: { stream: "chat", seqs: [1] },
+    });
+    const w = r.workers.get(task.id) as Worker;
+    await until(() => w.sends.length === 1, "worker turn 1");
+    expect(w.sends[0]).toContain("把这份表按月汇总");
+    expect(w.sends[0]).toContain("只要 2026 年");
+    expect(w.sends[0]).toContain("sales.csv");
+
+    // Same turn: the task already has those words, so an instruction goes alone.
+    const sent = await r.leadCall(r.tools.send, {
+      task: task.ref,
+      text: "先看一月",
+    });
+    expect((sent.result as { text: string }).text).toBe("Sent.");
+    await r.leadCall(r.tools.post, { text: "好" });
+    r.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => r.lead.current() === null, "lead idle");
+
+    // A new message is quoted with the next instruction.
+    await r.text("还要按地区拆开");
+    await startTurn(r, 2);
+    await r.leadCall(r.tools.send, { task: task.ref, text: "加上地区" });
+    const last = (await r.inbox.history(task.id, { before: 99, limit: 1 }))[0];
+    expect(last?.text).toContain("加上地区");
+    expect(last?.text).toContain("P: 还要按地区拆开");
+    expect(last?.data).toMatchObject({ quoted: { stream: "chat", seqs: [3] } });
+    r.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await r.lead.close();
+    await r.crew.close();
+  });
+
+  test("a message steered in during the turn counts as read in it", async () => {
+    const r = rig();
+    await r.inbox.saveStream(CHAT);
+    await r.crew.start();
+    await r.lead.start();
+    await r.text("查一下航班");
+    await startTurn(r, 1);
+    await r.text("要早上的");
+    await until(() => r.driver.steered.length === 1, "steered");
+    expect(r.lead.scope()?.read).toEqual([{ stream: "chat", from: 1, to: 2 }]);
+    const started = await r.leadCall(r.tools.start, {
+      title: "航班",
+      brief: "查航班",
+    });
+    const task = (started.result as { value: { id: string } }).value;
+    const brief = await briefOf(r, task.id);
+    expect(brief?.text).toContain("P: 查一下航班");
+    expect(brief?.text).toContain("P: 要早上的");
+    r.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await r.lead.close();
+    await r.crew.close();
+  });
+
+  test("from picks entries, [] gives none, and what is not there is refused", async () => {
+    const r = rig();
+    await r.inbox.saveStream(CHAT);
+    await r.crew.start();
+    await r.lead.start();
+    await r.text("旧的要求");
+    await r.inbox.append(
+      "chat",
+      { author: "lead", body: { text: "收到" } },
+      { basis: null },
+    );
+    await r.text("撤回这条");
+    await r.inbox.append(
+      "chat",
+      { author: "p", kind: "retract", target: 3, body: { text: "" } },
+      { basis: null },
+    );
+    await r.text("新的要求");
+    await startTurn(r, 1);
+
+    const none = await r.leadCall(r.tools.start, {
+      title: "a",
+      brief: "做 a",
+      from: [],
+    });
+    const a = (none.result as { value: { id: string } }).value;
+    expect((await briefOf(r, a.id))?.text).toBe("做 a");
+
+    const picked = await r.leadCall(r.tools.start, {
+      title: "b",
+      brief: "做 b",
+      from: [2, 1],
+    });
+    const b = (picked.result as { value: { id: string } }).value;
+    const bb = await briefOf(r, b.id);
+    expect(bb?.text).toContain("P: 旧的要求");
+    expect(bb?.text).toContain(": 收到");
+    expect(bb?.text).not.toContain("新的要求");
+    expect(bb?.data).toMatchObject({ quoted: { seqs: [1, 2] } });
+
+    for (const from of [[99], [3]]) {
+      const bad = await r.leadCall(r.tools.start, {
+        title: "c",
+        brief: "做 c",
+        from,
+      });
+      expect(bad.result).toMatchObject({
+        ok: false,
+        error: { code: "invalid_input" },
+      });
+    }
+    expect(await r.crew.list()).toHaveLength(2);
+    r.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await r.lead.close();
+    await r.crew.close();
+  });
+
+  test("the newest entries within the limits go; one too long alone is cut", async () => {
+    const r = rig({ quote: { max: 2, maxChars: 10 } });
+    await r.inbox.saveStream(CHAT);
+    await r.crew.start();
+    for (const t of ["一", "二", "三"]) await r.text(t);
+    await r.text("0123456789abcdef");
+    const many = await r.crew.create({
+      title: "x",
+      brief: "x",
+      origin: "chat",
+      quote: { stream: "chat", seqs: [1, 2, 3] },
+    });
+    const m = await briefOf(r, many.id);
+    expect(m?.data).toMatchObject({ quoted: { seqs: [2, 3] } });
+    expect(m?.text).toContain("(1 earlier left out)");
+    const long = await r.crew.create({
+      title: "y",
+      brief: "y",
+      quote: { stream: "chat", seqs: [3, 4] },
+    });
+    const l = await briefOf(r, long.id);
+    expect(l?.data).toMatchObject({ quoted: { seqs: [4] } });
+    expect(l?.text).toContain("0123456789…");
+    await expect(
+      r.crew.create({
+        title: "z",
+        brief: "z",
+        quote: { stream: "nope", seqs: [1] },
+      }),
+    ).rejects.toThrow("no stream nope");
+    await r.inbox.saveStream({
+      ...CHAT,
+      id: "other",
+      members: [CHAT.members[0] as Stream["members"][0]],
+    });
+    await expect(
+      r.crew.create({
+        title: "z",
+        brief: "z",
+        quote: { stream: "other", seqs: [1] },
+      }),
+    ).rejects.toThrow("not in other");
     await r.crew.close();
   });
 });

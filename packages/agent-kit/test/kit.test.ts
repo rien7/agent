@@ -274,6 +274,11 @@ describe("kit", () => {
     const wc = runtime.conversations.get(`task:${task.id}`);
     await until(() => (wc?.sent().length ?? 0) === 1, "worker turn");
     expect(wc?.sent()[0]).toContain("查青岛明天的天气");
+    // What the person said in the lead's turn goes with the brief as written.
+    expect(wc?.sent()[0]).toContain(": 查一下天气");
+    expect((started.result as { text: string }).text).toContain(
+      "1 entry of inbox:stream/chat went with it as written",
+    );
     expect(JSON.stringify(wc?.host.opens[0]?.opening)).toContain("task_report");
     expect(wc?.tools.map((t) => t.tool.name)).toEqual(["task_report"]);
     const report = wc?.tools[0];

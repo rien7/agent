@@ -17,6 +17,7 @@ import {
 } from "@rien7/agent-run";
 import {
   type Crew,
+  type CrewOptions,
   type CrewText,
   type CrewToolNames,
   createCrew,
@@ -89,6 +90,8 @@ export interface CrewPluginOptions {
   /** Tool name prefix. Default: runDefaults.crew.prefix (`@rien7/agent-run`). */
   prefix?: string;
   text?: Partial<CrewText>;
+  /** How much of what people said goes with a brief or an instruction as written. Default: runDefaults.quote (`@rien7/agent-run`). */
+  quote?: CrewOptions["quote"];
   /** What the lead's sessions are told about tasks; false: nothing. */
   instructions?: false | string;
   /** How to hand work off, as a skill for the lead; false: none. */
@@ -193,6 +196,7 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
         ...(options.worker?.member ? { worker: options.worker.member } : {}),
         ...(options.prefix ? { prefix: options.prefix } : {}),
         ...(options.text ? { text: options.text } : {}),
+        ...(options.quote ? { quote: options.quote } : {}),
         ...(options.choose ? { choose: options.choose } : {}),
         ...(Object.keys(profiles).length
           ? {
@@ -316,6 +320,7 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
               reader: t.agent,
               turn: t.turn,
               ...(t.stream === undefined ? {} : { stream: t.stream }),
+              ...(t.read ? { read: t.read } : {}),
             }),
           },
         ],
@@ -346,7 +351,7 @@ export const crewSkill = (n: CrewToolNames): SkillInput => ({
 
 ## The brief (${n.start})
 
-The worker sees only the brief and its task's stream: nothing you were told, no other stream. Write it so it can be done from the brief alone:
+The worker sees only the brief and its task's stream: no other stream. What people said in this stream in this turn goes with the brief as they wrote it, with their files, so do not retell it; pick other entries with \`from\` (their #seq), or none with []. Write the rest so it can be done from the brief and those words alone:
 
 - the goal, in one sentence;
 - what is already known, and where it is;
