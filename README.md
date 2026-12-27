@@ -2,6 +2,12 @@
 
 Reusable building blocks for long-lived LLM agents. Each package is designed from first principles and stays free of any particular product, runtime or server.
 
+```sh
+npm install @rien7/agent
+```
+
+The packages below are developed separately and published together as one npm package, each under a subpath named after it: `@rien7/agent-kit` is `@rien7/agent/kit`, `@rien7/agent-kit/crew` is `@rien7/agent/kit/crew`, `@rien7/agent-context/core` is `@rien7/agent/context/core`. Runtime libraries (oar, pi, the MCP SDK) are optional peers: install the ones the subpaths you import need.
+
 | Package | What it is | Status |
 | --- | --- | --- |
 | [`@rien7/agent-kit`](packages/agent-kit) | Agents assembled from the packages without fixing their shape: a member of inbox streams with one run, plus plugins (context, tool sets with their own scope and exposure, tool and turn policies, resolvers, ownership, MCP servers and denied runtime tools, wake rules, kv, background work, observers, lifecycle) and a runtime adapter; one call path for every tool (scope, policies, one `approve` for tool holds, runtime requests and questions, events); asks and `inboxApprove` (an ask is an entry, the answer a person's reply, the decision read off the record; workers' go to the task's origin); `asyncTool`, `withPrefix`; one durable store for runs, contexts and plugins (`sqliteKv`, `pgKv`); receipts, so a resumed turn does not write twice; built-in `memory`, `crew`, `reminders` | `.`, `/crew`, `/memory`, `/reminders`, `/journal`, `/asks`, `/screen`, `/skills-fs`, `/external`, `/testkit` (`kvContract`, `skillStoreContract`), `/testing` (`scriptedAdapter`) |
@@ -26,6 +32,8 @@ Design notes: [docs/memory.md](docs/memory.md), [docs/context.md](docs/context.m
 bun install
 bun run check   # biome + tsc + bun test
 ```
+
+Releasing (the version, npm trusted publishing, what the published package contains): [docs/release.md](docs/release.md).
 
 ## License
 

@@ -1,6 +1,6 @@
 {
   "$schema": "https://biomejs.dev/schemas/2.2.6/schema.json",
-  "files": { "includes": ["**", "!**/node_modules"] },
+  "files": { "includes": ["**", "!**/node_modules", "!.release"] },
   "formatter": { "indentStyle": "space" },
   "linter": { "enabled": true, "rules": { "recommended": true } },
   "assist": { "actions": { "source": { "organizeImports": "on" } } }
