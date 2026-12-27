@@ -1039,6 +1039,7 @@ export function createRun(options: RunOptions): Run {
     if (closed) return;
     switch (e.kind) {
       case "activity":
+      case "model":
         if (turn?.state === "active") watch();
         return;
       case "runtime_turn":

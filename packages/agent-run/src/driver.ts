@@ -37,6 +37,27 @@ export type DriverEvent =
    * `session` tells totals of different sessions apart (each counts from 0).
    */
   | { kind: "usage"; tokens: Tokens; session?: string }
+  /**
+   * One model call of the root agent, when the runtime reports calls one by
+   * one (optional: a runtime that only reports running totals sends none).
+   * Like `activity`, it keeps the watchdog quiet; usage still counts through
+   * `usage`.
+   */
+  | {
+      kind: "model";
+      /** The model as the provider named it. */
+      model?: string;
+      provider?: string;
+      /** This call's tokens (not a running total). */
+      tokens?: Tokens;
+      /** From the call's first event to its last. */
+      ms?: number;
+      /** How the call ended, as the runtime says (`stop`, `toolUse`, `length`…). */
+      stop?: string;
+      error?: string;
+      /** The call's output text (its words, thinking and tool calls), for observers that keep content. */
+      output?: string;
+    }
   /** The runtime began a turn of its own, without a send (its background work came back, say). */
   | { kind: "runtime_turn" }
   /** Background work the runtime runs beside the turn that started it (a shell command, a sub-agent). */

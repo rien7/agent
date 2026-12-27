@@ -33,6 +33,12 @@
  * conversation sources then give where the work was.
  *
  * Operations on one conversation run one at a time.
+ *
+ * `observe` sees what the engine did as `ContextEvent`s: sessions opened
+ * and resumed (with what their opening packed), each send (which blocks
+ * went out at which level, which were lowered or skipped, which sources
+ * failed), idle decisions and their outcome, compactions, recall syncs, and
+ * the runtime's events as recorded. It sees; it does not steer.
  */
 
 import { type SyncResult, syncIndex } from "@rien7/agent-index";
@@ -40,21 +46,25 @@ import type { Aliases, Resolver } from "./core/index.ts";
 import {
   applyTrace,
   type Block,
+  type BlockProblem,
   budgetFor,
   type ContextScope,
   type ContextShares,
   type ContextSource,
+  contentHash,
   type Decision,
   type DeliveredBlock,
   decide,
   delivered,
   deltaBlock,
+  estimateTokens,
   type Gathered,
   gather,
   held,
   type ImageInput,
   type Ledger,
   type LedgerJson,
+  type Level,
   type LifecycleEvent,
   type LifecyclePolicy,
   ledgerFromJson,
@@ -63,6 +73,7 @@ import {
   markRecycle,
   markRecycleFailed,
   type Observed,
+  type Omission,
   type OpeningPlan,
   type OpeningReason,
   onceKey,
@@ -149,6 +160,122 @@ export interface ContextHost {
   observed(session: string): Observed;
 }
 
+/** One block that went out, as the engine packed it. */
+export interface PlacedBlock {
+  id: string;
+  source: string;
+  delivery: Block["delivery"];
+  level: Level;
+  /** Estimated tokens of what went out at that level. */
+  tokens: number;
+  /** Hash of the full text, whatever the level (`contentHash`). */
+  hash: string;
+  ref?: string;
+  /** The block's full text (an observer decides whether to keep it). */
+  text: string;
+}
+
+/** What one packing did. */
+export interface PackFacts {
+  /** Estimated tokens of the packed text. */
+  tokens: number;
+  placed: PlacedBlock[];
+  omitted: Omission[];
+  /** Turn blocks skipped: the context still holds the same content. */
+  unchanged: string[];
+  /** Once blocks skipped: the context still holds them. */
+  already: string[];
+  problems: BlockProblem[];
+}
+
+/** What the engine did, for `observe`. Times are ISO. */
+export type ContextEvent =
+  | {
+      kind: "opened";
+      at: string;
+      conversation: string;
+      session: string;
+      reason: OpeningReason;
+      warm: boolean;
+      previous?: string;
+      trigger?: string;
+      /** How the opening reaches the runtime (`OpeningPlan.kind`). */
+      plan: OpeningPlan["kind"];
+      /** The opening's text. */
+      text: string;
+      pack: PackFacts;
+      failed: Gathered["failed"];
+    }
+  /** A session could not be opened (a source failed on a recycle, or the host refused). */
+  | {
+      kind: "open_failed";
+      at: string;
+      conversation: string;
+      reason: OpeningReason;
+      failed: Gathered["failed"] | string;
+    }
+  /** The session was resumed with a new opening (a refresh, or after a restart). */
+  | {
+      kind: "resumed";
+      at: string;
+      conversation: string;
+      session: string;
+      plan: OpeningPlan["kind"];
+      text: string;
+      pack: PackFacts;
+      failed: Gathered["failed"];
+    }
+  | {
+      kind: "sent";
+      at: string;
+      conversation: string;
+      session: string;
+      messageId: string;
+      /** The recorded text went again (a resend): nothing was packed. */
+      replayed: boolean;
+      /** Exactly what was sent. */
+      text: string;
+      images: number;
+      /** The turn's packing; null on a replay. */
+      pack: PackFacts | null;
+      /** The opening went with this message (first message, or again after a compaction). */
+      opening: boolean;
+      /** The stable context's drift, and whether its delta went out. */
+      drift?: { changes: number; tokens: number; sent: boolean };
+      /** Tokens the turn's context could use, and the epoch's total so far. */
+      budget?: { turn: number; used: number };
+      failed: Gathered["failed"];
+    }
+  | {
+      kind: "decided";
+      at: string;
+      conversation: string;
+      session: string | null;
+      /** What asked: a turn's end, a tick, or the host (`recycle`). */
+      event: "turn_end" | "tick" | "host";
+      decision: Decision;
+      outcome: IdleResult["outcome"];
+      /** The session after it. */
+      next: string | null;
+      failed?: IdleResult["failed"];
+    }
+  | { kind: "compacted"; at: string; conversation: string; session: string }
+  | {
+      kind: "synced";
+      at: string;
+      upserted: number;
+      removed: number;
+    }
+  | { kind: "sync_failed"; at: string; error: string }
+  /** A runtime event recorded into the trace. */
+  | {
+      kind: "recorded";
+      at: string;
+      conversation: string;
+      session: string;
+      event: TraceEvent;
+    };
+
 export interface ContextStore {
   get(key: string): Promise<unknown>;
   /** `undefined` removes the key. */
@@ -195,6 +322,8 @@ export interface ContextOptions {
   separator?: string;
   /** Turn records kept per conversation (to replay a resend); older ones are removed. Default: contextDefaults.context.keepTurns. */
   keepTurns?: number;
+  /** What the engine did; a throwing observer is ignored. */
+  observe?: (event: ContextEvent) => void;
 }
 
 export interface SendResult {
@@ -315,6 +444,37 @@ export function createContext(options: ContextOptions): ContextEngine {
         })
       : null;
   const resolvable = options.resolvable ?? tools !== null;
+  const tell = (e: ContextEvent) => {
+    if (!options.observe) return;
+    try {
+      options.observe(e);
+    } catch {
+      // An observer does not change what happens.
+    }
+  };
+  const rates = options.rates;
+  const factsOf = (p: Packed): PackFacts => ({
+    tokens: p.tokens,
+    placed: p.placed.map(({ block, level }) => ({
+      id: block.id,
+      source: block.source,
+      delivery: block.delivery,
+      level,
+      tokens:
+        level === "full"
+          ? estimateTokens(block.text, rates)
+          : level === "summary"
+            ? estimateTokens(block.summary ?? "", rates)
+            : 0,
+      hash: contentHash(block.text),
+      ...(block.ref === undefined ? {} : { ref: block.ref }),
+      text: block.text,
+    })),
+    omitted: p.omitted.map((o) => ({ ...o })),
+    unchanged: [...p.unchanged],
+    already: [...p.already],
+    problems: p.problems.map((x) => ({ ...x })),
+  });
   let syncing: Promise<SyncResult | null> | null = null;
   const sync = (): Promise<SyncResult | null> => {
     if (!recall) return Promise.resolve(null);
@@ -324,9 +484,30 @@ export function createContext(options: ContextOptions): ContextEngine {
         conversationCorpus(recall.archive, {
           ...(recall.source ? { source: recall.source } : {}),
         }),
-      ).finally(() => {
-        syncing = null;
-      });
+      )
+        .then(
+          (r) => {
+            if (options.observe && (r.upserted.length || r.removed.length))
+              tell({
+                kind: "synced",
+                at: now(),
+                upserted: r.upserted.length,
+                removed: r.removed.length,
+              });
+            return r;
+          },
+          (e: unknown) => {
+            tell({
+              kind: "sync_failed",
+              at: now(),
+              error: e instanceof Error ? e.message : String(e),
+            });
+            throw e;
+          },
+        )
+        .finally(() => {
+          syncing = null;
+        });
     return syncing;
   };
   const queues = new Map<string, Promise<unknown>>();
@@ -383,6 +564,7 @@ export function createContext(options: ContextOptions): ContextEngine {
             ...st,
             ledger: ledgerToJson(recordCompaction(ledgerFromJson(st.ledger))),
           });
+          tell({ kind: "compacted", at: now(), conversation, session });
         });
       },
     };
@@ -395,6 +577,7 @@ export function createContext(options: ContextOptions): ContextEngine {
   }
 
   async function applyRecord(c: string, session: string, event: TraceEvent) {
+    tell({ kind: "recorded", at: now(), conversation: c, session, event });
     const next = applyTrace(await loadTrace(c, session), event);
     traces.set(c, next);
     if (event.kind !== "text") await store.put(key.trace(c), next);
@@ -428,6 +611,8 @@ export function createContext(options: ContextOptions): ContextEngine {
     return {
       ok: true as const,
       plan: planOpening(host.surface, packed.text),
+      text: packed.text,
+      packed,
       snapshot: stableSnapshot(stable),
       stableFrom,
       failed: g.failed,
@@ -459,7 +644,16 @@ export function createContext(options: ContextOptions): ContextEngine {
       extra.observed ?? {},
       reason === "recycle",
     );
-    if (!built.ok) return built;
+    if (!built.ok) {
+      tell({
+        kind: "open_failed",
+        at: now(),
+        conversation,
+        reason,
+        failed: built.failed,
+      });
+      return built;
+    }
     let session: string;
     const pending: TraceEvent[] = [];
     let ready: SessionSink | null = null;
@@ -475,7 +669,9 @@ export function createContext(options: ContextOptions): ContextEngine {
         sink: early,
       });
     } catch (e) {
-      return { ok: false, failed: e instanceof Error ? e.message : String(e) };
+      const failed = e instanceof Error ? e.message : String(e);
+      tell({ kind: "open_failed", at: now(), conversation, reason, failed });
+      return { ok: false, failed };
     }
     const state: State = {
       session,
@@ -485,6 +681,20 @@ export function createContext(options: ContextOptions): ContextEngine {
       drift: NO_DRIFT,
     };
     await save(conversation, state);
+    tell({
+      kind: "opened",
+      at: now(),
+      conversation,
+      session,
+      reason,
+      warm: extra.warm,
+      ...(extra.previous ? { previous: extra.previous } : {}),
+      ...(extra.trigger ? { trigger: extra.trigger } : {}),
+      plan: built.plan.kind,
+      text: built.text,
+      pack: factsOf(built.packed),
+      failed: built.failed,
+    });
     ready = sink(conversation, session);
     for (const e of pending.splice(0)) ready.record(e);
     return { ok: true, state };
@@ -585,6 +795,16 @@ export function createContext(options: ContextOptions): ContextEngine {
       stableFrom: built.stableFrom,
       drift: NO_DRIFT,
     });
+    tell({
+      kind: "resumed",
+      at: now(),
+      conversation,
+      session: st.session,
+      plan: built.plan.kind,
+      text: built.text,
+      pack: factsOf(built.packed),
+      failed: built.failed,
+    });
     return { ok: true };
   }
 
@@ -634,6 +854,27 @@ export function createContext(options: ContextOptions): ContextEngine {
     }
   }
 
+  /** Tell what an idle point decided and did; returns the result. */
+  function told(
+    conversation: string,
+    event: "turn_end" | "tick" | "host",
+    before: string | null,
+    r: IdleResult,
+  ): IdleResult {
+    tell({
+      kind: "decided",
+      at: now(),
+      conversation,
+      session: before,
+      event,
+      decision: r.decision,
+      outcome: r.outcome,
+      next: r.session,
+      ...(r.failed === undefined ? {} : { failed: r.failed }),
+    });
+    return r;
+  }
+
   return {
     open: (conversation, o) =>
       lock(
@@ -654,6 +895,19 @@ export function createContext(options: ContextOptions): ContextEngine {
             messageId: message.id,
             text: recorded.text,
             ...(recorded.images?.length ? { images: recorded.images } : {}),
+          });
+          tell({
+            kind: "sent",
+            at: now(),
+            conversation,
+            session: st.session,
+            messageId: message.id,
+            replayed: true,
+            text: recorded.text,
+            images: recorded.images?.length ?? 0,
+            pack: null,
+            opening: false,
+            failed: [],
           });
           return {
             session: st.session,
@@ -688,11 +942,12 @@ export function createContext(options: ContextOptions): ContextEngine {
         const h = held(ledger);
         const blocks: Block[] = present(g.blocks);
         if (db) blocks.push(db.block);
+        const turnBudget = Math.max(
+          0,
+          Math.min(budget.turnCap, budget.turnTotal - ledger.used.tokens),
+        );
         const packed = packTurn(blocks, {
-          budget: Math.max(
-            0,
-            Math.min(budget.turnCap, budget.turnTotal - ledger.used.tokens),
-          ),
+          budget: turnBudget,
           held: h,
           resolvable: fetchable,
           ...(options.renderer ? { renderer: options.renderer } : {}),
@@ -702,7 +957,8 @@ export function createContext(options: ContextOptions): ContextEngine {
         // An opening that went with the first message goes again once the context lost it.
         const parts: string[] = [];
         const deliveredBlocks: DeliveredBlock[] = [];
-        if (st.first && !h.once.has(onceKey(st.first))) {
+        const withOpening = st.first !== null && !h.once.has(onceKey(st.first));
+        if (st.first && withOpening) {
           parts.push(st.first.text);
           deliveredBlocks.push(delivered(st.first, "full"));
         }
@@ -746,6 +1002,29 @@ export function createContext(options: ContextOptions): ContextEngine {
           text,
           ...(images ? { images } : {}),
         });
+        tell({
+          kind: "sent",
+          at,
+          conversation,
+          session: st.session,
+          messageId: message.id,
+          replayed: false,
+          text,
+          images: images?.length ?? 0,
+          pack: factsOf(packed),
+          opening: withOpening,
+          ...(delta.changes.length > 0
+            ? {
+                drift: {
+                  changes: delta.changes.length,
+                  tokens: delta.driftTokens,
+                  sent: db !== null && !deltaDeferred,
+                },
+              }
+            : {}),
+          budget: { turn: turnBudget, used: ledger.used.tokens },
+          failed: g.failed,
+        });
         return {
           session: st.session,
           text,
@@ -781,7 +1060,12 @@ export function createContext(options: ContextOptions): ContextEngine {
         // Recall catches up at every idle point, outside the conversation's lock.
         if (e.kind === "turn_end" && !e.queued)
           queueMicrotask(() => void sync().catch(() => {}));
-        return apply(conversation, st, decision);
+        return told(
+          conversation,
+          e.kind,
+          st.session,
+          await apply(conversation, st, decision),
+        );
       }),
 
     recycle: (conversation, reason) =>
@@ -792,16 +1076,26 @@ export function createContext(options: ContextOptions): ContextEngine {
           const opened = await openSession(conversation, "new", {
             warm: false,
           });
-          return opened.ok
-            ? { decision, outcome: "done", session: opened.state.session }
-            : {
-                decision,
-                outcome: "failed",
-                session: null,
-                failed: opened.failed,
-              };
+          return told(
+            conversation,
+            "host",
+            null,
+            opened.ok
+              ? { decision, outcome: "done", session: opened.state.session }
+              : {
+                  decision,
+                  outcome: "failed",
+                  session: null,
+                  failed: opened.failed,
+                },
+          );
         }
-        return recycleNow(conversation, st, reason, true, decision);
+        return told(
+          conversation,
+          "host",
+          st.session,
+          await recycleNow(conversation, st, reason, true, decision),
+        );
       }),
 
     record: (conversation, event) =>
@@ -817,6 +1111,12 @@ export function createContext(options: ContextOptions): ContextEngine {
         await save(conversation, {
           ...st,
           ledger: ledgerToJson(recordCompaction(ledgerFromJson(st.ledger))),
+        });
+        tell({
+          kind: "compacted",
+          at: now(),
+          conversation,
+          session: st.session,
         });
       }),
 

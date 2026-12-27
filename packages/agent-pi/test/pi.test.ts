@@ -16,6 +16,7 @@ import {
 } from "@rien7/agent-inbox";
 import { createAgent, memoryKv, prefixKv } from "@rien7/agent-kit";
 import { runtimeAdapterContract } from "@rien7/agent-kit/testkit";
+import type { DriverEvent } from "@rien7/agent-run";
 import { driverContract } from "@rien7/agent-run/testkit";
 import { defineTool, denyNames, ok, s } from "@rien7/agent-tools";
 import { piAdapter, piDriver, piHost, userMessage } from "../src/index.ts";
@@ -300,6 +301,53 @@ describe("pi host", () => {
     ).rejects.toThrow("already running");
     await expect(sent).rejects.toThrow();
     await two.close(id);
+  });
+
+  test("each model answer is a model event: its own tokens, time, stop and output", async () => {
+    const m = fauxModel([
+      fauxAssistantMessage([fauxToolCall("nothing", { a: 1 })], {
+        stopReason: "toolUse",
+      }),
+      fauxAssistantMessage("all done"),
+    ]);
+    const sink = { record: () => {}, compacted: () => {} };
+    const host = piHost({
+      options: m.session,
+      tools: () => [],
+      store: memoryKv(),
+    });
+    const id = await host.open({
+      conversation: "c",
+      opening: { kind: "option", mode: "replace", text: "SYS" },
+      owns: {},
+      sink,
+    });
+    const models: DriverEvent[] = [];
+    const ended = new Promise<void>((r) =>
+      host.live(id)?.events((e) => {
+        if (e.kind === "model") models.push(e);
+        if (e.kind === "turn_ended") r();
+      }),
+    );
+    await host.send({
+      conversation: "c",
+      session: id,
+      messageId: "x",
+      text: "hi",
+    });
+    await ended;
+    expect(models.length).toBe(2);
+    expect(models[0]).toMatchObject({
+      kind: "model",
+      model: "faux",
+      stop: "toolUse",
+      output: '{"tool":"nothing","arguments":{"a":1}}',
+    });
+    expect(models[1]).toMatchObject({ stop: "stop", output: "all done" });
+    const first = models[0] as Extract<DriverEvent, { kind: "model" }>;
+    expect(first.tokens?.output).toBeGreaterThanOrEqual(0);
+    expect(first.ms).toBeGreaterThanOrEqual(0);
+    await host.close(id);
   });
 
   test("an image without a media type gets one by its extension", async () => {

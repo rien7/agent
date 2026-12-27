@@ -181,6 +181,36 @@ export function endOf(messages: readonly AgentMessage[]): DriverEvent {
   return { kind: "turn_ended", outcome: "completed" };
 }
 
+/** One answer of the model as the driver's `model` event: this call's own tokens, its time, how it ended, its output. */
+export function modelCall(
+  m: AssistantMessage,
+  startedAt: number | null,
+  endedAt: number,
+): DriverEvent {
+  const output = m.content
+    .map((c) =>
+      c.type === "text"
+        ? c.text
+        : c.type === "thinking"
+          ? c.thinking
+          : c.type === "toolCall"
+            ? JSON.stringify({ tool: c.name, arguments: c.arguments })
+            : "",
+    )
+    .filter((x) => x !== "")
+    .join("\n");
+  return {
+    kind: "model",
+    model: m.responseModel ?? m.model,
+    provider: m.provider,
+    tokens: tokensOf(m.usage),
+    ...(startedAt === null ? {} : { ms: Math.max(0, endedAt - startedAt) }),
+    stop: m.stopReason,
+    ...(m.errorMessage ? { error: m.errorMessage } : {}),
+    ...(output ? { output } : {}),
+  };
+}
+
 /** A pi event as a trace event for the engine, or null. */
 export function traceOf(e: AgentEvent, at: string): TraceEvent | null {
   switch (e.type) {
@@ -316,14 +346,19 @@ export function piHost(input: PiHostOptions): ContextHost & {
           messages: agent.state.messages,
         } satisfies Stored)
         .catch(onError);
+    let callStart: number | null = null;
     s.off = agent.subscribe(async (e) => {
       const t = traceOf(e, new Date(now()).toISOString());
       if (t) request.sink.record(t);
+      if (e.type === "message_start" && isAssistant(e.message))
+        callStart = now();
       if (e.type === "message_end") {
         if (isAssistant(e.message)) {
           const used = tokensOf(e.message.usage);
           s.usage = s.usage ? add(s.usage, used) : used;
           s.tokens = used.input + used.output;
+          emit(modelCall(e.message, callStart, now()));
+          callStart = null;
           emit({ kind: "usage", tokens: s.usage, session: id });
         } else emit({ kind: "activity" });
         await save();

@@ -776,7 +776,7 @@ describe("screen", () => {
       tickMs: 0,
     });
     run.on((e) => events.push(e));
-    await run.start();
+    // Both are there before the run starts, so one screen sees both.
     await inbox.append(
       "g",
       { author: "p", body: { text: "x" } },
@@ -787,6 +787,7 @@ describe("screen", () => {
       { author: "p", body: { text: "y" } },
       { basis: null },
     );
+    await run.start();
     await until(() => events.some((e) => e.kind === "screened"), "screened");
     const e = events.find((x) => x.kind === "screened");
     expect(e?.kind === "screened" && e.results.map((r) => r.verdict)).toEqual([

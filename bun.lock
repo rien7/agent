@@ -69,6 +69,7 @@
         "@rien7/agent-inbox": "workspace:*",
         "@rien7/agent-index": "workspace:*",
         "@rien7/agent-run": "workspace:*",
+        "@rien7/agent-telemetry": "workspace:*",
         "@rien7/agent-tools": "workspace:*",
       },
       "devDependencies": {
@@ -140,6 +141,10 @@
         "@rien7/agent-inbox": "workspace:*",
         "@rien7/agent-tools": "workspace:*",
       },
+    },
+    "packages/agent-telemetry": {
+      "name": "@rien7/agent-telemetry",
+      "version": "0.0.0",
     },
     "packages/agent-tools": {
       "name": "@rien7/agent-tools",
@@ -290,6 +295,8 @@
     "@rien7/agent-pi": ["@rien7/agent-pi@workspace:packages/agent-pi"],
 
     "@rien7/agent-run": ["@rien7/agent-run@workspace:packages/agent-run"],
+
+    "@rien7/agent-telemetry": ["@rien7/agent-telemetry@workspace:packages/agent-telemetry"],
 
     "@rien7/agent-tools": ["@rien7/agent-tools@workspace:packages/agent-tools"],
 

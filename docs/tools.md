@@ -22,7 +22,8 @@
    - A hold goes to the binding's `ask`, which answers allow, deny or pending; pending is the `held` error.
    - The library includes `denyNames`, `onlyEffects` and `holdWhen`.
    - Dispatcher tools (`dispatches: true`, such as `tool_call`) skip `before`. The inner call goes through the policies itself, with `call.parent` set.
-8. **Events with secrets masked.** `onEvent` receives `started` and `ended` (outcome, summary, chars, ms). Fields marked `.secret()` and token-shaped strings are masked as `•••`.
+8. **Events with secrets masked.** `onEvent` receives `started` and `ended`. `ended` carries the outcome, summary, chars, `maxChars` and ms, plus a failure's `retry`, the `issues` paths (no values), the `policy` that denied or held the call, and `asked` (what the ask answered). Fields marked `.secret()` and token-shaped strings are masked as `•••`.
+   - A tool's own facts come with `ended` as `facts`. `observe(input, result)` returns ids, keys, counts and versions about the finished call, never the content. `input` is masked; a throw gives none. The catalog tools give theirs (`hits`, `names`, `found`). See `telemetry.md`.
 9. **Discovery for big tool sets.** `toolCatalog({ always, discover })` exposes the `always` tools plus three meta tools:
    - `tools_search` returns lexical hits; it scores CJK by character, and you can swap in your own ranker with `rank`;
    - `tool_describe` returns up to 3 schemas within a 24 000-character budget, and never truncates a schema;

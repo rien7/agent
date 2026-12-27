@@ -13,13 +13,14 @@ Reusable building blocks for long-lived LLM agents. Each package is designed fro
 | [`@rien7/agent-inbox`](packages/agent-inbox) | What reaches an agent and what it says, as one record: shared streams with append-only entries (edits as entries), each reader's positions (seen / told / done), the inbox derived from them (waiting on you first), quick replies for channels, held posts as optimistic concurrency, idempotent channel sync both ways (parts, order, resume, backoff) | memory / SQLite / Postgres stores, tools, context source, archive, `/channels`, `/testkit`, `/testing` |
 | [`@rien7/agent-tools`](packages/agent-tools) | Tool definitions independent of runtime and transport: a checked schema (built-in `s` or any Standard Schema), coded errors with retry hints, effects, budgets (chars, timeout), scope from the binding, policies with hold/ask (a deny anywhere wins), masked events, image parts, a discovery catalog (search / describe / call) | `.`, `/testkit` |
 | [`@rien7/agent-judge`](packages/agent-judge) | Fixed questions (yes/no, choice, score) about some evidence, answered with probabilities by a decision model rather than a chat session: nothing guessed (a malformed or refused answer is null), evidence never taken as instructions; OpenAI Decisions and System One (TypeSafe, OpenRouter) providers with retries | `.`, `/testkit` (`judgeContract`), `/testing` (`scriptedJudge`) |
+| [`@rien7/agent-telemetry`](packages/agent-telemetry) | What agents did, as facts in one stream: spans and points by trace (turns, context packing, model and tool calls, plugins' own work), content off by default (`masked`, or `full` with texts as blobs), sinks to keep and read them (`memorySink`, `kvSink`, `jsonlSink`, `/fs` `fileSink`) and to send them (`otlpSink`: OTLP/JSON with the GenAI names); the kit records into it (`KitOptions.telemetry`) | `.`, `/core` (`tree`, OTLP mapping), `/fs`, `/testkit` (`traceStoreContract`) |
 | [`@rien7/agent-index`](packages/agent-index) | Derived full-text search over any corpus (notes, conversations): chunks with time and attributes, in-memory, SQLite FTS5 trigram and Postgres (`/pg`, optional `pg_trgm`) backends, version-based sync; the shared `SqlDatabase` and `PgClient` connection ports | backends, `syncIndex`, `/testkit` |
 
 Every default value, by package: [docs/defaults.md](docs/defaults.md) (generated from each package's `src/defaults.ts`).
 
 Example: [examples/personal-agent](examples/personal-agent), a personal agent you text, on the kit (about 110 lines, tested end to end over oar).
 
-Design notes: [docs/memory.md](docs/memory.md), [docs/context.md](docs/context.md), [docs/tools.md](docs/tools.md), [docs/inbox.md](docs/inbox.md), [docs/run.md](docs/run.md), [docs/kit.md](docs/kit.md), [docs/judge.md](docs/judge.md).
+Design notes: [docs/memory.md](docs/memory.md), [docs/context.md](docs/context.md), [docs/tools.md](docs/tools.md), [docs/inbox.md](docs/inbox.md), [docs/run.md](docs/run.md), [docs/kit.md](docs/kit.md), [docs/judge.md](docs/judge.md), [docs/telemetry.md](docs/telemetry.md).
 
 ```sh
 bun install

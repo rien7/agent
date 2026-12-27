@@ -521,3 +521,130 @@ describe("holds", () => {
     expect(asked).toEqual([true]);
   });
 });
+
+describe("ended events", () => {
+  test("facts, issue paths, retry and the size limit come with the end", async () => {
+    const write = defineTool({
+      name: "doc_write",
+      description: "d",
+      input: s.object({ key: s.string(), body: s.string() }),
+      effect: "write",
+      maxChars: 500,
+      observe: (input: { key: string }, r) =>
+        r.ok ? { key: input.key, version: 3 } : undefined,
+      run: () => ok({ version: 3 }),
+    });
+    const events: ToolEvent[] = [];
+    const onEvent = (e: ToolEvent) => events.push(e);
+    await invoke(write, { key: "a.md", body: "x" }, { scope: {}, onEvent });
+    expect(events[1]).toMatchObject({
+      kind: "ended",
+      outcome: "ok",
+      maxChars: 500,
+      facts: { key: "a.md", version: 3 },
+    });
+    expect(events[1]).not.toHaveProperty("retry");
+    events.length = 0;
+    await invoke(write, { key: 1 }, { scope: {}, onEvent });
+    expect(events[1]).toMatchObject({
+      outcome: "invalid_input",
+      retry: "fix_input",
+      issues: ["key", "body"],
+    });
+    expect(events[1]).not.toHaveProperty("facts");
+  });
+
+  test("a throwing observe gives no facts and does not change the call", async () => {
+    const t = defineTool({
+      name: "t",
+      description: "d",
+      input: s.object({}),
+      effect: "read",
+      observe: () => {
+        throw new Error("boom");
+      },
+      run: () => ok("fine"),
+    });
+    const events: ToolEvent[] = [];
+    const r = await invoke(
+      t,
+      {},
+      { scope: {}, onEvent: (e) => events.push(e) },
+    );
+    expect(r.result.ok).toBe(true);
+    expect(events[1]).not.toHaveProperty("facts");
+  });
+
+  test("the policy that denied or held, and what the ask answered", async () => {
+    const send = defineTool({
+      name: "send",
+      description: "d",
+      input: s.object({}),
+      effect: "write",
+      run: () => ok("sent"),
+    });
+    const hold = holdWhen<object>({ match: () => true, reason: "confirm" });
+    const deny = denyNames<object>([{ match: /send/, reason: "no" }]);
+    const ends = async (o: Parameters<typeof invoke<object>>[2]) => {
+      const events: ToolEvent[] = [];
+      await invoke(send, {}, { ...o, onEvent: (e) => events.push(e) });
+      return events[1];
+    };
+    expect(await ends({ scope: {}, policies: [deny] })).toMatchObject({
+      outcome: "denied",
+      policy: deny.id,
+    });
+    expect(await ends({ scope: {}, policies: [hold] })).toMatchObject({
+      outcome: "held",
+      policy: hold.id,
+    });
+    const allowed = await ends({
+      scope: {},
+      policies: [hold],
+      ask: async () => "allow",
+    });
+    expect(allowed).toMatchObject({ outcome: "ok", asked: "allow" });
+    expect(allowed).not.toHaveProperty("policy");
+    expect(
+      await ends({ scope: {}, policies: [hold], ask: async () => "pending" }),
+    ).toMatchObject({ outcome: "held", asked: "pending", policy: hold.id });
+    expect(
+      await ends({ scope: {}, policies: [hold], ask: async () => "deny" }),
+    ).toMatchObject({ outcome: "denied", asked: "deny", policy: hold.id });
+  });
+
+  test("catalog calls say what they found", async () => {
+    const hidden = defineTool({
+      name: "weather_now",
+      description: "The weather now.",
+      input: s.object({}),
+      effect: "read",
+      run: () => ok("sunny"),
+    });
+    const cat = toolCatalog<object>({ discover: [hidden] });
+    const [searchTool, describeTool, callTool] = cat.tools() as [
+      (typeof cat.tools extends () => infer T ? T : never)[number],
+      (typeof cat.tools extends () => infer T ? T : never)[number],
+      (typeof cat.tools extends () => infer T ? T : never)[number],
+    ];
+    const events: ToolEvent[] = [];
+    const onEvent = (e: ToolEvent) => events.push(e);
+    await invoke(searchTool, { query: "weather" }, { scope: {}, onEvent });
+    await invoke(describeTool, { name: "nope" }, { scope: {}, onEvent });
+    await invoke(callTool, { name: "weather_now" }, { scope: {}, onEvent });
+    const ended = events.filter((e) => e.kind === "ended");
+    expect(ended[0]).toMatchObject({
+      facts: { hits: 1, names: ["weather_now"], schemas: ["weather_now"] },
+    });
+    expect(ended[1]).toMatchObject({ facts: { name: "nope", found: false } });
+    // The inner call ends first, under the outer one.
+    expect(ended[2]).toMatchObject({
+      tool: "weather_now",
+      parent: ended[3]?.id,
+    });
+    expect(ended[3]).toMatchObject({
+      tool: "tool_call",
+      facts: { name: "weather_now", found: true },
+    });
+  });
+});

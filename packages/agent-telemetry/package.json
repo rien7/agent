@@ -1,0 +1,13 @@
+{
+  "name": "@rien7/agent-telemetry",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts",
+    "./core": "./src/core/index.ts",
+    "./fs": "./src/fs.ts",
+    "./testkit": "./src/testkit.ts"
+  }
+}

@@ -13,6 +13,7 @@
 import { type SearchIndex, syncIndex } from "@rien7/agent-index";
 import {
   defineTool,
+  type Facts,
   fail,
   ok,
   s,
@@ -45,6 +46,28 @@ interface Access {
   search?(q: string, limit: number): Promise<unknown[]>;
 }
 
+/** Facts about a call on one document: its key, the version written or read, why it failed. */
+const docFacts = (input: { key?: unknown }, r: ToolResult): Facts => {
+  const key = typeof input.key === "string" ? input.key : "";
+  if (r.ok) {
+    const v = (r.value as { version?: unknown } | null)?.version;
+    return { key, ...(typeof v === "number" ? { version: v } : {}) };
+  }
+  const d = r.error.details as
+    | { reason?: unknown; current?: unknown; violations?: unknown }
+    | undefined;
+  return {
+    key,
+    ...(typeof d?.reason === "string" ? { reason: d.reason } : {}),
+    ...(typeof d?.current === "number" || d?.current === null
+      ? { current: d.current as number | null }
+      : {}),
+    ...(Array.isArray(d?.violations)
+      ? { violations: d.violations.length }
+      : {}),
+  };
+};
+
 const keyField = s
   .string({ min: 1 })
   .describe("Document key, e.g. MEMORY.md or notes/<name>.md");
@@ -57,6 +80,8 @@ function build(access: Access, prefix: string): MemoryTool[] {
       input: s.object({}),
       effect: "read",
       idempotent: true,
+      observe: (_input, r) =>
+        r.ok ? { count: (r.value as unknown[]).length } : undefined,
       run: async () => ok(await access.keys()),
     }),
     defineTool({
@@ -65,6 +90,7 @@ function build(access: Access, prefix: string): MemoryTool[] {
       input: s.object({ key: keyField }),
       effect: "read",
       idempotent: true,
+      observe: docFacts,
       run: async ({ key }) => {
         const doc = await access.get(key);
         return doc
@@ -82,6 +108,7 @@ function build(access: Access, prefix: string): MemoryTool[] {
         version: s.integer({ min: 0 }).optional(),
       }),
       effect: "write",
+      observe: docFacts,
       run: ({ key, content, version }, ctx: { scope: MemoryScope }) =>
         access.put(key, content, ctx.scope.attribution, version),
     }),
@@ -96,6 +123,7 @@ function build(access: Access, prefix: string): MemoryTool[] {
         all: s.boolean().optional(),
       }),
       effect: "write",
+      observe: docFacts,
       run: async (args, ctx: { scope: MemoryScope }) => {
         const doc = await access.get(args.key);
         if (!doc) return fail("not_found", `no document ${args.key}`);
@@ -128,6 +156,7 @@ function build(access: Access, prefix: string): MemoryTool[] {
         version: s.integer({ min: 1 }).optional(),
       }),
       effect: "destructive",
+      observe: docFacts,
       run: ({ key, version }, ctx: { scope: MemoryScope }) =>
         access.put(key, null, ctx.scope.attribution, version),
     }),
@@ -145,6 +174,18 @@ function build(access: Access, prefix: string): MemoryTool[] {
         }),
         effect: "read",
         idempotent: true,
+        observe: (_input, r) => {
+          if (!r.ok) return undefined;
+          const hits = r.value as { key?: unknown }[];
+          return {
+            hits: hits.length,
+            keys: [
+              ...new Set(
+                hits.flatMap((h) => (typeof h.key === "string" ? [h.key] : [])),
+              ),
+            ],
+          };
+        },
         run: async ({ q, limit }) =>
           ok(await search(q, limit ?? memoryDefaults.tools.searchLimit)),
       }),

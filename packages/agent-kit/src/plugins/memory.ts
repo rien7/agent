@@ -273,6 +273,11 @@ function upkeeper(ctx: PluginContext, s: MemorySpace, up: MemoryUpkeepOptions) {
         keys: findings.map((f) => f.key),
         entryTokens,
       } satisfies LastHint);
+      ctx.telemetry.point("hint", {
+        findings: findings.length,
+        keys: top.map((f) => f.key),
+        entryTokens,
+      });
     } finally {
       checking = false;
     }
@@ -322,8 +327,19 @@ function upkeeper(ctx: PluginContext, s: MemorySpace, up: MemoryUpkeepOptions) {
       trigger,
       evidence,
     });
-    if (!planned) return null;
+    if (!planned) {
+      ctx.telemetry.point("upkeep", {
+        trigger,
+        planned: false,
+        evidence: evidence.length,
+      });
+      return null;
+    }
     const stage = await s.stage(planned);
+    const span = ctx.telemetry.span("upkeep", planned.id, {
+      trigger,
+      evidence: evidence.length,
+    });
     try {
       const r = await job.execute(stage, signal);
       if (signal.aborted) throw new Error("aborted");
@@ -336,9 +352,30 @@ function upkeeper(ctx: PluginContext, s: MemorySpace, up: MemoryUpkeepOptions) {
         },
         ...(r && r.report !== undefined ? { report: r.report } : {}),
       });
+      span.end({
+        status: done.outcome === "failed" ? "error" : "ok",
+        attrs: {
+          outcome: done.outcome,
+          violations: done.verdict.violations.length,
+          warnings: done.verdict.warnings.length,
+          retired: done.verdict.retired.length,
+          added: done.verdict.stats.added,
+          edited: done.verdict.stats.edited,
+          removed: done.verdict.stats.removed,
+          confirmed: done.verdict.stats.confirmed,
+          unsourced: done.verdict.stats.unsourced,
+          ...(done.conflict ? { conflict: done.conflict } : {}),
+        },
+      });
       return { outcome: done.outcome };
     } catch (e) {
-      await s.fail(planned, e instanceof Error ? e.message : String(e));
+      const reason = e instanceof Error ? e.message : String(e);
+      await s.fail(planned, reason);
+      span.end({
+        status: signal.aborted ? "aborted" : "error",
+        error: reason,
+        attrs: { outcome: "failed" },
+      });
       return { outcome: "failed" };
     }
   }

@@ -177,6 +177,21 @@ export function contextTools(input: {
         }),
         effect: "read",
         idempotent: true,
+        observe: (input: { ref?: unknown; cursor?: unknown }, r) => ({
+          ref: String(input.ref ?? "").trim(),
+          found: r.ok,
+          ...(typeof input.cursor === "string" && input.cursor.trim()
+            ? { paged: true }
+            : {}),
+          ...(r.ok
+            ? {}
+            : {
+                reason: String(
+                  (r.error.details as { reason?: unknown } | undefined)
+                    ?.reason ?? r.error.code,
+                ),
+              }),
+        }),
         run: async (args, ctx: ToolContext<ContextScope>) => {
           const cursor = args.cursor?.trim();
           const r = await registry.resolve(args.ref, {
@@ -236,6 +251,15 @@ export function contextTools(input: {
         }),
         effect: "read",
         idempotent: true,
+        observe: (input: { scope?: unknown }, r) => {
+          if (!r.ok) return undefined;
+          const hits = r.value as { ref: string | null }[];
+          return {
+            hits: hits.length,
+            scope: input.scope === "all" ? "all" : "conversation",
+            refs: hits.flatMap((h) => (h.ref ? [h.ref] : [])),
+          };
+        },
         run: async (args, ctx: ToolContext<ContextScope>) => {
           const query = args.query.trim();
           if (!query)
@@ -277,6 +301,15 @@ export function contextTools(input: {
         }),
         effect: "read",
         idempotent: true,
+        observe: (input: { ref?: unknown }, r) => ({
+          ref: String(input.ref ?? "").trim(),
+          found: r.ok,
+          ...(r.ok
+            ? {
+                messages: (r.value as { messages: unknown[] }).messages.length,
+              }
+            : {}),
+        }),
         run: async (args) => {
           const m = await recall.archive.get(args.ref.trim());
           if (!m) return fail("not_found", "no message has this ref");
