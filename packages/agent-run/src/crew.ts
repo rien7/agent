@@ -38,6 +38,7 @@ import {
   type InboxItem,
   type InboxScope,
   type Member,
+  oneLine,
   ref,
   type StreamState,
   type ViewEntry,
@@ -550,10 +551,11 @@ export function createCrew(options: CrewOptions): Crew {
 
   const line = (t: Task, now: string) => {
     const age = duration(Date.parse(now) - Date.parse(t.startedAt));
-    const last = t.last
-      ? ` · ${t.status === "question" ? "asks" : "last"}: ${t.last.length > 120 ? `${t.last.slice(0, 120)}…` : t.last}`
+    const said = t.last === undefined ? "" : oneLine(t.last);
+    const last = said
+      ? ` · ${t.status === "question" ? "asks" : "last"}: ${said.length > 120 ? `${said.slice(0, 120)}…` : said}`
       : "";
-    return `${t.ref} [${t.status}, ${age}] ${t.title}${last}`;
+    return `${t.ref} [${t.status}, ${age}] ${oneLine(t.title)}${last}`;
   };
 
   const crew: Crew = {

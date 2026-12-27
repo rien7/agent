@@ -132,7 +132,7 @@ export function inboxText(
       entries
         .map((e) => {
           const files = e.attachments?.length
-            ? ` [${e.attachments.map((a) => a.name).join(", ")}]`
+            ? ` [${e.attachments.map((a) => oneLine(a.name)).join(", ")}]`
             : "";
           const mark = e.edited
             ? " (edited)"
@@ -140,10 +140,8 @@ export function inboxText(
               ? " (retracted)"
               : "";
           const who =
-            e.author.kind === "person"
-              ? ""
-              : ` (${e.author.name ?? e.author.id})`;
-          return `[${e.at}]${who}${mark} ${e.text}${files}`.trimEnd();
+            e.author.kind === "person" ? "" : ` (${authorName(e.author)})`;
+          return `[${e.at}]${who}${mark} ${entryText(e.text)}${files}`.trimEnd();
         })
         .join("\n"),
   };
@@ -170,8 +168,30 @@ function denied(e: unknown): ToolResult {
   throw e;
 }
 
+const BREAK = /\r\n|[\n\r\v\f\u0085\u2028\u2029]/;
+
+/**
+ * An entry's text as the rest of its line: every line after the first is
+ * indented (`indent`, default two spaces), blank lines stay blank. A line
+ * at the margin is then always the start of an entry, so text cannot pass
+ * for another entry, author or time.
+ */
+export function entryText(text: string, indent = "  "): string {
+  const [first = "", ...rest] = text.split(BREAK);
+  return [first, ...rest.map((l) => (l.trim() === "" ? "" : indent + l))].join(
+    "\n",
+  );
+}
+
+/** Text that must stay on one line (a name, a title, a preview): every run of whitespace, line breaks included, becomes one space. */
+export function oneLine(text: string): string {
+  return text.replace(/[\s\u0085\u2028\u2029]+/gu, " ").trim();
+}
+
+const authorName = (a: ViewEntry["author"]) => oneLine(a.name ?? a.id);
+
 export function entryLine(e: ViewEntry): string {
-  const who = `${e.author.name ?? e.author.id}${e.author.kind === "agent" ? " (agent)" : ""}`;
+  const who = `${authorName(e.author)}${e.author.kind === "agent" ? " (agent)" : ""}`;
   const marks = [
     e.edited ? "edited" : "",
     e.retracted ? "retracted" : "",
@@ -183,9 +203,9 @@ export function entryLine(e: ViewEntry): string {
       : "",
   ].filter(Boolean);
   const files = e.attachments?.length
-    ? ` [files: ${e.attachments.map((a) => a.name).join(", ")}]`
+    ? ` [files: ${e.attachments.map((a) => oneLine(a.name)).join(", ")}]`
     : "";
-  return `#${e.seq} ${e.at} ${who}${e.kind === "event" ? " [event]" : ""}${marks.length ? ` (${marks.join("; ")})` : ""} id=${e.id}: ${e.text}${files}`;
+  return `#${e.seq} ${e.at} ${who}${e.kind === "event" ? " [event]" : ""}${marks.length ? ` (${marks.join("; ")})` : ""} id=${e.id}: ${entryText(e.text)}${files}`;
 }
 
 export function itemLine(it: InboxItem, now: string): string {
@@ -194,10 +214,10 @@ export function itemLine(it: InboxItem, now: string): string {
       ? ` · waiting ${duration(Date.parse(now) - Date.parse(it.waitingSince))}`
       : "";
   const latest = it.latest
-    ? ` · latest ${it.latest.author.name ?? it.latest.author.id}: "${it.latest.text}" (preview, not read)`
+    ? ` · latest ${authorName(it.latest.author)}: "${oneLine(it.latest.text)}" (preview, not read)`
     : "";
   const state = it.unread > 0 ? `${it.unread} unread` : "not done";
-  return `${it.ref} [${it.kind}${it.title ? `: ${it.title}` : ""}] ${state}${it.mentionsYou ? " · mentions you" : ""}${wait}${latest}`;
+  return `${it.ref} [${oneLine(it.kind)}${it.title ? `: ${oneLine(it.title)}` : ""}] ${state}${it.mentionsYou ? " · mentions you" : ""}${wait}${latest}`;
 }
 
 function duration(ms: number): string {
