@@ -36,6 +36,7 @@ import {
   DESCRIPTION_MAX,
   type Effect,
   fail,
+  maskTokens,
   type ObjectSchema,
   ok,
   type Tool,
@@ -48,6 +49,7 @@ import type {
   AgentPlugin,
   McpServerSpec,
   PluginParts,
+  PluginTelemetry,
   TurnScope,
 } from "./types.ts";
 
@@ -63,7 +65,19 @@ export interface McpToolsOptions {
   timeoutMs?: number;
   /** A stdio server's stderr, as it comes; without it, stderr is dropped. */
   onStderr?: (text: string) => void;
+  /** What happened to the connection, as facts. */
+  onEvent?: (event: McpEvent) => void;
 }
+
+/** What happened to a server's connection (`McpToolsOptions.onEvent`). */
+export type McpEvent =
+  | { kind: "connected"; server: string; tools: string[]; ms: number }
+  /** The connection went away while open; the next call connects again. */
+  | { kind: "closed"; server: string }
+  | { kind: "reconnected"; server: string; ms: number }
+  | { kind: "reconnect_failed"; server: string; error: string }
+  /** A stdio server wrote to stderr: how much. */
+  | { kind: "stderr"; server: string; chars: number };
 
 /** A connected server: its tools as kit tools. */
 export interface McpTools {
@@ -137,6 +151,16 @@ const resultOf = (r: Record<string, unknown>) => {
   return ok(r.structuredContent ?? text, text, parts);
 };
 
+const tellOf =
+  (o: McpToolsOptions) =>
+  (e: McpEvent): void => {
+    try {
+      o.onEvent?.(e);
+    } catch {
+      // An observer does not change the connection.
+    }
+  };
+
 function transportOf(spec: McpServerSpec, o: McpToolsOptions) {
   if (!("command" in spec))
     return new StreamableHTTPClientTransport(new URL(spec.url), {
@@ -147,10 +171,14 @@ function transportOf(spec: McpServerSpec, o: McpToolsOptions) {
     args: [...(spec.args ?? [])],
     ...(spec.env ? { env: { ...spec.env } } : {}),
     ...(o.cwd ? { cwd: o.cwd } : {}),
-    stderr: o.onStderr ? "pipe" : "ignore",
+    stderr: o.onStderr || o.onEvent ? "pipe" : "ignore",
   });
-  const tell = o.onStderr;
-  if (tell) t.stderr?.on("data", (chunk: Buffer) => tell(chunk.toString()));
+  if (o.onStderr || o.onEvent)
+    t.stderr?.on("data", (chunk: Buffer) => {
+      const text = chunk.toString();
+      o.onStderr?.(text);
+      tellOf(o)({ kind: "stderr", server: spec.name, chars: text.length });
+    });
   return t;
 }
 
@@ -165,14 +193,19 @@ export async function connectMcp(
 ): Promise<McpTools> {
   let closing = false;
   let reconnecting: Promise<Client> | null = null;
+  const tell = tellOf(o);
   const connect = async () => {
     const c = new Client({ name: "agent-kit", version: "0" });
     await c.connect(transportOf(spec, o));
     c.onclose = () => {
-      if (current === c) current = null;
+      if (current === c) {
+        current = null;
+        if (!closing) tell({ kind: "closed", server: spec.name });
+      }
     };
     return c;
   };
+  const began = Date.now();
   let current: Client | null = null;
   const client = await connect();
   current = client;
@@ -180,6 +213,7 @@ export async function connectMcp(
   const live = async (): Promise<Client> => {
     if (closing) throw new Error("the connection is closed");
     if (current) return current;
+    const at = Date.now();
     reconnecting ??= connect().then(
       (c) => {
         reconnecting = null;
@@ -188,10 +222,16 @@ export async function connectMcp(
           throw new Error("the connection is closed");
         }
         current = c;
+        tell({ kind: "reconnected", server: spec.name, ms: Date.now() - at });
         return c;
       },
       (e: unknown) => {
         reconnecting = null;
+        tell({
+          kind: "reconnect_failed",
+          server: spec.name,
+          error: e instanceof Error ? e.message : String(e),
+        });
         throw e;
       },
     );
@@ -256,6 +296,12 @@ export async function connectMcp(
           },
         });
       });
+    tell({
+      kind: "connected",
+      server: spec.name,
+      tools: tools.map((t) => t.name),
+      ms: Date.now() - began,
+    });
     return {
       server: spec.name,
       tools,
@@ -291,21 +337,35 @@ export function mcpPlugin(
 ): AgentPlugin {
   return {
     name,
-    async setup() {
+    async setup(ctx) {
       return toolsOf(
         servers.map((s) => ({ spec: s, prefix: s.name })),
         o,
+        ctx.telemetry,
       );
     },
   };
 }
 
+/** A connection's events as the plugin's telemetry points (`<plugin>.mcp.<kind>`). */
+const mcpPoints =
+  (t: PluginTelemetry) =>
+  (e: McpEvent): void => {
+    const { kind, ...attrs } = e;
+    t.point(`mcp.${kind}`, {
+      ...attrs,
+      ...("error" in e ? { error: maskTokens(e.error) } : {}),
+    });
+  };
+
 async function toolsOf(
   servers: readonly { spec: McpServerSpec; prefix: string; cwd?: string }[],
   o: McpPluginOptions,
+  telemetry: PluginTelemetry,
 ): Promise<Pick<PluginParts, "tools" | "close">> {
   const effects = o.effects ?? {};
   const { timeoutMs, onStderr } = o;
+  const onEvent = mcpPoints(telemetry);
   const open: McpTools[] = [];
   const closeAll = () => Promise.allSettled(open.map((c) => c.close()));
   try {
@@ -320,6 +380,7 @@ async function toolsOf(
           ...(onStderr
             ? { onStderr: (text: string) => onStderr(s.spec.name, text) }
             : {}),
+          onEvent,
         }),
       );
     }
@@ -556,7 +617,7 @@ export async function loadPlugin(
     dir: root,
     manifest,
     servers,
-    async setup() {
+    async setup(ctx) {
       const served = await toolsOf(
         servers.map((s) => ({
           spec: s,
@@ -567,6 +628,7 @@ export async function loadPlugin(
           cwd: root,
         })),
         o,
+        ctx.telemetry,
       );
       return {
         ...served,

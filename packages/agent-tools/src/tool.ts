@@ -17,6 +17,14 @@ import type { InferShape, ObjectSchema, Shape } from "./schema.ts";
 /** What a call does to the world. */
 export type Effect = "read" | "write" | "destructive";
 
+/**
+ * Facts about one call, for whoever watches calls (`ToolEvent.facts`): ids,
+ * keys, counts, versions. Never the content itself.
+ */
+export type Facts = Readonly<
+  Record<string, string | number | boolean | null | readonly string[]>
+>;
+
 export interface ToolContext<S> {
   /**
    * `key`: the host's key for this piece of work (the same when the call is
@@ -59,6 +67,13 @@ export interface Tool<S = unknown> {
   readonly maxChars?: number;
   /** A call taking longer fails `timeout`. Default: toolDefaults.tool.timeoutMs. */
   readonly timeoutMs?: number;
+  /**
+   * Facts about a finished call for its `ended` event (the key it wrote,
+   * how many hits it found). `input` is masked as in the events; a throw
+   * or undefined gives none.
+   */
+  // biome-ignore lint/suspicious/noExplicitAny: input types vary per tool
+  readonly observe?: (input: any, result: ToolResult) => Facts | undefined;
   readonly run: (
     // biome-ignore lint/suspicious/noExplicitAny: input types vary per tool
     input: any,

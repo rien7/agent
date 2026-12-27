@@ -43,6 +43,7 @@ import {
   type WakeClass,
   type WakePolicy,
 } from "@rien7/agent-run";
+import type { Telemetry } from "@rien7/agent-telemetry";
 import {
   type Ask,
   type CallOutcome,
@@ -66,6 +67,7 @@ import {
 } from "./skills.ts";
 import { skillReadTool, skillsCatalogSource } from "./skills-context.ts";
 import { prefixKv } from "./stores.ts";
+import { type SurfaceTool, surfaceOf, watchAgent } from "./telemetry.ts";
 import type {
   AgentPlugin,
   Approve,
@@ -117,6 +119,12 @@ export interface KitOptions {
   calls?: KitCalls;
   /** Held tool calls and the runtime's permission requests; absent: holds fail `held`, runtime requests are only reported. */
   approve?: Approve;
+  /**
+   * Where every participant's telemetry goes (`createTelemetry` in
+   * `@rien7/agent-telemetry`): turns, context packing, model and tool
+   * calls, plugins' own facts. Absent: nothing is recorded.
+   */
+  telemetry?: Telemetry;
   now?: () => Date;
 }
 
@@ -189,6 +197,7 @@ const kitOf = (k: KitOptions): KitOptions => ({
   kv: k.kv ?? ((namespace) => kvOf(k, namespace)),
   ...(k.calls ? { calls: k.calls } : {}),
   ...(k.approve ? { approve: k.approve } : {}),
+  ...(k.telemetry ? { telemetry: k.telemetry } : {}),
   ...(k.now ? { now: k.now } : {}),
 });
 
@@ -211,6 +220,10 @@ export async function assemble(
         throw new Error(`plugin ${p.name} requires plugin ${r}`);
 
   const closing = new AbortController();
+  const watch = watchAgent(kit.telemetry, {
+    agent: spec.agent,
+    conversation: spec.conversation,
+  });
   let refresh: () => Promise<void> = async () => undefined;
   const background =
     spec.background ??
@@ -239,6 +252,7 @@ export async function assemble(
       background: (name, task) => background(`${p.name}:${name}`, task),
       toolsChanged: () => refresh(),
       signal: closing.signal,
+      telemetry: watch.plugin(p.name),
       ...(kit.approve ? { approve: kit.approve } : {}),
       spawn: (s) => createAgent({ ...kitOf(kit), ...s }),
     };
@@ -340,29 +354,44 @@ export async function assemble(
     ...(recall
       ? { recall: { index: kit.index?.() ?? createMemoryIndex(), archive } }
       : {}),
+    ...(watch.on ? { observe: (e) => watch.context(e) } : {}),
   });
   engine = theEngine;
 
-  // Every tool set, each with its scope from the turn.
+  // Every tool set, each with its scope from the turn, and who gave it.
   const sets: ToolSet[] = [];
+  const setFrom = new Map<ToolSet, string>();
+  const addSet = (set: ToolSet, from: string) => {
+    sets.push(set);
+    setFrom.set(set, from);
+  };
   if (spec.inboxTools !== false) {
     const prefix = spec.inboxTools?.prefix;
-    sets.push({
-      tools: inboxTools(inbox, {
-        ...(prefix ? { prefix } : {}),
-        ...(spec.files ? { files: spec.files } : {}),
-      }),
-      scope: inboxScope,
-    });
+    addSet(
+      {
+        tools: inboxTools(inbox, {
+          ...(prefix ? { prefix } : {}),
+          ...(spec.files ? { files: spec.files } : {}),
+        }),
+        scope: inboxScope,
+      },
+      "inbox",
+    );
   }
-  for (const p of parts) sets.push(...(p.tools ?? []).map(setOf));
+  parts.forEach((p, i) => {
+    for (const set of (p.tools ?? []).map(setOf))
+      addSet(set, givers[i] ?? "plugin");
+  });
   if (skills && !nativeSkills)
-    sets.push({ tools: [skillReadTool(skills)], scope: () => ({}) });
+    addSet({ tools: [skillReadTool(skills)], scope: () => ({}) }, "skills");
   if (theEngine.tools)
-    sets.push({
-      tools: theEngine.tools,
-      scope: (t) => ({ conversation: t.conversation }),
-    });
+    addSet(
+      {
+        tools: theEngine.tools,
+        scope: (t) => ({ conversation: t.conversation }),
+      },
+      "context",
+    );
 
   // The one call path: scope, policies, approval, events.
   const policies: ToolPolicy<TurnScope>[] = [
@@ -390,6 +419,7 @@ export async function assemble(
     : undefined;
   const onEvent = (e: ToolEvent) => {
     const t = spec.turn();
+    quiet(() => watch.tool(e, t));
     quiet(() => kit.calls?.onEvent?.(e, t));
     for (const o of toolObservers) quiet(() => o(e, t));
   };
@@ -403,15 +433,29 @@ export async function assemble(
       const result = fail("denied", "no turn is running for this call");
       return Promise.resolve({ result, text: resultText(result) });
     }
-    return invoke(tool, input, {
+    // The text the runtime reads for this call, for telemetry that keeps it.
+    let outer: string | undefined;
+    const out = invoke(tool, input, {
       scope: turn,
       ...(o.signal ? { signal: o.signal } : {}),
       ...(o.callId ? { callId: o.callId } : {}),
       policies,
       ...(ask ? { ask } : {}),
-      onEvent,
+      onEvent: watch.awaitsOutput()
+        ? (e) => {
+            if (e.kind === "started" && !e.parent) outer ??= e.id;
+            onEvent(e);
+          }
+        : onEvent,
       ...(kit.now ? { now: () => now().getTime() } : {}),
     });
+    return watch.awaitsOutput()
+      ? out.then((r) => {
+          if (outer !== undefined)
+            quiet(() => watch.output(outer as string, r.text));
+          return r;
+        })
+      : out;
   };
 
   let catalog: Catalog<TurnScope> | null = null;
@@ -421,6 +465,7 @@ export async function assemble(
     const always: Tool<TurnScope>[] = [];
     const discover: Tool<TurnScope>[] = [];
     const all = new Map<string, Tool<TurnScope>>();
+    const surface: SurfaceTool[] = [];
     for (const set of sets)
       for (const tool of typeof set.tools === "function"
         ? set.tools()
@@ -429,10 +474,10 @@ export async function assemble(
           throw new Error(`two tools are named ${tool.name}`);
         const t = scoped(tool, set, receipts);
         all.set(tool.name, t);
-        ((set.exposure ?? kitDefaults.toolSet.exposure) === "discover"
-          ? discover
-          : always
-        ).push(t);
+        const exposure = set.exposure ?? kitDefaults.toolSet.exposure;
+        (exposure === "discover" ? discover : always).push(t);
+        if (watch.on)
+          surface.push(surfaceOf(tool, setFrom.get(set) ?? "host", exposure));
       }
     if (discover.length && !catalog)
       catalog = toolCatalog({ ...kit.calls?.catalog, discover });
@@ -441,7 +486,9 @@ export async function assemble(
     for (const t of catalog?.tools() ?? []) {
       if (all.has(t.name)) throw new Error(`two tools are named ${t.name}`);
       all.set(t.name, t);
+      if (watch.on) surface.push(surfaceOf(t, "catalog", "always"));
     }
+    if (watch.on) quiet(() => watch.surface(surface));
     every = all;
     bound = exposed.map((tool) => ({
       tool: tool as Tool<unknown>,
@@ -473,9 +520,13 @@ export async function assemble(
   const answer = attached.answer?.bind(attached);
   const describe = attached.describe?.bind(attached);
   const answerQuestion = attached.answerQuestion?.bind(attached);
+  const driver = attached.driver(theEngine);
+  const unmodel = watch.on
+    ? driver.events((e) => quiet(() => watch.driver(e)))
+    : () => undefined;
   return {
     engine: theEngine,
-    driver: attached.driver(theEngine),
+    driver,
     source: inboxCtx,
     tools: () => bound,
     classify: (item) => {
@@ -496,14 +547,17 @@ export async function assemble(
     ...(answerQuestion ? { answerQuestion } : {}),
     ...(screens[0] ? { screen: screens[0] } : {}),
     observeRun: (e) => {
+      quiet(() => watch.run(e));
       for (const o of runObservers) quiet(() => o(e));
     },
+    bindRun: (r) => watch.bind(r),
     async start() {
       for (const p of parts) await p.start?.();
     },
     async close() {
       closing.abort();
       unwatch();
+      unmodel();
       for (const p of [...parts].reverse())
         await p.close?.().catch(() => undefined);
       await attached.close();
@@ -726,6 +780,7 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
     ...(o.now ? { now: () => (o.now as () => Date)().getTime() } : {}),
   });
   run = theRun;
+  a.bindRun(theRun);
   for (const [name, task] of waiting.splice(0)) theRun.background(name, task);
   const unobserve = theRun.on((e) => a.observeRun(e));
   const answer = async (requestId: string, decision: RuntimeDecision) => {

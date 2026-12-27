@@ -283,6 +283,50 @@ const callTool = async (
   return (await invoke(tool, args, { scope: { attribution } })).result;
 };
 
+describe("tool view facts", () => {
+  test("each call tells its key, version, hits or why it failed, never the text", async () => {
+    const space = openMemory({ store: createMemoryStore() });
+    const tools = new Map(memoryTools(space).map((t) => [t.name, t]));
+    const facts = async (name: string, args: Record<string, unknown>) => {
+      let got: unknown;
+      const tool = tools.get(name);
+      if (!tool) throw new Error(name);
+      await invoke(tool, args, {
+        scope: { attribution: turn("t1") },
+        onEvent: (e) => {
+          if (e.kind === "ended") got = e.facts;
+        },
+      });
+      return got;
+    };
+    expect(
+      await facts("memory_write", { key: "MEMORY.md", content: "- tea\n" }),
+    ).toEqual({ key: "MEMORY.md", version: 1 });
+    expect(await facts("memory_read", { key: "MEMORY.md" })).toEqual({
+      key: "MEMORY.md",
+      version: 1,
+    });
+    expect(
+      await facts("memory_write", {
+        key: "MEMORY.md",
+        content: "x",
+        version: 0,
+      }),
+    ).toEqual({ key: "MEMORY.md", current: 1 });
+    expect(
+      await facts("memory_edit", { key: "MEMORY.md", old: "coffee", new: "x" }),
+    ).toEqual({ key: "MEMORY.md", reason: "old_not_found" });
+    expect(await facts("memory_list", {})).toEqual({ count: 1 });
+    expect(await facts("memory_search", { q: "tea" })).toEqual({
+      hits: 1,
+      keys: ["MEMORY.md"],
+    });
+    expect(await facts("memory_read", { key: "notes/none.md" })).toEqual({
+      key: "notes/none.md",
+    });
+  });
+});
+
 describe("tool view", () => {
   test("list, read, write with versions, edit, delete, search", async () => {
     const space = openMemory({ store: createMemoryStore() });

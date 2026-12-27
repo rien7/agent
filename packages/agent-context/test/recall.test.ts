@@ -287,6 +287,35 @@ describe("conversations", () => {
       error: { code: "not_found" },
     });
 
+    // Each call's facts: what it looked for and found, no text.
+    const facts = async (tool: ContextTool, args: Record<string, unknown>) => {
+      let got: unknown;
+      await invoke(tool, args, {
+        scope: { conversation: "b" },
+        onEvent: (e) => {
+          if (e.kind === "ended") got = e.facts;
+        },
+      });
+      return got;
+    };
+    expect(
+      await facts(search, { query: "青岛", scope: "all", sort: "time" }),
+    ).toEqual({
+      hits: 2,
+      scope: "all",
+      refs: [`chat:message/${id(2)}`, `chat:message/${id(1)}`],
+    });
+    expect(await facts(read, { ref: `chat:message/${id(2)}` })).toEqual({
+      ref: `chat:message/${id(2)}`,
+      found: true,
+      messages: 3,
+    });
+    expect(await facts(resolve, { ref: "m:9999999999" })).toEqual({
+      ref: "m:9999999999",
+      found: false,
+      reason: "not_found",
+    });
+
     // A new message is found after the next sync.
     a.data.get("b")?.push(message("b", 6, "person", "青岛的发票也算进去"));
     await syncIndex(index, conversationCorpus(a));

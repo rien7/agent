@@ -286,11 +286,20 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
           });
           await w.start();
           workers.set(task.id, w);
+          // Where to find the worker's own traces: its agent and conversation.
+          const facts = {
+            task: task.id,
+            worker: task.worker,
+            conversation,
+            ...(task.profile === undefined ? {} : { profile: task.profile }),
+          };
+          ctx.telemetry.point("worker", { ...facts, state: "started" });
           return {
             stop: () => w.run.stop(),
             close: async () => {
               workers.delete(task.id);
               await w.close();
+              ctx.telemetry.point("worker", { ...facts, state: "closed" });
             },
           };
         },

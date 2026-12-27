@@ -29,12 +29,20 @@ import type {
 } from "@rien7/agent-inbox";
 import type {
   Driver,
+  Run,
   RunEvent,
   RunOptions,
   Screen,
   TurnPolicy,
   WakeClass,
 } from "@rien7/agent-run";
+import type {
+  Attrs,
+  BlobRef,
+  ContentLevel,
+  SpanRef,
+  SpanStatus,
+} from "@rien7/agent-telemetry";
 import type {
   AskAnswer,
   CallInfo,
@@ -279,6 +287,28 @@ export interface Observers {
   tool?(event: ToolEvent, turn: TurnScope | null): void;
 }
 
+/** A span a plugin began; `end` it once. */
+export interface PluginSpan {
+  readonly ref: SpanRef;
+  point(type: string, attrs?: Attrs): void;
+  end(o?: { status?: SpanStatus; error?: string; attrs?: Attrs }): void;
+}
+
+/**
+ * A plugin's telemetry: facts it records about its own work. Types are
+ * prefixed with the plugin's name (`memory.upkeep`); a point or span goes
+ * into the agent's running turn, else its running idle work, else stands
+ * alone. Without the kit's `telemetry` nothing is recorded.
+ */
+export interface PluginTelemetry {
+  /** What the host keeps besides facts. */
+  readonly content: ContentLevel;
+  point(type: string, attrs?: Attrs): void;
+  span(type: string, name: string, attrs?: Attrs): PluginSpan;
+  /** Keep a text as a blob (only at `full`). */
+  blob(text: string): BlobRef | undefined;
+}
+
 /** What a plugin gets: the agent it is installed in, and ways to build more. */
 export interface PluginContext {
   agent: string;
@@ -300,6 +330,8 @@ export interface PluginContext {
   toolsChanged(): Promise<void>;
   /** Aborts when the agent closes. */
   signal: AbortSignal;
+  /** Facts about the plugin's own work, for the kit's telemetry. */
+  telemetry: PluginTelemetry;
   /** The kit's approve, if any (to route a spawned agent's). */
   approve?: Approve;
   /** Another agent on the same kit (stores, runtime, policies, approve): a crew's worker, say. Not started. */
@@ -414,8 +446,10 @@ export interface Assembled {
   answer?(requestId: string, decision: RuntimeDecision): Promise<void>;
   describe?(requestId: string): Promise<RuntimeAsk | null>;
   answerQuestion?(requestId: string, answer: QuestionAnswer): Promise<void>;
-  /** Tell the plugins' run observers. */
+  /** Tell the plugins' run observers (and the kit's telemetry). */
   observeRun(event: RunEvent): void;
+  /** The run that drives these parts, for the kit's telemetry. */
+  bindRun(run: Run): void;
   start(): Promise<void>;
   close(): Promise<void>;
 }

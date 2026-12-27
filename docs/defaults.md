@@ -259,6 +259,12 @@ Every value a package uses when an option is not given, by package. Each package
 | `trace` | `true` | The runtime trace as opening context. |
 | `receipts` | `true` | Receipts for writes, so a resumed turn does not do them again. |
 
+### `telemetry`: The kit's telemetry (`KitOptions.telemetry`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `turns` | `50` | Recent turns remembered per agent, so a resend joins its trace and a follow-up links to its turn. |
+
 ### `receipts`: `createReceipts`.
 
 | Key | Default | What |
@@ -602,6 +608,29 @@ Every value a package uses when an option is not given, by package. Each package
 | Key | Default | What |
 | --- | --- | --- |
 | `on` | `["question", "done", "failed"]` | Worker reports that wake the lead now. |
+
+## @rien7/agent-telemetry: `telemetryDefaults`
+
+### `telemetry`: `createTelemetry` (`TelemetryOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `content` | `"none"` | What is kept besides facts: `none` (facts only), `masked` (masked inputs and one-line summaries), `full` (texts as blobs). |
+
+### `kv`: `kvSink` and `memorySink` (`KvSinkOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `keep` | `200` | Traces kept; older ones are deleted. |
+| `maxEvents` | `2000` | Events kept per trace; later ones are counted as dropped. |
+
+### `otlp`: `otlpSink` (`OtlpSinkOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `service` | `"agent"` | `service.name` of the resource. |
+| `batch` | `128` | Spans per request. |
+| `openSpans` | `10_000` | Spans begun and not ended that are held; past it the oldest are let go. |
 
 ## @rien7/agent-tools: `toolDefaults`
 

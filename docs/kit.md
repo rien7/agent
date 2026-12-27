@@ -109,6 +109,7 @@ interface AgentPlugin { name: string; requires?: string[]; setup(ctx: PluginCont
 | `background(name, task)` | idle-time work: the run gives way to a turn (`task(signal)` is aborted) |
 | `toolsChanged()` | read the tool sets again |
 | `signal` | aborts at close |
+| `telemetry` | facts about its own work for the kit's telemetry: `point(type, attrs)`, `span(type, name, attrs)` (`point`, `end`), `blob(text)`, `content`. Types get the plugin's name as a prefix. A record goes into the running turn, else the running idle work, else stands alone. Without `KitOptions.telemetry` it does nothing |
 | `spawn(options)` | another agent on the same kit (stores, runtime, kv, tool policies, `approve`), not started; `runtime` may be its own. A crew's workers are spawned agents |
 
 `PluginParts`, every part optional: the capabilities above, and
@@ -202,7 +203,7 @@ INSTRUCTIONS.md
 - A server that goes away is connected to again at the next call; the call that failed is not repeated, since it may have run. `onStderr` receives a stdio server's stderr; without it, stderr is dropped.
 - In server specs `${PLUGIN_ROOT}` (and `${CLAUDE_PLUGIN_ROOT}`) is the plugin's directory. `${VAR}` and `${VAR:-default}` come from `env` (default the process's). A missing value fails at load. Of the URL transports, only streamable HTTP is supported.
 - **The kit serves a plugin's MCP tools itself.** At assembly it connects to each server as a client and turns each tool into a kit tool, so policies, approvals, receipts and the journal apply to them. A tool's effect comes from the server's annotations: `readOnlyHint` → read, `destructiveHint` → destructive, anything else → write. `effects: { <server>: { <tool>: effect } }` overrides them. `idempotentHint` is kept, and a tool is `external` unless the server says `openWorldHint: false`. The server checks the input; the kit only checks that it is an object. A server's error result reaches the model as `internal` / `fix_input`; a broken connection is `unavailable`. Each agent connects on its own, and the tools are listed once, at connection.
-- `mcpPlugin(name, servers)` does the same for servers given in code (tools named `<server>-<tool>`). `connectMcp(spec, { prefix?, effects?, only?, cwd? })` is the connection under both.
+- `mcpPlugin(name, servers)` does the same for servers given in code (tools named `<server>-<tool>`). `connectMcp(spec, { prefix?, effects?, only?, cwd?, onEvent? })` is the connection under both. `onEvent` gets the connection's facts (`McpEvent`): `connected` (its tools, how long it took), `closed`, `reconnected`, `reconnect_failed`, and `stderr` (how much). Both plugins record them as telemetry.
 - This needs `@modelcontextprotocol/sdk` (an optional peer). To hand a server to the runtime instead, outside the call path, use `mcp`.
 
 ## Persistence
@@ -225,6 +226,10 @@ Not kept, since it ends with the process: the runtime's session, a runtime's wai
 
 The `journal()` plugin keeps the newest 50 turns (`keep`) in its kv. Each `TurnJournal` records why the turn ran (`reason`, `focus`, `parent`, a follow-up's `note`), its steps (tool calls with outcome, masked summary and time; notices; approvals; stalls; recoveries), how it ended (`outcome`, `failure`, `why`, `next`), `ms` and `usage`. A resend adds to the same record. `list({ limit? })` returns the newest first, and `get(turn)` returns one record. `screens({ limit? })` gives the screenings between turns, newest first (see "Screening" in `run.md`). It holds no model text, which is the runtime's own record. `judgeScreen({ judge, instructions, store?, … })` (`/screen`) is the screen without the plugin, for `run: { screen }`.
 
+## Telemetry
+
+`createAgent({ telemetry: createTelemetry({ sinks, content?, blobs? }) })` (`@rien7/agent-telemetry`) records every participant's facts: the agent and the workers it spawns. Each turn is a trace. It holds the context the turn was sent with (each block's level, what was lowered or skipped), its model calls, its tool calls (kit, MCP and the runtime's own, nested by parent, with each tool's own `facts`), notices, approvals and the idle decision after it. Idle work is a span of its own, and the tools a session carries are a point whenever they change. Plugins add their own through `ctx.telemetry` (`memory` its hints and upkeep jobs, `crew` its workers, MCP plugins their connections). Content is off by default: `masked` adds masked inputs and summaries, `full` adds texts as blobs. Without `telemetry` nothing is recorded. The details are in `telemetry.md`.
+
 ## Files
 
 `files: InboxFiles` is the host's say over files, and both members are optional:
@@ -242,12 +247,12 @@ const agent = await createAgent({
   id, inbox, runtime, conversation?, plugins?, chat?,
   instructions?, skills?, tools?, mcp?, deny?, sources?, resolvers?,  // capabilities, before the plugins'
   inboxTools?, files?, recall?, trace?, store?, contextStore?, index?, kv?, runStore?,
-  calls?: { policies?, onEvent?, catalog? }, toolPolicies?, approve?,
+  calls?: { policies?, onEvent?, catalog? }, toolPolicies?, approve?, telemetry?,
   meta?, wake?, turnPolicies?, run?, now?,
 })
 agent.start() / close() / call(name, input) / tools() / answer(id, decision) / run / engine / on(listener)
 
-assemble(kit, spec)   // the parts without a run: { engine, driver, source, tools(), classify, turnPolicies, call, answer?, observeRun, start, close }
+assemble(kit, spec)   // the parts without a run: { engine, driver, source, tools(), classify, turnPolicies, call, answer?, observeRun, bindRun, start, close }
 ```
 
 `turnPolicies` come after the plugins' (always first); the default is an answer reminder and transient retries.

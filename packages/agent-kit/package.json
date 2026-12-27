@@ -22,6 +22,7 @@
     "@rien7/agent-inbox": "workspace:*",
     "@rien7/agent-index": "workspace:*",
     "@rien7/agent-run": "workspace:*",
+    "@rien7/agent-telemetry": "workspace:*",
     "@rien7/agent-tools": "workspace:*"
   },
   "peerDependencies": {

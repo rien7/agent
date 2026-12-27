@@ -1,0 +1,190 @@
+/**
+ * Spans as OTLP/JSON (`ExportTraceServiceRequest`), so any OpenTelemetry
+ * collector or backend can take them. Every fact goes as `agent.<key>`
+ * (objects and mixed arrays as JSON text); the kit's turn, model and tool
+ * spans also carry the GenAI conventions' names:
+ *
+ * | type | span name | `gen_ai.operation.name` | also |
+ * | --- | --- | --- | --- |
+ * | `turn` | `invoke_agent <agent>` | `invoke_agent` | `gen_ai.agent.name`, `gen_ai.conversation.id`, usage |
+ * | `model` | `chat <model>` | `chat` | `gen_ai.request.model`, `gen_ai.provider.name`, `gen_ai.response.finish_reasons`, usage |
+ * | `tool` | `execute_tool <tool>` | `execute_tool` | `gen_ai.tool.name`, `gen_ai.tool.call.id` |
+ *
+ * Usage is read from `tokens.input` / `tokens.output`. A point inside a
+ * span is a span event; a point on its own is a span of no duration. Ids
+ * must be hex (32 for traces, 16 for spans), as `createTelemetry` makes them.
+ *
+ * Pure: no IO.
+ */
+
+import type { SpanNode } from "./tree.ts";
+import { type PointEvent, spanTypes, type Value } from "./types.ts";
+
+type AnyValue =
+  | { stringValue: string }
+  | { boolValue: boolean }
+  | { intValue: string }
+  | { doubleValue: number }
+  | { arrayValue: { values: AnyValue[] } };
+
+export interface OtlpKeyValue {
+  key: string;
+  value: AnyValue;
+}
+
+export interface OtlpSpan {
+  traceId: string;
+  spanId: string;
+  parentSpanId?: string;
+  name: string;
+  /** 1 internal, 3 client. */
+  kind: number;
+  startTimeUnixNano: string;
+  endTimeUnixNano: string;
+  attributes: OtlpKeyValue[];
+  events: { timeUnixNano: string; name: string; attributes: OtlpKeyValue[] }[];
+  links: { traceId: string; spanId: string }[];
+  /** 0 unset, 2 error. */
+  status: { code: number; message?: string };
+}
+
+export interface OtlpRequest {
+  resourceSpans: {
+    resource: { attributes: OtlpKeyValue[] };
+    scopeSpans: { scope: { name: string }; spans: OtlpSpan[] }[];
+  }[];
+}
+
+const nanos = (iso: string) =>
+  (BigInt(Date.parse(iso)) * 1_000_000n).toString();
+
+function anyValue(v: Value): AnyValue {
+  if (typeof v === "string") return { stringValue: v };
+  if (typeof v === "boolean") return { boolValue: v };
+  if (typeof v === "number")
+    return Number.isInteger(v) ? { intValue: String(v) } : { doubleValue: v };
+  if (Array.isArray(v) && v.every((x) => typeof x === "string"))
+    return { arrayValue: { values: v.map((x) => ({ stringValue: x })) } };
+  return { stringValue: JSON.stringify(v) };
+}
+
+const kv = (key: string, v: Value | undefined): OtlpKeyValue[] =>
+  v === undefined || v === null ? [] : [{ key, value: anyValue(v) }];
+
+const facts = (attrs: Readonly<Record<string, Value>>) =>
+  Object.entries(attrs).flatMap(([k, v]) => kv(`agent.${k}`, v));
+
+const str = (v: Value | undefined) => (typeof v === "string" ? v : undefined);
+
+function usage(attrs: Readonly<Record<string, Value>>): OtlpKeyValue[] {
+  return [
+    ...kv("gen_ai.usage.input_tokens", attrs["tokens.input"]),
+    ...kv("gen_ai.usage.output_tokens", attrs["tokens.output"]),
+  ];
+}
+
+/** One ended span as an OTLP span. */
+export function otlpSpan(node: SpanNode): OtlpSpan {
+  const a = node.attrs;
+  let name = node.type === node.name ? node.type : `${node.type} ${node.name}`;
+  let kind = 1;
+  const gen: OtlpKeyValue[] = [];
+  if (node.type === spanTypes.turn) {
+    name = `invoke_agent ${node.agent ?? node.name}`;
+    gen.push(
+      ...kv("gen_ai.operation.name", "invoke_agent"),
+      ...kv("gen_ai.agent.name", node.agent),
+      ...kv("gen_ai.conversation.id", str(a.conversation)),
+      ...usage(a),
+    );
+  } else if (node.type === spanTypes.model) {
+    name = `chat ${node.name}`;
+    kind = 3;
+    gen.push(
+      ...kv("gen_ai.operation.name", "chat"),
+      ...kv("gen_ai.request.model", node.name),
+      ...kv("gen_ai.provider.name", str(a.provider)),
+      ...kv(
+        "gen_ai.response.finish_reasons",
+        str(a.stop) ? [str(a.stop) as string] : undefined,
+      ),
+      ...usage(a),
+    );
+  } else if (node.type === spanTypes.tool) {
+    name = `execute_tool ${node.name}`;
+    gen.push(
+      ...kv("gen_ai.operation.name", "execute_tool"),
+      ...kv("gen_ai.tool.name", node.name),
+      ...kv("gen_ai.tool.call.id", str(a.call)),
+    );
+  }
+  if (node.agent && node.type !== spanTypes.turn)
+    gen.push(...kv("gen_ai.agent.name", node.agent));
+  const error = node.status === "error" || node.status === "aborted";
+  return {
+    traceId: node.trace,
+    spanId: node.span,
+    ...(node.parent ? { parentSpanId: node.parent } : {}),
+    name,
+    kind,
+    startTimeUnixNano: nanos(node.start),
+    endTimeUnixNano: nanos(node.end ?? node.start),
+    attributes: [
+      ...gen,
+      ...kv("agent.type", node.type),
+      ...(error ? kv("error.type", str(a.outcome) ?? node.status) : []),
+      ...facts(a),
+    ],
+    events: node.points.map((p) => ({
+      timeUnixNano: nanos(p.at),
+      name: p.type,
+      attributes: facts(p.attrs),
+    })),
+    links: (node.links ?? []).map((l) => ({
+      traceId: l.trace,
+      spanId: l.span,
+    })),
+    status: error
+      ? {
+          code: 2,
+          ...(node.error ? { message: node.error } : {}),
+        }
+      : { code: 0 },
+  };
+}
+
+/** A point on its own, as a span of no duration. */
+export function otlpPoint(p: PointEvent): OtlpSpan {
+  return otlpSpan({
+    trace: p.trace,
+    span: p.id,
+    type: p.type,
+    name: p.type,
+    ...(p.agent ? { agent: p.agent } : {}),
+    start: p.at,
+    end: p.at,
+    status: "ok",
+    attrs: p.attrs,
+    points: [],
+    children: [],
+  });
+}
+
+export function otlpRequest(
+  spans: readonly OtlpSpan[],
+  o: { service: string; scope?: string },
+): OtlpRequest {
+  return {
+    resourceSpans: [
+      {
+        resource: { attributes: kv("service.name", o.service) },
+        scopeSpans: [
+          {
+            scope: { name: o.scope ?? "@rien7/agent-telemetry" },
+            spans: [...spans],
+          },
+        ],
+      },
+    ],
+  };
+}

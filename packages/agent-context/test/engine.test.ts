@@ -379,6 +379,7 @@ describe("engine: references and recall", () => {
   test("tools exist with resolvers or recall; refs go short; lowered blocks stay retrievable; recall syncs at idle", async () => {
     const a = archive();
     const index = createMemoryIndex();
+    const told: import("../src/engine.ts").ContextEvent[] = [];
     const host = scriptedHost({ opening: { mode: "append" }, window: 128_000 });
     const engine = createContext({
       host,
@@ -389,6 +390,7 @@ describe("engine: references and recall", () => {
       ],
       recall: { index, archive: a },
       aliases: { m: "chat:message" },
+      observe: (e) => told.push(e),
     });
     expect(engine.tools?.map((t) => t.name)).toEqual([
       "context_resolve",
@@ -419,6 +421,21 @@ describe("engine: references and recall", () => {
     const hits = await index.search({ text: "青岛", limit: 5 });
     expect(hits.map((h) => h.chunkId)).toEqual([uuid]);
     expect(await engine.sync()).toEqual({ upserted: [], removed: [] });
+    // A sync that changed something is told; one that did not is not.
+    expect(told.filter((e) => e.kind === "synced")).toEqual([
+      { kind: "synced", at: expect.any(String), upserted: 1, removed: 0 },
+    ]);
+    const sent = told.find((e) => e.kind === "sent");
+    expect(sent?.kind === "sent" && sent.pack?.omitted).toEqual([
+      {
+        id: "quote.msg",
+        source: "quote",
+        delivery: "turn",
+        level: "summary",
+        retrievable: true,
+        ref: "m:0000000042",
+      },
+    ]);
   });
 
   test("without resolvers there are no tools, and a lowered block is not held", async () => {
@@ -489,5 +506,140 @@ describe("a recorded session this process does not hold", () => {
       expect(sent).toBe(second.opens[0]?.session as string);
     }
     expect(await b.session("c")).toBe(sent as string);
+  });
+});
+
+describe("engine: observe", () => {
+  const watched = () => {
+    const events: import("../src/engine.ts").ContextEvent[] = [];
+    const s = setup(undefined, { observe: (e) => events.push(e) });
+    return { ...s, events, kinds: () => events.map((e) => e.kind) };
+  };
+
+  test("opening and sends say what was packed, skipped and sent", async () => {
+    const { say, state, events } = watched();
+    await say("m1", "a");
+    const opened = events.find((e) => e.kind === "opened");
+    expect(opened).toMatchObject({
+      conversation: "c",
+      session: "s1",
+      reason: "new",
+      warm: false,
+      trigger: "m1",
+      plan: "option",
+      failed: [],
+    });
+    if (opened?.kind !== "opened") throw new Error("no opening");
+    expect(opened.pack.placed).toEqual([
+      expect.objectContaining({
+        id: "memory.index",
+        source: "memory",
+        delivery: "stable",
+        level: "full",
+        text: "- likes tea",
+      }),
+    ]);
+    expect(opened.text).toContain("- likes tea");
+    const first = events.find((e) => e.kind === "sent");
+    expect(first).toMatchObject({
+      messageId: "m1",
+      replayed: false,
+      opening: false,
+      images: 0,
+      failed: [],
+    });
+    if (first?.kind !== "sent") throw new Error("no send");
+    expect(first.pack?.placed.map((p) => p.id)).toEqual(["clock.now"]);
+    expect(first.text.endsWith("a")).toBe(true);
+    expect(first.budget?.turn).toBeGreaterThan(0);
+
+    state.memory = "- likes tea\n- lives by the sea";
+    state.memoryFails = false;
+    await say("m2", "b");
+    const second = events.filter((e) => e.kind === "sent")[1];
+    if (second?.kind !== "sent") throw new Error("no second send");
+    expect(second.pack?.unchanged).toEqual(["clock.now"]);
+    expect(second.drift).toMatchObject({ changes: 1, sent: true });
+  });
+
+  test("a failed source, a replay and compactions are told", async () => {
+    const { engine, host, state, events } = watched();
+    await engine.send("c", { id: "m1", text: "hi" });
+    await engine.send("c", { id: "m1", text: "hi" });
+    const replay = events.filter((e) => e.kind === "sent")[1];
+    expect(replay).toMatchObject({ replayed: true, pack: null });
+    state.memoryFails = true;
+    await engine.send("c", { id: "m2", text: "x" });
+    const failed = events.filter((e) => e.kind === "sent")[2];
+    expect(failed).toMatchObject({
+      failed: [{ source: "memory", error: "memory offline" }],
+    });
+    host.sink("s1").compacted();
+    await settle();
+    expect(events.at(-1)).toMatchObject({ kind: "compacted", session: "s1" });
+  });
+
+  test("idle decisions, recycles and failed openings are told", async () => {
+    const { engine, host, state, events } = watched();
+    await engine.send("c", { id: "m1", text: "hi" });
+    await engine.idle("c", { kind: "turn_end", queued: false });
+    expect(events.find((e) => e.kind === "decided")).toMatchObject({
+      event: "turn_end",
+      decision: { action: "none" },
+      outcome: "none",
+      session: "s1",
+      next: "s1",
+    });
+    state.memoryFails = true;
+    await engine.recycle("c", "switch");
+    expect(events.filter((e) => e.kind === "open_failed")[0]).toMatchObject({
+      reason: "recycle",
+      failed: [{ source: "memory", error: "memory offline" }],
+    });
+    expect(events.at(-1)).toMatchObject({
+      kind: "decided",
+      event: "host",
+      outcome: "failed",
+    });
+    state.memoryFails = false;
+    host.failNextOpen("no room");
+    await engine.recycle("c", "switch");
+    expect(events.filter((e) => e.kind === "open_failed")[1]).toMatchObject({
+      failed: "no room",
+    });
+    await engine.recycle("c", "switch");
+    expect(events.filter((e) => e.kind === "opened").at(-1)).toMatchObject({
+      reason: "recycle",
+      warm: true,
+      previous: "s1",
+    });
+    expect(events.at(-1)).toMatchObject({
+      kind: "decided",
+      outcome: "done",
+      session: "s1",
+      next: "s2",
+    });
+  });
+
+  test("runtime events are told as recorded; a throwing observer changes nothing", async () => {
+    const events: import("../src/engine.ts").ContextEvent[] = [];
+    const { engine, host } = setup(undefined, {
+      observe: (e) => {
+        events.push(e);
+        throw new Error("observer down");
+      },
+    });
+    const r = await engine.send("c", { id: "m1", text: "hi" });
+    expect(r.session).toBe("s1");
+    host
+      .sink("s1")
+      .record({ kind: "tool_started", at: "t", callId: "x", tool: "Read" });
+    await settle();
+    expect(events.at(-1)).toMatchObject({
+      kind: "recorded",
+      session: "s1",
+      event: { kind: "tool_started", callId: "x", tool: "Read" },
+    });
+    expect((await engine.trace("c"))?.open.x?.tool).toBe("Read");
   });
 });

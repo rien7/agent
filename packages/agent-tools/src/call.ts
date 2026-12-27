@@ -9,6 +9,7 @@ import { maskTokens, redact, summary } from "./redact.ts";
 import {
   type ErrorCode,
   fail,
+  type Retry,
   resultText,
   ToolFailure,
   type ToolResult,
@@ -16,6 +17,7 @@ import {
 import {
   DEFAULT_MAX_CHARS,
   DEFAULT_TIMEOUT_MS,
+  type Facts,
   type Tool,
   type ToolContext,
 } from "./tool.ts";
@@ -56,9 +58,21 @@ export type ToolEvent =
       parent?: string;
       tool: string;
       outcome: "ok" | ErrorCode;
+      /** A failure's retry hint. */
+      retry?: Retry;
+      /** `invalid_input`: the paths that were wrong (no values). */
+      issues?: string[];
+      /** The policy that denied or held the call. */
+      policy?: string;
+      /** What the host's ask answered, when a hold was asked. */
+      asked?: "allow" | "deny" | "pending";
       /** One masked line of what the model read. */
       summary: string;
       chars: number;
+      /** Most characters the model may read (`maxChars`). */
+      maxChars: number;
+      /** The tool's own facts about the call (`Tool.observe`). */
+      facts?: Facts;
       ms: number;
       at: number;
     };
@@ -105,19 +119,18 @@ export async function invoke<S>(
     at: started,
   });
 
+  let asked: "allow" | "deny" | "pending" | undefined;
+  /** The policy that denied or held it. */
+  let by: string | undefined;
+  const maxChars = tool.maxChars ?? DEFAULT_MAX_CHARS;
   const result = await run();
   const text = resultText(result);
   const final =
-    result.ok && text.length > (tool.maxChars ?? DEFAULT_MAX_CHARS)
+    result.ok && text.length > maxChars
       ? fail(
           "too_large",
-          `the result is ${text.length} characters, over ${tool.maxChars ?? DEFAULT_MAX_CHARS}; ask for less (a narrower query, a smaller limit, a page)`,
-          {
-            details: {
-              chars: text.length,
-              max: tool.maxChars ?? DEFAULT_MAX_CHARS,
-            },
-          },
+          `the result is ${text.length} characters, over ${maxChars}; ask for less (a narrower query, a smaller limit, a page)`,
+          { details: { chars: text.length, max: maxChars } },
         )
       : result;
   const finalText = final === result ? text : resultText(final);
@@ -134,17 +147,38 @@ export async function invoke<S>(
       // A failing observer does not change the outcome.
     }
   }
-  o.onEvent?.({
-    kind: "ended",
-    id,
-    ...(o.parent ? { parent: o.parent } : {}),
-    tool: tool.name,
-    outcome: final.ok ? "ok" : final.error.code,
-    summary: summary(maskTokens(finalText), 120),
-    chars: finalText.length,
-    ms: now() - started,
-    at: now(),
-  });
+  if (o.onEvent) {
+    let facts: Facts | undefined;
+    try {
+      facts = tool.observe?.(masked, final);
+    } catch {
+      // A failing observe gives no facts.
+    }
+    const policy =
+      !final.ok &&
+      (final.error.code === "denied" || final.error.code === "held")
+        ? by
+        : undefined;
+    o.onEvent({
+      kind: "ended",
+      id,
+      ...(o.parent ? { parent: o.parent } : {}),
+      tool: tool.name,
+      outcome: final.ok ? "ok" : final.error.code,
+      ...(final.ok ? {} : { retry: final.error.retry }),
+      ...(!final.ok && final.error.issues
+        ? { issues: final.error.issues.map((i) => i.path) }
+        : {}),
+      ...(policy ? { policy } : {}),
+      ...(asked ? { asked } : {}),
+      summary: summary(maskTokens(finalText), 120),
+      chars: finalText.length,
+      maxChars,
+      ...(facts ? { facts } : {}),
+      ms: now() - started,
+      at: now(),
+    });
+  }
   return { result: final, text: finalText };
 
   async function run(): Promise<ToolResult> {
@@ -176,11 +210,14 @@ export async function invoke<S>(
       } catch (e) {
         return fail("internal", `policy ${p.id} failed: ${message(e)}`);
       }
-      if ("deny" in v)
+      if ("deny" in v) {
+        by = p.id;
         return fail("denied", v.deny, { details: { policy: p.id } });
+      }
       if ("hold" in v) holds.push({ id: p.id, hold: v.hold });
     }
     for (const { id: policy, hold } of holds) {
+      by = policy;
       if (!o.ask) return fail("held", hold.reason, { details: hold.details });
       let answer: AskAnswer;
       try {
@@ -196,6 +233,8 @@ export async function invoke<S>(
       } catch (e) {
         return fail("unavailable", `asking failed: ${message(e)}`);
       }
+      asked =
+        answer === "allow" || answer === "deny" ? answer : ("pending" as const);
       if (answer === "deny")
         return fail("denied", "the call was declined", {
           details: { policy },

@@ -12,6 +12,7 @@ import {
   connectMcp,
   loadPlugin,
   loadPlugins,
+  type McpEvent,
   mcpPlugin,
 } from "../src/external.ts";
 import { createAgent } from "../src/index.ts";
@@ -176,9 +177,10 @@ describe("external MCP tools", () => {
 describe("plugin directories", () => {
   test("a server that goes away is connected to again at the next call; its stderr is told", async () => {
     const said: string[] = [];
+    const events: McpEvent[] = [];
     const mcp = await connectMcp(
       { name: "fx", command: process.execPath, args: [SERVER] },
-      { onStderr: (t) => said.push(t) },
+      { onStderr: (t) => said.push(t), onEvent: (e) => events.push(e) },
     );
     try {
       const byName = Object.fromEntries(mcp.tools.map((t) => [t.name, t]));
@@ -197,6 +199,16 @@ describe("plugin directories", () => {
     } finally {
       await mcp.close();
     }
+    const kinds = events.map((e) => e.kind);
+    expect(kinds[0]).toBe("connected");
+    expect(events[0]).toMatchObject({
+      server: "fx",
+      tools: expect.arrayContaining(["echo", "crash"]),
+    });
+    expect(kinds).toContain("stderr");
+    expect(kinds).toContain("closed");
+    expect(kinds).toContain("reconnected");
+    expect(kinds.filter((k) => k === "closed").length).toBe(1);
   });
 
   test("a plugin with more than one server names its tools by server", async () => {

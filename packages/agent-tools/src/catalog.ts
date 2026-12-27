@@ -91,6 +91,15 @@ export function toolCatalog<S>(options: CatalogOptions<S>): Catalog<S> {
     input: s.object({ query: s.string().optional() }),
     effect: "read",
     idempotent: true,
+    observe: (_input, r) => {
+      if (!r.ok) return undefined;
+      const v = r.value as { tools: { name: string }[]; schemas: object };
+      return {
+        hits: v.tools.length,
+        names: v.tools.map((t) => t.name),
+        schemas: Object.keys(v.schemas),
+      };
+    },
     run: ({ query }) => {
       const scored = discover
         .map((t) => ({ t, score: rank(t, query ?? "") }))
@@ -124,6 +133,10 @@ export function toolCatalog<S>(options: CatalogOptions<S>): Catalog<S> {
     input: s.object({ name: s.string({ min: 1 }) }),
     effect: "read",
     idempotent: true,
+    observe: (input: { name?: unknown }, r) => ({
+      name: String(input.name ?? ""),
+      found: r.ok,
+    }),
     run: ({ name }) => {
       const t = find(name);
       if (!t) return fail("not_found", `no tool ${name}; search for it`);
@@ -145,6 +158,10 @@ export function toolCatalog<S>(options: CatalogOptions<S>): Catalog<S> {
     }),
     effect: "write",
     dispatches: true,
+    observe: (input: { name?: unknown }) => ({
+      name: String(input.name ?? ""),
+      found: discover.some((x) => x.name === input.name),
+    }),
     run: async ({ name, input }, ctx) => {
       const t = discover.find((x) => x.name === name);
       if (!t)

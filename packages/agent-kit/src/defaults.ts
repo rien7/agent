@@ -11,6 +11,11 @@ export const kitDefaults = {
     /** Receipts for writes, so a resumed turn does not do them again. */
     receipts: true,
   },
+  /** The kit's telemetry (`KitOptions.telemetry`). */
+  telemetry: {
+    /** Recent turns remembered per agent, so a resend joins its trace and a follow-up links to its turn. */
+    turns: 50,
+  },
   /** `createReceipts`. */
   receipts: {
     /** A done call's result is kept whole up to this size (as JSON); a bigger one keeps its text, cut to it. */
