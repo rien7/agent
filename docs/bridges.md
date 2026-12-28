@@ -1,6 +1,6 @@
 # Bridges
 
-Status: design agreed (2026-12-28). Built: the rename and the contract (decisions 1–8, 10), running bridges (11), `via`, `identify`, `deliver`, settling and waits (13–17), in `@rien7/agent/inbox`; waking for agents in `@rien7/agent/run`; `createAgent({ bridges })`, contacts and the rules for other agents (9, 12, 14, 18) in `@rien7/agent/kit`, `/contacts` and `/agent-peers`. Adapters for particular platforms wait until the interface has settled.
+Status: design agreed (2026-12-28). Built: the rename and the contract (decisions 1–8, 10), running bridges (11), `via`, `identify`, `deliver`, settling and waits (13–17), our read receipts (18), in `@rien7/agent/inbox`; waking for agents in `@rien7/agent/run`; `createAgent({ bridges })`, contacts and the rules for other agents (9, 12, 14, 18) in `@rien7/agent/kit`, `/contacts` and `/agent-peers`; the bridge protocol in `@rien7/agent/bridges/protocol` (as built: `bridge-protocol.md`). Adapters for particular platforms wait until the interface has settled.
 
 ## Problem
 
@@ -35,6 +35,8 @@ The inbox already keeps the conversation as one record and syncs it with outside
      send(target: BridgeTarget, part: OutPart, options: { key: string }): Promise<{ externalId: string }>;
      edit?(target: BridgeTarget, externalIds: readonly string[], parts: readonly OutPart[]): Promise<void>;
      retract?(target: BridgeTarget, externalIds: readonly string[]): Promise<void>;
+     /** What the other side wrote was read here, up to this message. */
+     read?(target: BridgeTarget, externalId: string): Promise<void>;
      typing?(target: BridgeTarget): Promise<void>;
      /** Start a new conversation with someone on the other side (a new session of a wrapped agent). */
      open?(peer: string, options?: { title?: string }): Promise<BridgeTarget>;

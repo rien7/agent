@@ -800,7 +800,7 @@ export interface Agent {
   call(name: string, input: unknown): Promise<CallOutcome>;
   /** Answer a runtime permission request `approve` left pending (when the runtime can). */
   answer(requestId: string, decision: RuntimeDecision): Promise<void>;
-  /** Send what is due through its bridges (`inbox.sync`): the host's to call, after a turn or as often as it likes. */
+  /** Send what is due through its bridges, and tell them what it read (`inbox.sync`, with itself as `reader`): the host's to call, after a turn or as often as it likes. */
   sync(options?: { limit?: number }): Promise<SyncResult>;
   start(): Promise<void>;
   close(): Promise<void>;
@@ -1022,7 +1022,7 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
           ...a.hooks,
         });
     },
-    sync: (options) => o.inbox.sync(bridges, options),
+    sync: (options) => o.inbox.sync(bridges, { ...options, reader: o.id }),
     answer,
     async close() {
       closed = true;

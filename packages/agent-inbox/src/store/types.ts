@@ -70,8 +70,12 @@ export interface InboxTx {
 
   addDelivery(delivery: Delivery): Promise<void>;
   saveDelivery(delivery: Delivery): Promise<void>;
-  /** Pending deliveries due at `now`, oldest first. */
-  due(now: string, limit: number): Promise<Delivery[]>;
+  /** Pending deliveries due at `now`, oldest first; to these bridges only, when given. */
+  due(
+    now: string,
+    limit: number,
+    bridges?: readonly string[],
+  ): Promise<Delivery[]>;
   deliveries(stream: string, seq: number): Promise<Delivery[]>;
   /** A pending delivery of an earlier entry to the same chat exists (order is kept per chat). */
   pendingBefore(

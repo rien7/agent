@@ -2,6 +2,26 @@
 
 Every value a package uses when an option is not given, by package. Each package keeps its defaults in one exported object in `src/defaults.ts` (`runDefaults`, `kitDefaults`…); code and option comments refer to it, so a value is written once. This file is generated from those modules (`bun scripts/defaults.ts`); a test fails when it is out of date.
 
+## @rien7/agent/bridges: `bridgesDefaults`
+
+### `protocolServer`: `serveBridge` (`ServeBridgeOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `maxChars` | `20_000` | Most characters of a message's text (`limits.maxChars`). |
+| `maxAttachments` | `20` | Most attachments of a message. |
+| `heartbeatMs` | `8_000` | A quiet event stream says it is alive this often. |
+| `everyMs` | `5_000` | How often an event stream looks for entries without being told (other processes). |
+| `page` | `100` | Entries read from the record at a time. |
+| `readScan` | `50` | Entries looked back through for the last one the peer knows, for a read receipt. |
+
+### `protocolClient`: `protocolBridge` (`ProtocolBridgeOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `timeoutMs` | `30_000` | A request (not the event stream) taking longer fails, and may be retried. |
+| `silenceMs` | `30_000` | An event stream silent this long is taken for dead: longer than a server's heartbeat. |
+
 ## @rien7/agent/context: `contextDefaults`
 
 ### `context`: `createContext` (`ContextOptions`).

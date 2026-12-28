@@ -183,7 +183,7 @@ createAgent({
 **Bridges** (`createAgent({ bridges, bridging?, writesTo? })`): how it is connected.
 
 - While the agent runs, each bridge with `connect` is kept connected (`runBridges` of `@rien7/agent/inbox/bridges`), with its place in the kit's store under `kv/<agent>/bridge/<id>/`. `bridging` is `{ reconnectMs?, closeMs?, onError? }`.
-- `agent.sync({ limit? })` sends what is due through them. When is the host's choice: after a turn, or on a timer.
+- `agent.sync({ limit? })` sends what is due through them, and tells the other sides what the agent read (`Bridge.read`). When is the host's choice: after a turn, or on a timer.
 - What comes in is asked of the plugins' `identify` and `route` first, then of the inbox's own. A stranger's new chat therefore goes to the host's `route`, and is passed over without one.
 - **`writesTo`: whom the agent may write to in outside chats.**
   - `"contacts"` (the default with `bridges` or `contacts`): only where every chat an entry goes to is known to a plugin (`knows`). Anything else is refused (`denied`), whatever tool wrote it. Streams bound to nothing are not concerned. An agent with `bridges` and no `contacts` therefore writes to nobody outside: it hears what comes in, and its posts there are refused until the host sets `writesTo` or installs `contacts`.

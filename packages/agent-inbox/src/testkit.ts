@@ -271,6 +271,14 @@ export function storeContract(
         [1, 2],
         "due order",
       );
+      eq(
+        (await tx.due("2026-01-01T00:00:05Z", 1, ["fs", "tg"])).map(
+          (d) => d.seq,
+        ),
+        [1],
+        "due to these bridges",
+      );
+      eq(await tx.due("2026-01-01T00:00:05Z", 9, ["fs"]), [], "not to others");
       eq(await tx.pendingBefore("s1", "tg", "123", 2), true, "earlier pending");
       await tx.saveDelivery({
         ...base,
@@ -470,6 +478,8 @@ export interface BridgeFixture {
     say(text: string): Promise<void>;
     /** They read up to a message sent to them; absent: this platform has no receipts. */
     read?(externalId: string): Promise<void>;
+    /** Whether they were told that this message of theirs was read here; needed when the bridge has `read`. */
+    wasRead?(externalId: string): boolean | Promise<boolean>;
     /** They start, or stop, working on a reply; absent: this platform does not tell. */
     status?(state: BridgeState): Promise<void>;
   };
@@ -576,7 +586,7 @@ export function bridgeContract(
     };
     const texts = async () =>
       (await inbox.history("s", { limit: 50 })).map((e) => e.text);
-    return { inbox, run, texts, reads, states, other: f.other };
+    return { inbox, reader, run, texts, reads, states, other: f.other };
   };
 
   register(
@@ -628,6 +638,26 @@ export function bridgeContract(
         await other.status(state);
         await until(() => states.at(-1) === state, `the status ${state}`);
       }
+    await stop();
+  });
+
+  register("read tells the other side what was read here", async () => {
+    const f = await make();
+    if (!f.bridge.connect || !f.bridge.read) return;
+    const { inbox, reader, run, texts, other } = await connected(f);
+    const wasRead = other.wasRead;
+    if (!wasRead) throw new Error("the fixture needs `other.wasRead`");
+    const stop = run();
+    await other.say("contract: did you read this?");
+    await untilAsync(async () => (await texts()).length === 1, "the message");
+    const id = (await inbox.refs("s", 1))[0]?.externalId as string;
+    await inbox.sync([f.bridge], { reader });
+    ok(!(await wasRead(id)), "not told before it was read");
+    await inbox.seen(reader, "s", 1);
+    await inbox.sync([f.bridge], { reader });
+    await untilAsync(async () => wasRead(id), "the receipt there");
+    // Told again (a retry whose answer was lost), nothing changes.
+    await f.bridge.read(f.target, id);
     await stop();
   });
 }
