@@ -1,6 +1,6 @@
 # Bridges
 
-Status: design agreed (2026-12-28). Built: the rename and the contract (decisions 1–8, 10, `@rien7/agent/inbox`). Adapters for particular platforms wait until the interface has settled.
+Status: design agreed (2026-12-28). Built: the rename and the contract (decisions 1–8, 10, `@rien7/agent/inbox`), contacts and the rules for agents (decisions 8, 9, 12, `@rien7/agent/run` and `@rien7/agent/kit/contacts`). Adapters for particular platforms wait until the interface has settled.
 
 ## Problem
 

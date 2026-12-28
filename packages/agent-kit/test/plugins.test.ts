@@ -332,6 +332,69 @@ describe("plugin services", () => {
     await r.agent.close();
   });
 
+  test("posting: a plugin refuses or rewrites what the agent writes, by any tool, and nobody else's", async () => {
+    const inbox = createInbox({ store: createMemoryStore() });
+    await inbox.saveStream(CHAT);
+    const runtime = scriptedAdapter();
+    const agent = await createAgent({
+      id: "a",
+      inbox,
+      runtime,
+      wake: { quietMs: 1, maxWaitMs: 5 },
+      run: { tickMs: 0 },
+      inboxText: { turn: () => "look" },
+      plugins: [
+        {
+          name: "upper",
+          setup: () => ({
+            posting: async (_st, i) => ({
+              body: { ...i.body, text: i.body.text.toUpperCase() },
+            }),
+          }),
+        },
+        {
+          name: "rule",
+          setup: (ctx) => ({
+            tools: [
+              defineTool({
+                name: "other_way",
+                description: "x",
+                input: s.object({}),
+                effect: "write",
+                run: async () => {
+                  await ctx.inbox.append("chat", {
+                    author: ctx.agent,
+                    body: { text: "secret" },
+                  });
+                  return ok({});
+                },
+              }),
+            ],
+            posting: async (st, i) =>
+              st.id === "chat" && i.body.text.includes("SECRET")
+                ? { refuse: "not that" }
+                : undefined,
+          }),
+        },
+      ],
+    });
+    await agent.start();
+    await inbox.append("chat", { author: "p", body: { text: "secret?" } });
+    await until(() => agent.run.current()?.state === "active", "turn");
+    expect(
+      runtime.conversations.get("agent:a")?.sent()[0]?.endsWith("look"),
+    ).toBe(true);
+    expect(
+      (await agent.call("message_post", { text: "a secret" })).result,
+    ).toMatchObject({ error: { code: "denied", message: "not that" } });
+    expect((await agent.call("other_way", {})).result.ok).toBe(false);
+    await agent.call("message_post", { text: "fine" });
+    expect(
+      (await inbox.history("chat", { limit: 9 })).map((e) => e.text),
+    ).toEqual(["secret?", "FINE"]);
+    await agent.close();
+  });
+
   test("requires is checked at assembly", async () => {
     await expect(
       rig({ plugins: [plugin("needs", {}, ["memory"])] }),

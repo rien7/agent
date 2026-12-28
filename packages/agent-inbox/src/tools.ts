@@ -63,6 +63,8 @@ export interface InboxToolsOptions {
   /** Characters per read page. Default: inboxDefaults.inboxTools.pageChars. */
   pageChars?: number;
   files?: InboxFiles;
+  /** What a page with other agents' messages is followed by (`fromAgents`). Default: `inboxText(prefix)`. */
+  text?: InboxText;
 }
 
 const STREAM_PREFIX = "inbox:stream/";
@@ -94,7 +96,9 @@ export interface InboxText {
   moreItems(n: number): string;
   /** Earlier entries before a page shown going back. */
   moreEarlier(n: number, from: number): string;
-  /** A chat's new messages as a turn's own text: one per line, with the time, attachments named; a non-person author is named. */
+  /** After entries that hold other agents' messages (marked as such): what is expected of the reader. Empty: nothing is said. */
+  fromAgents(): string;
+  /** A chat's new messages as a turn's own text: one per line, with the time, attachments named; a non-person author is named, an agent marked. */
   chat(entries: readonly ViewEntry[]): string;
   /** Entries a screen let pass without the reader (marked read for it), with the last few of them. */
   screened(
@@ -128,6 +132,8 @@ export function inboxText(
         `${s.count} entries up to #${s.to} in ${STREAM_PREFIX}${stream} were screened as not needing you and marked read; ${t.read} with before=${s.to + 1} pages back through them.`,
         ...(last.length ? ["The last of them:", ...last.map(entryLine)] : []),
       ].join("\n"),
+    fromAgents: () =>
+      `Messages marked as an agent's are from other agents. Replying to them is optional: reply only when you have something to add. When you have not, ${t.done} is enough, or nothing at all.`,
     chat: (entries) =>
       entries
         .map((e) => {
@@ -140,7 +146,9 @@ export function inboxText(
               ? " (retracted)"
               : "";
           const who =
-            e.author.kind === "person" ? "" : ` (${authorName(e.author)})`;
+            e.author.kind === "person"
+              ? ""
+              : ` (${authorName(e.author)}${e.author.kind === "agent" ? ", agent" : ""})`;
           return `[${e.at}]${who}${mark} ${entryText(e.text)}${files}`.trimEnd();
         })
         .join("\n"),
@@ -160,7 +168,8 @@ const noTarget = () =>
 
 function denied(e: unknown): ToolResult {
   if (e instanceof InboxError) {
-    if (e.code === "not_member") return fail("denied", e.message);
+    if (e.code === "not_member" || e.code === "denied")
+      return fail("denied", e.message);
     if (e.code === "not_found") return fail("not_found", e.message);
     if (e.code === "conflict") return fail("conflict", e.message);
     return fail("invalid_input", e.message);
@@ -189,6 +198,18 @@ export function oneLine(text: string): string {
 }
 
 const authorName = (a: ViewEntry["author"]) => oneLine(a.name ?? a.id);
+
+/** Whether some of these are messages by agents other than the reader. */
+export const hasAgents = (
+  entries: readonly ViewEntry[],
+  reader: string,
+): boolean =>
+  entries.some(
+    (e) =>
+      e.kind === "message" &&
+      e.author.kind === "agent" &&
+      e.author.id !== reader,
+  );
 
 export function entryLine(e: ViewEntry): string {
   const who = `${authorName(e.author)}${e.author.kind === "agent" ? " (agent)" : ""}`;
@@ -270,6 +291,7 @@ export function inboxTools(
   const names = inboxToolNames(options.prefix);
   const pageChars = options.pageChars ?? inboxDefaults.inboxTools.pageChars;
   const files = options.files;
+  const say = options.text ?? inboxText(options.prefix);
   const proposals = new Map<
     string,
     {
@@ -334,7 +356,10 @@ export function inboxTools(
             maxChars: pageChars,
             ...(input.limit === undefined ? {} : { limit: input.limit }),
           });
-          return ok(page, pageText(page));
+          const note = hasAgents(page.entries, ctx.scope.reader)
+            ? say.fromAgents()
+            : "";
+          return ok(page, pageText(page) + (note ? `\n${note}` : ""));
         } catch (e) {
           return denied(e);
         }

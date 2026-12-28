@@ -182,6 +182,12 @@ Every value a package uses when an option is not given, by package. Each package
 | `prefix` | `""` | Tool name prefix: none. |
 | `pageChars` | `8000` | Characters per read page. |
 
+### `agents`: Conversations with other agents.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `note` | (text, 152 characters) | What a conversation opened with an agent starts with, before the first message (the kit's `contacts`). |
+
 ### `sqliteStore`: `createSqliteStore` (`SqliteInboxOptions`).
 
 | Key | Default | What |
@@ -348,6 +354,19 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `clock` | `{ id: "clock", kind: "system", name: "reminder" }` | Who writes them. |
 | `storeKey` | `"reminders"` | The key of the default store, `kvReminderStore(ctx.kv(), storeKey)`. |
+
+### `contacts`: The `contacts` plugin (`ContactsOptions`, `Contact`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `prefix` | `""` | Before the tools' names. |
+| `notice` | `30` | Turns for an agent contact since a person looked, at which it and the person are told (`Contact.budget.notice`). |
+| `limit` | `60` | Turns since a person looked, at which its conversations wake no more turns until one does (`Contact.budget.limit`). |
+| `member` | `{ id: "contacts", kind: "system", name: "contacts" }` | Who writes the notices. |
+| `kind` | `"chat"` | `Stream.kind` of a conversation it creates. |
+| `checkMs` | `30_000` | How often to look for a person's attention from other processes while something is parked. |
+| `reconnectMs` | `[1_000, 5_000, 30_000, 60_000]` | Waits before a bridge whose `connect` ended is connected again; the last repeats, and a connection that outlived its wait starts over. |
+| `closeMs` | `3_000` | How long closing waits for bridges to stop. |
 
 ### `crew`: The `crew` plugin (`CrewPluginOptions`, `CrewPlugin`).
 
@@ -565,6 +584,7 @@ Every value a package uses when an option is not given, by package. Each package
 | `quietMs` | `2_000` | A person burst ends after this long quiet after its newest item. |
 | `maxWaitMs` | `8_000` | A person burst ends at most this long after its oldest waiting item. |
 | `autoPerHour` | `6` | Most auto wakes in an hour. |
+| `agentPerMinute` | `30` | Most turns a minute driven by other agents' messages: a ceiling on cost only. |
 | `loopStrikes` | `3` | Wakes in a row with the reader's position unmoved before a stream is parked. |
 | `focus` | `3` | Most streams per turn. |
 | `screenWindowMs` | `30_000` | How long `screen` items gather before they are screened together. |

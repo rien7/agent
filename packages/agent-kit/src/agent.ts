@@ -20,6 +20,7 @@ import {
 import {
   type Attachment,
   type Inbox,
+  InboxError,
   type InboxFiles,
   type InboxItem,
   type InboxText,
@@ -32,6 +33,7 @@ import { createMemoryIndex, type SearchIndex } from "@rien7/agent-index";
 import {
   answerReminder,
   createRun,
+  defaultClassify,
   kvRunStore,
   type Run,
   type RunEvent,
@@ -186,6 +188,39 @@ const quiet = (f: () => void) => {
   }
 };
 
+/** What the agent is told about its inbox: the tools' names, then the host's own words. */
+const wordsOf = (o: {
+  inboxTools?: false | { prefix?: string };
+  inboxText?: Partial<InboxText>;
+}): InboxText => ({
+  ...inboxText(o.inboxTools === false ? undefined : o.inboxTools?.prefix),
+  ...o.inboxText,
+});
+
+/** The inbox as the agent's own tools and plugins write to it: what `agent` writes passes every plugin's `posting`. */
+const asAgent = (
+  inbox: Inbox,
+  agent: string,
+  parts: readonly PluginParts[],
+): Inbox => ({
+  ...inbox,
+  async append(id, input, options) {
+    const guards = parts.flatMap((p) => (p.posting ? [p] : []));
+    if (input.author !== agent || guards.length === 0)
+      return inbox.append(id, input, options);
+    const stream = await inbox.stream(id);
+    if (!stream) return inbox.append(id, input, options);
+    let given = input;
+    for (const p of guards) {
+      const r = await p.posting?.(stream, given);
+      if (!r) continue;
+      if ("refuse" in r) throw new InboxError("denied", r.refuse);
+      given = { ...given, body: r.body };
+    }
+    return inbox.append(id, given, options);
+  },
+});
+
 /** The kit's part of an agent's options. */
 const kitOf = (k: KitOptions): KitOptions => ({
   inbox: k.inbox,
@@ -206,7 +241,8 @@ export async function assemble(
   kit: KitOptions,
   spec: AssembleSpec,
 ): Promise<Assembled> {
-  const { inbox } = kit;
+  const parts: PluginParts[] = spec.own ? [spec.own] : [];
+  const inbox = asAgent(kit.inbox, spec.agent, parts);
   const now = kit.now ?? (() => new Date());
   const plugins = spec.plugins ?? [];
   const installed = new Set(plugins.map((p) => p.name));
@@ -230,7 +266,6 @@ export async function assemble(
     ((_name: string, task: (signal: AbortSignal) => Promise<void>) => {
       void task(closing.signal).catch(() => undefined);
     });
-  const parts: PluginParts[] = spec.own ? [spec.own] : [];
   /** Who gave each part: `host`, or the plugin's name. */
   const givers: string[] = spec.own ? ["host"] : [];
   for (const p of plugins) {
@@ -245,6 +280,11 @@ export async function assemble(
       turn: spec.turn,
       kv: (name) =>
         kvOf(kit, `${spec.agent}/${p.name}${name ? `/${name}` : ""}`),
+      bridgeKv: (id) => {
+        const kv = kvOf(kit, `${spec.agent}/bridge/${id}`);
+        return { get: (k) => kv.get(k), set: (k, v) => kv.put(k, v) };
+      },
+      poke: () => spec.poke?.(),
       trace: async (c) => {
         const store = contextStoreOf(kit, c);
         return store ? readTrace(store, c) : null;
@@ -293,9 +333,7 @@ export async function assemble(
     servers.add(m.name);
   }
 
-  const words: InboxText = inboxText(
-    spec.inboxTools === false ? undefined : spec.inboxTools?.prefix,
-  );
+  const words = wordsOf(spec);
   const inboxCtx = inboxSource({
     inbox,
     reader: () => spec.agent,
@@ -372,6 +410,7 @@ export async function assemble(
         tools: inboxTools(inbox, {
           ...(prefix ? { prefix } : {}),
           ...(spec.files ? { files: spec.files } : {}),
+          text: words,
         }),
         scope: inboxScope,
       },
@@ -641,6 +680,8 @@ export interface AgentOptions extends KitOptions, Capabilities {
   chat?: string;
   /** The inbox tools; false: none. */
   inboxTools?: false | { prefix?: string };
+  /** What it is told about the inbox (a turn's text, notices, the reminder, other agents' messages), over `inboxText(prefix)`. */
+  inboxText?: Partial<InboxText>;
   /** Files the agent sends and opens; `open` also brings images to the runtime unless `run.image` is given. */
   files?: InboxFiles;
   /** Recall over its streams and plugins' resolvers. Default: kitDefaults.agent.recall. */
@@ -742,18 +783,17 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
     focus: () => run?.focus() ?? [],
     ...(o.chat ? { chat: o.chat } : {}),
     ...(o.inboxTools === undefined ? {} : { inboxTools: o.inboxTools }),
+    ...(o.inboxText ? { inboxText: o.inboxText } : {}),
+    poke: () => run?.poke(),
     ...(o.files ? { files: o.files } : {}),
     ...(o.recall === undefined ? {} : { recall: o.recall }),
     ...(o.trace === undefined ? {} : { trace: o.trace }),
     ...(o.receipts === undefined ? {} : { receipts: o.receipts }),
   });
-  const words = inboxText(
-    o.inboxTools === false ? undefined : o.inboxTools?.prefix,
-  );
+  const words = wordsOf(o);
   const base = o.wake?.classify;
   const classify = (item: InboxItem): WakeClass =>
-    a.classify(item) ??
-    (base ? base(item) : item.waiting > 0 ? "person" : "never");
+    a.classify(item) ?? (base ?? defaultClassify)(item);
   const theRun = createRun({
     ...o.run,
     reader: o.id,

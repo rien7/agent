@@ -21,12 +21,17 @@ import type {
 } from "@rien7/agent-context";
 import type { ContextSource, Resolver, Trace } from "@rien7/agent-context/core";
 import type {
+  AppendInput,
+  EntryBody,
   Inbox,
   InboxEvent,
   InboxFiles,
   InboxItem,
+  InboxText,
   ReadSpan,
+  Stream,
 } from "@rien7/agent-inbox";
+import type { BridgeKv } from "@rien7/agent-inbox/bridges";
 import type {
   Driver,
   Run,
@@ -322,6 +327,10 @@ export interface PluginContext {
   turn(): TurnScope | null;
   /** Storage of its own, from the host's (`kv` option): the agent's and plugin's names namespace it. */
   kv(name?: string): KeyValue;
+  /** A bridge's own place in its outside platform (`BridgePort.kv`), in the kit's store under `kv/<agent>/bridge/<id>/`. */
+  bridgeKv(id: string): BridgeKv;
+  /** Decide again now whether to wake: something `classify` reads changed. */
+  poke(): void;
   /** A conversation's stored trace (what its agent did), where the kit keeps contexts; null: none kept. */
   trace(conversation: string): Promise<Trace | null>;
   /** Work for idle time: given way to when a turn is due (the agent's run); a worker runs it at once. */
@@ -377,6 +386,15 @@ export interface PluginParts extends Capabilities {
   owns?: Ownership;
   /** Wake an inbox item as this class; undefined: ask the next plugin, then the default. */
   classify?(item: InboxItem): WakeClass | undefined;
+  /**
+   * Before an entry the agent writes, by whatever tool, goes into `stream`:
+   * refuse it (the tool fails `denied`), or give it another body. Every
+   * plugin's is asked, in order. Entries by others do not pass here.
+   */
+  posting?(
+    stream: Stream,
+    input: AppendInput,
+  ): Promise<{ refuse: string } | { body: EntryBody } | undefined>;
   /** Turn policies, before the defaults (the first answer wins). */
   turnPolicies?: readonly TurnPolicy[];
   /** Tool policies, over every kit tool of the agent, after the host's. */
@@ -414,6 +432,10 @@ export interface AssembleSpec {
   own?: Capabilities;
   /** The inbox tools; false: none; default: all, unprefixed. */
   inboxTools?: false | { prefix?: string };
+  /** What the agent is told about the inbox, over `inboxText(prefix)`. */
+  inboxText?: Partial<InboxText>;
+  /** Decide again whether to wake (`ctx.poke`); absent: nothing to do. */
+  poke?(): void;
   /** Files the agent sends and opens (`message_post` files, `attachment_open`); absent: none. */
   files?: InboxFiles;
   /** Recall over the agent's streams and plugins' resolvers. Default: kitDefaults.agent.recall. */

@@ -100,6 +100,25 @@ export const kitDefaults = {
     /** The key of the default store, `kvReminderStore(ctx.kv(), storeKey)`. */
     storeKey: "reminders",
   },
+  /** The `contacts` plugin (`ContactsOptions`, `Contact`). */
+  contacts: {
+    /** Before the tools' names. */
+    prefix: "",
+    /** Turns for an agent contact since a person looked, at which it and the person are told (`Contact.budget.notice`). */
+    notice: 30,
+    /** Turns since a person looked, at which its conversations wake no more turns until one does (`Contact.budget.limit`). */
+    limit: 60,
+    /** Who writes the notices. */
+    member: { id: "contacts", kind: "system", name: "contacts" },
+    /** `Stream.kind` of a conversation it creates. */
+    kind: "chat",
+    /** How often to look for a person's attention from other processes while something is parked. */
+    checkMs: 30_000,
+    /** Waits before a bridge whose `connect` ended is connected again; the last repeats, and a connection that outlived its wait starts over. */
+    reconnectMs: [1_000, 5_000, 30_000, 60_000],
+    /** How long closing waits for bridges to stop. */
+    closeMs: 3_000,
+  },
   /** The `crew` plugin (`CrewPluginOptions`, `CrewPlugin`). */
   crew: {
     /** Workers' approvals (`worker.approvals`). */

@@ -11,6 +11,7 @@ import {
   entryLine,
   entryText,
   type InboxEvent,
+  type InboxText,
   type InboxTool,
   inboxArchive,
   inboxSource,
@@ -346,6 +347,59 @@ describe("record and attention", () => {
     expect(page.entries).toHaveLength(1);
     expect(page.entries[0]).toMatchObject({ cut: true, text: "x".repeat(20) });
     expect(page.remaining).toBe(1);
+  });
+});
+
+describe("other agents", () => {
+  const post = (inbox: ReturnType<typeof createInbox>, author: string) =>
+    inbox.append("s3", { author, body: { text: "hi" } }, { basis: null });
+
+  test("an item says who waits and whose messages are unread", async () => {
+    const { inbox } = setup();
+    await inbox.saveStream(S3);
+    await post(inbox, "b");
+    await inbox.append(
+      "s3",
+      { author: "b", body: { text: "@a" }, mentions: ["a"] },
+      { basis: null },
+    );
+    await post(inbox, "p");
+    await inbox.append("s3", {
+      author: "b",
+      kind: "event",
+      body: { text: "built" },
+    });
+    expect((await inbox.list("a"))[0]).toMatchObject({
+      unread: 4,
+      waiting: 1,
+      waitingBy: { person: 0, agent: 1, system: 0 },
+      messagesBy: { person: 1, agent: 2, system: 0 },
+    });
+  });
+
+  test("a page with their messages says a reply is optional; the words are replaceable", async () => {
+    const read = async (author: string, text?: InboxText) => {
+      const { inbox } = setup();
+      await inbox.saveStream(S3);
+      await post(inbox, author);
+      const tool = inboxTools(inbox, {
+        prefix: "x_",
+        ...(text ? { text } : {}),
+      })[1] as InboxTool;
+      const out = await invoke(
+        tool,
+        { target: "s3" },
+        { scope: { reader: "a" } },
+      );
+      return out.text.split("\n").slice(1).join("\n");
+    };
+    const said = await read("b");
+    expect(said).toContain("optional");
+    expect(said).toContain("x_inbox_done");
+    expect(await read("p")).toBe("");
+    const own = (t: string) => ({ ...inboxText(), fromAgents: () => t });
+    expect(await read("b", own("up to you"))).toBe("up to you");
+    expect(await read("b", own(""))).toBe("");
   });
 });
 
