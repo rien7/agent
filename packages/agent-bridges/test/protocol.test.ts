@@ -555,6 +555,50 @@ describe("protocolBridge", () => {
     await c.stop();
   });
 
+  test("what was wiped is not sent, and the place moves past it", async () => {
+    const { served, inbox, say } = await serving();
+    const h = await home(await client(served));
+    let c = h.connect();
+    await say("one");
+    await until(() => h.place.get("after") === "1", "the place");
+    await c.stop();
+    await say("two");
+    await say("three");
+    // Someone else has them, and the host lets go of them.
+    await inbox.sync([served.bridge(PEER)]);
+    for (const seq of [1, 2, 3]) expect(await inbox.wipe("s", seq)).toBe(true);
+    c = h.connect();
+    await until(() => h.place.get("after") === "3", "the place");
+    expect(await h.texts()).toEqual(["one"]);
+    await say("four");
+    await until(async () => (await h.texts()).length === 2, "the next");
+    expect(await h.texts()).toEqual(["one", "four"]);
+    await c.stop();
+  });
+
+  test("a wiped message is still that message: sent again, changed, taken back", async () => {
+    const { inbox, ask, texts } = await serving();
+    const m = { chat: "c1", key: "k", text: "at 5" };
+    expect((await ask("POST", "/messages", m)).status).toBe(200);
+    expect(await inbox.wipe("s", 1)).toBe(true);
+    expect((await ask("POST", "/messages", m)).status).toBe(200);
+    expect(
+      (await ask("POST", "/messages", { ...m, text: "at 6" })).status,
+    ).toBe(409);
+    // What it said is not known, so no change is taken for none.
+    const edit = {
+      chat: "c1",
+      text: "",
+      attachments: [{ name: "a", uri: "b" }],
+    };
+    expect((await ask("PATCH", "/messages/k", edit)).status).toBe(204);
+    expect((await inbox.stream("s"))?.seq).toBe(2);
+    expect((await ask("PATCH", "/messages/k", edit)).status).toBe(204);
+    expect((await inbox.stream("s"))?.seq).toBe(2);
+    expect((await ask("DELETE", "/messages/k?chat=c1")).status).toBe(204);
+    expect(await texts()).toEqual(["(retracted)"]);
+  });
+
   test("a read there is a read here", async () => {
     const { served, inbox } = await serving();
     const h = await home(await client(served));

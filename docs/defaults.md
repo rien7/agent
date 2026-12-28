@@ -177,6 +177,12 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `limit` | `100` | Most change-log entries in a page. |
 
+### `kept`: `Inbox.kept` (`KeptOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `limit` | `100` | Most entries given at once. |
+
 ### `consume`: `Inbox.consume` (`ConsumeOptions`).
 
 | Key | Default | What |

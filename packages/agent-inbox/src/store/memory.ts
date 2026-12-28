@@ -10,29 +10,35 @@ import type {
   ExternalRef,
   StreamState,
 } from "../types.ts";
-import type { InboxStore, InboxTx } from "./types.ts";
+import {
+  type InboxStore,
+  type InboxTx,
+  revBefore,
+  type StoreOptions,
+} from "./types.ts";
 
 interface State {
   streams: Map<string, StreamState>;
+  /** By seq, in order; some may be gone (`purge`). */
   entries: Map<string, Entry[]>;
   ids: Map<string, [string, number]>;
   externals: Map<string, ExternalRef>;
   deliveries: Delivery[];
   cursors: Map<string, Cursor>;
   rev: number;
-  /** Every entry, in rev order: [stream, seq]. */
+  /** Every entry still here, in rev order: [stream, seq]. */
   log: [string, number][];
   positions: Map<string, number>;
 }
 
-const empty = (): State => ({
+const empty = (rev: number): State => ({
   streams: new Map(),
   entries: new Map(),
   ids: new Map(),
   externals: new Map(),
   deliveries: [],
   cursors: new Map(),
-  rev: 0,
+  rev,
   log: [],
   positions: new Map(),
 });
@@ -43,9 +49,29 @@ const bindingKey = (bridge: string, chat: string, thread: string | null) =>
 const dKey = (d: Pick<Delivery, "stream" | "seq" | "bridge" | "chat">) =>
   JSON.stringify([d.stream, d.seq, d.bridge, d.chat]);
 
-export function createMemoryStore(): InboxStore {
-  let state = empty();
+export function createMemoryStore({ firstRev }: StoreOptions = {}): InboxStore {
+  let state = empty(revBefore(firstRev));
   let chain: Promise<unknown> = Promise.resolve();
+
+  const at = (s: State, stream: string, seq: number): Entry | undefined => {
+    const list = s.entries.get(stream) ?? [];
+    const e = list[seq - 1];
+    return e?.seq === seq ? e : list.find((x) => x.seq === seq);
+  };
+  /** Take these entries out, with their outside ids and deliveries. */
+  const drop = (s: State, stream: string, gone: (seq: number) => boolean) => {
+    const list = s.entries.get(stream) ?? [];
+    for (const e of list) if (gone(e.seq)) s.ids.delete(e.id);
+    s.entries.set(
+      stream,
+      list.filter((e) => !gone(e.seq)),
+    );
+    const stays = (x: { stream: string; seq: number }) =>
+      x.stream !== stream || !gone(x.seq);
+    s.log = s.log.filter(([st, seq]) => stays({ stream: st, seq }));
+    s.deliveries = s.deliveries.filter(stays);
+    for (const [k, v] of s.externals) if (!stays(v)) s.externals.delete(k);
+  };
 
   const tx = (s: State): InboxTx => ({
     async stream(id) {
@@ -77,6 +103,18 @@ export function createMemoryStore(): InboxStore {
         .filter((st) => st.members.some((m) => m.id === member))
         .map((st) => st.id);
     },
+    async boundTo(bridge) {
+      return [...s.streams.values()]
+        .filter((st) => st.bindings.some((b) => b.bridge === bridge))
+        .map((st) => st.id)
+        .sort();
+    },
+    async removeStream(id) {
+      drop(s, id, () => true);
+      s.entries.delete(id);
+      s.streams.delete(id);
+      for (const [k, c] of s.cursors) if (c.stream === id) s.cursors.delete(k);
+    },
     async insert(entry) {
       const st = s.streams.get(entry.stream);
       if (!st) throw new Error(`no stream ${entry.stream}`);
@@ -98,7 +136,7 @@ export function createMemoryStore(): InboxStore {
     async changes(after, limit) {
       const out: Entry[] = [];
       for (const [stream, seq] of s.log) {
-        const e = s.entries.get(stream)?.[seq - 1];
+        const e = at(s, stream, seq);
         if (!e || e.rev <= after) continue;
         out.push(copy(e));
         if (out.length >= limit) break;
@@ -107,6 +145,42 @@ export function createMemoryStore(): InboxStore {
     },
     async head() {
       return s.rev;
+    },
+    // One transaction at a time: nobody else writes anyway.
+    async holdLog() {},
+    async kept(after, limit) {
+      const out: Entry[] = [];
+      for (const [stream, seq] of s.log) {
+        const e = at(s, stream, seq);
+        if (!e || e.wiped || e.rev <= after) continue;
+        out.push(copy(e));
+        if (out.length >= limit) break;
+      }
+      return out;
+    },
+    async wipe(stream, seq, wiped) {
+      const e = at(s, stream, seq);
+      if (!e) return;
+      e.body = { text: "" };
+      e.wiped = copy(wiped);
+    },
+    async purge(wipedBefore) {
+      let n = 0;
+      for (const [stream, list] of s.entries) {
+        const changed = new Set(
+          list.map((e) => (e.wiped ? undefined : e.target)),
+        );
+        const gone = new Set(
+          list
+            .filter(
+              (e) => e.wiped && e.wiped.at < wipedBefore && !changed.has(e.seq),
+            )
+            .map((e) => e.seq),
+        );
+        if (gone.size > 0) drop(s, stream, (seq) => gone.has(seq));
+        n += gone.size;
+      }
+      return n;
     },
     async entries(stream, q) {
       const after = q.after ?? 0;
@@ -117,13 +191,12 @@ export function createMemoryStore(): InboxStore {
       return copy(ordered.slice(0, q.limit));
     },
     async entry(stream, seq) {
-      const e = s.entries.get(stream)?.[seq - 1];
+      const e = at(s, stream, seq);
       return e ? copy(e) : null;
     },
     async byId(id) {
-      const at = s.ids.get(id);
-      if (!at) return null;
-      const e = s.entries.get(at[0])?.[at[1] - 1];
+      const where = s.ids.get(id);
+      const e = where && at(s, ...where);
       return e ? copy(e) : null;
     },
     async byKey(stream, key) {
@@ -214,6 +287,9 @@ export function createMemoryStore(): InboxStore {
     },
     async savePosition(name, rev) {
       s.positions.set(name, Math.max(rev, s.positions.get(name) ?? rev));
+    },
+    async removePosition(name) {
+      s.positions.delete(name);
     },
   });
 

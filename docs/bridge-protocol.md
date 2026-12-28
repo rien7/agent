@@ -46,7 +46,7 @@ Every request has `Authorization: Bearer <token>`. Paths are under a base URL (`
 
 - **A message's id is the key its sender gave it.** A send that is repeated is the same message; the same key with another text is refused (409).
 - **An edit says what the message says now**, so repeating one changes nothing. Taking back a message twice is once.
-- **The cursor** is in each `message`, `edit` and `retract` (the event's `id:`, so a browser's `Last-Event-ID` works too). An `id:` alone moves it past what was not for this peer. `read` and `status` have none: how far everyone has read is said again at each connection, and status is live.
+- **The cursor** is in each `message`, `edit` and `retract` (the event's `id:`, so a browser's `Last-Event-ID` works too). An `id:` alone moves it past what was not for this peer, or was wiped from the record (`docs/inbox.md`, decision 13). `read` and `status` have none: how far everyone has read is said again at each connection, and status is live.
 - **Failures** are `{ error, message }`. 408, 425, 429 and 5xx may succeed later (`Retry-After` in seconds); others will not.
 
 ## The handler

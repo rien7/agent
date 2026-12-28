@@ -13,6 +13,7 @@ import type {
   Member,
   Stream,
   StreamState,
+  Wiped,
 } from "../types.ts";
 import type { InboxTx } from "./types.ts";
 
@@ -28,7 +29,9 @@ export function checkPrefix(prefix: string): string {
   return prefix;
 }
 
-export function schema(p: string): string[] {
+export function schema(p: string, dialect: Dialect): string[] {
+  // A rev may be a time in ms (`firstRev`): more than Postgres's INTEGER holds.
+  const rev = dialect === "pg" ? "BIGINT" : "INTEGER";
   return [
     `CREATE TABLE IF NOT EXISTS ${p}stream (
       id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT, parent TEXT, settle TEXT,
@@ -44,10 +47,12 @@ export function schema(p: string): string[] {
       stream TEXT NOT NULL, seq INTEGER NOT NULL, id TEXT NOT NULL UNIQUE,
       author TEXT NOT NULL, author_id TEXT NOT NULL, at TEXT NOT NULL, kind TEXT NOT NULL,
       body TEXT NOT NULL, mentions TEXT, reply_to INTEGER, target INTEGER, key TEXT, via TEXT,
-      rev INTEGER NOT NULL UNIQUE, PRIMARY KEY (stream, seq))`,
-    `CREATE TABLE IF NOT EXISTS ${p}rev (id INTEGER PRIMARY KEY, rev INTEGER NOT NULL)`,
+      wiped_at TEXT, wiped_hash TEXT, rev ${rev} NOT NULL UNIQUE, PRIMARY KEY (stream, seq))`,
+    `CREATE TABLE IF NOT EXISTS ${p}rev (id INTEGER PRIMARY KEY, rev ${rev} NOT NULL)`,
     `INSERT INTO ${p}rev (id, rev) VALUES (1, 0) ON CONFLICT (id) DO NOTHING`,
-    `CREATE TABLE IF NOT EXISTS ${p}consumer (name TEXT PRIMARY KEY, rev INTEGER NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS ${p}consumer (name TEXT PRIMARY KEY, rev ${rev} NOT NULL)`,
+    `CREATE INDEX IF NOT EXISTS ${p}entry_kept ON ${p}entry (rev) WHERE wiped_at IS NULL`,
+    `CREATE INDEX IF NOT EXISTS ${p}entry_wiped ON ${p}entry (wiped_at) WHERE wiped_at IS NOT NULL`,
     `CREATE UNIQUE INDEX IF NOT EXISTS ${p}entry_key ON ${p}entry (stream, key) WHERE key IS NOT NULL`,
     `CREATE TABLE IF NOT EXISTS ${p}external (
       bridge TEXT NOT NULL, chat TEXT NOT NULL, external_id TEXT NOT NULL,
@@ -120,6 +125,44 @@ export function viaMigration(p: string, dialect: Dialect) {
   };
 }
 
+/**
+ * Databases from before entries could be wiped: the two columns are added.
+ * Versions before it still open such a database. Runs like
+ * `bridgeMigration`, after `viaMigration`.
+ */
+export function wipedMigration(p: string, dialect: Dialect) {
+  const table = `${p}entry`;
+  return {
+    old:
+      dialect === "pg"
+        ? `SELECT 1 AS x WHERE to_regclass('${table}') IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('${table}') AND attname = 'wiped_at' AND NOT attisdropped)`
+        : `SELECT 1 AS x FROM pragma_table_info('${table}') WHERE name = 'rev' AND NOT EXISTS (
+            SELECT 1 FROM pragma_table_info('${table}') WHERE name = 'wiped_at')`,
+    steps: [
+      `ALTER TABLE ${table} ADD COLUMN wiped_at TEXT`,
+      `ALTER TABLE ${table} ADD COLUMN wiped_hash TEXT`,
+    ],
+  };
+}
+
+/**
+ * An unused record set to give `last` + 1 as its first rev; nothing in one
+ * that is used. On Postgres a database from before revs were BIGINT is
+ * widened then: it is empty, so that costs nothing.
+ */
+export function startAfter(p: string, dialect: Dialect, last: number) {
+  if (last === 0) return [];
+  return [
+    ...(dialect === "pg"
+      ? [`${p}entry`, `${p}rev`, `${p}consumer`].map(
+          (t) => `ALTER TABLE ${t} ALTER COLUMN rev TYPE BIGINT`,
+        )
+      : []),
+    `UPDATE ${p}rev SET rev = ${last} WHERE id = 1 AND rev = 0`,
+  ];
+}
+
 /** Stored bindings (JSON) with `channel` renamed to `bridge`. */
 export function renameBindings(text: string): string {
   const all = JSON.parse(text) as Record<string, unknown>[];
@@ -174,6 +217,8 @@ function toEntry(r: Record<string, unknown>): Entry {
   if (key !== undefined) e.key = key;
   const via = opt(r.via);
   if (via !== undefined) e.via = via;
+  const at = opt(r.wiped_at);
+  if (at !== undefined) e.wiped = { at, hash: opt(r.wiped_hash) ?? "" };
   return e;
 }
 
@@ -203,8 +248,9 @@ const toExternal = (r: Record<string, unknown>): ExternalRef => ({
   seq: num(r.seq),
 });
 
-const ENTRY_COLS =
+const WRITTEN =
   "stream, seq, id, author, author_id, at, kind, body, mentions, reply_to, target, key, via, rev";
+const ENTRY_COLS = `${WRITTEN}, wiped_at, wiped_hash`;
 
 export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
   const one = async (sql: string, params: SqlValue[]) =>
@@ -266,6 +312,25 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
       );
       return rows.map((r) => str(r.stream));
     },
+    async boundTo(bridge) {
+      const rows = await q(
+        `SELECT DISTINCT stream FROM ${p}binding WHERE bridge = ? ORDER BY stream`,
+        [bridge],
+      );
+      return rows.map((r) => str(r.stream));
+    },
+    async removeStream(id) {
+      for (const t of [
+        "entry",
+        "external",
+        "delivery",
+        "cursor",
+        "binding",
+        "member",
+      ])
+        await q(`DELETE FROM ${p}${t} WHERE stream = ?`, [id]);
+      await q(`DELETE FROM ${p}stream WHERE id = ?`, [id]);
+    },
     async insert(e) {
       const st = await one(`SELECT seq FROM ${p}stream WHERE id = ?`, [
         e.stream,
@@ -273,7 +338,7 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
       if (!st) throw new Error(`no stream ${e.stream}`);
       if (e.seq !== num(st.seq) + 1) throw new Error("seq out of order");
       await q(
-        `INSERT INTO ${p}entry (${ENTRY_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO ${p}entry (${WRITTEN}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           e.stream,
           e.seq,
@@ -313,6 +378,38 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
     async head() {
       const r = await one(`SELECT rev FROM ${p}rev WHERE id = 1`, []);
       return r ? num(r.rev) : 0;
+    },
+    async holdLog() {
+      // As `nextRev` holds it; SQLite's write lock is held already.
+      if (dialect === "pg")
+        await q(`SELECT rev FROM ${p}rev WHERE id = 1 FOR UPDATE`);
+    },
+    async kept(after, limit) {
+      const rows = await q(
+        `SELECT ${ENTRY_COLS} FROM ${p}entry WHERE wiped_at IS NULL AND rev > ? ORDER BY rev LIMIT ?`,
+        [after, limit],
+      );
+      return rows.map(toEntry);
+    },
+    async wipe(stream, seq, wiped: Wiped) {
+      await q(
+        `UPDATE ${p}entry SET body = ?, wiped_at = ?, wiped_hash = ? WHERE stream = ? AND seq = ?`,
+        [JSON.stringify({ text: "" }), wiped.at, wiped.hash, stream, seq],
+      );
+    },
+    async purge(wipedBefore) {
+      const rows = await q(
+        `SELECT stream, seq FROM ${p}entry e WHERE wiped_at < ? AND NOT EXISTS (
+          SELECT 1 FROM ${p}entry x WHERE x.stream = e.stream AND x.target = e.seq AND x.wiped_at IS NULL)`,
+        [wipedBefore],
+      );
+      for (const r of rows)
+        for (const t of ["entry", "external", "delivery"])
+          await q(`DELETE FROM ${p}${t} WHERE stream = ? AND seq = ?`, [
+            str(r.stream),
+            num(r.seq),
+          ]);
+      return rows.length;
     },
     async entries(stream, qy) {
       const params: SqlValue[] = [stream, qy.after ?? 0];
@@ -492,6 +589,9 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
          }(${p}consumer.rev, excluded.rev)`,
         [name, rev],
       );
+    },
+    async removePosition(name) {
+      await q(`DELETE FROM ${p}consumer WHERE name = ?`, [name]);
     },
   };
 }
