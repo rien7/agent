@@ -97,6 +97,10 @@ The inbox already keeps the conversation as one record and syncs it with outside
     - Events are not sent by default; the hook may send them.
     - Rules such as "answer where they last wrote" or "a reply in another stream answers this one" (for `answerReminder` and `inbox_done`) belong to the kit or the host, as policies, not to the inbox.
 
+16. **The agent can say a wait is settled, and how.**
+    - `inbox_done({ target, through?, reason?, answer? })`: `through` marks done up to one entry instead of the whole stream; `reason` is `no_reply` (nothing to say) or `answered`; `answer` is the ref of the entry that answered it, in any stream (`inbox:entry/<id>`). The reason and the answer are kept with the reader's `done` position, for the reader and the host; nothing is written into the stream.
+    - `message_post({ target, text, answers? })`: `answers` names the entries this post answers, in other streams. The entry keeps them (`data.answers`). The record draws no conclusion from it; the kit's default policy marks those streams done up to them (reason `answered`), so the reply reminder and the inbox treat them as answered. A host may replace the policy.
+
 ## The bridge protocol
 
 The contract on the wire, so any client (an app, a web page, another agent built on these packages) is a bridge without code here. Sketch:
