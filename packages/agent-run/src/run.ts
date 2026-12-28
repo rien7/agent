@@ -1082,7 +1082,8 @@ export function createRun(options: RunOptions): Run {
         const delta = growth(e.tokens, totals.get(key));
         totals.delete(key);
         totals.set(key, { ...e.tokens });
-        if (totals.size > 8)
+        // Recent sessions' totals: a runtime's child sessions report under their own.
+        if (totals.size > 32)
           totals.delete(totals.keys().next().value as string);
         if (turn?.state === "active") watch();
         if (delta.input === 0 && delta.output === 0) return;

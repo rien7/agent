@@ -18,6 +18,7 @@ import { traceSource } from "@rien7/agent-context/sources";
 import { scriptedSource } from "@rien7/agent-context/testing";
 import {
   composeInput,
+  connect,
   oarHost,
   observe,
   onCompaction,
@@ -140,11 +141,12 @@ describe("a scripted session", () => {
 });
 
 describe("events and tools", () => {
-  test("onCompaction passes completed compactions only", () => {
+  test("onCompaction passes the root session's completed compactions only", () => {
     let emit: (e: Event) => void = () => {};
     const got: unknown[] = [];
     const off = onCompaction(
       {
+        id: "root",
         events: (o) => {
           emit = o;
           return () => {};
@@ -152,16 +154,80 @@ describe("events and tools", () => {
       },
       (e) => got.push(e),
     );
-    emit({ kind: "compaction_ended", outcome: "failed" } as Event);
+    const at = { agentPath: [], sessionId: "root", seq: 0, receivedAt: 0 };
+    emit({ ...at, kind: "compaction_ended", outcome: "failed" } as Event);
     emit({
+      ...at,
       kind: "compaction_ended",
       outcome: "completed",
       compactionId: "c1",
     } as Event);
-    emit({ kind: "compaction_ended", outcome: "completed" } as Event);
-    emit({ kind: "text_delta" } as unknown as Event);
+    emit({ ...at, kind: "compaction_ended", outcome: "completed" } as Event);
+    // A child session's compaction is its own context's.
+    emit({
+      ...at,
+      sessionId: "child",
+      kind: "compaction_ended",
+      outcome: "completed",
+    } as Event);
+    emit({ ...at, kind: "text_delta" } as unknown as Event);
     off();
     expect(got).toEqual([{ compactionId: "c1" }, {}]);
+  });
+
+  test("connect records the root session's words, tools and compactions, not a child session's", () => {
+    let emit: (e: Event) => void = () => {};
+    const recorded: unknown[] = [];
+    let compacted = 0;
+    const off = connect(
+      {
+        id: "root",
+        events: (o: (e: Event) => void) => {
+          emit = o;
+          return () => {};
+        },
+        rawEvents: () => () => {},
+      } as never,
+      {
+        record: (e: { kind: string }) => recorded.push(e.kind),
+        compacted: () => {
+          compacted++;
+        },
+      } as never,
+    );
+    const env = (sessionId: string) => ({
+      agentPath: [],
+      sessionId,
+      seq: 0,
+      receivedAt: 0,
+    });
+    emit({ ...env("child"), kind: "text_delta", text: "pong" } as Event);
+    emit({
+      ...env("child"),
+      kind: "tool_call_started",
+      callId: "1",
+      tool: "x",
+    } as Event);
+    emit({
+      ...env("child"),
+      kind: "compaction_ended",
+      outcome: "completed",
+    } as Event);
+    emit({ ...env("root"), kind: "text_delta", text: "done" } as Event);
+    emit({
+      ...env("root"),
+      kind: "compaction_ended",
+      outcome: "completed",
+    } as Event);
+    off();
+    expect(recorded).toEqual(["text"]);
+    expect(compacted).toBe(1);
+    expect(
+      traceEvent(
+        { ...env("child"), kind: "text_delta", text: "x" } as Event,
+        "root",
+      ),
+    ).toBeNull();
   });
 });
 

@@ -75,7 +75,7 @@ The stable delta keeps full priority; if it ever does not fit, removed and chang
 - `planTools`: tool changes that apply now and those that wait.
 - `windowOf` / `budgetFor`: the reported window, else the declared one, else 128k.
 
-`@rien7/agent-oar` (the oar adapter, its own package; agent-context does not depend on oar): `surfaceFromOar({ runtime, declaration, prefer })` reads `refusedSessionOptions`, `resumedSessionOptions`, `mcpToolsListChanged` and `manualCompaction`, never runtime names; `openingOptions(plan)`, `composeInput(context, text)`, `onCompaction(session, listener)` (completed only), `observe(session)` (context usage). Tools bind through the same package (`toHostTools`).
+`@rien7/agent-oar` (the oar adapter, its own package; agent-context does not depend on oar): `surfaceFromOar({ runtime, declaration, prefer })` reads `refusedSessionOptions`, `resumedSessionOptions`, `mcpToolsListChanged` and `manualCompaction`, never runtime names; `openingOptions(plan)`, `composeInput(context, text)`, `onCompaction(session, listener)` (completed only, of the root session: a child session's compaction is its own), `observe(session)` (context usage). Tools bind through the same package (`toHostTools`).
 
 Measured in oar 0.159.1 (pinned by `test/oar.test.ts`):
 

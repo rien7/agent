@@ -211,4 +211,132 @@ describe("driverEvent", () => {
       ),
     ).toEqual({ kind: "activity" });
   });
+
+  test("a child session's records: its turn is not ours; its usage, approvals and the exit are", () => {
+    const child = (body: Record<string, unknown>) =>
+      ({ agentPath: [], sessionId: "child", ...body }) as never;
+    const root = (body: Record<string, unknown>) =>
+      ({ agentPath: [], sessionId: "root", ...body }) as never;
+    expect(
+      driverEvent(
+        child({ kind: "turn_ended", outcome: { kind: "completed" } }),
+        "root",
+      ),
+    ).toEqual({ kind: "activity" });
+    expect(
+      driverEvent(
+        root({ kind: "turn_ended", outcome: { kind: "completed" } }),
+        "root",
+      ),
+    ).toEqual({ kind: "turn_ended", outcome: "completed" });
+    expect(
+      driverEvent(child({ kind: "text_delta", text: "pong" }), "root"),
+    ).toEqual({ kind: "activity" });
+    expect(
+      driverEvent(
+        child({
+          kind: "task_ended",
+          taskId: "grandchild",
+          status: "completed",
+        }),
+        "root",
+      ),
+    ).toEqual({ kind: "activity" });
+    expect(
+      driverEvent(
+        child({ kind: "turn_started", requestId: "r", input: "" }),
+        "root",
+      ),
+    ).toBeNull();
+    expect(
+      driverEvent(
+        child({ kind: "usage", usage: { tokens: { input: 5, output: 1 } } }),
+        "root",
+      ),
+    ).toEqual({ kind: "usage", tokens: { input: 5, output: 1 } });
+    expect(
+      driverEvent(
+        child({ kind: "app_request", requestId: "q", type: "approval" }),
+        "root",
+      ),
+    ).toEqual({ kind: "approval", requestId: "q", type: "approval" });
+    expect(driverEvent(child({ kind: "exited" }), "root")).toEqual({
+      kind: "exited",
+    });
+    // Without the root's id every session reads as the root.
+    expect(
+      driverEvent(
+        child({ kind: "turn_ended", outcome: { kind: "completed" } }),
+      ),
+    ).toEqual({ kind: "turn_ended", outcome: "completed" });
+  });
+});
+
+describe("oarDriver over a runtime with child sessions", () => {
+  test("a child's turn ending does not end ours; each session's usage is its own", async () => {
+    let observer: (e: unknown) => void = () => {};
+    const session = {
+      id: "root",
+      events: (o: (e: unknown) => void) => {
+        observer = o;
+        return () => {};
+      },
+      abort: async () => ({ kind: "accepted" }),
+    };
+    const driver = oarDriver({
+      engine: { session: async () => "root", recycle: async () => null },
+      live: () => session as never,
+      conversation: "c",
+    });
+    const got: unknown[] = [];
+    driver.events((e) => got.push(e));
+    await driver.bind();
+    let seq = 0;
+    const emit = (sessionId: string, body: Record<string, unknown>) =>
+      observer({
+        agentPath: [],
+        sessionId,
+        seq: seq++,
+        receivedAt: 0,
+        ...body,
+      });
+    // The order a live codex turn that spawned one subagent reported.
+    emit("root", { kind: "turn_started", requestId: "r", input: "go" });
+    emit("root", {
+      kind: "task_started",
+      taskId: "child",
+      taskType: "agent",
+      background: true,
+    });
+    emit("child", { kind: "turn_active" });
+    emit("root", {
+      kind: "usage",
+      usage: { tokens: { input: 100, output: 4 } },
+    });
+    emit("child", { kind: "text_delta", text: "pong" });
+    emit("child", {
+      kind: "usage",
+      usage: { tokens: { input: 50, output: 1 } },
+    });
+    emit("child", { kind: "turn_ended", outcome: { kind: "completed" } });
+    emit("root", { kind: "task_ended", taskId: "child", status: "completed" });
+    emit("root", {
+      kind: "usage",
+      usage: { tokens: { input: 210, output: 9 } },
+    });
+    emit("root", { kind: "turn_ended", outcome: { kind: "completed" } });
+    // A turn the child runs later, with ours ended, is not the runtime's own turn.
+    emit("child", { kind: "turn_active" });
+    const kinds = got.map((e) => (e as { kind: string }).kind);
+    expect(kinds.filter((k) => k === "turn_ended")).toHaveLength(1);
+    expect(kinds.at(-2)).toBe("turn_ended");
+    expect(kinds).not.toContain("runtime_turn");
+    expect(got.filter((e) => (e as { kind: string }).kind === "usage")).toEqual(
+      [
+        { kind: "usage", session: "root", tokens: { input: 100, output: 4 } },
+        { kind: "usage", session: "child", tokens: { input: 50, output: 1 } },
+        { kind: "usage", session: "root", tokens: { input: 210, output: 9 } },
+      ],
+    );
+  });
 });
