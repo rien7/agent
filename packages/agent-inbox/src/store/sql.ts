@@ -43,7 +43,7 @@ export function schema(p: string): string[] {
     `CREATE TABLE IF NOT EXISTS ${p}entry (
       stream TEXT NOT NULL, seq INTEGER NOT NULL, id TEXT NOT NULL UNIQUE,
       author TEXT NOT NULL, author_id TEXT NOT NULL, at TEXT NOT NULL, kind TEXT NOT NULL,
-      body TEXT NOT NULL, mentions TEXT, reply_to INTEGER, target INTEGER, key TEXT,
+      body TEXT NOT NULL, mentions TEXT, reply_to INTEGER, target INTEGER, key TEXT, via TEXT,
       rev INTEGER NOT NULL UNIQUE, PRIMARY KEY (stream, seq))`,
     `CREATE TABLE IF NOT EXISTS ${p}rev (id INTEGER PRIMARY KEY, rev INTEGER NOT NULL)`,
     `INSERT INTO ${p}rev (id, rev) VALUES (1, 0) ON CONFLICT (id) DO NOTHING`,
@@ -61,7 +61,7 @@ export function schema(p: string): string[] {
     `CREATE INDEX IF NOT EXISTS ${p}delivery_due ON ${p}delivery (state, next_at)`,
     `CREATE TABLE IF NOT EXISTS ${p}cursor (
       reader TEXT NOT NULL, stream TEXT NOT NULL, seen INTEGER NOT NULL,
-      told INTEGER NOT NULL, done INTEGER NOT NULL, PRIMARY KEY (reader, stream))`,
+      told INTEGER NOT NULL, done INTEGER NOT NULL, done_reason TEXT, done_answer TEXT, PRIMARY KEY (reader, stream))`,
   ];
 }
 
@@ -84,6 +84,39 @@ export function bridgeMigration(p: string, dialect: Dialect) {
     ),
     streams: `SELECT id, bindings FROM ${p}stream WHERE bindings <> '[]'`,
     update: `UPDATE ${p}stream SET bindings = ? WHERE id = ?`,
+  };
+}
+
+/**
+ * Databases from before entries kept the bridge they came through (`via`):
+ * the column is added, and filled for what is there. An entry's first
+ * outside id is where it came from when nothing was to be sent there: what
+ * came in never went back. From the same time, a wait lasts until it is
+ * answered or settled, so what was read before then is marked done: it does
+ * not come back as waiting (a stream that settles by `done` still says for
+ * itself). Runs like `bridgeMigration`, after it.
+ */
+export function viaMigration(p: string, dialect: Dialect) {
+  const table = `${p}entry`;
+  return {
+    old:
+      dialect === "pg"
+        ? `SELECT 1 AS x WHERE to_regclass('${table}') IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('${table}') AND attname = 'via' AND NOT attisdropped)`
+        : `SELECT 1 AS x FROM pragma_table_info('${table}') WHERE name = 'rev' AND NOT EXISTS (
+            SELECT 1 FROM pragma_table_info('${table}') WHERE name = 'via')`,
+    steps: [
+      `ALTER TABLE ${table} ADD COLUMN via TEXT`,
+      `UPDATE ${table} SET via = (
+        SELECT x.bridge FROM ${p}external x
+        WHERE x.stream = ${table}.stream AND x.seq = ${table}.seq AND x.n = 0 AND NOT EXISTS (
+          SELECT 1 FROM ${p}delivery d
+          WHERE d.stream = x.stream AND d.seq = x.seq AND d.bridge = x.bridge AND d.chat = x.chat))`,
+      `ALTER TABLE ${p}cursor ADD COLUMN done_reason TEXT`,
+      `ALTER TABLE ${p}cursor ADD COLUMN done_answer TEXT`,
+      `UPDATE ${p}cursor SET done = seen WHERE done < seen AND stream IN (
+        SELECT id FROM ${p}stream WHERE settle IS NULL OR settle <> 'done')`,
+    ],
   };
 }
 
@@ -139,6 +172,8 @@ function toEntry(r: Record<string, unknown>): Entry {
   if (r.target !== null && r.target !== undefined) e.target = num(r.target);
   const key = opt(r.key);
   if (key !== undefined) e.key = key;
+  const via = opt(r.via);
+  if (via !== undefined) e.via = via;
   return e;
 }
 
@@ -169,7 +204,7 @@ const toExternal = (r: Record<string, unknown>): ExternalRef => ({
 });
 
 const ENTRY_COLS =
-  "stream, seq, id, author, author_id, at, kind, body, mentions, reply_to, target, key, rev";
+  "stream, seq, id, author, author_id, at, kind, body, mentions, reply_to, target, key, via, rev";
 
 export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
   const one = async (sql: string, params: SqlValue[]) =>
@@ -238,7 +273,7 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
       if (!st) throw new Error(`no stream ${e.stream}`);
       if (e.seq !== num(st.seq) + 1) throw new Error("seq out of order");
       await q(
-        `INSERT INTO ${p}entry (${ENTRY_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO ${p}entry (${ENTRY_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           e.stream,
           e.seq,
@@ -252,6 +287,7 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
           e.replyTo ?? null,
           e.target ?? null,
           e.key ?? null,
+          e.via ?? null,
           e.rev,
         ],
       );
@@ -400,26 +436,46 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
       );
       return rows.map(toDelivery);
     },
+    async lastBy(stream, author) {
+      const r = await one(
+        `SELECT seq FROM ${p}entry WHERE stream = ? AND author_id = ? AND kind = 'message' ORDER BY seq DESC LIMIT 1`,
+        [stream, author],
+      );
+      return r ? num(r.seq) : 0;
+    },
     async cursor(reader, stream) {
       const r = await one(
-        `SELECT reader, stream, seen, told, done FROM ${p}cursor WHERE reader = ? AND stream = ?`,
+        `SELECT reader, stream, seen, told, done, done_reason, done_answer FROM ${p}cursor WHERE reader = ? AND stream = ?`,
         [reader, stream],
       );
-      return r
-        ? {
-            reader: str(r.reader),
-            stream: str(r.stream),
-            seen: num(r.seen),
-            told: num(r.told),
-            done: num(r.done),
-          }
-        : null;
+      if (!r) return null;
+      const c: Cursor = {
+        reader: str(r.reader),
+        stream: str(r.stream),
+        seen: num(r.seen),
+        told: num(r.told),
+        done: num(r.done),
+      };
+      const reason = opt(r.done_reason);
+      const answer = opt(r.done_answer);
+      if (reason === "no_reply" || reason === "answered") c.doneReason = reason;
+      if (answer !== undefined) c.doneAnswer = answer;
+      return c;
     },
     async saveCursor(c: Cursor) {
       await q(
-        `INSERT INTO ${p}cursor (reader, stream, seen, told, done) VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT (reader, stream) DO UPDATE SET seen = excluded.seen, told = excluded.told, done = excluded.done`,
-        [c.reader, c.stream, c.seen, c.told, c.done],
+        `INSERT INTO ${p}cursor (reader, stream, seen, told, done, done_reason, done_answer) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (reader, stream) DO UPDATE SET seen = excluded.seen, told = excluded.told, done = excluded.done,
+           done_reason = excluded.done_reason, done_answer = excluded.done_answer`,
+        [
+          c.reader,
+          c.stream,
+          c.seen,
+          c.told,
+          c.done,
+          c.doneReason ?? null,
+          c.doneAnswer ?? null,
+        ],
       );
     },
     async position(name) {

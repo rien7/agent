@@ -4,6 +4,8 @@
  *
  * - A bearer says who a peer is; the host knows which (`peer`). What the
  *   peer writes is written as that member, whatever it says.
+ * - What goes to a peer is what the inbox sends to its chat (`deliver`):
+ *   events of the record do not, unless the host says so.
  * - Membership is permission: a peer reads and writes only streams it is a
  *   member of, through its own bindings; it changes only its own messages.
  * - The record is the only state. What goes to a peer is read from the
@@ -110,6 +112,9 @@ class Refusal extends Error {
 
 /** Longest id a peer may give a message. */
 const MAX_KEY = 512;
+
+/** Who a peer is was settled by its token. */
+const KNOWN = { identified: true };
 
 const json = (value: unknown, status = 200) =>
   new Response(JSON.stringify(value), {
@@ -223,15 +228,18 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
     kind: "edit" | "retract",
     body: Entry["body"],
   ) {
-    await inbox.ingest({
-      bridge: bridgeOf(peer),
-      ...target,
-      externalId: `${kind}:${crypto.randomUUID()}`,
-      author: memberOf(peer),
-      kind,
-      target: id,
-      body,
-    });
+    await inbox.ingest(
+      {
+        bridge: bridgeOf(peer),
+        ...target,
+        externalId: `${kind}:${crypto.randomUUID()}`,
+        author: memberOf(peer),
+        kind,
+        target: id,
+        body,
+      },
+      KNOWN,
+    );
     return new Response(null, { status: 204 });
   }
 
@@ -244,14 +252,17 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
     const said = content(o);
     const replyTo = optionalText(o, "replyTo");
     await streamAt(peer, target);
-    const r = await inbox.ingest({
-      bridge: bridgeOf(peer),
-      ...target,
-      externalId: key,
-      author: memberOf(peer),
-      body: bodyOf(said),
-      ...(replyTo === undefined ? {} : { replyTo }),
-    });
+    const r = await inbox.ingest(
+      {
+        bridge: bridgeOf(peer),
+        ...target,
+        externalId: key,
+        author: memberOf(peer),
+        body: bodyOf(said),
+        ...(replyTo === undefined ? {} : { replyTo }),
+      },
+      KNOWN,
+    );
     if (r.status === "ignored")
       throw new Refusal(404, "no_chat", "no such chat");
     if (
@@ -337,7 +348,7 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
 
   /** What an entry is to the peer: nothing, or an event in each of its chats. */
   async function eventsOf(e: Entry, peer: Peer): Promise<WireEvent[]> {
-    if (e.kind === "event" || e.author.id === peer.id) return [];
+    if (e.author.id === peer.id) return [];
     const st = await inbox.stream(e.stream);
     if (!st || !isMember(st, peer)) return [];
     const out: WireEvent[] = [];

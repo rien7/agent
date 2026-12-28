@@ -28,6 +28,7 @@ import type {
   InboxFiles,
   InboxItem,
   InboxText,
+  InboxToolsOptions,
   ReadSpan,
   Stream,
 } from "@rien7/agent-inbox";
@@ -436,6 +437,8 @@ export interface AssembleSpec {
   inboxText?: Partial<InboxText>;
   /** Decide again whether to wake (`ctx.poke`); absent: nothing to do. */
   poke?(): void;
+  /** What follows when a post answers entries of other streams. Default: `settleAnswered`. */
+  answered?: NonNullable<InboxToolsOptions["answered"]>;
   /** Files the agent sends and opens (`message_post` files, `attachment_open`); absent: none. */
   files?: InboxFiles;
   /** Recall over the agent's streams and plugins' resolvers. Default: kitDefaults.agent.recall. */

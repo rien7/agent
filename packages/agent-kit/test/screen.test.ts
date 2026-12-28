@@ -106,6 +106,8 @@ describe("judgeScreen", () => {
         waiting: 0,
         waitingBy: { person: 0, agent: 0, system: 0 },
         messagesBy: { person: 0, agent: 0, system: 0 },
+        waitingUnread: 0,
+        waitingUnreadBy: { person: 0, agent: 0, system: 0 },
         mentionsYou: false,
         newestAt: null,
         seq,

@@ -85,6 +85,9 @@ export interface InboxTx {
     seq: number,
   ): Promise<boolean>;
 
+  /** The seq of the member's last message in the stream; 0: none. */
+  lastBy(stream: string, author: string): Promise<number>;
+
   cursor(reader: string, stream: string): Promise<Cursor | null>;
   saveCursor(cursor: Cursor): Promise<void>;
 

@@ -266,6 +266,44 @@ describe("serveBridge", () => {
     ).toBe(409);
   });
 
+  test("the token settles who it is: the inbox's `identify` is not asked", async () => {
+    const inbox = createInbox({
+      store: createMemoryStore(),
+      identify: () => ({ id: "stranger", kind: "agent" }),
+    });
+    const { ask } = await serving({ inbox });
+    const m = { chat: "c1", key: "k", text: "hi" };
+    await ask("POST", "/messages", m);
+    expect(
+      (await ask("PATCH", "/messages/k", { ...m, text: "ho" })).status,
+    ).toBe(204);
+    const [e] = await inbox.history("s", { limit: 5 });
+    expect([e?.author.id, e?.text, e?.via]).toEqual(["here", "ho", "here"]);
+  });
+
+  test("the inbox's `deliver` says what a peer gets", async () => {
+    const inbox = createInbox({
+      store: createMemoryStore(),
+      deliver: ({ entry, stream }) =>
+        entry.body.data?.private ? [] : stream.bindings,
+    });
+    const { served } = await serving({ inbox });
+    const h = await home(await client(served));
+    const c = h.connect();
+    const say = (text: string, kind: "message" | "event", data = {}) =>
+      inbox.append(
+        "s",
+        { author: "there", kind, body: { text, data } },
+        { basis: null },
+      );
+    await say("not for you", "message", { private: true });
+    await say("built", "event");
+    await say("hello", "message");
+    await until(async () => (await h.texts()).length === 2, "both");
+    expect(await h.texts()).toEqual(["built", "hello"]);
+    await c.stop();
+  });
+
   test("a peer is held to the chats it is a member of", async () => {
     const { ask, inbox, texts } = await serving();
     // Bound to a chat, but not (or no longer) a member.

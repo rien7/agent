@@ -45,6 +45,8 @@ const item = (over: Partial<InboxItem>): InboxItem => ({
   untold: 1,
   waiting: 1,
   waitingBy: { person: over.waiting ?? 1, agent: 0, system: 0 },
+  waitingUnread: over.waiting ?? 1,
+  waitingUnreadBy: { person: over.waiting ?? 1, agent: 0, system: 0 },
   messagesBy: { person: 1, agent: 0, system: 0 },
   mentionsYou: false,
   newestAt: "2026-12-25T10:00:00.000Z",
@@ -57,6 +59,7 @@ const item = (over: Partial<InboxItem>): InboxItem => ({
     at: "2026-12-25T10:00:00.000Z",
   },
   waitingSince: "2026-12-25T10:00:00.000Z",
+  waitingUnreadSince: "2026-12-25T10:00:00.000Z",
   ...over,
 });
 const T0 = Date.parse("2026-12-25T10:00:00.000Z");
@@ -65,7 +68,7 @@ describe("decide", () => {
   const p: WakePolicy = {
     ...defaultWakePolicy,
     classify: (i) =>
-      i.waiting > 0 ? "person" : i.kind === "job" ? "auto" : "never",
+      i.waitingUnread > 0 ? "person" : i.kind === "job" ? "auto" : "never",
   };
 
   test("a person's burst waits for quiet, at most maxWait", () => {
@@ -79,7 +82,7 @@ describe("decide", () => {
       reason: "person",
     });
     const still = item({
-      waitingSince: "2026-12-25T10:00:00.000Z",
+      waitingUnreadSince: "2026-12-25T10:00:00.000Z",
       latest: {
         author: { id: "p", kind: "person" },
         kind: "message",
@@ -88,6 +91,22 @@ describe("decide", () => {
       },
     });
     expect(decide([still], s, T0 + 8_000, p).wake?.focus).toEqual(["s1"]);
+  });
+
+  test("what was read and still waits wakes nobody, nor hurries what is new", () => {
+    const s = emptyWakeState();
+    const read = item({ unread: 0, untold: 0, waitingUnread: 0, seen: 1 });
+    delete read.waitingUnreadSince;
+    expect(decide([read], s, T0 + 60_000, p)).toEqual({ park: [] });
+    // Nor for a host that classifies by `waiting`.
+    const own = { ...p, classify: () => "person" as const };
+    expect(decide([read], s, T0 + 60_000, own)).toEqual({ park: [] });
+    // An event in the same stream is not the person's message again.
+    expect(decide([{ ...read, unread: 1 }], s, T0 + 60_000, p)).toEqual({
+      park: [],
+    });
+    const more = item({ waiting: 2, waitingSince: "2026-12-25T08:00:00.000Z" });
+    expect(decide([more], s, T0 + 1_000, p).nextAt).toBe(T0 + 2_000);
   });
 
   test("auto wakes: capped per hour, quiet hours; people ignore both", () => {
@@ -121,7 +140,11 @@ describe("decide", () => {
   });
 
   const agents = (over: Partial<InboxItem> = {}) =>
-    item({ waitingBy: { person: 0, agent: 1, system: 0 }, ...over });
+    item({
+      waitingBy: { person: 0, agent: 1, system: 0 },
+      waitingUnreadBy: { person: 0, agent: 1, system: 0 },
+      ...over,
+    });
   const d = defaultWakePolicy;
 
   test("who waits decides the class: people and system members as a person, only agents as an agent", () => {
@@ -130,6 +153,7 @@ describe("decide", () => {
         item({
           waiting: person + agent + system,
           waitingBy: { person, agent, system },
+          waitingUnreadBy: { person, agent, system },
         }),
       );
     expect(by(1, 0, 0)).toBe("person");
@@ -804,7 +828,7 @@ describe("screen", () => {
         quietMs: 5,
         maxWaitMs: 20,
         screenWindowMs: 20,
-        classify: (i) => (i.waiting > 0 ? "person" : "screen"),
+        classify: (i) => (i.waitingUnread > 0 ? "person" : "screen"),
       },
       screen: async (items) => {
         const texts = items.flatMap((i) => i.entries.map((e) => e.text));

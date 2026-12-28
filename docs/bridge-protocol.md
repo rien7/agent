@@ -44,10 +44,10 @@ Every request has `Authorization: Bearer <token>`. Paths are under a base URL (`
 
 ## The handler
 
-- **A bearer is a member.** `peer(token)` says which. What a peer writes is written as that member, whatever it says of itself. The token is asked about again while an event stream is open, so one taken back ends it.
+- **A bearer is a member.** `peer(token)` says which. What a peer writes is written as that member, whatever it says of itself, and the inbox's `identify` is not asked. The token is asked about again while an event stream is open, so one taken back ends it.
 - **Membership is permission.** A peer reads and writes only streams it is a member of, through its own bindings (`Binding.bridge` is the peer's `bridge`, by default its member id). It changes only its own messages. A chat not bound goes to the inbox's `route`; without a stream for it, 404.
 - **The record is the only state.** Events are read from the record in its order, after the cursor. What goes to a peer gets its id there through `inbox.sync`, over a bridge that only says yes. So nothing is kept per connection, and several connections of one peer each get everything.
-- Events of the record (`kind: "event"`) and entries from before the peer's chat was bound are not sent.
+- A peer gets what the inbox sends to its chat (`createInbox({ deliver })`). By default that leaves out events of the record; one that is sent arrives as a message. Entries from before the peer's chat was bound are not sent.
 - Quick replies come in as `data.actions` of the entry, and go out from there unless `actions` says otherwise. No other data crosses.
 - `status(stream, state)` tells the peers connected now. `bridge(peer)` is the peer as a bridge of this inbox, for `contacts` and for a host that syncs all its bridges alike.
 - A host whose server ends quiet connections lets these be quiet longer than `heartbeatMs`.

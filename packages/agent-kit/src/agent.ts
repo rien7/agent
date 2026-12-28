@@ -24,10 +24,12 @@ import {
   type InboxFiles,
   type InboxItem,
   type InboxText,
+  type InboxToolsOptions,
   inboxArchive,
   inboxSource,
   inboxText,
   inboxTools,
+  settleAnswered,
 } from "@rien7/agent-inbox";
 import { createMemoryIndex, type SearchIndex } from "@rien7/agent-index";
 import {
@@ -411,6 +413,7 @@ export async function assemble(
           ...(prefix ? { prefix } : {}),
           ...(spec.files ? { files: spec.files } : {}),
           text: words,
+          answered: spec.answered ?? settleAnswered(inbox),
         }),
         scope: inboxScope,
       },
@@ -682,6 +685,8 @@ export interface AgentOptions extends KitOptions, Capabilities {
   inboxTools?: false | { prefix?: string };
   /** What it is told about the inbox (a turn's text, notices, the reminder, other agents' messages), over `inboxText(prefix)`. */
   inboxText?: Partial<InboxText>;
+  /** What follows when a post answers entries of other streams (`message_post` answers). Default: they are done (`settleAnswered`). */
+  answered?: NonNullable<InboxToolsOptions["answered"]>;
   /** Files the agent sends and opens; `open` also brings images to the runtime unless `run.image` is given. */
   files?: InboxFiles;
   /** Recall over its streams and plugins' resolvers. Default: kitDefaults.agent.recall. */
@@ -785,6 +790,7 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
     ...(o.inboxTools === undefined ? {} : { inboxTools: o.inboxTools }),
     ...(o.inboxText ? { inboxText: o.inboxText } : {}),
     poke: () => run?.poke(),
+    ...(o.answered ? { answered: o.answered } : {}),
     ...(o.files ? { files: o.files } : {}),
     ...(o.recall === undefined ? {} : { recall: o.recall }),
     ...(o.trace === undefined ? {} : { trace: o.trace }),

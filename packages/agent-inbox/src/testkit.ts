@@ -152,6 +152,47 @@ export function storeContract(
     );
   });
 
+  register(
+    "positions: why done and what answered; the last by someone",
+    async () => {
+      const store = await make();
+      const inbox = createInbox({ store });
+      await inbox.saveStream(pair);
+      const r = await inbox.ingest({
+        bridge: "tg",
+        chat: "123",
+        externalId: "1",
+        author: { id: "p", kind: "person" },
+        body: { text: "q" },
+      });
+      eq(r.status === "added" && r.entry.via, "tg", "via");
+      await inbox.append("s1", {
+        author: "a",
+        body: { text: "e" },
+        kind: "event",
+      });
+      await store.transaction(async (tx) => {
+        eq((await tx.entry("s1", 1))?.via, "tg", "via, stored");
+        eq(await tx.lastBy("s1", "p"), 1, "last by p");
+        eq(await tx.lastBy("s1", "a"), 0, "an event is not a message");
+        const c = { reader: "a", stream: "s1", seen: 1, told: 1, done: 1 };
+        await tx.saveCursor({
+          ...c,
+          doneReason: "answered",
+          doneAnswer: "inbox:entry/x",
+        });
+        const kept = await tx.cursor("a", "s1");
+        eq(
+          [kept?.doneReason, kept?.doneAnswer],
+          ["answered", "inbox:entry/x"],
+          "why done",
+        );
+        await tx.saveCursor(c);
+        eq(await tx.cursor("a", "s1"), c, "no reason any more");
+      });
+    },
+  );
+
   register("ingest is idempotent and resolves replies", async () => {
     const inbox = await setup();
     const one = {

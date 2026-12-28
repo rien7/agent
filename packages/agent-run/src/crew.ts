@@ -46,6 +46,7 @@ import {
   ref,
   type StreamState,
   type ViewEntry,
+  writer,
 } from "@rien7/agent-inbox";
 import {
   defineTool,
@@ -158,7 +159,7 @@ export const defaultCrewText: CrewText = {
         const files = e.attachments?.length
           ? ` [files: ${e.attachments.map((a) => oneLine(a.name)).join(", ")}]`
           : "";
-        return `#${e.seq} ${e.at} ${oneLine(e.author.name ?? e.author.id)}: ${entryText(e.text)}${files}`;
+        return `#${e.seq} ${e.at} ${writer(e)}: ${entryText(e.text)}${files}`;
       }),
     ].join("\n"),
 };
@@ -1239,7 +1240,7 @@ export interface WorkerRunParts {
 
 /** A worker's wake rule: its lead is an agent that gave it work, so what waits on it wakes it as a person's would. */
 export const workerClassify = (item: InboxItem): WakeClass =>
-  item.waiting > 0 ? "person" : "never";
+  item.waitingUnread > 0 ? "person" : "never";
 
 /** What a worker is not told: its lead's messages are not optional to answer (`InboxText.fromAgents`). */
 export const workerText = { fromAgents: () => "" };
