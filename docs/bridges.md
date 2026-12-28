@@ -84,6 +84,19 @@ The inbox already keeps the conversation as one record and syncs it with outside
 
 12. **Contacts (kit).** The kit keeps the agent's contacts: name, description, the bridge and target that reach them, trust, and the budget of decision 9. The agent opens a conversation and writes by a contact's name, without knowing which bridge is underneath; a peer not in the contacts is not written to.
 
+13. **Where a message came from is part of what the agent reads.** An entry taken in by `ingest` keeps the bridge it came through (`via`), and the agent sees it with the author (`#12 … Owner via telegram`). It is already in the record (`ExternalRef`); this only shows it. Entries written in the record (`append`) have no `via`.
+
+14. **A bridge reports who wrote on its platform; the host decides who that is.**
+    - The author a bridge gives `ingest` is the platform's identity (`telegram:12345`, with the name shown there). The name is for showing, never proof.
+    - `createInbox({ identify })` maps it to a member before anything else happens: the same person writing from two platforms can be one member, and one stream can hold them. Without `identify`, the platform identity is the member, as today.
+    - The kit's `identify` reads the contacts (decision 12): a contact, person or agent, lists the platform identities that are theirs. An identity no contact lists is a stranger: a member with the lowest trust, which the host's policies can hold or screen.
+
+15. **Where a message goes is the host's choice; the record sets no rule.**
+    - A stream may have several bindings (one conversation on two platforms), and the agent may write in any stream it is a member of, so a person can write on one platform and be answered on another, in the same stream or another one.
+    - Which bindings an entry is sent to is a hook: `createInbox({ deliver })` gets the entry, the stream and where the entry came from, and returns the bindings. The default is today's: every binding but the one it came from. `append` may also name them (`{ deliver }`), overriding the hook for that entry. An empty list keeps the entry in the record only.
+    - Events are not sent by default; the hook may send them.
+    - Rules such as "answer where they last wrote" or "a reply in another stream answers this one" (for `answerReminder` and `inbox_done`) belong to the kit or the host, as policies, not to the inbox.
+
 ## The bridge protocol
 
 The contract on the wire, so any client (an app, a web page, another agent built on these packages) is a bridge without code here. Sketch:
