@@ -139,8 +139,10 @@ export const memoryDefaults = {
   },
   /** `createFsStore` (`FsStoreOptions`). */
   fsStore: {
-    /** Who external edits (files changed outside the store) are attributed to. */
+    /** Who external edits (files changed outside the store) are attributed to, when `external` does not say. */
     externalAuthor: "owner",
+    /** `HistoryLimits`: how many versions, or days after they were replaced, to keep; none: everything. */
+    history: {},
   },
   /** `createPgStore` (`PgStoreOptions`). */
   pgStore: {

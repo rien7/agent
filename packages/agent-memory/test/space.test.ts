@@ -476,6 +476,15 @@ describe("indexed search", () => {
 });
 
 describe("file view", () => {
+  test("a note with as long a name as a file may have is written", async () => {
+    const d = await tmp();
+    const space = openMemory({ store: createMemoryStore() });
+    const key = `notes/${"长".repeat(84)}.md`;
+    await space.write(key, "- 一条", turn("t0"));
+    await createFileView(space, d).materialize();
+    expect(await readFile(join(d, key), "utf8")).toBe("- 一条");
+  });
+
   test("materialize, capture a turn, conflicts keep the store, strays are not pushed", async () => {
     const d = await tmp();
     const space = openMemory({ store: createMemoryStore() });

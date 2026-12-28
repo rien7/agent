@@ -37,3 +37,9 @@ export function localTime(at: Date, timeZone: string): LocalTime {
     minutes: Number(parts.hour) * 60 + Number(parts.minute),
   };
 }
+
+/** When a write says its content was written (`WriteOp.at`), as ISO; null: not a time. */
+export function writtenAt(at: string | undefined, now: Date): string | null {
+  const time = at === undefined ? now : new Date(at);
+  return Number.isNaN(time.getTime()) ? null : time.toISOString();
+}

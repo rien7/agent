@@ -42,7 +42,15 @@ An LLM agent's context is finite and gets lost (sessions end, compact, switch mo
 | `createMemoryStore` | yes | yes | yes | yes | yes | yes |
 | `createSqliteStore` (bun:sqlite or node:sqlite, injected) | yes (transaction) | yes | yes (seq cursor) | yes | yes | yes |
 | `createPgStore` (PGlite, node-postgres via `fromNodePg`, Bun.sql via `fromBunSql`) | yes (transaction; writers of a space serialised by a row lock) | yes | yes (seq cursor, one snapshot) | yes | yes | yes |
-| `createFsStore` (`/fs`: files + state dir; external edits become revisions) | no (ordered writes, rollback) | yes | no | no | yes | yes |
+| `createFsStore` (`/fs`: files + state dir; external edits become revisions) | no (ordered writes, rollback) | yes (all of it, or `history: { versions, days }`) | no | no | yes | yes |
+
+A write may say when its content was written (`WriteOp.at`), so an import keeps its times on every backend: the revision's `at` and the document's `updatedAt`. Versions still count writes.
+
+What `createFsStore` keeps beside the files:
+
+- **History per key**, in a file named by the encoded key; one too long for a file name is cut and gets a hash, and each revision names its key in full. A key that could be no file itself is rejected.
+- **Limits** (`history`, default: everything): the newest `versions`, and `days` after a revision was *replaced*, so an old note deleted today can still be read. The newest revision always stays. Applied at each write of a document and once a day to all.
+- **External edits** are attributed by `external({ key, content })` (the turn at work, an import's author and time), else to `externalAuthor`. It is asked when the store finds the change, so a host lists the store before a turn is over. A throw costs the attribution, not the revision.
 
 `openMemory({ store })` returns a `MemorySpace`: `apply` (guard → lineage → commit), `blame`, `catalog`, `findings`, and upkeep (`plan`, `stage` → `finish`, `fail`, `recover`, checkpoint kept in `state`). `memoryTools(space)` / `stageTools(stage)` are the tool view; `createFileView(space, dir)` (`/fs`) is the file view, where the store wins a conflict and the discarded local text is returned to the host.
 

@@ -4,6 +4,7 @@
  */
 
 import type { LineMeta } from "../core/lineage.ts";
+import { writtenAt } from "../core/time.ts";
 import { memoryDefaults } from "../defaults.ts";
 import type {
   CommitResult,
@@ -47,6 +48,12 @@ export function createMemoryStore(
         reason: "conflict",
         current: cur ? { ...cur.info } : null,
       };
+    if (writtenAt(op.at, clock()) === null)
+      return {
+        ok: false,
+        reason: "rejected",
+        detail: `invalid time ${op.at} for ${op.key}`,
+      };
     if (op.content === null && (!cur || cur.info.deleted)) {
       return {
         ok: false,
@@ -59,7 +66,7 @@ export function createMemoryStore(
 
   const apply = (op: WriteOp): DocInfo => {
     const cur = docs.get(op.key);
-    const at = clock().toISOString();
+    const at = writtenAt(op.at, clock()) as string;
     const info: DocInfo = {
       key: op.key,
       version: (cur?.info.version ?? 0) + 1,
