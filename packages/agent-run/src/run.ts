@@ -206,7 +206,18 @@ export type RunEvent =
       summary?: string;
     }
   /** Tokens used since the last report: in a turn, or between turns (`turn` null: a compaction, a background job). */
-  | { kind: "usage"; turn: Turn | null; tokens: Tokens }
+  /**
+   * A session's usage grew: by `tokens`. `unattributed`: the part of it no
+   * agent's own count covers (sub-agents the runtime does not attribute),
+   * when the runtime says what the root's own part is.
+   */
+  | {
+      kind: "usage";
+      turn: Turn | null;
+      tokens: Tokens;
+      session?: string;
+      unattributed?: Tokens;
+    }
   | { kind: "recovered"; turn: Turn; action: "resend" | "dropped" | "gave_up" }
   | { kind: "approval"; turn: Turn | null; requestId: string; type: string }
   | {
@@ -1040,6 +1051,7 @@ export function createRun(options: RunOptions): Run {
     switch (e.kind) {
       case "activity":
       case "model":
+      case "subagent":
         if (turn?.state === "active") watch();
         return;
       case "runtime_turn":
@@ -1079,16 +1091,30 @@ export function createRun(options: RunOptions): Run {
       }
       case "usage": {
         const key = e.session ?? "";
-        const delta = growth(e.tokens, totals.get(key));
-        totals.delete(key);
-        totals.set(key, { ...e.tokens });
-        // Recent sessions' totals: a runtime's child sessions report under their own.
-        if (totals.size > 32)
-          totals.delete(totals.keys().next().value as string);
+        const grew = (k: string, total: Tokens) => {
+          const d = growth(total, totals.get(k));
+          totals.delete(k);
+          totals.set(k, { ...total });
+          // Recent sessions' totals: a runtime's child sessions report under their own.
+          if (totals.size > 64)
+            totals.delete(totals.keys().next().value as string);
+          return d;
+        };
+        const delta = grew(key, e.tokens);
+        const own = e.own ? grew(`${key}\u0000own`, e.own) : undefined;
         if (turn?.state === "active") watch();
         if (delta.input === 0 && delta.output === 0) return;
         if (turn) used = used ? addUsage(used, delta) : delta;
-        emit({ kind: "usage", turn: turn ? { ...turn } : null, tokens: delta });
+        const rest = own ? growth(delta, own) : undefined;
+        emit({
+          kind: "usage",
+          turn: turn ? { ...turn } : null,
+          tokens: delta,
+          ...(e.session === undefined ? {} : { session: e.session }),
+          ...(rest && (rest.input > 0 || rest.output > 0)
+            ? { unattributed: rest }
+            : {}),
+        });
         return;
       }
       case "approval":

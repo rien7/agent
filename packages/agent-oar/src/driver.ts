@@ -19,7 +19,12 @@
  */
 
 import type { Event, Session } from "@botiverse/oar";
-import type { Driver, DriverEvent, Tokens } from "@rien7/agent-run";
+import type {
+  Driver,
+  DriverEvent,
+  SubagentEvent,
+  Tokens,
+} from "@rien7/agent-run";
 
 export interface OarDriverOptions {
   engine: {
@@ -60,7 +65,15 @@ export function driverEvent(e: Event, root?: string): DriverEvent | null {
     case "usage": {
       // The session's own total where the runtime has one (it covers sub-agents), else the root's.
       const t = e.usage.total ?? e.usage.tokens;
-      return t ? { kind: "usage", tokens: tokensOf(t) } : { kind: "activity" };
+      if (!t) return { kind: "activity" };
+      return {
+        kind: "usage",
+        tokens: tokensOf(t),
+        // The root's own part, when the total covers more.
+        ...(e.usage.total && e.usage.tokens
+          ? { own: tokensOf(e.usage.tokens) }
+          : {}),
+      };
     }
     case "turn_ended": {
       const o = e.outcome;
@@ -115,6 +128,175 @@ export function driverEvent(e: Event, root?: string): DriverEvent | null {
   }
 }
 
+/** What the driver remembers of sub-agents' tasks, to name the sub-agent their events are about. */
+export interface SubagentTasks {
+  tasks: Map<
+    string,
+    {
+      agent?: string;
+      call?: string;
+      parent?: string;
+      ended?: boolean;
+      started?: Extract<SubagentEvent, { kind: "started" }>;
+    }
+  >;
+}
+
+export const subagentTasks = (): SubagentTasks => ({ tasks: new Map() });
+
+/** The sub-agent an event is about (null: the root agent): a child session's id, then the path within. */
+export function subagentOf(
+  e: { sessionId: string; agentPath: readonly string[] },
+  root: string,
+): string | null {
+  const parts = [
+    ...(e.sessionId === root ? [] : [e.sessionId]),
+    ...e.agentPath,
+  ];
+  return parts.length ? parts.join("/") : null;
+}
+
+/**
+ * What one oar event says a sub-agent did, as driver events: its task's
+ * start and end (reported by whoever started it), and its own tool calls,
+ * words, model and turns. A task is a sub-agent's when the runtime names
+ * the child (`childSessionId`, `childAgentPath`) or calls it an agent.
+ */
+export function subagentEvents(
+  e: Event,
+  root: string,
+  s: SubagentTasks,
+): DriverEvent[] {
+  const at = e.receivedAt;
+  const reporter = subagentOf(e, root);
+  const out = (
+    agent: string,
+    event: SubagentEvent,
+    via?: { call?: string; parent?: string },
+  ): DriverEvent => ({
+    kind: "subagent",
+    agent,
+    ...(via?.call ? { call: via.call } : {}),
+    ...(via?.parent ? { parent: via.parent } : {}),
+    event,
+  });
+  const childOf = (x: {
+    childSessionId?: string;
+    childAgentPath?: readonly string[];
+  }): string | undefined =>
+    x.childSessionId ??
+    (x.childAgentPath?.length
+      ? (subagentOf(
+          { sessionId: e.sessionId, agentPath: x.childAgentPath },
+          root,
+        ) ?? undefined)
+      : undefined);
+  switch (e.kind) {
+    case "task_started": {
+      const agent = childOf(e);
+      if (!agent && e.taskType !== "agent") return [];
+      const started: Extract<SubagentEvent, { kind: "started" }> = {
+        kind: "started",
+        at,
+        ...(e.subagentType || e.nativeType
+          ? { type: e.subagentType ?? e.nativeType }
+          : {}),
+        ...(e.description ? { title: e.description } : {}),
+        ...(e.model ? { model: e.model } : {}),
+      };
+      const task = {
+        ...(agent ? { agent } : {}),
+        ...(e.toolCallId ? { call: e.toolCallId } : {}),
+        ...(reporter ? { parent: reporter } : {}),
+        started,
+      };
+      s.tasks.set(e.taskId, task);
+      // Only what is still running is kept.
+      if (s.tasks.size > 500)
+        s.tasks.delete(s.tasks.keys().next().value as string);
+      return agent ? [out(agent, started, task)] : [];
+    }
+    case "task_updated": {
+      const task = s.tasks.get(e.taskId);
+      if (!task) return [];
+      const learned = !task.agent ? childOf(e) : undefined;
+      if (learned) {
+        task.agent = learned;
+        return task.started
+          ? [out(learned, { ...task.started, at }, task)]
+          : [];
+      }
+      // A sub-agent that took up work again after its task ended.
+      if (task.agent && task.ended && e.status === "running") {
+        task.ended = false;
+        return [
+          out(
+            task.agent,
+            {
+              kind: "started",
+              at,
+              ...(e.description ? { title: e.description } : {}),
+            },
+            task,
+          ),
+        ];
+      }
+      return [];
+    }
+    case "task_ended": {
+      const task = s.tasks.get(e.taskId);
+      if (!task?.agent) return [];
+      task.ended = true;
+      return [
+        out(
+          task.agent,
+          {
+            kind: "ended",
+            at,
+            status: e.status,
+            ...(e.summary ? { summary: e.summary } : {}),
+          },
+          task,
+        ),
+      ];
+    }
+  }
+  if (!reporter) return [];
+  switch (e.kind) {
+    case "tool_call_started":
+      return [
+        out(reporter, {
+          kind: "tool_started",
+          at,
+          callId: e.callId,
+          tool: e.toolName ?? e.tool,
+          ...(e.input === undefined ? {} : { input: e.input }),
+        }),
+      ];
+    case "tool_call_ended":
+      return [
+        out(reporter, {
+          kind: "tool_ended",
+          at,
+          callId: e.callId,
+          failed:
+            e.result === "failed" ||
+            (typeof e.exitCode === "number" && e.exitCode !== 0),
+        }),
+      ];
+    case "text_delta":
+      return [out(reporter, { kind: "text", at, text: e.text })];
+    case "model":
+      return [out(reporter, { kind: "model", at, model: e.model })];
+    case "turn_ended":
+      return [
+        out(reporter, { kind: "turn_ended", at, outcome: e.outcome.kind }),
+      ];
+    default:
+      return [];
+  }
+}
+
 function tokensOf(t: {
   input: number;
   output: number;
@@ -151,6 +333,7 @@ export function oarDriver(options: OarDriverOptions): Driver {
       if (!session) return;
       // Whether a turn is open in this session: ours from its prompt, else the runtime's own.
       let open = false;
+      const subs = subagentTasks();
       const off = session.events(
         (e) => {
           if (e.agentPath.length === 0 && e.sessionId === session.id) {
@@ -172,6 +355,8 @@ export function oarDriver(options: OarDriverOptions): Driver {
                   }
                 : d,
             );
+          // What its sub-agents did, for observers.
+          for (const x of subagentEvents(e, session.id, subs)) emit(x);
         },
         { cursor: { sessionId: session.id, afterSeq: -1 } },
       );

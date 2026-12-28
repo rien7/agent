@@ -10,7 +10,12 @@ import {
 import { createRun, type RunEvent } from "@rien7/agent-run";
 import { driverContract } from "@rien7/agent-run/testkit";
 import { oarHost } from "../src/context.ts";
-import { driverEvent, oarDriver } from "../src/driver.ts";
+import {
+  driverEvent,
+  oarDriver,
+  subagentEvents,
+  subagentTasks,
+} from "../src/driver.ts";
 
 const until = async (
   cond: () => boolean | Promise<boolean>,
@@ -338,5 +343,196 @@ describe("oarDriver over a runtime with child sessions", () => {
         { kind: "usage", session: "root", tokens: { input: 210, output: 9 } },
       ],
     );
+  });
+});
+
+describe("subagentEvents", () => {
+  const at = Date.parse("2026-12-28T10:00:00.000Z");
+  const on =
+    (sessionId: string, agentPath: string[] = []) =>
+    (body: Record<string, unknown>) =>
+      ({ sessionId, agentPath, seq: 0, receivedAt: at, ...body }) as never;
+  const kinds = (xs: ReturnType<typeof subagentEvents>) =>
+    xs.map((x) =>
+      x.kind === "subagent"
+        ? `${x.agent}:${x.event.kind}${x.call ? `@${x.call}` : ""}`
+        : x.kind,
+    );
+
+  test("a sub-agent in the same session: its task names it by path, its calls and model follow", () => {
+    // The order claude 2.1.296 reported for one Agent call.
+    const s = subagentTasks();
+    const root = on("r");
+    const sub = on("r", ["call-1"]);
+    const all = [
+      root({ kind: "tool_call_started", callId: "call-1", tool: "Agent" }),
+      root({
+        kind: "task_started",
+        taskId: "t1",
+        taskType: "agent",
+        subagentType: "general-purpose",
+        description: "look at the files",
+        toolCallId: "call-1",
+        childAgentPath: ["call-1"],
+        background: false,
+      }),
+      sub({ kind: "model", model: "m-small" }),
+      sub({
+        kind: "tool_call_started",
+        callId: "b1",
+        tool: "Bash",
+        input: "ls",
+      }),
+      sub({ kind: "tool_call_started", callId: "r1", tool: "Read" }),
+      sub({ kind: "tool_call_ended", callId: "r1", result: "ok" }),
+      sub({ kind: "tool_call_ended", callId: "b1", exitCode: 1 }),
+      root({ kind: "task_updated", taskId: "t1", status: "completed" }),
+      root({
+        kind: "task_ended",
+        taskId: "t1",
+        status: "completed",
+        summary: "two files",
+      }),
+      root({ kind: "tool_call_ended", callId: "call-1", result: "ok" }),
+    ].flatMap((e) => subagentEvents(e, "r", s));
+    expect(kinds(all)).toEqual([
+      "call-1:started@call-1",
+      "call-1:model",
+      "call-1:tool_started",
+      "call-1:tool_started",
+      "call-1:tool_ended",
+      "call-1:tool_ended",
+      "call-1:ended@call-1",
+    ]);
+    expect(all[0]).toMatchObject({
+      event: {
+        kind: "started",
+        at,
+        type: "general-purpose",
+        title: "look at the files",
+      },
+    });
+    expect(all[5]).toMatchObject({ event: { failed: true } });
+    expect(all[6]).toMatchObject({
+      event: { kind: "ended", status: "completed", summary: "two files" },
+    });
+  });
+
+  test("a sub-agent that is a session of its own: named by its session, its words and turns follow", () => {
+    // The order codex-cli 0.162.1 reported for one spawn_agent.
+    const s = subagentTasks();
+    const root = on("r");
+    const child = on("c1");
+    const all = [
+      root({
+        kind: "task_started",
+        taskId: "c1",
+        taskType: "agent",
+        nativeType: "subAgent",
+        childSessionId: "c1",
+        toolCallId: "item-7",
+        model: "m-1",
+        background: true,
+      }),
+      child({ kind: "turn_active" }),
+      child({ kind: "text_delta", text: "po" }),
+      child({ kind: "text_delta", text: "ng" }),
+      child({ kind: "turn_ended", outcome: { kind: "completed" } }),
+      root({ kind: "task_ended", taskId: "c1", status: "completed" }),
+      // It takes up work again.
+      root({ kind: "task_updated", taskId: "c1", status: "running" }),
+      root({ kind: "text_delta", text: "done" }),
+    ].flatMap((e) => subagentEvents(e, "r", s));
+    expect(kinds(all)).toEqual([
+      "c1:started@item-7",
+      "c1:text",
+      "c1:text",
+      "c1:turn_ended",
+      "c1:ended@item-7",
+      "c1:started@item-7",
+    ]);
+    expect(all[0]).toMatchObject({
+      event: { type: "subAgent", model: "m-1" },
+    });
+  });
+
+  test("a task learns its sub-agent late; other tasks are no sub-agent's", () => {
+    const s = subagentTasks();
+    const root = on("r");
+    expect(
+      subagentEvents(
+        root({
+          kind: "task_started",
+          taskId: "sh",
+          taskType: "shell",
+          background: true,
+        }),
+        "r",
+        s,
+      ),
+    ).toEqual([]);
+    expect(
+      subagentEvents(
+        root({
+          kind: "task_started",
+          taskId: "t",
+          taskType: "agent",
+          subagentType: "Explore",
+        }),
+        "r",
+        s,
+      ),
+    ).toEqual([]);
+    expect(
+      kinds(
+        subagentEvents(
+          root({ kind: "task_updated", taskId: "t", childAgentPath: ["x"] }),
+          "r",
+          s,
+        ),
+      ),
+    ).toEqual(["x:started"]);
+    // A sub-agent's own sub-agent is named by its whole path, and says who started it.
+    const nested = subagentEvents(
+      on("r", ["x"])({
+        kind: "task_started",
+        taskId: "t2",
+        taskType: "agent",
+        toolCallId: "k",
+        childAgentPath: ["x", "k"],
+      }),
+      "r",
+      s,
+    );
+    expect(nested[0]).toMatchObject({ agent: "x/k", call: "k", parent: "x" });
+    // The root's own events are no sub-agent's.
+    expect(
+      subagentEvents(root({ kind: "text_delta", text: "hi" }), "r", s),
+    ).toEqual([]);
+  });
+
+  test("usage: the root's own part goes with the total that covers more", () => {
+    expect(
+      driverEvent(
+        on("r")({
+          kind: "usage",
+          usage: {
+            tokens: { input: 60, output: 6 },
+            total: { input: 100, output: 10 },
+          },
+        }),
+        "r",
+      ),
+    ).toEqual({
+      kind: "usage",
+      tokens: { input: 100, output: 10 },
+      own: { input: 60, output: 6 },
+    });
+    expect(
+      driverEvent(
+        on("r")({ kind: "usage", usage: { tokens: { input: 5, output: 1 } } }),
+        "r",
+      ),
+    ).toEqual({ kind: "usage", tokens: { input: 5, output: 1 } });
   });
 });

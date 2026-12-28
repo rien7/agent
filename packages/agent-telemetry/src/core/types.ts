@@ -95,4 +95,6 @@ export const spanTypes = {
   tool: "tool",
   /** Idle work. */
   background: "background",
+  /** A sub-agent of the agent, as its runtime reports it. */
+  agent: "agent",
 } as const;
