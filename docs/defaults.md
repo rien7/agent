@@ -186,7 +186,14 @@ Every value a package uses when an option is not given, by package. Each package
 
 | Key | Default | What |
 | --- | --- | --- |
-| `note` | (text, 152 characters) | What a conversation opened with an agent starts with, before the first message (the kit's `contacts`). |
+| `note` | (text, 152 characters) | What a conversation opened with an agent starts with, before the first message (the kit's `agentPeers`). |
+
+### `bridges`: `runBridges` (`RunBridgesOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `reconnectMs` | `[1_000, 5_000, 30_000, 60_000]` | Waits before a bridge whose `connect` ended is connected again; the last repeats, and a connection that outlived its wait starts over. |
+| `closeMs` | `3_000` | How long closing waits for bridges to stop. |
 
 ### `sqliteStore`: `createSqliteStore` (`SqliteInboxOptions`).
 
