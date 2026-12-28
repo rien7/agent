@@ -264,6 +264,7 @@ Every value a package uses when an option is not given, by package. Each package
 | Key | Default | What |
 | --- | --- | --- |
 | `turns` | `50` | Recent turns remembered per agent, so a resend joins its trace and a follow-up links to its turn. |
+| `flushMs` | `5_000` | How long closing an agent waits for its telemetry to be stored or sent. |
 
 ### `receipts`: `createReceipts`.
 
@@ -622,7 +623,8 @@ Every value a package uses when an option is not given, by package. Each package
 | Key | Default | What |
 | --- | --- | --- |
 | `keep` | `200` | Traces kept; older ones are deleted. |
-| `maxEvents` | `2000` | Events kept per trace; later ones are counted as dropped. |
+| `maxEvents` | `2000` | Events kept per trace; later spans and points are counted as dropped (the ends of spans kept are kept). |
+| `segment` | `50` | Events per stored key: a write stores only the keys it changed. |
 
 ### `otlp`: `otlpSink` (`OtlpSinkOptions`).
 
@@ -630,6 +632,7 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `service` | `"agent"` | `service.name` of the resource. |
 | `batch` | `128` | Spans per request. |
+| `intervalMs` | `5000` | Milliseconds a span waits for its batch at most. |
 | `openSpans` | `10_000` | Spans begun and not ended that are held; past it the oldest are let go. |
 
 ## @rien7/agent-tools: `toolDefaults`

@@ -347,6 +347,7 @@ describe("pi host", () => {
     const first = models[0] as Extract<DriverEvent, { kind: "model" }>;
     expect(first.tokens?.output).toBeGreaterThanOrEqual(0);
     expect(first.ms).toBeGreaterThanOrEqual(0);
+    expect(first.startedAt).toBeLessThanOrEqual(Date.now());
     await host.close(id);
   });
 

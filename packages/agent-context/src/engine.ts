@@ -444,10 +444,11 @@ export function createContext(options: ContextOptions): ContextEngine {
         })
       : null;
   const resolvable = options.resolvable ?? tools !== null;
-  const tell = (e: ContextEvent) => {
+  /** The event is built only when someone observes (packing facts hash every block). */
+  const tell = (make: () => ContextEvent) => {
     if (!options.observe) return;
     try {
-      options.observe(e);
+      options.observe(make());
     } catch {
       // An observer does not change what happens.
     }
@@ -487,21 +488,21 @@ export function createContext(options: ContextOptions): ContextEngine {
       )
         .then(
           (r) => {
-            if (options.observe && (r.upserted.length || r.removed.length))
-              tell({
+            if (r.upserted.length || r.removed.length)
+              tell(() => ({
                 kind: "synced",
                 at: now(),
                 upserted: r.upserted.length,
                 removed: r.removed.length,
-              });
+              }));
             return r;
           },
           (e: unknown) => {
-            tell({
+            tell(() => ({
               kind: "sync_failed",
               at: now(),
               error: e instanceof Error ? e.message : String(e),
-            });
+            }));
             throw e;
           },
         )
@@ -564,7 +565,7 @@ export function createContext(options: ContextOptions): ContextEngine {
             ...st,
             ledger: ledgerToJson(recordCompaction(ledgerFromJson(st.ledger))),
           });
-          tell({ kind: "compacted", at: now(), conversation, session });
+          tell(() => ({ kind: "compacted", at: now(), conversation, session }));
         });
       },
     };
@@ -577,7 +578,13 @@ export function createContext(options: ContextOptions): ContextEngine {
   }
 
   async function applyRecord(c: string, session: string, event: TraceEvent) {
-    tell({ kind: "recorded", at: now(), conversation: c, session, event });
+    tell(() => ({
+      kind: "recorded",
+      at: now(),
+      conversation: c,
+      session,
+      event,
+    }));
     const next = applyTrace(await loadTrace(c, session), event);
     traces.set(c, next);
     if (event.kind !== "text") await store.put(key.trace(c), next);
@@ -645,13 +652,13 @@ export function createContext(options: ContextOptions): ContextEngine {
       reason === "recycle",
     );
     if (!built.ok) {
-      tell({
+      tell(() => ({
         kind: "open_failed",
         at: now(),
         conversation,
         reason,
         failed: built.failed,
-      });
+      }));
       return built;
     }
     let session: string;
@@ -670,7 +677,13 @@ export function createContext(options: ContextOptions): ContextEngine {
       });
     } catch (e) {
       const failed = e instanceof Error ? e.message : String(e);
-      tell({ kind: "open_failed", at: now(), conversation, reason, failed });
+      tell(() => ({
+        kind: "open_failed",
+        at: now(),
+        conversation,
+        reason,
+        failed,
+      }));
       return { ok: false, failed };
     }
     const state: State = {
@@ -681,7 +694,7 @@ export function createContext(options: ContextOptions): ContextEngine {
       drift: NO_DRIFT,
     };
     await save(conversation, state);
-    tell({
+    tell(() => ({
       kind: "opened",
       at: now(),
       conversation,
@@ -694,7 +707,7 @@ export function createContext(options: ContextOptions): ContextEngine {
       text: built.text,
       pack: factsOf(built.packed),
       failed: built.failed,
-    });
+    }));
     ready = sink(conversation, session);
     for (const e of pending.splice(0)) ready.record(e);
     return { ok: true, state };
@@ -795,7 +808,7 @@ export function createContext(options: ContextOptions): ContextEngine {
       stableFrom: built.stableFrom,
       drift: NO_DRIFT,
     });
-    tell({
+    tell(() => ({
       kind: "resumed",
       at: now(),
       conversation,
@@ -804,7 +817,7 @@ export function createContext(options: ContextOptions): ContextEngine {
       text: built.text,
       pack: factsOf(built.packed),
       failed: built.failed,
-    });
+    }));
     return { ok: true };
   }
 
@@ -861,7 +874,7 @@ export function createContext(options: ContextOptions): ContextEngine {
     before: string | null,
     r: IdleResult,
   ): IdleResult {
-    tell({
+    tell(() => ({
       kind: "decided",
       at: now(),
       conversation,
@@ -871,7 +884,7 @@ export function createContext(options: ContextOptions): ContextEngine {
       outcome: r.outcome,
       next: r.session,
       ...(r.failed === undefined ? {} : { failed: r.failed }),
-    });
+    }));
     return r;
   }
 
@@ -896,7 +909,7 @@ export function createContext(options: ContextOptions): ContextEngine {
             text: recorded.text,
             ...(recorded.images?.length ? { images: recorded.images } : {}),
           });
-          tell({
+          tell(() => ({
             kind: "sent",
             at: now(),
             conversation,
@@ -908,7 +921,7 @@ export function createContext(options: ContextOptions): ContextEngine {
             pack: null,
             opening: false,
             failed: [],
-          });
+          }));
           return {
             session: st.session,
             text: recorded.text,
@@ -1002,7 +1015,7 @@ export function createContext(options: ContextOptions): ContextEngine {
           text,
           ...(images ? { images } : {}),
         });
-        tell({
+        tell(() => ({
           kind: "sent",
           at,
           conversation,
@@ -1024,7 +1037,7 @@ export function createContext(options: ContextOptions): ContextEngine {
             : {}),
           budget: { turn: turnBudget, used: ledger.used.tokens },
           failed: g.failed,
-        });
+        }));
         return {
           session: st.session,
           text,
@@ -1112,12 +1125,12 @@ export function createContext(options: ContextOptions): ContextEngine {
           ...st,
           ledger: ledgerToJson(recordCompaction(ledgerFromJson(st.ledger))),
         });
-        tell({
+        tell(() => ({
           kind: "compacted",
           at: now(),
           conversation,
           session: st.session,
-        });
+        }));
       }),
 
     resolve: async (ref, o) => {

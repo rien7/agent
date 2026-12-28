@@ -158,6 +158,8 @@ export function otlpPoint(p: PointEvent): OtlpSpan {
   return otlpSpan({
     trace: p.trace,
     span: p.id,
+    // A point whose span was sent goes in it, as its child.
+    ...(p.span ? { parent: p.span } : {}),
     type: p.type,
     name: p.type,
     ...(p.agent ? { agent: p.agent } : {}),
