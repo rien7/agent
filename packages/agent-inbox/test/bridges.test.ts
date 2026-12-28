@@ -6,12 +6,23 @@ import { join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import type { BridgeKv } from "../src/bridges.ts";
 import {
+  type AppendInput,
+  type AppendOptions,
+  type Binding,
   createInbox,
   createMemoryStore,
   createPgStore,
   createSqliteStore,
+  type Deliver,
+  defaultDeliver,
+  entryLine,
+  type Identity,
   type InboxEvent,
+  type InboxItem,
   type InboxStore,
+  inboxText,
+  itemLine,
+  type Member,
   type Stream,
 } from "../src/index.ts";
 import { scriptedBridge } from "../src/testing.ts";
@@ -227,6 +238,231 @@ describe("the port", () => {
   });
 });
 
+describe("where a message came from", () => {
+  test("what came in says through which bridge, also to the reader; what was written here does not", async () => {
+    const { inbox, port } = await setup();
+    await port.ingest({
+      ...target,
+      externalId: "1",
+      author: { ...P, name: "Pat" },
+      body: { text: "hi" },
+    });
+    await inbox.append(
+      "s",
+      { author: "a", body: { text: "yes?" } },
+      { basis: null },
+    );
+    const [came, wrote] = await inbox.history("s", { limit: 5 });
+    expect([came?.via, wrote?.via]).toEqual(["tg", undefined]);
+    if (!came || !wrote) throw new Error("no entries");
+    expect(entryLine(came)).toContain(" Pat via tg id=");
+    expect(entryLine(wrote)).toContain(" a (agent) id=");
+    expect(inboxText().chat([came])).toBe(`[${came.at}] (via tg) hi`);
+    const [item] = await inbox.list("a");
+    expect(item?.latest?.via).toBe("tg");
+    expect(itemLine(item as InboxItem, came.at)).toContain(
+      "latest Pat via tg:",
+    );
+  });
+});
+
+describe("identify", () => {
+  const known: Record<string, Member> = {
+    "tg:1": P,
+    "fs:u9": P,
+  };
+  const both = async (route = false) => {
+    const asked: Identity[] = [];
+    const inbox = createInbox({
+      store: createMemoryStore(),
+      identify: async (who) => {
+        asked.push(who);
+        return known[`${who.bridge}:${who.id}`] ?? null;
+      },
+      ...(route
+        ? {
+            route: (i) => ({
+              id: `with-${i.author.id}`,
+              kind: "chat",
+              members: [i.author, { id: "a", kind: "agent" as const }],
+              bindings: [],
+            }),
+          }
+        : {}),
+    });
+    await inbox.saveStream({
+      ...S,
+      bindings: [...S.bindings, { bridge: "fs", chat: "2", thread: "t" }],
+    });
+    const from = (bridge: string, chat: string, id: string, thread?: string) =>
+      inbox.ingest({
+        bridge,
+        chat,
+        ...(thread ? { thread } : {}),
+        externalId: `${bridge}${id}`,
+        author: { id, kind: "person", name: "shown" },
+        body: { text: bridge },
+      });
+    return { inbox, asked, from };
+  };
+
+  test("one person on two platforms is one member of one stream", async () => {
+    const { inbox, asked, from } = await both();
+    await from("tg", "1", "1");
+    await from("fs", "2", "u9", "t");
+    expect(
+      (await inbox.history("s", { limit: 5 })).map((e) => [e.author, e.via]),
+    ).toEqual([
+      [P, "tg"],
+      [P, "fs"],
+    ]);
+    expect((await inbox.stream("s"))?.members).toEqual(S.members);
+    expect(asked[1]).toEqual({
+      bridge: "fs",
+      chat: "2",
+      thread: "t",
+      id: "u9",
+      kind: "person",
+      name: "shown",
+    });
+  });
+
+  test("null leaves the identity as the member; route gets the member", async () => {
+    const { inbox, from } = await both(true);
+    await from("tg", "1", "77");
+    expect((await inbox.stream("s"))?.members.at(-1)).toEqual({
+      id: "77",
+      kind: "person",
+      name: "shown",
+    });
+    await from("tg", "new", "1");
+    expect((await inbox.stream("with-p"))?.seq).toBe(1);
+  });
+
+  test("a read receipt is the member's too", async () => {
+    const { inbox, asked } = await both();
+    await inbox.append("s", { author: "a", body: { text: "hello" } });
+    const tg = scriptedBridge({ id: "tg" });
+    await inbox.sync([tg]);
+    await inbox
+      .port("tg", { kv: kv() })
+      .read(target, tg.sent[0]?.externalId ?? "", "1");
+    expect((await inbox.cursor("p", "s")).seen).toBe(1);
+    expect(asked).toEqual([{ bridge: "tg", chat: "1", id: "1" }]);
+  });
+});
+
+describe("deliver", () => {
+  const TG = { bridge: "tg", chat: "1" };
+  const FS = { bridge: "fs", chat: "2" };
+  const two = async (deliver?: Deliver) => {
+    const inbox = createInbox({
+      store: createMemoryStore(),
+      ...(deliver ? { deliver } : {}),
+    });
+    await inbox.saveStream({ ...S, bindings: [TG, FS] });
+    const bridges = {
+      tg: scriptedBridge({ id: "tg", edit: true }),
+      fs: scriptedBridge({ id: "fs", edit: true }),
+    };
+    /** What each got since the last time. */
+    const went = async () => {
+      const before = [bridges.tg.sent.length, bridges.fs.sent.length];
+      const r = await inbox.sync([bridges.tg, bridges.fs]);
+      return {
+        tg: bridges.tg.sent.slice(before[0]).map((x) => x.part.text),
+        fs: bridges.fs.sent.slice(before[1]).map((x) => x.part.text),
+        failed: r.failed,
+      };
+    };
+    const say = (
+      text: string,
+      o: AppendOptions = {},
+      input: Partial<AppendInput> = {},
+    ) =>
+      inbox.append(
+        "s",
+        { author: "a", body: { text }, ...input },
+        { basis: null, ...o },
+      );
+    const from = (b: typeof TG, text: string) =>
+      inbox.ingest({ ...b, externalId: text, author: P, body: { text } });
+    return { inbox, bridges, went, say, from };
+  };
+
+  test("by default everywhere but where it came from, and no events", async () => {
+    const { went, say, from } = await two();
+    await from(TG, "in");
+    expect(await went()).toEqual({ tg: [], fs: ["in"], failed: 0 });
+    await say("out");
+    expect(await went()).toEqual({ tg: ["out"], fs: ["out"], failed: 0 });
+    await say("job", {}, { kind: "event" });
+    expect(await went()).toEqual({ tg: [], fs: [], failed: 0 });
+  });
+
+  test("a hook decides: here, where they last wrote, and some events", async () => {
+    const seen: (Binding | null)[] = [];
+    const { went, say, from } = await two(async (out) => {
+      seen.push(out.from);
+      if (out.entry.kind === "event")
+        return out.entry.body.data?.tell ? out.stream.bindings : [];
+      if (out.from) return defaultDeliver(out);
+      const last = (await out.recent(10)).find((e) => e.via !== undefined);
+      return out.stream.bindings.filter((b) => b.bridge === last?.via);
+    });
+    await from(TG, "one");
+    await from(FS, "two");
+    await went();
+    await say("answer");
+    expect(await went()).toEqual({ tg: [], fs: ["answer"], failed: 0 });
+    await say("quiet", {}, { kind: "event" });
+    await say(
+      "",
+      {},
+      { kind: "event", body: { text: "loud", data: { tell: 1 } } },
+    );
+    expect(await went()).toEqual({ tg: ["loud"], fs: ["loud"], failed: 0 });
+    expect(seen.slice(0, 3)).toEqual([TG, FS, null]);
+  });
+
+  test("append names the chats itself; none: it stays in the record", async () => {
+    let asked = 0;
+    const { inbox, went, say } = await two(() => {
+      asked++;
+      return [];
+    });
+    await say("to fs", { deliver: [FS, FS] });
+    expect(await went()).toEqual({ tg: [], fs: ["to fs"], failed: 0 });
+    await say("a note", { deliver: [] });
+    expect(await went()).toEqual({ tg: [], fs: [], failed: 0 });
+    expect(asked).toBe(0);
+    expect((await inbox.history("s", { limit: 5 })).at(-1)?.text).toBe(
+      "a note",
+    );
+  });
+
+  test("a change goes only where its message is", async () => {
+    const { bridges, went, say } = await two();
+    await say("to fs", { deliver: [FS] });
+    await say("a note", { deliver: [] });
+    await went();
+    await say("changed", {}, { kind: "edit", target: 1 });
+    await say("changed too", {}, { kind: "edit", target: 2 });
+    expect(await went()).toEqual({ tg: [], fs: [], failed: 0 });
+    expect(bridges.fs.edited.map((e) => e.parts[0]?.text)).toEqual(["changed"]);
+    expect(bridges.tg.edited).toEqual([]);
+  });
+
+  test("a hook that throws leaves nothing written", async () => {
+    const { inbox, say, from } = await two(() => {
+      throw new Error("no idea");
+    });
+    await expect(say("x")).rejects.toThrow("no idea");
+    await expect(from(TG, "y")).rejects.toThrow("no idea");
+    expect((await inbox.stream("s"))?.seq).toBe(0);
+  });
+});
+
 describe("scripted bridge", () => {
   test("open is recorded; what it says while down is caught up from its kv", async () => {
     const { inbox } = await setup();
@@ -281,6 +517,10 @@ const old = (p: string) => [
     thread TEXT, state TEXT NOT NULL, external_ids TEXT NOT NULL, attempts INTEGER NOT NULL,
     next_at TEXT NOT NULL, reason TEXT, PRIMARY KEY (stream, seq, channel, chat))`,
   `CREATE INDEX ${p}delivery_due ON ${p}delivery (state, next_at)`,
+  `CREATE TABLE ${p}cursor (
+    reader TEXT NOT NULL, stream TEXT NOT NULL, seen INTEGER NOT NULL,
+    told INTEGER NOT NULL, done INTEGER NOT NULL, PRIMARY KEY (reader, stream))`,
+  `INSERT INTO ${p}cursor VALUES ('p', 's', 2, 2, 0), ('a', 's', 1, 2, 0)`,
   `INSERT INTO ${p}rev (id, rev) VALUES (1, 2)`,
   `INSERT INTO ${p}stream VALUES ('s', 'chat', NULL, NULL, NULL,
     '[{"id":"p","kind":"person"},{"id":"a","kind":"agent"}]',
@@ -333,6 +573,12 @@ describe("a database from before the rename", () => {
       expect(
         (await inbox.history("s", { limit: 5 })).map((e) => e.text),
       ).toEqual(["q", "channel"]);
+      // Which bridge each came through is filled in; the agent's own has none.
+      expect(
+        (await inbox.history("s", { limit: 5 })).map((e) => e.via),
+      ).toEqual(["tg", undefined]);
+      // What was read before does not come back as waiting.
+      expect(await inbox.list("p")).toEqual([]);
       // What was taken is still known, and what was pending still goes out, as a reply.
       const again = await inbox.ingest({
         bridge: "tg",

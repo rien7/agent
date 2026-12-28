@@ -25,6 +25,7 @@ import type {
   InboxEvent,
   InboxFiles,
   InboxItem,
+  InboxToolsOptions,
   ReadSpan,
 } from "@rien7/agent-inbox";
 import type {
@@ -414,6 +415,8 @@ export interface AssembleSpec {
   own?: Capabilities;
   /** The inbox tools; false: none; default: all, unprefixed. */
   inboxTools?: false | { prefix?: string };
+  /** What follows when a post answers entries of other streams. Default: `settleAnswered`. */
+  answered?: NonNullable<InboxToolsOptions["answered"]>;
   /** Files the agent sends and opens (`message_post` files, `attachment_open`); absent: none. */
   files?: InboxFiles;
   /** Recall over the agent's streams and plugins' resolvers. Default: kitDefaults.agent.recall. */

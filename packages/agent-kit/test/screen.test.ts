@@ -104,6 +104,7 @@ describe("judgeScreen", () => {
         unread: 1,
         untold: 1,
         waiting: 0,
+        waitingUnread: 0,
         mentionsYou: false,
         newestAt: null,
         seq,

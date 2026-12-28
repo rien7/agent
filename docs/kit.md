@@ -246,7 +246,7 @@ Helpers for a host on one machine:
 const agent = await createAgent({
   id, inbox, runtime, conversation?, plugins?, chat?,
   instructions?, skills?, tools?, mcp?, deny?, sources?, resolvers?,  // capabilities, before the plugins'
-  inboxTools?, files?, recall?, trace?, store?, contextStore?, index?, kv?, runStore?,
+  inboxTools?, answered?, files?, recall?, trace?, store?, contextStore?, index?, kv?, runStore?,
   calls?: { policies?, onEvent?, catalog? }, toolPolicies?, approve?, telemetry?,
   meta?, wake?, turnPolicies?, run?, now?,
 })
@@ -254,6 +254,8 @@ agent.start() / close() / call(name, input) / tools() / answer(id, decision) / r
 
 assemble(kit, spec)   // the parts without a run: { engine, driver, source, tools(), classify, turnPolicies, call, answer?, observeRun, bindRun, start, close }
 ```
+
+`answered(post, answers)` is what follows when a post answers entries of other streams (`message_post({ answers })`). The default marks those streams done up to them, so they get no reminder and no longer wait; a host may replace it.
 
 `turnPolicies` come after the plugins' (always first); the default is an answer reminder and transient retries.
 

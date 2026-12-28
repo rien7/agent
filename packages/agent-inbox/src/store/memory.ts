@@ -190,6 +190,13 @@ export function createMemoryStore(): InboxStore {
         s.deliveries.filter((d) => d.stream === stream && d.seq === seq),
       );
     },
+    async lastBy(stream, author) {
+      return (
+        (s.entries.get(stream) ?? [])
+          .filter((e) => e.kind === "message" && e.author.id === author)
+          .at(-1)?.seq ?? 0
+      );
+    },
     async cursor(reader, stream) {
       const v = s.cursors.get(JSON.stringify([reader, stream]));
       return v ? copy(v) : null;

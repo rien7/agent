@@ -4,9 +4,10 @@
  *
  * - Each item is `person` (someone waits on the reader), `auto` (something
  *   happened that the product wants handled now) or `never` (it waits in
- *   the inbox for the next turn). Default: waiting → person, else never.
+ *   the inbox for the next turn). Default: an unread entry waiting →
+ *   person, else never. What was read and still waits wakes nobody again.
  * - Person items wait for a burst to end: quiet for `quietMs` after the
- *   newest, at most `maxWaitMs` after the oldest waiting one. They are not
+ *   newest, at most `maxWaitMs` after the oldest unread one that waits. They are not
  *   capped and ignore quiet hours.
  * - Auto items honour quiet hours and at most `autoPerHour` wakes.
  * - Loop guard: a stream woken `loopStrikes` times while the reader's
@@ -40,7 +41,7 @@ export interface WakePolicy {
 }
 
 export const defaultWakePolicy: WakePolicy = {
-  classify: (item) => (item.waiting > 0 ? "person" : "never"),
+  classify: (item) => (item.waitingUnread > 0 ? "person" : "never"),
   quietHours: () => null,
   ...runDefaults.wake,
 };
@@ -107,6 +108,8 @@ export function decide(
   for (const it of items) {
     const cls = policy.classify(it);
     if (cls === "never") continue;
+    // It waits, but was read: a wait is not a new reason each time.
+    if (cls === "person" && it.waiting > 0 && it.unread === 0) continue;
     let memo = state.streams[it.stream];
     if (memo?.parkedAt !== undefined) {
       if (it.seq <= memo.parkedAt) continue;
@@ -135,7 +138,7 @@ export function decide(
     }
     if (cls === "person") {
       const newest = Date.parse(it.latest?.at ?? it.newestAt ?? "") || now;
-      const oldest = Date.parse(it.waitingSince ?? "") || newest;
+      const oldest = Date.parse(it.waitingUnreadSince ?? "") || newest;
       const readyAt = Math.min(
         newest + policy.quietMs,
         oldest + policy.maxWaitMs,

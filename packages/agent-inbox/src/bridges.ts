@@ -64,8 +64,8 @@ export interface BridgePort {
   /** `inbox.ingest` with this bridge's id filled in: each outside message is taken once, so reading back too far adds nothing. */
   ingest(input: Omit<IngestInput, "bridge">): Promise<IngestResult>;
   /**
-   * The other side (`by`, a member of the stream) read up to this message:
-   * its `seen` moves there. A part of a longer entry counts for the entry;
+   * The other side (`by`, named as the bridge names authors) read up to
+   * this message: its `seen` moves there. A part of a longer entry counts for the entry;
    * someone who is not a member moves nothing.
    */
   read(target: BridgeTarget, externalId: string, by: string): Promise<void>;
