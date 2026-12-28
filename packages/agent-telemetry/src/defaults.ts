@@ -9,8 +9,10 @@ export const telemetryDefaults = {
   kv: {
     /** Traces kept; older ones are deleted. */
     keep: 200,
-    /** Events kept per trace; later ones are counted as dropped. */
+    /** Events kept per trace; later spans and points are counted as dropped (the ends of spans kept are kept). */
     maxEvents: 2000,
+    /** Events per stored key: a write stores only the keys it changed. */
+    segment: 50,
   },
   /** `otlpSink` (`OtlpSinkOptions`). */
   otlp: {
@@ -18,6 +20,8 @@ export const telemetryDefaults = {
     service: "agent",
     /** Spans per request. */
     batch: 128,
+    /** Milliseconds a span waits for its batch at most. */
+    intervalMs: 5000,
     /** Spans begun and not ended that are held; past it the oldest are let go. */
     openSpans: 10_000,
   },

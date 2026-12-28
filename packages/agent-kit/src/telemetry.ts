@@ -107,6 +107,12 @@ const json = (v: unknown): string => {
   }
 };
 
+/** Whether a runtime's name for a tool is the kit's name under a prefix (`mcp__kit__save` for `save`, not `autosave`). */
+export const hostsName = (runtime: string, kit: string): boolean =>
+  runtime.length > kit.length &&
+  runtime.endsWith(kit) &&
+  /[^A-Za-z0-9]/.test(runtime.charAt(runtime.length - kit.length - 1));
+
 const turnStatus = (outcome: string): SpanStatus =>
   outcome === "completed"
     ? "ok"
@@ -621,11 +627,7 @@ export function watchAgent(
         if (!parent && !e.parent)
           // A kit tool the runtime calls under its own name (an MCP host tool).
           for (const c of [...calls.values()].reverse())
-            if (
-              c.origin === "runtime" &&
-              c.tool !== e.tool &&
-              c.tool.endsWith(e.tool)
-            ) {
+            if (c.origin === "runtime" && hostsName(c.tool, e.tool)) {
               parent = c.ref;
               break;
             }
@@ -720,8 +722,9 @@ export function watchAgent(
     },
     driver(e) {
       if (e.kind !== "model") return;
-      const end = new Date();
-      const start = new Date(end.getTime() - (e.ms ?? 0));
+      // When the call began, as the runtime says; else counted back from now.
+      const start = new Date(e.startedAt ?? Date.now() - (e.ms ?? 0));
+      const end = new Date(start.getTime() + (e.ms ?? 0));
       const ref = t.begin({
         type: spanTypes.model,
         name: e.model ?? "model",

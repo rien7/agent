@@ -15,6 +15,7 @@ import {
 import { defineTool, holdWhen, ok, s } from "@rien7/agent-tools";
 import { type AgentPlugin, createAgent, memoryKv } from "../src/index.ts";
 import { crew } from "../src/plugins/crew.ts";
+import { hostsName } from "../src/telemetry.ts";
 import { scriptedAdapter } from "../src/testing.ts";
 
 const until = async (
@@ -128,6 +129,7 @@ async function rig(content: ContentLevel = "none") {
       model: "m-1",
       provider: "p",
       tokens: { input: 100, output: 7, cacheRead: 80 },
+      startedAt: modelStarted,
       ms: 12,
       stop: "toolUse",
       output: "calling Read",
@@ -163,6 +165,9 @@ async function rig(content: ContentLevel = "none") {
   };
   return { inbox, sink, blobs, telemetry, runtime, agent, turn, conv };
 }
+
+/** When the scripted model call began, as the runtime says. */
+const modelStarted = Date.parse("2026-01-01T00:00:00.000Z");
 
 const settle = async (sink: TraceStore, t: { flush(): Promise<void> }) => {
   await new Promise((r) => setTimeout(r, 30));
@@ -227,7 +232,12 @@ describe("kit telemetry", () => {
 
     const kids = root.children;
     const model = kids.find((k) => k.type === "model");
-    expect(model).toMatchObject({ name: "m-1", status: "ok" });
+    expect(model).toMatchObject({
+      name: "m-1",
+      status: "ok",
+      start: "2026-01-01T00:00:00.000Z",
+      end: "2026-01-01T00:00:00.012Z",
+    });
     expect(model?.attrs).toMatchObject({
       provider: "p",
       stop: "toolUse",
@@ -524,5 +534,42 @@ describe("kit telemetry", () => {
     });
     expect(seen).toBe("none");
     await agent.close();
+  });
+
+  test("closing an agent stores or sends what it recorded", async () => {
+    const inbox = createInbox({ store: createMemoryStore() });
+    await inbox.saveStream(chat);
+    let flushed = 0;
+    const telemetry = createTelemetry({
+      sinks: [
+        {
+          write: () => undefined,
+          flush: async () => {
+            flushed++;
+          },
+        },
+      ],
+    });
+    const agent = await createAgent({
+      id: "a",
+      inbox,
+      runtime: scriptedAdapter(),
+      chat: "chat",
+      telemetry,
+      ...fast,
+    });
+    await agent.start();
+    expect(flushed).toBe(0);
+    await agent.close();
+    expect(flushed).toBe(1);
+  });
+
+  test("a kit tool nests in a runtime call only under the runtime's prefix for its name", () => {
+    expect(hostsName("mcp__kit__save", "save")).toBe(true);
+    expect(hostsName("kit-save", "save")).toBe(true);
+    expect(hostsName("kit.save", "save")).toBe(true);
+    expect(hostsName("autosave", "save")).toBe(false);
+    expect(hostsName("save", "save")).toBe(false);
+    expect(hostsName("Save", "save")).toBe(false);
   });
 });

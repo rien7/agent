@@ -561,9 +561,21 @@ export async function assemble(
       for (const p of [...parts].reverse())
         await p.close?.().catch(() => undefined);
       await attached.close();
+      // What it recorded is stored or sent, within a bound: a slow sink does not hold the close.
+      if (kit.telemetry) await flushed(kit.telemetry);
     },
   };
 }
+
+const flushed = (t: Telemetry): Promise<void> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    t.flush().catch(() => undefined),
+    new Promise<void>((r) => {
+      timer = setTimeout(r, kitDefaults.telemetry.flushMs);
+    }),
+  ]).finally(() => clearTimeout(timer));
+};
 
 /** An image attachment through the host's `open`. */
 const imageOf =

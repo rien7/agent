@@ -33,15 +33,15 @@ type TelemetryEvent =
 | `blob(text)` | at `full` with `blobs`: keeps the text, returns `{ blob, chars }`; otherwise undefined |
 | `flush()` | everything written so far is stored |
 
-The default ids are random hex: 32 characters for traces, 16 for spans and points, as OTLP wants. `noTelemetry` records nothing.
+The default ids are random hex: 32 characters for traces, 16 for spans and points, as OTLP wants. `noTelemetry` records nothing. Closing an agent flushes the recorder, waiting at most `kitDefaults.telemetry.flushMs` (5 s), so a slow sink does not hold the close.
 
 ## Sinks
 
 | Sink | What |
 | --- | --- |
-| `memorySink({ keep?, maxEvents? })`, `kvSink(kv, …)` | the newest `keep` traces (default 200) in a JSON key-value store, at most `maxEvents` per trace (default 2000; past it events are counted as `dropped`). Readable: `traces({ limit?, agent? })` newest first (a summary per trace: its first span's type, name, agent, times, status, counts), `events(trace)`, `tree(trace)`. A second store over the same kv goes on with a trace an earlier process began |
+| `memorySink({ keep?, maxEvents?, segment? })`, `kvSink(kv, …)` | the newest `keep` traces (default 200) in a JSON key-value store: `index`, a summary per trace under `trace/<id>`, its events under `trace/<id>/<n>`, `segment` to a key (default 50). A write stores only the keys it changed, so a long trace costs what it adds, not what it holds. At most `maxEvents` per trace (default 2000): past it new spans and points are counted as `dropped`, and the ends of spans already kept are still kept, so the trace still ends. Readable: `traces({ limit?, agent? })` newest first (a summary per trace: its first span's type, name, agent, times, status, counts), `events(trace)`, `tree(trace)`. A second store over the same kv goes on with a trace an earlier process began |
 | `jsonlSink({ write })`, `fileSink(path)` (`/fs`) | one JSON line per event, in order, batched per tick |
-| `otlpSink({ send, service?, batch? })` | ended spans as OTLP/JSON `ExportTraceServiceRequest`s, sent through the host's transport (POST to a collector's `/v1/traces`). A point inside a span becomes a span event, and a point on its own becomes a span of no duration. A point that comes after its span ended is not sent |
+| `otlpSink({ send, service?, batch?, intervalMs?, onError? })` | ended spans as OTLP/JSON `ExportTraceServiceRequest`s, sent through the host's transport (POST to a collector's `/v1/traces`): when `batch` spans are ready (default 128), `intervalMs` after the first one waiting (default 5000), and on `flush`. A point inside a span becomes a span event, and a point on its own becomes a span of no duration. So does a point that comes after its span was sent, as that span's child. `onError` hears of a request that failed; it is not sent again |
 | `kvBlobs(kv)`, `dirBlobs(dir)` (`/fs`) | blob stores |
 
 `traceStoreContract` (`/testkit`) is what every readable sink passes.
@@ -70,9 +70,9 @@ An `error` or `aborted` span has status code 2 and `error.type` (the tool's outc
 | a session opened or resumed for it | `context.opened`, `context.resumed` | `session`, `reason`, `warm`, `previous`, `trigger`, `plan`, `chars`, the packing (below), `failed` sources; the opening's text at `full` |
 | what was sent | `context.sent` | `session`, `message`, `replayed`, `images`, `opening` (the opening went with it), `chars`, `drift.*`, `budget.turn`, `budget.used`, the packing, `failed` sources; the text at `full` |
 | the decision after it | `context.decided` | `event`, `action`, `reason`, `warm`, `due`, `outcome`, `session`, `next` |
-| a model call | `model` span | `provider`, `stop`, `ms`, `tokens.*`, `chars`; output at `full` (only from adapters that report calls one by one: pi does, oar reports running totals only) |
+| a model call | `model` span, from when the runtime says it began | `provider`, `stop`, `ms`, `tokens.*`, `chars`; output at `full` (only from adapters that report calls one by one: pi does, oar reports running totals only) |
 | a kit tool call | `tool` span, `origin: "kit"` | `call`, `parentCall`, `effect`, `from` (who gave it), `exposure`, `title`, `inputHash`; at the end `outcome`, `retry`, `issues` (paths), `policy` (that denied or held it), `asked` (what the ask answered), `chars`, `maxChars`, `ms`, `facts.*` (the tool's own); `input`, `detail`, `summary` from `masked`; `output` at `full` |
-| the runtime's own tool call | `tool` span, `origin: "runtime"` | `call`, `session`, `inputHash`, `failed`; `input` (token-masked) from `masked`. A kit tool the runtime calls by the same id is one span; one it calls under another name (an MCP host tool) is nested in it |
+| the runtime's own tool call | `tool` span, `origin: "runtime"` | `call`, `session`, `inputHash`, `failed`; `input` (token-masked) from `masked`. A kit tool the runtime calls by the same id is one span; one it calls under its own prefix for the name (an MCP host tool: `mcp__kit__save` for `save`, not `autosave`) is nested in it |
 | the runtime's words | `text` | `chars`; the text at `full` |
 | its todo list | `plan` | `steps`, `open`; the items from `masked` |
 | notices, stalls, recoveries, approvals, background tasks, errors | `notice`, `stalled`, `recovered`, `approval`, `task`, `error` | as the run reports them |

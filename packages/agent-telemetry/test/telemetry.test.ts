@@ -185,6 +185,137 @@ traceStoreContract(test, (o) => {
   return { store: kvSink(kv, o), reopen: () => kvSink(kv, o) };
 });
 traceStoreContract(test, (o) => ({ store: memorySink(o) }));
+traceStoreContract(test, (o) => {
+  const kv = memoryKv();
+  return {
+    store: kvSink(kv, { ...o, segment: 3 }),
+    reopen: () => kvSink(kv, { ...o, segment: 7 }),
+  };
+});
+
+describe("kv sink", () => {
+  const counted = () => {
+    const kv = memoryKv();
+    const w = { puts: 0, chars: 0, byKey: new Map<string, number>() };
+    return {
+      kv,
+      w,
+      store: {
+        get: kv.get,
+        put: async (k: string, v: unknown) => {
+          w.puts++;
+          w.chars += JSON.stringify(v ?? null).length;
+          w.byKey.set(k, (w.byKey.get(k) ?? 0) + 1);
+          await kv.put(k, v);
+        },
+      },
+    };
+  };
+
+  test("a write stores what it changed: a long trace costs what it adds", async () => {
+    const { store, w, kv } = counted();
+    const sink = kvSink(store, { segment: 50 });
+    const t = createTelemetry({ sinks: [sink], ...fixed() });
+    const turn = t.begin({ type: "turn", name: "t" });
+    for (let i = 0; i < 250; i++) {
+      t.end(t.begin({ type: "tool", name: "x", parent: turn }));
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    t.end(turn);
+    await t.flush();
+    const held = [...kv.data.entries()]
+      .filter(([k]) => k.startsWith("trace/"))
+      .reduce((n, [, v]) => n + JSON.stringify(v).length, 0);
+    // Each tick writes the head and one segment of at most 50 events, not the whole trace.
+    expect(w.chars / held).toBeLessThan(40);
+    expect(w.byKey.get("index")).toBe(1);
+    expect(kv.data.get("index")).toEqual([turn.trace]);
+    expect((await sink.events(turn.trace)).length).toBe(502);
+  });
+
+  test("the index is written only when the traces kept change; a trace let go takes its segments", async () => {
+    const { store, w, kv } = counted();
+    const sink = kvSink(store, { keep: 1, segment: 2 });
+    for (let i = 0; i < 5; i++)
+      sink.write({
+        kind: "point",
+        trace: "t1",
+        id: `p${i}`,
+        at: "2026-01-01T00:00:00.000Z",
+        type: "p",
+        attrs: {},
+      });
+    await sink.flush();
+    expect(w.byKey.get("index")).toBe(1);
+    const before = w.puts;
+    sink.write({
+      kind: "point",
+      trace: "t1",
+      id: "p5",
+      at: "2026-01-01T00:00:00.000Z",
+      type: "p",
+      attrs: {},
+    });
+    await sink.flush();
+    expect(w.puts - before).toBe(2); // its segment and its head
+    expect(w.byKey.get("index")).toBe(1);
+    sink.write({
+      kind: "point",
+      trace: "t2",
+      id: "q",
+      at: "2026-01-01T00:00:00.000Z",
+      type: "q",
+      attrs: {},
+    });
+    await sink.flush();
+    expect(w.byKey.get("index")).toBe(2);
+    expect([...kv.data.keys()].sort()).toEqual([
+      "index",
+      "trace/t2",
+      "trace/t2/0",
+    ]);
+  });
+
+  test("a trace an earlier version kept as one list is read and continued", async () => {
+    const kv = memoryKv();
+    const begin: TelemetryEvent = {
+      kind: "begin",
+      trace: "t1",
+      span: "a",
+      at: "2026-01-01T00:00:00.000Z",
+      type: "turn",
+      name: "a",
+      attrs: {},
+    };
+    await kv.put("index", ["t1"]);
+    await kv.put("trace/t1", {
+      summary: {
+        trace: "t1",
+        type: "turn",
+        name: "a",
+        at: begin.at,
+        events: 1,
+      },
+      events: [begin],
+    });
+    const sink = kvSink(kv, { segment: 10 });
+    expect(await sink.events("t1")).toEqual([begin]);
+    sink.write({
+      kind: "end",
+      trace: "t1",
+      span: "a",
+      at: "2026-01-01T00:00:01.000Z",
+      status: "ok",
+      attrs: {},
+    });
+    expect((await sink.events("t1")).map((e) => e.kind)).toEqual([
+      "begin",
+      "end",
+    ]);
+    expect((await sink.traces())[0]).toMatchObject({ status: "ok", events: 2 });
+    expect(kvSink(kv).events("t1")).resolves.toHaveLength(2);
+  });
+});
 
 describe("jsonl", () => {
   test("one line per event, in order, batched", async () => {
@@ -345,5 +476,42 @@ describe("otlp", () => {
       (r) => r.resourceSpans[0]?.scopeSpans[0]?.spans.map((s) => s.name) ?? [],
     );
     expect(names).toEqual(["x n0", "x n1", "x n2"]);
+  });
+
+  test("a waiting batch goes after intervalMs; a failed send is reported", async () => {
+    const sent: OtlpRequest[] = [];
+    const errors: unknown[] = [];
+    let fail = false;
+    const s = otlpSink({
+      send: async (r) => {
+        if (fail) throw new Error("collector down");
+        sent.push(r);
+      },
+      intervalMs: 5,
+      onError: (e) => errors.push(e),
+    });
+    const t = createTelemetry({ sinks: [s], ...fixed() });
+    t.end(t.begin({ type: "x", name: "a" }));
+    expect(sent.length).toBe(0);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(sent.length).toBe(1);
+    fail = true;
+    t.end(t.begin({ type: "x", name: "b" }));
+    await t.flush();
+    expect(errors.map((e) => (e as Error).message)).toEqual(["collector down"]);
+  });
+
+  test("a point after its span was sent goes as its child", async () => {
+    const { sent, t } = await run();
+    const span = t.begin({ type: "turn", name: "t" });
+    t.end(span);
+    t.point({ type: "context.synced", in: span, attrs: { upserted: 1 } });
+    await t.flush();
+    const spans = sent.flatMap(
+      (r) => r.resourceSpans[0]?.scopeSpans[0]?.spans ?? [],
+    );
+    const late = spans.find((x) => x.name === "context.synced");
+    expect(late?.parentSpanId).toBe(span.span);
+    expect(late?.traceId).toBe(span.trace);
   });
 });

@@ -50,6 +50,8 @@ export type DriverEvent =
       provider?: string;
       /** This call's tokens (not a running total). */
       tokens?: Tokens;
+      /** When the call began, epoch milliseconds. */
+      startedAt?: number;
       /** From the call's first event to its last. */
       ms?: number;
       /** How the call ended, as the runtime says (`stop`, `toolUse`, `length`…). */

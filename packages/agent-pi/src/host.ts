@@ -204,7 +204,9 @@ export function modelCall(
     model: m.responseModel ?? m.model,
     provider: m.provider,
     tokens: tokensOf(m.usage),
-    ...(startedAt === null ? {} : { ms: Math.max(0, endedAt - startedAt) }),
+    ...(startedAt === null
+      ? {}
+      : { startedAt, ms: Math.max(0, endedAt - startedAt) }),
     stop: m.stopReason,
     ...(m.errorMessage ? { error: m.errorMessage } : {}),
     ...(output ? { output } : {}),
