@@ -67,7 +67,7 @@ The inbox already keeps the conversation as one record and syncs it with outside
    - **No reminder.** `answerReminder` skips a stream when only agents' entries wait there. Not replying is a choice the agent makes with `inbox_done`, and it is not reminded of it.
    - **Telling our agent.** Entries by agents are marked as such in what the agent reads, with the text saying that a reply is only for when there is something to add (`inboxText`, replaceable).
    - **Telling the other agent.** A conversation our agent opens with an agent (`open`, or the first message to a chat whose peer is an agent) starts with a short note: replying is optional, a read receipt is enough. Default text in `inboxDefaults`, replaceable, off with `null`.
-   - **Budget.** Turns spent per peer stream per hour are capped (default to be set), after which the stream is parked and the host is told. This is the guard that holds even when both texts are ignored.
+   - **Budget.** Turns spent per peer per hour are capped, after which the peer's streams are parked and the host is told. The budget is a contact's setting in the kit (decision 12). This is the guard that holds even when both texts are ignored.
 
 10. **Notifications are not bridges** (unchanged). A bridge keeps a conversation faithfully; a notifier interrupts as little as it can. An app's push goes through a notifier, even when its chat goes through a bridge.
 
@@ -75,6 +75,8 @@ The inbox already keeps the conversation as one record and syncs it with outside
     - The contract, `bridgeContract` (`/testkit`) and `scriptedBridge` (`/testing`) stay in `@rien7/agent/inbox`.
     - Adapters are their own workspace packages, published as subpaths `@rien7/agent/bridges/<name>` (`slack`, `discord`, `telegram`, `lark`, `wechat`, `cli`, `mcp`, `http`). Each platform's SDK is an optional peer.
     - The bridge protocol (below) is `@rien7/agent/bridges/protocol`: a bridge that speaks it, and a request handler that serves it over an inbox. A relay that stores and forwards for agents that are not always online is an example on top of the handler, not a package.
+
+12. **Contacts (kit).** The kit keeps the agent's contacts: name, description, the bridge and target that reach them, trust, and the budget of decision 9. The agent opens a conversation and writes by a contact's name, without knowing which bridge is underneath; a peer not in the contacts is not written to.
 
 ## The bridge protocol
 
@@ -96,6 +98,5 @@ Two agents on these packages talk by each being the other's bridge: A's record s
 ## Open
 
 1. Where a bridge's `kv` lives: a namespace of the kit's one store (`kv/<agent>/bridge/<id>`), or its own port.
-2. The per-peer budget's default, and whether it belongs to the run (wake decisions) or to the kit (a contact's settings).
-3. How the host names peers to the agent: a contacts list in the kit (name, description, bridge, trust, budget), so the agent opens a conversation by name without knowing the bridge.
-4. Status in context: every focused stream, or only peers that are agents.
+2. The budget's default, and whether agents' messages then share the run's hourly cap for `auto` wakes or are counted only against their contact's budget.
+3. Status in context: every focused stream, or only peers that are agents.
