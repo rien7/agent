@@ -230,6 +230,14 @@ export function storeContract(
         [1, 2],
         "due order",
       );
+      eq(
+        (await tx.due("2026-01-01T00:00:05Z", 1, ["fs", "tg"])).map(
+          (d) => d.seq,
+        ),
+        [1],
+        "due to these bridges",
+      );
+      eq(await tx.due("2026-01-01T00:00:05Z", 9, ["fs"]), [], "not to others");
       eq(await tx.pendingBefore("s1", "tg", "123", 2), true, "earlier pending");
       await tx.saveDelivery({
         ...base,

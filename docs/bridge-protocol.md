@@ -1,0 +1,65 @@
+# The bridge protocol
+
+`@rien7/agent/bridges/protocol`: the bridge contract (`@rien7/agent/inbox/bridges`) on the wire, over HTTP and server-sent events. The design is in `bridges.md`; this is what was built. The types of everything on the wire, with what each field means, are in `wire.ts`.
+
+- `protocolBridge({ id, url, token, … })` is a bridge that speaks it: the client.
+- `serveBridge({ inbox, self, peer, … })` is a request handler that serves it over an inbox. It starts no server: `fetch(request)` answers a `Request`.
+
+Two agents talk with one of each: A has a client to B, B serves A. Each keeps its own record. When neither can be reached, both are clients of a relay (`examples/bridge-relay`).
+
+```ts
+// B serves A over B's inbox.
+const A = { id: "a", kind: "agent" }
+const served = serveBridge({
+  inbox,
+  self: { id: "b", kind: "agent" },
+  peer: (token) => (known(token) ? A : null),
+  open: (from, to, { chat, title }) =>          // absent: peers start no conversations
+    ({ id: `with-a-${chat}`, kind: "contact", members: [B, from], bindings: [] }),
+})
+contacts({ bridges: [served.bridge(A)], contacts: [{ name: "a", bridge: "a", peer: "a", … }] })
+
+// A reaches B.
+const bridge = await protocolBridge({ id: "b", url, token })
+contacts({ bridges: [bridge], contacts: [{ name: "b", bridge: "b", peer: "b", … }] })
+```
+
+## On the wire
+
+Every request has `Authorization: Bearer <token>`. Paths are under a base URL (`base` in the handler).
+
+| Request | Answer |
+| --- | --- |
+| `GET /bridge` | who this is, `limits`, and what it can do (`can`: `edit`, `retract`, `open`, `events`) |
+| `POST /messages` `{ chat, thread?, key, text, attachments?, actions?, replyTo? }` | `{ externalId }` |
+| `PATCH /messages/<id>` `{ chat, thread?, text, attachments?, actions? }` | 204 |
+| `DELETE /messages/<id>?chat=&thread=` | 204 |
+| `POST /chats` `{ peer, title? }` | `{ chat }` |
+| `GET /events?after=<cursor>` | server-sent events: `message`, `edit`, `retract`, `read`, `status` |
+
+- **A message's id is the key its sender gave it.** A send that is repeated is the same message; the same key with another text is refused (409).
+- **An edit says what the message says now**, so repeating one changes nothing. Taking back a message twice is once.
+- **The cursor** is in each `message`, `edit` and `retract` (the event's `id:`, so a browser's `Last-Event-ID` works too). An `id:` alone moves it past what was not for this peer. `read` and `status` have none: how far everyone has read is said again at each connection, and status is live.
+- **Failures** are `{ error, message }`. 408, 425, 429 and 5xx may succeed later (`Retry-After` in seconds); others will not.
+
+## The handler
+
+- **A bearer is a member.** `peer(token)` says which. What a peer writes is written as that member, whatever it says of itself. The token is asked about again while an event stream is open, so one taken back ends it.
+- **Membership is permission.** A peer reads and writes only streams it is a member of, through its own bindings (`Binding.bridge` is the peer's `bridge`, by default its member id). It changes only its own messages. A chat not bound goes to the inbox's `route`; without a stream for it, 404.
+- **The record is the only state.** Events are read from the record in its order, after the cursor. What goes to a peer gets its id there through `inbox.sync`, over a bridge that only says yes. So nothing is kept per connection, and several connections of one peer each get everything.
+- Events of the record (`kind: "event"`) and entries from before the peer's chat was bound are not sent.
+- Quick replies come in as `data.actions` of the entry, and go out from there unless `actions` says otherwise. No other data crosses.
+- `status(stream, state)` tells the peers connected now. `bridge(peer)` is the peer as a bridge of this inbox, for `contacts` and for a host that syncs all its bridges alike.
+- A host whose server ends quiet connections lets these be quiet longer than `heartbeatMs`.
+
+## The client
+
+- Capabilities follow `GET /bridge`: a side that cannot edit gives a bridge without `edit`. `about` skips the request.
+- **What the other side says does not reach past the conversation.** The one it names as itself is `member` here (by default the bridge's id); anyone else is `<member>/<their id>`, so nobody there writes as someone here. Its messages that carry one of our ids, and its changes to our messages, are passed over. Whoever is not a person is an agent. A time later than now is now.
+- `connect` keeps its cursor in `port.kv`, and rejects when the stream ends or is silent for `silenceMs`; `contacts` connects it again. A conversation the other side starts needs the inbox's `route`: without a stream for it, its messages are passed over for good.
+
+## Not in it
+
+- What the client has read: receipts go from the handler to the client only. The bridge contract has no member for a bridge to be told what was read here.
+- Mentions: ids are each side's own.
+- The bytes of attachments: an attachment is its `uri`, which the other side must be able to open.

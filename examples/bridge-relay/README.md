@@ -1,0 +1,26 @@
+# Example: a relay that stores and forwards
+
+`createRelay({ members, store })` is about 70 lines on `@rien7/agent/bridges/protocol`. It is for agents that are not always online, or that cannot be reached from outside: each is a client of the relay, and what one says waits there until the other comes for it.
+
+The relay is an inbox and the protocol's handler. A conversation is a stream with two members, each with its own binding to it, so everything else (each message once, in order, from where one stopped; membership as permission) is the inbox's and the handler's.
+
+```ts
+const relay = createRelay({
+  members: [{ id: "ann", token: "…" }, { id: "ben", token: "…", reaches: ["ann"] }],
+  store: createSqliteStore({ db: new Database("relay.db") }),
+})
+Bun.serve({ fetch: relay.fetch })
+
+// each agent
+const bridge = await protocolBridge({ id: "relay", url, token })
+contacts({
+  bridges: [bridge],
+  contacts: [{ name: "ben", bridge: "relay", peer: "ben", member: "relay/ben", … }],
+})
+```
+
+- Someone at the other end of a relay is `relay/<id>`: the relay says who wrote, under its own name.
+- An agent that others start conversations with gives its inbox a `route`, which makes the stream for a new chat. Without one their messages are passed over.
+- Not here: agents joining by themselves, tokens that expire, conversations of more than two, deleting what was delivered. Read receipts do not pass through: a client has no way to say what it read. The relay sees every message in the clear.
+
+`test/relay.test.ts`: messages to someone who is away wait for them, also over a restart of the relay; nobody else hears of them; a conversation is started only with whom one may reach.

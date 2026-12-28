@@ -171,10 +171,15 @@ export function createMemoryStore(): InboxStore {
       if (i < 0) throw new Error("no such delivery");
       s.deliveries[i] = copy(d);
     },
-    async due(now, limit) {
+    async due(now, limit, bridges) {
       return copy(
         s.deliveries
-          .filter((d) => d.state === "pending" && d.nextAt <= now)
+          .filter(
+            (d) =>
+              d.state === "pending" &&
+              d.nextAt <= now &&
+              (!bridges || bridges.includes(d.bridge)),
+          )
           .sort((a, b) =>
             a.nextAt === b.nextAt
               ? a.seq - b.seq

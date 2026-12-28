@@ -52,6 +52,7 @@ import {
   type Entry,
   type EntryBody,
   type EntryKind,
+  type ExternalRef,
   type Member,
   ref,
   type Stream,
@@ -301,6 +302,14 @@ export interface Inbox {
   /** Every stream `member` is in. */
   streams(member: string): Promise<StreamState[]>;
   ingest(input: IngestInput): Promise<IngestResult>;
+  /** An entry by its id in an outside chat; null: not known. */
+  find(at: {
+    bridge: string;
+    chat: string;
+    externalId: string;
+  }): Promise<Entry | null>;
+  /** An entry's ids in outside chats: where it came from, and where it was sent (its parts in order). */
+  refs(stream: string, seq: number): Promise<ExternalRef[]>;
   /** The stream bound to an outside chat (and thread); null: none. */
   bound(binding: Binding): Promise<string | null>;
   /** What a bridge's `connect` gets: this inbox, for the bridge with this id. `kv`: where it keeps its own place (the host's). */
@@ -543,7 +552,8 @@ export function createInbox(options: InboxOptions): Inbox {
           state: "pending",
           externalIds: [],
           attempts: 0,
-          nextAt: full.at,
+          // Not `full.at`: another clock wrote that.
+          nextAt: now(),
         };
         if (b.thread !== undefined) d.thread = b.thread;
         await tx.addDelivery(d);
@@ -784,6 +794,9 @@ export function createInbox(options: InboxOptions): Inbox {
         const progress: Delivery = { ...d, externalIds: [...ids] };
         await store.transaction(async (tx) => {
           await tx.saveDelivery(progress);
+          // Known already when two syncs sent it at once and the bridge knew the key.
+          const known = await tx.external(d.bridge, d.chat, externalId);
+          if (known?.stream === d.stream && known.seq === d.seq) return;
           await tx.addExternal({
             bridge: d.bridge,
             chat: d.chat,
@@ -930,6 +943,15 @@ export function createInbox(options: InboxOptions): Inbox {
       }),
 
     ingest,
+
+    find: (at) =>
+      store.transaction(async (tx) => {
+        const r = await tx.external(at.bridge, at.chat, at.externalId);
+        return r ? tx.entry(r.stream, r.seq) : null;
+      }),
+
+    refs: (stream, seq) =>
+      store.transaction((tx) => tx.externalsOf(stream, seq)),
 
     bound: (b) =>
       store.transaction((tx) => tx.bound(b.bridge, b.chat, b.thread ?? null)),
@@ -1156,7 +1178,9 @@ export function createInbox(options: InboxOptions): Inbox {
       // Per chat, oldest first: an earlier entry is sent before a later one.
       const due = (
         await store.transaction((tx) =>
-          tx.due(now(), opts.limit ?? inboxDefaults.sync.limit),
+          tx.due(now(), opts.limit ?? inboxDefaults.sync.limit, [
+            ...byId.keys(),
+          ]),
         )
       ).sort((a, b) =>
         a.stream === b.stream ? a.seq - b.seq : a.stream < b.stream ? -1 : 1,

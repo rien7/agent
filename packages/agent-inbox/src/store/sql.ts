@@ -382,10 +382,14 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
         ],
       );
     },
-    async due(now, limit) {
+    async due(now, limit, bridges) {
+      if (bridges?.length === 0) return [];
+      const only = bridges
+        ? ` AND bridge IN (${bridges.map(() => "?").join(", ")})`
+        : "";
       const rows = await q(
-        `SELECT * FROM ${p}delivery WHERE state = 'pending' AND next_at <= ? ORDER BY next_at, seq LIMIT ?`,
-        [now, limit],
+        `SELECT * FROM ${p}delivery WHERE state = 'pending' AND next_at <= ?${only} ORDER BY next_at, seq LIMIT ?`,
+        [now, ...(bridges ?? []), limit],
       );
       return rows.map(toDelivery);
     },

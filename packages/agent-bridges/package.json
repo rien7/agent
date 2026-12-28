@@ -1,0 +1,16 @@
+{
+  "name": "@rien7/agent-bridges",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    "./protocol": "./src/protocol/index.ts"
+  },
+  "dependencies": {
+    "@rien7/agent-inbox": "workspace:*"
+  },
+  "devDependencies": {
+    "@rien7/agent-kit": "workspace:*"
+  }
+}

@@ -51,6 +51,7 @@ The inbox is the list derived from positions. The outbox is the pending deliveri
      - resumed after the parts already sent;
      - backoff of 5 s, 30 s, 2 min, then 10 min, up to 8 attempts;
      - a `BridgeError` with `retryable: false` fails it at once.
+     - only what is due to the bridges given is taken, so one that is not connected does not hold up the others.
    - Edits and retractions use the bridge's ids. A bridge without `edit` or `retract` fails them `unsupported`.
 9. **Membership is permission.** Only members read a stream or write to it.
 10. **No scheduling here.** When to wake the agent (debounce, hourly caps, quiet hours, loop guards) belongs to the run loop. The inbox gives facts: `list`, and `appended` events with the readers now behind.
@@ -95,6 +96,7 @@ inbox.seen / tell / done(reader, stream, …) / cursor(reader, stream)
 inbox.sync(bridges, { limit? })
 inbox.port(bridge, { kv })    // what a bridge's `connect` gets: { ingest, read, status, kv }
 inbox.bound({ bridge, chat, thread? })                        // the stream of an outside chat, or null
+inbox.find({ bridge, chat, externalId }) / refs(stream, seq)  // an entry by its outside id; an entry's outside ids
 inbox.on(listener)   // appended { entry, stream, behind } | seen { reader, stream, seen } | status | synced | sync_failed
 inbox.changes({ after?, limit? }) / head()                    // the change log: { entries, through }
 inbox.consume(name, handler, { from?, everyMs?, maxFailures?, onError? })  // { ready, close }

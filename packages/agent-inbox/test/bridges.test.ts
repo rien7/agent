@@ -227,6 +227,57 @@ describe("the port", () => {
   });
 });
 
+describe("sync, with more than one bridge about", () => {
+  test("others' pending deliveries do not use up the limit", async () => {
+    const { inbox } = await setup();
+    await inbox.saveStream({
+      ...S,
+      id: "down",
+      bindings: [{ bridge: "down", chat: "1" }],
+    });
+    const say = (stream: string, text: string) =>
+      inbox.append(stream, { author: "a", body: { text } });
+    for (const text of ["1", "2", "3"]) await say("down", text);
+    await say("s", "up");
+    const tg = scriptedBridge({ id: "tg" });
+    expect((await inbox.sync([tg], { limit: 2 })).sent).toBe(1);
+  });
+
+  test("two syncs at once over a bridge that knows its keys send once and both end well", async () => {
+    const { inbox } = await setup();
+    const tg = scriptedBridge({ id: "tg" });
+    await inbox.append("s", { author: "a", body: { text: "one" } });
+    const slow = {
+      ...tg,
+      send: async (...a: Parameters<typeof tg.send>) => {
+        const r = await tg.send(...a);
+        await new Promise((ok) => setTimeout(ok, 5));
+        return r;
+      },
+    };
+    expect(await Promise.all([inbox.sync([slow]), inbox.sync([slow])])).toEqual(
+      [
+        { sent: 1, retried: 0, failed: 0 },
+        { sent: 1, retried: 0, failed: 0 },
+      ],
+    );
+    expect(tg.sent).toHaveLength(1);
+    const [ref] = await inbox.refs("s", 1);
+    expect(ref).toEqual({
+      bridge: "tg",
+      chat: "1",
+      externalId: "9001",
+      stream: "s",
+      seq: 1,
+    });
+    const at = { bridge: "tg", chat: "1" };
+    expect((await inbox.find({ ...at, externalId: "9001" }))?.body.text).toBe(
+      "one",
+    );
+    expect(await inbox.find({ ...at, externalId: "?" })).toBeNull();
+  });
+});
+
 describe("scripted bridge", () => {
   test("open is recorded; what it says while down is caught up from its kv", async () => {
     const { inbox } = await setup();
