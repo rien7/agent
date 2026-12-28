@@ -86,6 +86,32 @@ The inbox is the list derived from positions. The outbox is the pending deliveri
     - Several processes on one record (one SQLite file, one Postgres database) each write safely already (the stream lock, the rev row). With `pollMs` each process hears what the others wrote, with the readers then behind computed when it reads.
     - **Not here: who runs which agent.** Two processes consuming one name both get every entry, and two runs of one agent both answer. Deciding that only one process runs an agent (a lease) depends on how agents are placed on machines, so it is designed with that placement, not guessed here.
 
+13. **A record can forget, and only when its host says so.**
+    - For an agent the record is the truth and keeps everything. For a program that only passes messages on, what has arrived should not stay. The package does not know which it is or when something has arrived, so it forgets nothing by itself: it has the steps, and the host the policy.
+    - **Three steps, each with less left:**
+
+      | | What goes | What stays |
+      | --- | --- | --- |
+      | `wipe(stream, seq)` | what the entry says: text, attachments, refs, data | its place (seq, rev), ids, author, outside ids, deliveries, and `Entry.wiped { at, hash }` |
+      | `purge({ wipedBefore })` | entries wiped before then, with their outside ids and deliveries | that its seq and rev are never given again |
+      | `removeStream(id)` | the stream and all in it | |
+
+    - **Entries still never change what they say** (decision 2): a wiped one says nothing, and says that it does. It is a mark of its own and not an empty text, which is something one can say.
+    - **A wiped entry is still that entry.**
+      - It comes by in `changes` and `consume`, marked, so a reader's place moves past it. Leaving it out would hold a reader at the entry before for good when nothing follows. `serveBridge` sends nothing for it but the place.
+      - What is sent again is still taken once (decision 7). `ingest` says whether it is the same (`duplicate`, `same`), and an `append` with its key is the entry or `conflict`, by `hash`: the text only, as the attachments are not known any more. The hash is with the entry's id, so equal texts do not show as equal; a short text can still be guessed.
+      - It can be answered, changed and taken back. Read with a change that is still here, it says what the change says.
+      - Positions and counts do not move: it is unread for whoever had not read it.
+    - **What the code holds to, whatever the host does:**
+      - an entry still to be sent somewhere (a pending delivery) is not wiped; `wipe` says `false`;
+      - a wiped entry that an unwiped one changes is not purged, or a reader who comes late would get a change of nothing;
+      - a delivery settled while it is being sent (`unbind`, `removeStream`) is not put back by that send. If all of it did get there, it counts as sent.
+    - **What to go by:** `kept({ after?, limit? })` gives the entries not wiped, in rev order, each with its deliveries, and `position(name)` how far a consumer is. Whether whoever got it has it (its own cursor, a receipt) is the host's to know.
+    - **Files of attachments** are the host's, and deleting them races with a new entry that names one. `unattached(uris, use)` hands `use` those that no kept entry has, while no entry can be written (the rev row is held, as a writer holds it), so what `use` deletes cannot be named in between. `use` must be quick and must not call the inbox. It reads every kept entry, which is right for a record that forgets.
+    - **`unbind(bridge, reason)`:** a bridge that is gone for good is taken out of every stream, and what was still to go through it fails with `reason` (`sync_failed` for each). Otherwise those deliveries stay pending, and their entries are never wiped.
+    - **`firstRev`** (every store): the first rev of a record that has no entries. A reader keeps its place as a rev (decision 12). A record made anew in the place of a lost one would start at 1, and a reader with an old place would skip everything up to it. Starting at the time in milliseconds puts it past any old place. A used record ignores it.
+    - Databases from before get two columns when opened (SQLite and Postgres). Versions before this can still open them; they see a wiped entry as an empty one.
+
 Notifying people (push, mutes, quiet hours, collapse) is not a bridge. A bridge keeps a conversation faithfully; a notifier interrupts as little as it can. People are readers with cursors too, so whether they have already seen an entry is a fact of the record.
 
 ## API
@@ -109,9 +135,17 @@ inbox.find({ bridge, chat, externalId }) / refs(stream, seq)  // an entry by its
 inbox.on(listener)   // appended { entry, stream, behind } | seen { reader, stream, seen } | status | synced | sync_failed
 inbox.changes({ after?, limit? }) / head()                    // the change log: { entries, through }
 inbox.consume(name, handler, { from?, everyMs?, maxFailures?, onError? })  // { ready, close }
+inbox.position(name)                                          // how far a consumer is, or null
+
+// forgetting (decision 13)
+inbox.kept({ after?, limit? })                                // what is not wiped: { entry, deliveries }[]
+inbox.wipe(stream, seq)                                       // false: not there, or still to be sent
+inbox.purge({ wipedBefore })                                  // how many went
+inbox.removeStream(id) / unbind(bridge, reason)
+inbox.unattached(uris, use)                                   // use(free): no kept entry has these
 ```
 
-- **Stores:** `createMemoryStore()`, `createSqliteStore({ db })` (`bun:sqlite` or `node:sqlite`) and `createPgStore({ client })` (PGlite, node-postgres, Bun.sql). Every rule lives above the store port, and every backend passes `storeContract` (`/testkit`).
+- **Stores:** `createMemoryStore()`, `createSqliteStore({ db })` (`bun:sqlite` or `node:sqlite`) and `createPgStore({ client })` (PGlite, node-postgres, Bun.sql), each also with `firstRev` (decision 13). Every rule lives above the store port, and every backend passes `storeContract` (`/testkit`).
 - **Tools** (`@rien7/agent/tools`): `inboxTools(inbox, { prefix?, files? })` gives `inbox_check`, `inbox_read`, `message_post` and `inbox_done`, with scope `{ reader, stream?, turn? }`. With `files.attach`, `message_post` takes `files`. With `files.open`, `attachment_open` gives an entry's files as local paths.
   - The scope's stream is the default target.
   - `inbox_read({ before })` pages back through history (newest that fit, oldest first) and marks nothing read.

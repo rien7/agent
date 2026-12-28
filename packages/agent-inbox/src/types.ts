@@ -97,6 +97,19 @@ export interface Entry {
   target?: number;
   /** The writer's idempotency key (unique per stream). */
   key?: string;
+  /** What it said is gone (`Inbox.wipe`): `body` is empty, everything else is as it was. */
+  wiped?: Wiped;
+}
+
+/** What is left of a wiped entry's content. */
+export interface Wiped {
+  at: string;
+  /**
+   * Of the entry's id and text (SHA-256), so that what is sent again is known
+   * to be the same. It hides nothing that can be guessed: a short text can be
+   * found by trying.
+   */
+  hash: string;
 }
 
 /**

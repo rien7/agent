@@ -13,22 +13,30 @@ import {
   renameBindings,
   schema,
   sqlTx,
+  startAfter,
   viaMigration,
+  wipedMigration,
 } from "./sql.ts";
-import type { InboxStore, InboxTx } from "./types.ts";
+import {
+  type InboxStore,
+  type InboxTx,
+  revBefore,
+  type StoreOptions,
+} from "./types.ts";
 
-export interface SqliteInboxOptions {
+export interface SqliteInboxOptions extends StoreOptions {
   db: SqlDatabase;
   /** Table name prefix. Default: inboxDefaults.sqliteStore.prefix. */
   prefix?: string;
 }
 
-/** Bring an older database up to date (`bridgeMigration`, `viaMigration`); nothing to do in any other. */
+/** Bring an older database up to date (`bridgeMigration`, `viaMigration`, `wipedMigration`); nothing to do in any other. */
 function migrate(db: SqlDatabase, p: string): void {
   const m = bridgeMigration(p, "sqlite");
   const via = viaMigration(p, "sqlite");
+  const wiped = wipedMigration(p, "sqlite");
   const is = (old: string) => db.prepare(old).all().length > 0;
-  if (!is(m.old) && !is(via.old)) return;
+  if (!is(m.old) && !is(via.old) && !is(wiped.old)) return;
   db.exec("BEGIN IMMEDIATE");
   try {
     // Another process may have done it while this one waited for the lock.
@@ -42,6 +50,7 @@ function migrate(db: SqlDatabase, p: string): void {
         db.prepare(m.update).run(renameBindings(r.bindings), r.id);
     }
     if (is(via.old)) for (const s of via.steps) db.exec(s);
+    if (is(wiped.old)) for (const s of wiped.steps) db.exec(s);
     db.exec("COMMIT");
   } catch (e) {
     db.exec("ROLLBACK");
@@ -52,12 +61,15 @@ function migrate(db: SqlDatabase, p: string): void {
 export function createSqliteStore({
   db,
   prefix = inboxDefaults.sqliteStore.prefix,
+  firstRev,
 }: SqliteInboxOptions): InboxStore {
   const p = checkPrefix(prefix);
+  const last = revBefore(firstRev);
   // Other processes may hold the write lock for a moment: wait, do not fail.
   db.exec(`PRAGMA busy_timeout = ${inboxDefaults.sqliteStore.busyTimeoutMs}`);
   migrate(db, p);
-  for (const s of schema(p)) db.exec(s);
+  for (const s of [...schema(p, "sqlite"), ...startAfter(p, "sqlite", last)])
+    db.exec(s);
   const exec: Exec = async (sql, params = []) => {
     const st = db.prepare(sql);
     if (/^\s*SELECT/i.test(sql))

@@ -167,3 +167,13 @@ Two agents on these packages talk by each being the other's bridge: A's record s
 ## Open
 
 1. Groups with several agents, later. References: cumora's floor that scales with the agents taking part (an agent-only run is parked once it laps: more messages since a person's attention than agents in it), and bub's group triggers (a message is for the agent when it names or mentions it or replies to it; for a short window after that, the group's other messages join the same batch).
+
+The rest came up in the first relay in use (a member's app on several devices, attachments, pushes). It has each of them outside the protocol for now. What it needed of the record is in `docs/inbox.md`, decision 13.
+
+2. **A reader says how far it is only when it connects** (`after`). A server that lets go of what has arrived must end an event stream now and then to hear it. The obvious step is `POST /ack { after }`; who keeps the place is open, and goes with 3.
+3. **One member on several devices.** Each has its own place, and something has arrived when it is on all of them. Open: whether a device is part of the protocol (a name in `/events` and the ack) or a peer of its own with one member behind several, how long a device that does not come back is waited for, and whether the record keeps their places or the host.
+4. **A client cannot say it is working.** `status` goes from the server to the client only (`ServedBridge.status`), so at a relay, where both sides are clients, nobody can say it. A `POST /status` is easy; open is who is told (every other member of the stream, across the bridges it is bound to), whose status it is (the event names nobody), and when it lapses if the client goes away.
+5. **The bytes of attachments.** The protocol carries a `uri` and assumes the other side can open it. Open: uploading (size, quota, how long they are kept), and who may open them when the members change.
+6. **How urgent a message is.** A notifier wants to know a reminder from small talk. Decision 10 keeps notifying out of bridges, so this would be a hint in the message, and what the levels mean is the product's. Perhaps it stays outside.
+7. **Asking and answering** (a request with one response, refused at once when nobody is there). It is not a message: it is not recorded, does not wait and has a deadline. It may be another protocol beside this one and not a part of it.
+8. **Cursors do not say which record they are of.** A record made anew can meet a cursor of the old one. With `firstRev` at the time it was made, its cursors are past every old one, so nothing is skipped; a clock set back would break that. A cursor with the record's id in it would not depend on clocks, but every client keeps cursors as numbers now.

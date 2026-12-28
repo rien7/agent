@@ -17,6 +17,7 @@ import type {
   ExternalRef,
   Stream,
   StreamState,
+  Wiped,
 } from "../types.ts";
 
 export interface EntryQuery {
@@ -43,6 +44,10 @@ export interface InboxTx {
   ): Promise<string | null>;
   /** Streams the member belongs to. */
   streamsOf(member: string): Promise<string[]>;
+  /** Streams with a binding of this bridge. */
+  boundTo(bridge: string): Promise<string[]>;
+  /** The stream and everything in it: entries, outside ids, deliveries, cursors. Its revs are not given again. */
+  removeStream(id: string): Promise<void>;
 
   /** The next rev, held by this transaction until it ends. */
   nextRev(): Promise<number>;
@@ -50,8 +55,22 @@ export interface InboxTx {
   insert(entry: Entry): Promise<void>;
   /** Entries with rev greater than `after`, in rev order. */
   changes(after: number, limit: number): Promise<Entry[]>;
-  /** The last rev written; 0 when nothing was. */
+  /** The last rev written; 0 (or what the store was made to start after) when nothing was. */
   head(): Promise<number>;
+  /** Nobody else writes an entry until this transaction ends. */
+  holdLog(): Promise<void>;
+
+  /** Entries that are not wiped with rev greater than `after`, in rev order. */
+  kept(after: number, limit: number): Promise<Entry[]>;
+  /** Empty the entry's body and note `wiped`; everything else stays. */
+  wipe(stream: string, seq: number, wiped: Wiped): Promise<void>;
+  /**
+   * Remove entries wiped before `wipedBefore`, with their outside ids and
+   * deliveries, but those an entry that is not wiped changes (`target`).
+   * How many went. Seqs and revs are not given again.
+   */
+  purge(wipedBefore: string): Promise<number>;
+
   entries(stream: string, query: EntryQuery): Promise<Entry[]>;
   entry(stream: string, seq: number): Promise<Entry | null>;
   byId(id: string): Promise<Entry | null>;
@@ -95,6 +114,24 @@ export interface InboxTx {
   position(name: string): Promise<number | null>;
   /** Moves a position forward only: an older rev (a slower copy of the consumer) leaves it. */
   savePosition(name: string, rev: number): Promise<void>;
+  removePosition(name: string): Promise<void>;
+}
+
+/** Every store takes these. */
+export interface StoreOptions {
+  /**
+   * The rev of the first entry, for a record that has none yet; default 1.
+   * A record that takes the place of a lost one starts past it (the time in
+   * ms), so that a reader's old position is not taken for one in this.
+   */
+  firstRev?: number;
+}
+
+/** `firstRev` as the rev before it, which an unused record is set to. */
+export function revBefore(firstRev = 1): number {
+  if (!Number.isSafeInteger(firstRev) || firstRev < 1)
+    throw new Error(`firstRev: a whole number from 1, not ${firstRev}`);
+  return firstRev - 1;
 }
 
 export interface InboxStore {

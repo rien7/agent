@@ -49,7 +49,11 @@ export function inboxArchive(
         out.push(
           ...page
             .filter(
-              (e) => e.kind !== "edit" && e.kind !== "retract" && !e.retracted,
+              (e) =>
+                e.kind !== "edit" &&
+                e.kind !== "retract" &&
+                !e.retracted &&
+                !e.wiped,
             )
             .map(message),
         );
@@ -62,7 +66,7 @@ export function inboxArchive(
     async get(ref) {
       if (!ref.startsWith(ENTRY)) return null;
       const e = await inbox.get(ref.slice(ENTRY.length));
-      if (!e || e.retracted || !(await mine(e.stream))) return null;
+      if (!e || e.retracted || e.wiped || !(await mine(e.stream))) return null;
       return { ...message(e), conversation: e.stream };
     },
   };

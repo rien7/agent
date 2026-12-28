@@ -20,6 +20,7 @@ import {
   type InboxEvent,
   type InboxItem,
   type InboxStore,
+  inboxArchive,
   inboxText,
   itemLine,
   type Member,
@@ -929,4 +930,209 @@ describe("a database from before the rename", () => {
       expect(await later.head()).toBe(2);
     },
   );
+});
+
+/** What 0.2.0 made: no `wiped_*`, and on Postgres 32-bit revs. */
+const before = (p: string, pg: boolean) => [
+  `DROP INDEX ${p}entry_kept`,
+  `DROP INDEX ${p}entry_wiped`,
+  `ALTER TABLE ${p}entry DROP COLUMN wiped_at`,
+  `ALTER TABLE ${p}entry DROP COLUMN wiped_hash`,
+  ...(pg
+    ? ["entry", "rev", "consumer"].map(
+        (t) => `ALTER TABLE ${p}${t} ALTER COLUMN rev TYPE INTEGER`,
+      )
+    : []),
+];
+
+describe("a database from before entries could be wiped", () => {
+  const pglite = new PGlite();
+  let n = 0;
+  type Open = (firstRev?: number) => Promise<InboxStore>;
+  const dialects: Record<
+    string,
+    () => Promise<{ open: Open; age(): Promise<void> }>
+  > = {
+    sqlite: async () => {
+      const file = join(mkdtempSync(join(tmpdir(), "bridges-")), "inbox.db");
+      const open: Open = async (firstRev) =>
+        createSqliteStore({
+          db: new Database(file),
+          ...(firstRev === undefined ? {} : { firstRev }),
+        });
+      return {
+        open,
+        async age() {
+          const db = new Database(file);
+          for (const s of before("inbox_", false)) db.exec(s);
+          db.close();
+        },
+      };
+    },
+    pg: async () => {
+      const prefix = `Aged${n++}_`;
+      const open: Open = (firstRev) =>
+        createPgStore({
+          client: pglite,
+          prefix,
+          ...(firstRev === undefined ? {} : { firstRev }),
+        });
+      return {
+        open,
+        async age() {
+          for (const s of before(prefix, true)) await pglite.query(s);
+        },
+      };
+    },
+  };
+
+  test.each(Object.keys(dialects))(
+    "%s: is migrated in place when opened",
+    async (name) => {
+      const { open, age } = await (
+        dialects[name] as (typeof dialects)[keyof typeof dialects]
+      )();
+      const first = createInbox({ store: await open() });
+      await first.saveStream(S);
+      const say = { author: "a", body: { text: "one" } };
+      await first.append("s", say, { deliver: [] });
+      await age();
+      // A record that is used goes on where it was.
+      const [store] = await Promise.all([open(1_800_000_000_000), open()]);
+      const inbox = createInbox({ store: store as InboxStore });
+      expect((await inbox.kept()).map((k) => k.entry.body.text)).toEqual([
+        "one",
+      ]);
+      expect(await inbox.wipe("s", 1)).toBe(true);
+      const r = await inbox.append("s", say, { deliver: [] });
+      expect(r.status === "added" && r.entry.rev).toBe(2);
+    },
+  );
+
+  test.each(Object.keys(dialects))(
+    "%s: an unused one takes a first rev",
+    async (name) => {
+      const { open, age } = await (
+        dialects[name] as (typeof dialects)[keyof typeof dialects]
+      )();
+      await open();
+      await age();
+      const inbox = createInbox({ store: await open(1_800_000_000_000) });
+      await inbox.saveStream(S);
+      const r = await inbox.append("s", { author: "a", body: { text: "one" } });
+      expect(r.status === "added" && r.entry.rev).toBe(1_800_000_000_000);
+      // Opened again, it is used.
+      const later = createInbox({ store: await open(1_900_000_000_000) });
+      expect(await later.head()).toBe(1_800_000_000_000);
+    },
+  );
+});
+
+describe("what happens to a delivery while it is being sent", () => {
+  /** A send of two parts that the test answers. */
+  const slow = async (text = `${"x".repeat(10)} ${"y".repeat(10)}`) => {
+    const s = await setup();
+    await s.inbox.append("s", { author: "a", body: { text } });
+    const answers: ((fail?: Error) => void)[] = [];
+    const tg = {
+      id: "tg",
+      limits: { maxChars: 12 },
+      send: (_t: unknown, _p: unknown, { key }: { key: string }) =>
+        new Promise<{ externalId: string }>((ok, no) =>
+          answers.push((fail) => (fail ? no(fail) : ok({ externalId: key }))),
+        ),
+    };
+    const going = s.inbox.sync([tg]);
+    const asked = async (n: number) => {
+      while (answers.length < n) await tick();
+    };
+    await asked(1);
+    const states = async () =>
+      (await s.inbox.kept()).flatMap((k) =>
+        k.deliveries.map((d) => [d.state, d.externalIds.length, d.reason]),
+      );
+    return { ...s, answers, asked, going, states };
+  };
+
+  test("unbound: the rest is not sent, and it stays failed", async () => {
+    const { inbox, answers, going, states } = await slow();
+    await inbox.unbind("tg", "gone");
+    answers[0]?.();
+    expect(await going).toEqual({ sent: 0, retried: 0, failed: 0 });
+    expect(answers).toHaveLength(1);
+    expect(await states()).toEqual([["failed", 1, "gone"]]);
+  });
+
+  test("unbound, and the send fails: it is not put back to be tried again", async () => {
+    const { inbox, answers, going, states } = await slow();
+    await inbox.unbind("tg", "gone");
+    answers[0]?.(new Error("later"));
+    expect(await going).toEqual({ sent: 0, retried: 0, failed: 0 });
+    expect(await states()).toEqual([["failed", 0, "gone"]]);
+  });
+
+  test("unbound, but all of it got there: it was sent", async () => {
+    const { inbox, answers, going, states } = await slow("short");
+    await inbox.unbind("tg", "gone");
+    answers[0]?.();
+    expect((await going).sent).toBe(1);
+    expect((await states())[0]?.slice(0, 2)).toEqual(["done", 1]);
+  });
+
+  test("its stream is removed: nothing of it comes back", async () => {
+    const { inbox, answers, going } = await slow();
+    await inbox.removeStream("s");
+    answers[0]?.();
+    expect(await going).toEqual({ sent: 0, retried: 0, failed: 0 });
+    expect(await inbox.refs("s", 1)).toEqual([]);
+    expect(await inbox.kept()).toEqual([]);
+  });
+});
+
+test("a stream made again tells anew what was read", async () => {
+  const { inbox } = await setup();
+  const tg = scriptedBridge({ id: "tg", read: true });
+  const hear = async (externalId: string) => {
+    await inbox.ingest({
+      bridge: "tg",
+      chat: "1",
+      externalId,
+      author: P,
+      body: { text: externalId },
+    });
+    const seq = (await inbox.stream("s"))?.seq ?? 0;
+    await inbox.seen("a", "s", seq);
+    await inbox.sync([tg], { reader: "a" });
+  };
+  await hear("1");
+  await hear("2");
+  await inbox.removeStream("s");
+  await inbox.saveStream(S);
+  await hear("3");
+  expect(tg.receipts.map((r) => r.externalId)).toEqual(["1", "2", "3"]);
+});
+
+test("a wiped entry is shown as such, and is not found by recall", async () => {
+  const { inbox } = await setup();
+  await inbox.append(
+    "s",
+    {
+      author: "a",
+      body: { text: "secret", attachments: [{ name: "f", uri: "u" }] },
+    },
+    { deliver: [] },
+  );
+  await inbox.wipe("s", 1);
+  const [e] = await inbox.history("s", { limit: 1 });
+  if (!e) throw new Error("no entry");
+  expect(e).toMatchObject({ text: "", wiped: true });
+  expect(e.attachments).toBeUndefined();
+  expect(entryLine(e)).toContain("(no longer kept)");
+  expect(inboxText().chat([e])).toContain("(no longer kept)");
+  const archive = inboxArchive(inbox, {
+    reader: "a",
+    streams: async () => ["s"],
+  });
+  expect(await archive.messages("s")).toEqual([]);
+  expect(await archive.get(e.ref)).toBeNull();
 });

@@ -46,6 +46,11 @@ export const inboxDefaults = {
     /** Most change-log entries in a page. */
     limit: 100,
   },
+  /** `Inbox.kept` (`KeptOptions`). */
+  kept: {
+    /** Most entries given at once. */
+    limit: 100,
+  },
   /** `Inbox.consume` (`ConsumeOptions`). */
   consume: {
     /** Where a consumer the store has no position for starts: only what comes next. */

@@ -171,12 +171,13 @@ export function inboxText(
             : e.retracted
               ? " (retracted)"
               : "";
+          const gone = e.wiped ? " (no longer kept)" : "";
           const who = [
             e.author.kind === "person" ? "" : authorName(e.author),
             e.author.kind === "agent" ? "agent" : "",
             viaText(e.via),
           ].filter(Boolean);
-          return `[${e.at}]${who.length ? ` (${who.join(", ")})` : ""}${mark} ${entryText(e.text)}${files}`.trimEnd();
+          return `[${e.at}]${who.length ? ` (${who.join(", ")})` : ""}${mark}${gone} ${entryText(e.text)}${files}`.trimEnd();
         })
         .join("\n"),
   };
@@ -254,6 +255,7 @@ export function entryLine(e: ViewEntry): string {
   const marks = [
     e.edited ? "edited" : "",
     e.retracted ? "retracted" : "",
+    e.wiped ? "no longer kept" : "",
     e.cut ? `cut; whole at ${e.ref}` : "",
     e.replyTo !== undefined ? `reply to #${e.replyTo}` : "",
     e.kind === "edit" && e.target !== undefined ? `edits #${e.target}` : "",

@@ -21,6 +21,7 @@ import {
   inboxTools,
   itemLine,
   oneLine,
+  type StoreOptions,
   type Stream,
   settleAnswered,
 } from "../src/index.ts";
@@ -31,9 +32,17 @@ const pglite = new PGlite();
 let pgN = 0;
 
 describe.each([
-  ["memory", async () => createMemoryStore()],
-  ["sqlite", async () => createSqliteStore({ db: new Database(":memory:") })],
-  ["pg", async () => createPgStore({ client: pglite, prefix: `i${pgN++}_` })],
+  ["memory", async (o?: StoreOptions) => createMemoryStore(o)],
+  [
+    "sqlite",
+    async (o?: StoreOptions) =>
+      createSqliteStore({ db: new Database(":memory:"), ...o }),
+  ],
+  [
+    "pg",
+    async (o?: StoreOptions) =>
+      createPgStore({ client: pglite, prefix: `i${pgN++}_`, ...o }),
+  ],
 ] as const)("store contract: %s", (_name, make) => {
   storeContract((name, fn) => test(name, fn), make);
 });

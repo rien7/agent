@@ -266,10 +266,7 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
     );
     if (r.status === "ignored")
       throw new Refusal(404, "no_chat", "no such chat");
-    if (
-      r.status === "duplicate" &&
-      (r.entry?.author.id !== peer.id || r.entry.body.text !== said.text)
-    )
+    if (r.status === "duplicate" && (r.entry?.author.id !== peer.id || !r.same))
       throw new Refusal(409, "conflict", "the key is another message's");
     return json({ externalId: key });
   }
@@ -285,6 +282,7 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
     const same = (a: unknown, b: unknown) =>
       JSON.stringify(a ?? []) === JSON.stringify(b ?? []);
     if (
+      !now.wiped &&
       said.text === now.text &&
       (!said.attachments || same(said.attachments, now.attachments)) &&
       (!said.actions || same(said.actions, now.data?.actions))
@@ -364,7 +362,8 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
 
   /** What an entry is to the peer: nothing, or an event in each of its chats. */
   async function eventsOf(e: Entry, peer: Peer): Promise<WireEvent[]> {
-    if (e.author.id === peer.id) return [];
+    // Wiped: there is nothing left to say, and its place is passed.
+    if (e.author.id === peer.id || e.wiped) return [];
     const st = await inbox.stream(e.stream);
     if (!st || !isMember(st, peer)) return [];
     const out: WireEvent[] = [];

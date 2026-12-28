@@ -19,6 +19,9 @@
  *   append with a key already used returns that entry, or `conflict` when
  *   the content differs.
  * - Membership is permission: only members read a stream or write to it.
+ * - Forgetting is the host's: `wipe` empties an entry and keeps its place and
+ *   ids, `purge` drops those, `removeStream` a whole stream. Nothing here
+ *   forgets by itself.
  *
  * Writes go through one store transaction each; events are emitted after
  * the transaction commits.
@@ -175,7 +178,8 @@ export interface IngestInput {
 
 export type IngestResult =
   | { status: "added"; entry: Entry }
-  | { status: "duplicate"; entry: Entry | null }
+  /** Taken before. `same`: with this text, which is also known when it was wiped since. */
+  | { status: "duplicate"; entry: Entry | null; same: boolean }
   /** No stream for the chat (`route` declined), or an edit of something unknown. */
   | { status: "ignored"; reason: "unrouted" | "unknown_target" };
 
@@ -291,6 +295,20 @@ export interface Changes {
   entries: Entry[];
   /** The last rev in the page (or `after` when it is empty): pass it as the next `after`. */
   through: number;
+}
+
+/** An entry whose content is still here, and how far sending it got. */
+export interface Kept {
+  entry: Entry;
+  /** One per outside chat it goes to; none: it stays in the record. */
+  deliveries: Delivery[];
+}
+
+export interface KeptOptions {
+  /** Entries with rev greater than this; default 0. */
+  after?: number;
+  /** Default: inboxDefaults.kept.limit. */
+  limit?: number;
 }
 
 export interface ConsumeOptions {
@@ -460,6 +478,42 @@ export interface Inbox {
   changes(options?: { after?: number; limit?: number }): Promise<Changes>;
   /** The last rev written. */
   head(): Promise<number>;
+  /** A consumer's position (`consume`): the last rev it handled; null: none of that name. */
+  position(consumer: string): Promise<number | null>;
+  /** What was not wiped, in rev order, with where it was sent: what the host goes by to say what may be forgotten. */
+  kept(options?: KeptOptions): Promise<Kept[]>;
+  /**
+   * Forget what an entry says: its text, attachments, refs and data. Its place,
+   * ids and deliveries stay, so it still comes by in `changes` (marked
+   * `wiped`), is still taken only once, and can still be changed or
+   * answered. No new rev: nobody is told. False: it is not there, or is still
+   * to be sent somewhere (a pending delivery), and nothing was done.
+   */
+  wipe(stream: string, seq: number): Promise<boolean>;
+  /**
+   * Drop the entries wiped before this time, with their outside ids and
+   * deliveries: from then on the same message sent again is a new one, and a
+   * change to it is unknown. One that an entry not yet wiped changes is
+   * kept. How many went.
+   */
+  purge(options: { wipedBefore: string }): Promise<number>;
+  /** Drop a stream and all that is in it; the outside chats are not told. Nothing happens when there is none. */
+  removeStream(id: string): Promise<void>;
+  /**
+   * This bridge is gone from every stream: its bindings are removed, and what was
+   * still to be sent through it fails with `reason`.
+   */
+  unbind(bridge: string, reason: string): Promise<void>;
+  /**
+   * Hands `use` those of `uris` that are an attachment of no entry here (a
+   * wiped one has none), to delete their bytes: no entry is written until it
+   * returns, so none can come to name them meanwhile. It must be quick and must
+   * not call the inbox, which would wait forever.
+   */
+  unattached<T>(
+    uris: readonly string[],
+    use: (free: string[]) => T | Promise<T>,
+  ): Promise<T>;
   /**
    * Hand every entry to `handler`, in rev order, at least once: the position
    * moves after the handler returns, and is kept under `name` in the store.
@@ -477,6 +531,8 @@ const ENTRY_PREFIX = ref.entry("");
 const entryId = (at: string) =>
   at.startsWith(ENTRY_PREFIX) ? at.slice(ENTRY_PREFIX.length) : at;
 
+/** After every `nextAt`. */
+const END_OF_TIME = "9999-12-31T23:59:59.999Z";
 const EDIT_SCAN = 1000;
 /** Entries looked back through for the last one a receipt can name. */
 const RECEIPT_SCAN = 200;
@@ -488,6 +544,25 @@ const randomId = () =>
 
 const sameBody = (a: EntryBody, b: EntryBody) =>
   JSON.stringify(a) === JSON.stringify(b);
+
+/** `Wiped.hash`. With the id, so that equal texts do not show as equal. */
+async function hashOf(id: string, text: string): Promise<string> {
+  const bytes = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(`${id}\n${text}`),
+  );
+  return [...new Uint8Array(bytes)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+/** Whether the entry said this, also when it was wiped. */
+const said = async (e: Entry, text: string) =>
+  e.wiped ? e.wiped.hash === (await hashOf(e.id, text)) : e.body.text === text;
+
+/** The position that says how far a reader's reading was told at one binding. */
+const readPosition = (reader: string, stream: string, b: Binding) =>
+  `read:${JSON.stringify([reader, stream, b.bridge, b.chat, b.thread ?? null])}`;
 
 export function createInbox(options: InboxOptions): Inbox {
   const { store } = options;
@@ -920,7 +995,13 @@ export function createInbox(options: InboxOptions): Inbox {
     d: Delivery,
     bridge: Bridge,
   ): Promise<"sent" | "retried" | "failed" | "waiting"> {
+    /** The delivery as it is now: another sync, `unbind` or `removeStream` may have been at it. */
+    const current = async (tx: InboxTx) =>
+      (await tx.deliveries(d.stream, d.seq)).find(
+        (x) => x.bridge === d.bridge && x.chat === d.chat,
+      );
     const prep = await store.transaction(async (tx) => {
+      if ((await current(tx))?.state !== "pending") return null;
       if (await tx.pendingBefore(d.stream, d.bridge, d.chat, d.seq))
         return null;
       const entry = await tx.entry(d.stream, d.seq);
@@ -942,15 +1023,34 @@ export function createInbox(options: InboxOptions): Inbox {
     if (prep === null) return "waiting";
     const target: BridgeTarget = { chat: d.chat };
     if (d.thread !== undefined) target.thread = d.thread;
-    const settleDone = async (patch: Partial<Delivery>) => {
-      const next: Delivery = { ...d, ...patch };
-      await store.transaction((tx) => tx.saveDelivery(next));
-      return next;
-    };
+    /**
+     * Null: nothing was changed. What was settled meanwhile stands, but for
+     * what did get there: that is so whatever was said of it.
+     */
+    const settle = (patch: Partial<Delivery>) =>
+      store.transaction(async (tx) => {
+        const next: Delivery = { ...d, ...patch };
+        if (!(await tx.lock(d.stream))) return null;
+        const at = await current(tx);
+        if (!at || (at.state !== "pending" && next.state !== "done"))
+          return null;
+        await tx.saveDelivery(next);
+        return next;
+      });
     const fail = async (reason: string) => {
-      const next = await settleDone({ state: "failed", reason });
+      const next = await settle({ state: "failed", reason });
+      if (!next) return "waiting" as const;
       emit([{ kind: "sync_failed", delivery: next }]);
       return "failed" as const;
+    };
+    const sent = async (patch: Partial<Delivery>) => {
+      const next = await settle({
+        ...patch,
+        state: "done",
+        attempts: d.attempts + 1,
+      });
+      if (next) emit([{ kind: "synced", delivery: next }]);
+      return next ? ("sent" as const) : ("waiting" as const);
     };
     const { entry } = prep;
     if (!entry) return fail("no_entry");
@@ -969,13 +1069,7 @@ export function createInbox(options: InboxOptions): Inbox {
           if (!bridge.retract) return fail("unsupported");
           await bridge.retract(target, prep.targets);
         }
-        const next = await settleDone({
-          state: "done",
-          externalIds: prep.targets,
-          attempts: d.attempts + 1,
-        });
-        emit([{ kind: "synced", delivery: next }]);
-        return "sent";
+        return sent({ externalIds: prep.targets });
       }
       const texts = splitText(entry.body.text, bridge.limits.maxChars);
       const ids = [...d.externalIds];
@@ -991,11 +1085,16 @@ export function createInbox(options: InboxOptions): Inbox {
         });
         ids.push(externalId);
         const progress: Delivery = { ...d, externalIds: [...ids] };
-        await store.transaction(async (tx) => {
-          await tx.saveDelivery(progress);
+        const state = await store.transaction(async (tx) => {
+          if (!(await tx.lock(d.stream))) return undefined;
+          const at = await current(tx);
+          if (!at) return undefined;
+          // The part is there, whatever became of the delivery meanwhile.
+          await tx.saveDelivery({ ...at, externalIds: progress.externalIds });
           // Known already when two syncs sent it at once and the bridge knew the key.
           const known = await tx.external(d.bridge, d.chat, externalId);
-          if (known?.stream === d.stream && known.seq === d.seq) return;
+          if (known?.stream === d.stream && known.seq === d.seq)
+            return at.state;
           await tx.addExternal({
             bridge: d.bridge,
             chat: d.chat,
@@ -1003,6 +1102,7 @@ export function createInbox(options: InboxOptions): Inbox {
             stream: d.stream,
             seq: d.seq,
           });
+          return at.state;
         });
         d = progress;
         const key = receiptKey(d.bridge, d.chat, externalId);
@@ -1010,13 +1110,11 @@ export function createInbox(options: InboxOptions): Inbox {
         early.delete(key);
         for (const by of readers ?? [])
           await receipt(d.bridge, d.chat, externalId, by);
+        // No longer to be sent, and not all of it is there: the rest is not sent.
+        if (!state || (state === "failed" && ids.length < texts.length))
+          return "waiting";
       }
-      const next = await settleDone({
-        state: "done",
-        attempts: d.attempts + 1,
-      });
-      emit([{ kind: "synced", delivery: next }]);
-      return "sent";
+      return sent({});
     } catch (e) {
       const attempts = d.attempts + 1;
       const retryable = e instanceof BridgeError ? e.retryable : true;
@@ -1029,12 +1127,12 @@ export function createInbox(options: InboxOptions): Inbox {
         (e instanceof BridgeError ? e.retryAfterMs : undefined) ??
         backoff[Math.min(attempts - 1, backoff.length - 1)] ??
         60_000;
-      await settleDone({
+      const next = await settle({
         attempts,
         reason,
         nextAt: new Date(Date.parse(now()) + wait).toISOString(),
       });
-      return "retried";
+      return next ? "retried" : "waiting";
     }
   }
 
@@ -1060,7 +1158,7 @@ export function createInbox(options: InboxOptions): Inbox {
         if (!st || seen === 0) continue;
         for (const b of st.bindings) {
           if (!bridges.get(b.bridge)?.read) continue;
-          const name = `read:${JSON.stringify([reader, id, b.bridge, b.chat, b.thread ?? null])}`;
+          const name = readPosition(reader, id, b);
           const told = (await tx.position(name)) ?? 0;
           if (seen <= told) continue;
           const span = await tx.entries(id, {
@@ -1135,11 +1233,14 @@ export function createInbox(options: InboxOptions): Inbox {
           input.chat,
           input.externalId,
         );
-        if (seen)
+        if (seen) {
+          const entry = await tx.entry(seen.stream, seen.seq);
           return {
             status: "duplicate",
-            entry: await tx.entry(seen.stream, seen.seq),
+            entry,
+            same: entry !== null && (await said(entry, input.body.text)),
           };
+        }
         let id = await tx.bound(input.bridge, input.chat, input.thread ?? null);
         if (id === null && routed) {
           const binding: Binding = {
@@ -1283,7 +1384,9 @@ export function createInbox(options: InboxOptions): Inbox {
             if (prior) {
               if (
                 prior.author.id === input.author &&
-                sameBody(prior.body, input.body)
+                (prior.wiped
+                  ? await said(prior, input.body.text)
+                  : sameBody(prior.body, input.body))
               )
                 return { status: "duplicate", entry: prior };
               throw new InboxError(
@@ -1530,6 +1633,90 @@ export function createInbox(options: InboxOptions): Inbox {
       }),
 
     head: () => store.transaction((tx) => tx.head()),
+
+    position: (consumer) => store.transaction((tx) => tx.position(consumer)),
+
+    kept: (opts = {}) =>
+      store.transaction(async (tx) => {
+        const out: Kept[] = [];
+        for (const entry of await tx.kept(
+          opts.after ?? 0,
+          opts.limit ?? inboxDefaults.kept.limit,
+        ))
+          out.push({
+            entry,
+            deliveries: await tx.deliveries(entry.stream, entry.seq),
+          });
+        return out;
+      }),
+
+    wipe: (stream, seq) =>
+      store.transaction(async (tx) => {
+        if (!(await tx.lock(stream))) return false;
+        const e = await tx.entry(stream, seq);
+        if (!e) return false;
+        if (e.wiped) return true;
+        const all = await tx.deliveries(stream, seq);
+        if (all.some((d) => d.state === "pending")) return false;
+        await tx.wipe(stream, seq, {
+          at: now(),
+          hash: await hashOf(e.id, e.body.text),
+        });
+        return true;
+      }),
+
+    purge: ({ wipedBefore }) =>
+      store.transaction((tx) => tx.purge(wipedBefore)),
+
+    removeStream: (id) =>
+      store.transaction(async (tx) => {
+        const st = await tx.lock(id);
+        if (!st) return;
+        // A stream of this id made later starts at seq 1 again.
+        for (const m of st.members)
+          for (const b of st.bindings)
+            await tx.removePosition(readPosition(m.id, id, b));
+        await tx.removeStream(id);
+      }),
+
+    async unbind(bridge, reason) {
+      const failed = await store.transaction(async (tx) => {
+        for (const id of await tx.boundTo(bridge)) {
+          const st = await tx.lock(id);
+          if (st)
+            await tx.saveStream({
+              ...st,
+              bindings: st.bindings.filter((b) => b.bridge !== bridge),
+            });
+        }
+        const out: Delivery[] = [];
+        for (;;) {
+          const page = await tx.due(END_OF_TIME, 500, [bridge]);
+          for (const d of page) {
+            const next: Delivery = { ...d, state: "failed", reason };
+            await tx.saveDelivery(next);
+            out.push(next);
+          }
+          if (page.length < 500) return out;
+        }
+      });
+      emit(failed.map((delivery) => ({ kind: "sync_failed", delivery })));
+    },
+
+    unattached: (uris, use) =>
+      store.transaction(async (tx) => {
+        await tx.holdLog();
+        const free = new Set(uris);
+        for (let after = 0; free.size > 0; ) {
+          const page = await tx.kept(after, 500);
+          for (const e of page)
+            for (const a of e.body.attachments ?? []) free.delete(a.uri);
+          const last = page.at(-1);
+          if (!last || page.length < 500) break;
+          after = last.rev;
+        }
+        return use([...free]);
+      }),
 
     consume(name, handler, opts = {}) {
       const maxFailures = opts.maxFailures ?? inboxDefaults.consume.maxFailures;
