@@ -94,9 +94,20 @@ export function composeInput(
   return context === "" ? text : `${context}${separator}${text}`;
 }
 
-type Events = { events(observer: (event: Event) => void): () => void };
+type Events = {
+  /** The root session: a child session's records are not its own. */
+  id?: string;
+  events(observer: (event: Event) => void): () => void;
+};
 
-/** Completed compactions, as they end. Failed or aborted ones leave the context as it was. */
+/** Whether an event is the root agent's of the root session `root` (any session's without it). */
+const ofRoot = (
+  e: { agentPath: readonly string[]; sessionId: string },
+  root: string | undefined,
+): boolean =>
+  e.agentPath.length === 0 && (root === undefined || e.sessionId === root);
+
+/** Completed compactions of the root session's context, as they end. Failed or aborted ones leave the context as it was. */
 export function onCompaction(
   session: Events,
   listener: (event: { compactionId?: string }) => void,
@@ -104,6 +115,7 @@ export function onCompaction(
   return session.events((event) => {
     if (event.kind !== "compaction_ended" || event.outcome !== "completed")
       return;
+    if (!ofRoot(event, session.id)) return;
     listener(
       event.compactionId === undefined
         ? {}
@@ -172,9 +184,9 @@ export function ownedOptions(
 
 const iso = (ms: number) => new Date(ms).toISOString();
 
-/** The root agent's event as a trace event, or null when it is not one. */
-export function traceEvent(event: Event): TraceEvent | null {
-  if (event.agentPath.length > 0) return null;
+/** The root agent's event (of the root session `root`, when given) as a trace event, or null when it is not one. */
+export function traceEvent(event: Event, root?: string): TraceEvent | null {
+  if (!ofRoot(event, root)) return null;
   const at = iso(event.receivedAt);
   switch (event.kind) {
     case "tool_call_started":
@@ -211,8 +223,8 @@ export function traceEvent(event: Event): TraceEvent | null {
 }
 
 /** A plan the runtime reported in a frame of its own (not a tool call), as a trace event. */
-export function planEvent(record: RawEvent): TraceEvent | null {
-  if (record.kind !== "frame" || record.agentPath.length > 0) return null;
+export function planEvent(record: RawEvent, root?: string): TraceEvent | null {
+  if (record.kind !== "frame" || !ofRoot(record, root)) return null;
   const steps = parsePlanFrame(record.body.type, record.body.native);
   return steps ? { kind: "plan", at: iso(record.receivedAt), steps } : null;
 }
@@ -229,24 +241,23 @@ function cacheTtlOf(event: Event): "5m" | "1h" | null {
 
 /** Feed a session's events into an engine sink; returns the unsubscribe. */
 export function connect(
-  session: Pick<Session, "events" | "rawEvents">,
+  session: Pick<Session, "events" | "rawEvents"> & { id?: string },
   sink: SessionSink,
   onCacheTtl?: (ttl: "5m" | "1h") => void,
 ): () => void {
+  const root = session.id;
   const offEvents = session.events((event) => {
-    const t = traceEvent(event);
+    // A child session's records (its words, tools, compactions) are not this context's.
+    if (!ofRoot(event, root)) return;
+    const t = traceEvent(event, root);
     if (t) sink.record(t);
-    if (
-      event.kind === "compaction_ended" &&
-      event.outcome === "completed" &&
-      event.agentPath.length === 0
-    )
+    if (event.kind === "compaction_ended" && event.outcome === "completed")
       sink.compacted();
     const ttl = cacheTtlOf(event);
     if (ttl && onCacheTtl) onCacheTtl(ttl);
   });
   const offRaw = session.rawEvents((record) => {
-    const p = planEvent(record);
+    const p = planEvent(record, root);
     if (p) sink.record(p);
   });
   return () => {

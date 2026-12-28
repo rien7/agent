@@ -9,6 +9,13 @@
  *
  * A turn the runtime runs without a send of ours shows as `turn_active`
  * while no turn is open: the driver reports it as `runtime_turn`.
+ *
+ * A runtime whose sub-agents are sessions of their own (codex child threads)
+ * reports their records in the same stream, under the child's `sessionId`
+ * and with `agentPath` `[]`. Only the root session's facts are the run's: a
+ * child's turn ending is not ours. Its usage still counts (under its own
+ * session, so the run adds what it grew), and so do its approval requests
+ * (someone has to answer them) and the process exiting.
  */
 
 import type { Event, Session } from "@botiverse/oar";
@@ -27,9 +34,28 @@ export interface OarDriverOptions {
   conversation: string;
 }
 
-/** The run's reading of one oar event (root agent only; null: not a fact the run uses). */
-export function driverEvent(e: Event): DriverEvent | null {
+/**
+ * The run's reading of one oar event (the root agent of `root`, the root
+ * session's id; null: not a fact the run uses). Without `root` every
+ * session's record reads as the root's.
+ */
+export function driverEvent(e: Event, root?: string): DriverEvent | null {
   if (e.agentPath.length > 0) return { kind: "activity" };
+  if (root !== undefined && e.sessionId !== root) {
+    switch (e.kind) {
+      case "usage":
+      case "app_request":
+      case "app_answered":
+      case "app_request_cancelled":
+      case "exited":
+        break;
+      case "turn_started":
+      case "control_rejected":
+        return null;
+      default:
+        return { kind: "activity" };
+    }
+  }
   switch (e.kind) {
     case "usage": {
       // The session's own total where the runtime has one (it covers sub-agents), else the root's.
@@ -127,16 +153,25 @@ export function oarDriver(options: OarDriverOptions): Driver {
       let open = false;
       const off = session.events(
         (e) => {
-          if (e.agentPath.length === 0) {
+          if (e.agentPath.length === 0 && e.sessionId === session.id) {
             if (e.kind === "turn_started") open = true;
             else if (e.kind === "turn_active" && !open) {
               open = true;
               emit({ kind: "runtime_turn" });
             }
           }
-          const d = driverEvent(e);
+          const d = driverEvent(e, session.id);
           if (d?.kind === "turn_ended" || d?.kind === "exited") open = false;
-          if (d) emit(d.kind === "usage" ? { ...d, session: id } : d);
+          // A child session's usage is counted under its own id: each grows on its own.
+          if (d)
+            emit(
+              d.kind === "usage"
+                ? {
+                    ...d,
+                    session: e.sessionId === session.id ? id : e.sessionId,
+                  }
+                : d,
+            );
         },
         { cursor: { sessionId: session.id, afterSeq: -1 } },
       );
