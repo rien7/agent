@@ -17,6 +17,9 @@
  *   whoever they are: a ceiling on cost.
  * - **The note.** A conversation the agent opens with another agent starts
  *   with what is expected of it.
+ * - **Reading is enough**, when the host says so: what a peer wrote stops
+ *   waiting once a turn has read it. Off by default: it is listed until the
+ *   agent posts there or marks it done.
  * - **Status.** Whether a peer is working on a reply, in the agent's
  *   context. Off by default: an agent that sees who is working starts
  *   deciding by that instead of by what was said.
@@ -86,6 +89,12 @@ export interface AgentPeersOptions extends PeerLevels {
    * before its first message; null: nothing. Default: inboxDefaults.agents.note.
    */
   note?: string | null;
+  /**
+   * A peer's messages the agent has read by the end of a turn are done
+   * (reason `no_reply`), where nobody else waits. Default:
+   * kitDefaults.agentPeers.readIsEnough.
+   */
+  readIsEnough?: boolean;
   /** Put a peer's live status in the agent's context, where they are the only one on the other side. Default: kitDefaults.agentPeers.status. */
   status?: boolean;
   text?: Partial<AgentPeersText>;
@@ -312,6 +321,18 @@ export function agentPeers(options: AgentPeersOptions = {}): AgentPeers {
       });
     }
 
+    /** What peers wrote and the agent read no longer waits, unless someone else does there too. */
+    async function release() {
+      for (const it of await inbox.list(ctx.agent)) {
+        if (!talks.has(it.stream) || it.waiting === 0) continue;
+        if (it.waitingUnread > 0 || it.waiting > it.waitingBy.agent) continue;
+        await inbox.done(ctx.agent, it.stream, {
+          through: it.seen,
+          reason: "no_reply",
+        });
+      }
+    }
+
     /** The peers a turn is for, with their streams in it. */
     function peersOf(focus: readonly string[]) {
       const out = new Map<string, { peer: Member; streams: string[] }>();
@@ -355,6 +376,7 @@ export function agentPeers(options: AgentPeersOptions = {}): AgentPeers {
               await settle(peer, streams);
           }),
         );
+        if (options.readIsEnough ?? d.readIsEnough) quietly(later(release));
       }
     }
 

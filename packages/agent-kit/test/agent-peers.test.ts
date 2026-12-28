@@ -93,6 +93,40 @@ describe("agentPeers: waking", () => {
   });
 });
 
+describe("agentPeers: read and not answered", () => {
+  test("it still waits, waking nobody; with `readIsEnough` it is done, unless a person waits there", async () => {
+    const after = async (readIsEnough?: boolean, asked = false) => {
+      const r = await rig({
+        people,
+        peers: readIsEnough === undefined ? {} : { readIsEnough },
+        // Everyone's message waits, so that a person's does here too.
+        inbox: createInbox({
+          store: createMemoryStore(),
+          awaits: (e, _st, reader) =>
+            e.kind === "message" && e.author.id !== reader,
+        }),
+      });
+      if (asked) await r.owner(STREAM, "tell me when it is done");
+      await r.round("done");
+      if (asked) {
+        // The person's is reminded of, as anywhere.
+        await r.active("the reminder");
+        expect(r.agent.run.current()?.reason).toBe("follow_up");
+        await r.end();
+      }
+      await sleep(20);
+      expect(r.agent.run.current()).toBeNull();
+      const item = (await r.inbox.list("a")).find((i) => i.stream === STREAM);
+      const { doneReason } = await r.inbox.cursor("a", STREAM);
+      await r.agent.close();
+      return [item?.waiting ?? 0, doneReason];
+    };
+    expect(await after()).toEqual([1, undefined]);
+    expect(await after(true)).toEqual([0, "no_reply"]);
+    expect(await after(true, true)).toEqual([2, undefined]);
+  });
+});
+
 describe("agentPeers: the note", () => {
   test("the first message in a chat that exists starts with it, whatever tool writes it, and once per post", async () => {
     const r = await rig({ peers: { note: "N" } });

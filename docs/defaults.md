@@ -398,6 +398,7 @@ Every value a package uses when an option is not given, by package. Each package
 | `limit` | `60` | Turns since a person looked, at which its streams wake no more turns until one does. |
 | `agentPerMinute` | `30` | Most turns a minute driven by other agents' messages: a ceiling on cost only. |
 | `member` | `{ id: "agent-peers", kind: "system", name: "agent-peers" }` | Who writes the notices. |
+| `readIsEnough` | `false` | Whether a peer's messages stop waiting once read. |
 | `status` | `false` | Whether the agent sees that a peer is working on a reply, or gone. |
 | `checkMs` | `30_000` | How often to look for a person's attention from other processes while something is parked. |
 
