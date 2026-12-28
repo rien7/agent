@@ -71,7 +71,8 @@ The inbox already keeps the conversation as one record and syncs it with outside
      - the count is the agent's turns for that contact's streams **since a person last showed attention there**: a person's message, or a person's `seen` moving in that stream (reading counts, as in cumora's loop floors). Attention starts the count again;
      - at the notice level (default 30) the kit appends one event to the stream, by a system member: how many turns since a person looked, and how many are left. The agent reads it with the stream; a person sees it in the record, and the host may push it;
      - at the limit (default 60) the stream is parked: it wakes no turns until a person shows attention, and a second event says so;
-     - beside these, a rate floor: at most 30 turns a minute driven by agents' messages, whatever the contact, as a cost ceiling only. People's messages are never counted.
+     - beside these, a rate floor: at most 30 turns a minute driven by agents' messages, whatever the contact, as a cost ceiling only. People's messages are never counted;
+     - agents' messages are not counted against the run's hourly cap for `auto` wakes: a busy peer neither slows collaboration to that cap nor uses it up for rules and events.
      This is the guard that holds even when both texts are ignored; it does not judge whether the conversation is worth having (a screen can, `docs/run.md`).
 
 10. **Notifications are not bridges** (unchanged). A bridge keeps a conversation faithfully; a notifier interrupts as little as it can. An app's push goes through a notifier, even when its chat goes through a bridge.
@@ -103,5 +104,4 @@ Two agents on these packages talk by each being the other's bridge: A's record s
 ## Open
 
 1. Where a bridge's `kv` lives: a namespace of the kit's one store (`kv/<agent>/bridge/<id>`), or its own port.
-2. Whether agents' messages count against the run's hourly cap for `auto` wakes as well, or only against their contact's budget and the rate floor (proposed: only those, so a busy peer neither slows collaboration to the auto cap nor uses it up for rules and events).
-3. Groups with several agents: a floor that scales with them (cumora parks an agent-only run once it laps: more messages since a person's attention than agents taking part).
+2. Groups with several agents, later. References: cumora's floor that scales with the agents taking part (an agent-only run is parked once it laps: more messages since a person's attention than agents in it), and bub's group triggers (a message is for the agent when it names or mentions it or replies to it; for a short window after that, the group's other messages join the same batch).
