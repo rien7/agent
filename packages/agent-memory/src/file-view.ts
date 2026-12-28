@@ -12,6 +12,7 @@
  * Node / Bun only (node:fs).
  */
 
+import { randomUUID } from "node:crypto";
 import {
   mkdir,
   readdir,
@@ -88,7 +89,8 @@ export function createFileView(space: MemorySpace, dir: string): FileView {
       return;
     }
     await mkdir(dirname(path), { recursive: true });
-    const tmp = `${path}.${process.pid}.tmp`;
+    // A name of its own: one made from the file's could be too long.
+    const tmp = join(dirname(path), `.${randomUUID()}.tmp`);
     await writeFile(tmp, content, "utf8");
     await rename(tmp, path);
   };

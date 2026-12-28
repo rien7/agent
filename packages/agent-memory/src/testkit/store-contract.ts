@@ -171,6 +171,57 @@ export function storeContract(
     },
   );
 
+  register("an import keeps the time its content was written", async () => {
+    const s = await make();
+    const written = "2020-03-01T08:00:00+08:00";
+    const at = "2020-03-01T00:00:00.000Z";
+    const r = await s.write({
+      key: "k.md",
+      content: "old",
+      base: 0,
+      attribution: attr("import"),
+      at: written,
+    });
+    ok(r.ok && r.doc.updatedAt === at, "the write answers with it");
+    eq((await s.read("k.md"))?.updatedAt, at, "the document has it");
+    eq((await s.list())[0]?.updatedAt, at, "the list has it");
+    if (s.history)
+      eq(
+        (await s.history("k.md", { limit: 1 }))[0]?.at,
+        at,
+        "the revision too",
+      );
+    const bad = await s.write({
+      key: "k.md",
+      content: "x",
+      base: 1,
+      attribution: attr("import"),
+      at: "yesterday",
+    });
+    ok(!bad.ok && bad.reason === "rejected", "not a time: rejected");
+    const next = await s.write({
+      key: "k.md",
+      content: "new",
+      base: 1,
+      attribution: attr("t2"),
+    });
+    ok(
+      next.ok && next.doc.version === 2 && next.doc.updatedAt > at,
+      "the next write is of now",
+    );
+    if (!s.commit) return;
+    await s.commit([
+      {
+        key: "b.md",
+        content: "b",
+        base: 0,
+        attribution: attr("import"),
+        at: written,
+      },
+    ]);
+    eq((await s.read("b.md"))?.updatedAt, at, "in a commit too");
+  });
+
   register("commit applies all or nothing, with line metadata", async () => {
     const s = await make();
     if (!s.commit) return;

@@ -554,7 +554,8 @@ Every value a package uses when an option is not given, by package. Each package
 
 | Key | Default | What |
 | --- | --- | --- |
-| `externalAuthor` | `"owner"` | Who external edits (files changed outside the store) are attributed to. |
+| `externalAuthor` | `"owner"` | Who external edits (files changed outside the store) are attributed to, when `external` does not say. |
+| `history` | `{}` | `HistoryLimits`: how many versions, or days after they were replaced, to keep; none: everything. |
 
 ### `pgStore`: `createPgStore` (`PgStoreOptions`).
 

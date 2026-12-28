@@ -47,6 +47,12 @@ export interface WriteOp {
   /** The version the writer read: 0 to create a key that never existed. */
   base: number;
   attribution: Attribution;
+  /**
+   * When this content was written, for an import that keeps its times (any
+   * ISO time): the revision's `at` and the document's `updatedAt`. Default:
+   * now. Versions still count in the order of the writes.
+   */
+  at?: string;
 }
 
 export type WriteResult =
@@ -92,7 +98,7 @@ export interface MemoryStore {
     ops: readonly WriteOp[],
     meta?: readonly LineMeta[],
   ): Promise<CommitResult>;
-  /** Revisions of one key, newest first. */
+  /** Revisions of one key, newest first; a store may be told to let old ones go. */
   history?(
     key: string,
     opts: { limit: number },
