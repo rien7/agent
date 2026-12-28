@@ -45,6 +45,7 @@ import {
   ref,
   type StreamState,
   type ViewEntry,
+  writer,
 } from "@rien7/agent-inbox";
 import {
   defineTool,
@@ -157,7 +158,7 @@ export const defaultCrewText: CrewText = {
         const files = e.attachments?.length
           ? ` [files: ${e.attachments.map((a) => oneLine(a.name)).join(", ")}]`
           : "";
-        return `#${e.seq} ${e.at} ${oneLine(e.author.name ?? e.author.id)}: ${entryText(e.text)}${files}`;
+        return `#${e.seq} ${e.at} ${writer(e)}: ${entryText(e.text)}${files}`;
       }),
     ].join("\n"),
 };

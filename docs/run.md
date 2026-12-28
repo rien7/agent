@@ -4,7 +4,7 @@
 
 | Who | Does what |
 | --- | --- |
-| agent-inbox | What is new, who read what, speaking, channel sync |
+| agent-inbox | What is new, who read what, speaking, sync with outside chats |
 | agent-context | Packing the prompt; opening, resuming and recycling the session |
 | oar | The runtime session: steer, abort, events |
 | **agent-run** | When to wake and for which streams, the turn's life, the tools' scope, notices during a turn, what follows a turn, stop, watchdog, recovery, background work |
@@ -14,7 +14,7 @@
 1. **One way in.** Everything that reaches the agent from outside is an inbox entry: people's messages, a worker's report, a rule firing, a card's answer. The run has no `deliver(text)`, so waking is decided in one place, and every input is in the record and survives a restart. The agent's own unfinished work is not outside and does not go through the inbox. The run carries it, in its store: a follow-up a turn policy asks for, the resend of a failed turn, and background work in the runtime (decision 10).
 2. **One run per agent.** One reader, one context conversation, one session at a time, so context across streams is continuous. A worker is another agent, with its own run.
 3. **Waking is a pure function.** `decide(items, state, now, policy)` returns a wake (its focus and reason), when to decide again, and the streams it parks.
-   - Each item is `person`, `auto` or `never` by `classify`. Default: waiting on you → `person`, otherwise `never`.
+   - Each item is `person`, `auto` or `never` by `classify`. Default: an unread entry waiting on you (`waitingUnread`) → `person`, otherwise `never`. What was read and still waits stays in the inbox, and wakes nobody again.
    - Person items wait for a burst to end: quiet for 2 s, at most 8 s after the oldest. They are never capped and ignore quiet hours.
    - Auto items honour quiet hours and at most 6 wakes an hour, which guards against event storms.
    - Loop guard: a stream woken 3 times while the reader's position there did not move is parked until it grows.
@@ -53,7 +53,7 @@ Entries not addressed to the agent (outside events, a group's other talk) can be
 - **`skip` marks them read for the reader.** `seen` moves past them, so they never pile up as unread. They stay in the record: `inbox_read before=` pages back through them, and recall finds them.
 - **Told once.** The stream's next turn, whatever woke it, gets one note with how many entries were let pass, up to which `#seq` and how to page back, plus the last `screenContext` of them (default 3).
 - **Failures.** A screen that fails gives `screenOnError` (default `skip`). One that takes longer than `screenTimeoutMs` (default 30 s, past the judge's own deadline) is aborted: what it has decided by then counts, and it can mark the rest `later`. One that still has not returned after `graceMs` gives `screenOnError` for every item. `judgeScreen` judges up to `concurrency` items at once (default 4); a call cut off by the abort counts as a transient failure. The run emits `screened` with each stream's verdict and the error, and the kit's journal keeps these (`journal.screens()`).
-- **Never screened:** a direct chat, a mention, a reply to the agent's own entry. Those wake as before, because `classify` sees `waiting`.
+- **Never screened:** a direct chat, a mention, a reply to the agent's own entry. Those wake as before, because `classify` sees `waitingUnread`.
 
 `judgeScreen` in the kit makes a screen from a judge (`judge.md`).
 

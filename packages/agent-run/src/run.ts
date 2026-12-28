@@ -995,7 +995,7 @@ export function createRun(options: RunOptions): Run {
     if (items.length === 0 || turn?.id !== t.id) return;
     const lines = items.map(
       (i) =>
-        `${i.ref}: ${i.untold} new${i.waiting > 0 ? `, ${i.waiting} waiting on you` : ""}${i.title ? ` (${i.title})` : ""}`,
+        `${i.ref}: ${i.untold} new${i.waitingUnread > 0 ? `, ${i.waitingUnread} waiting on you` : ""}${i.title ? ` (${i.title})` : ""}`,
     );
     const steered = await driver.steer(words.notice(lines)).catch(() => false);
     if (steered)

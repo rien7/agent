@@ -23,10 +23,12 @@ import {
   type InboxFiles,
   type InboxItem,
   type InboxText,
+  type InboxToolsOptions,
   inboxArchive,
   inboxSource,
   inboxText,
   inboxTools,
+  settleAnswered,
 } from "@rien7/agent-inbox";
 import { createMemoryIndex, type SearchIndex } from "@rien7/agent-index";
 import {
@@ -372,6 +374,7 @@ export async function assemble(
         tools: inboxTools(inbox, {
           ...(prefix ? { prefix } : {}),
           ...(spec.files ? { files: spec.files } : {}),
+          answered: spec.answered ?? settleAnswered(inbox),
         }),
         scope: inboxScope,
       },
@@ -641,6 +644,8 @@ export interface AgentOptions extends KitOptions, Capabilities {
   chat?: string;
   /** The inbox tools; false: none. */
   inboxTools?: false | { prefix?: string };
+  /** What follows when a post answers entries of other streams (`message_post` answers). Default: they are done (`settleAnswered`). */
+  answered?: NonNullable<InboxToolsOptions["answered"]>;
   /** Files the agent sends and opens; `open` also brings images to the runtime unless `run.image` is given. */
   files?: InboxFiles;
   /** Recall over its streams and plugins' resolvers. Default: kitDefaults.agent.recall. */
@@ -742,6 +747,7 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
     focus: () => run?.focus() ?? [],
     ...(o.chat ? { chat: o.chat } : {}),
     ...(o.inboxTools === undefined ? {} : { inboxTools: o.inboxTools }),
+    ...(o.answered ? { answered: o.answered } : {}),
     ...(o.files ? { files: o.files } : {}),
     ...(o.recall === undefined ? {} : { recall: o.recall }),
     ...(o.trace === undefined ? {} : { trace: o.trace }),
@@ -753,7 +759,7 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
   const base = o.wake?.classify;
   const classify = (item: InboxItem): WakeClass =>
     a.classify(item) ??
-    (base ? base(item) : item.waiting > 0 ? "person" : "never");
+    (base ? base(item) : item.waitingUnread > 0 ? "person" : "never");
   const theRun = createRun({
     ...o.run,
     reader: o.id,

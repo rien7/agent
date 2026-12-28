@@ -101,6 +101,45 @@ describe("kit", () => {
     await agent.close();
   });
 
+  test("an answer in another stream answers: no reminder, nothing waits; unless the host says otherwise", async () => {
+    const run = async (answered?: () => void) => {
+      const inbox = createInbox({ store: createMemoryStore() });
+      await inbox.saveStream(chat());
+      await inbox.saveStream({ ...chat(), id: "other" });
+      const runtime = scriptedAdapter();
+      const agent = await createAgent({
+        id: "a",
+        inbox,
+        runtime,
+        ...(answered ? { answered } : {}),
+        ...fast,
+      });
+      await agent.start();
+      await say(inbox, "chat", "any news?");
+      await until(() => agent.run.current()?.state === "active", "turn");
+      const [asked] = await inbox.history("chat", { limit: 1 });
+      const out = await agent.call("message_post", {
+        target: "inbox:stream/other",
+        text: "here is the news",
+        answers: [asked?.ref],
+      });
+      expect(out.result.ok).toBe(true);
+      const c = runtime.conversations.get("agent:a");
+      c?.driver.emit({ kind: "turn_ended", outcome: "completed" });
+      await new Promise((r) => setTimeout(r, 40));
+      const waiting = (await inbox.list("a")).map((i) => i.stream);
+      const sent = c?.sent().length;
+      await agent.close();
+      return { waiting, sent, cursor: await inbox.cursor("a", "chat") };
+    };
+    const kept = await run();
+    expect([kept.waiting, kept.sent]).toEqual([[], 1]);
+    expect(kept.cursor).toMatchObject({ done: 1, doneReason: "answered" });
+    // The host's own policy: nothing follows, so it is reminded.
+    const own = await run(() => undefined);
+    expect([own.waiting, own.sent]).toEqual([["chat"], 2]);
+  });
+
   test("a plugin adds context, tools with its own scope, wake rules and ownership", async () => {
     const inbox = createInbox({ store: createMemoryStore() });
     await inbox.saveStream(chat());

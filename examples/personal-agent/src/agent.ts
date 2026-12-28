@@ -110,7 +110,7 @@ export async function createPersonalAgent(
   const store = o.db ? sqliteKv({ db: o.db }) : memoryKv();
   const inbox = createInbox({
     store: o.db ? createSqliteStore({ db: o.db }) : createMemoryStore(),
-    // Asks (approvals, `ask_person`) offer their options as buttons where a channel has them.
+    // Asks (approvals, `ask_person`) offer their options as buttons where a bridge has them.
     actions: askActions,
   });
   if (!(await inbox.stream(CHAT)))

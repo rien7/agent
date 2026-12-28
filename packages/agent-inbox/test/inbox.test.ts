@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { PGlite } from "@electric-sql/pglite";
 import { invoke } from "@rien7/agent-tools";
-import { splitText } from "../src/channels.ts";
+import { splitText } from "../src/bridges.ts";
 import {
   createInbox,
   createMemoryStore,
@@ -11,6 +11,7 @@ import {
   entryLine,
   entryText,
   type InboxEvent,
+  type InboxItem,
   type InboxTool,
   inboxArchive,
   inboxSource,
@@ -20,8 +21,9 @@ import {
   itemLine,
   oneLine,
   type Stream,
+  settleAnswered,
 } from "../src/index.ts";
-import { ChannelError, scriptedChannel } from "../src/testing.ts";
+import { BridgeError, scriptedBridge } from "../src/testing.ts";
 import { storeContract } from "../src/testkit.ts";
 
 const pglite = new PGlite();
@@ -43,7 +45,7 @@ const S1: Stream = {
   id: "s1",
   kind: "chat",
   members: [P, { id: "a", kind: "agent" }],
-  bindings: [{ channel: "tg", chat: "123" }],
+  bindings: [{ bridge: "tg", chat: "123" }],
 };
 const S2: Stream = {
   id: "s2",
@@ -56,7 +58,7 @@ const S3: Stream = {
   id: "s3",
   kind: "group",
   members: [P, { id: "a", kind: "agent" }, B],
-  bindings: [{ channel: "fs", chat: "g9" }],
+  bindings: [{ bridge: "fs", chat: "g9" }],
 };
 
 function setup(opts: { route?: boolean } = {}) {
@@ -87,7 +89,7 @@ function setup(opts: { route?: boolean } = {}) {
   const tg = (externalId: string, text: string, extra: object = {}) => {
     clock.advance(1000);
     return inbox.ingest({
-      channel: "tg",
+      bridge: "tg",
       chat: "123",
       externalId,
       author: P,
@@ -125,7 +127,12 @@ describe("record and attention", () => {
     expect(peek.entries.map((e) => e.seq)).toEqual([1, 2, 3]);
     expect((await inbox.cursor("a", "s1")).seen).toBe(0);
     await inbox.seen("a", "s1", peek.through);
-    expect(await inbox.list("a")).toEqual([]);
+    // Read is not answered.
+    expect((await inbox.list("a"))[0]).toMatchObject({
+      unread: 0,
+      waiting: 3,
+      waitingUnread: 0,
+    });
 
     // A fourth arrives mid-turn: told, not read.
     await tg("504", "预算一晚 500 以内");
@@ -180,7 +187,7 @@ describe("record and attention", () => {
       mentions?: string[],
     ) =>
       inbox.ingest({
-        channel: "fs",
+        bridge: "fs",
         chat: "g9",
         externalId,
         author,
@@ -315,7 +322,7 @@ describe("record and attention", () => {
   test("an unbound chat is routed to a new stream, or ignored", async () => {
     const routed = setup({ route: true });
     const r = await routed.inbox.ingest({
-      channel: "tg",
+      bridge: "tg",
       chat: "777",
       externalId: "1",
       author: P,
@@ -323,12 +330,12 @@ describe("record and attention", () => {
     });
     expect(r.status).toBe("added");
     const st = await routed.inbox.stream("chat-777");
-    expect(st?.bindings).toEqual([{ channel: "tg", chat: "777" }]);
+    expect(st?.bindings).toEqual([{ bridge: "tg", chat: "777" }]);
     expect(st?.members.map((m) => m.id)).toEqual(["a", "p"]);
     const plain = setup();
     expect(
       await plain.inbox.ingest({
-        channel: "tg",
+        bridge: "tg",
         chat: "777",
         externalId: "1",
         author: P,
@@ -349,24 +356,173 @@ describe("record and attention", () => {
   });
 });
 
+describe("a wait lasts until it is answered or settled", () => {
+  const rig = async () => {
+    const r = setup();
+    await r.inbox.saveStream(S1);
+    await r.inbox.saveStream({
+      ...S1,
+      id: "s2",
+      bindings: [{ bridge: "fs", chat: "2" }],
+    });
+    const waits = async (stream = "s1") =>
+      (await r.inbox.list("a")).find((i) => i.stream === stream)?.waiting ?? 0;
+    const post = (text: string, stream = "s1") =>
+      r.inbox.append(stream, { author: "a", body: { text } }, { basis: null });
+    return { ...r, waits, post };
+  };
+
+  test("reading keeps it, with its age; a post after it ends it, an event does not", async () => {
+    const { inbox, tg, waits, post } = await rig();
+    await tg("1", "when?");
+    const since = (await inbox.list("a"))[0]?.waitingSince as string;
+    await inbox.read("a", "s1");
+    const [item] = await inbox.list("a");
+    expect(item).toMatchObject({ unread: 0, waiting: 1, waitingSince: since });
+    expect(itemLine(item as InboxItem, since)).toContain("read, not answered");
+    await inbox.append("s1", {
+      author: "a",
+      kind: "event",
+      body: { text: "looked" },
+    });
+    expect(await waits()).toBe(1);
+    await post("at six");
+    expect(await inbox.list("a")).toEqual([]);
+  });
+
+  test("a post written without having read it does not end it", async () => {
+    const { tg, waits, post } = await rig();
+    await tg("1", "when?");
+    await post("unrelated");
+    expect(await waits()).toBe(1);
+  });
+
+  test("taken back, it no longer waits", async () => {
+    const { inbox, tg } = await rig();
+    await tg("1", "when?");
+    await inbox.ingest({
+      bridge: "tg",
+      chat: "123",
+      externalId: "r1",
+      author: P,
+      kind: "retract",
+      target: "1",
+      body: { text: "" },
+    });
+    await inbox.read("a", "s1");
+    expect(await inbox.list("a")).toEqual([]);
+  });
+
+  test("done ends it, up to one entry; why and what answered are kept", async () => {
+    const { inbox, tg, waits, post } = await rig();
+    for (const n of ["1", "2", "3"]) await tg(n, n);
+    await inbox.read("a", "s1");
+    await inbox.done("a", "s1", { through: 2, reason: "no_reply" });
+    expect(await waits()).toBe(1);
+    expect(await inbox.cursor("a", "s1")).toMatchObject({
+      seen: 3,
+      done: 2,
+      doneReason: "no_reply",
+    });
+    const there = await post("three: yes", "s2");
+    if (there.status !== "added") throw new Error("not posted");
+    const answer = `inbox:entry/${there.entry.id}`;
+    await inbox.done("a", "s1", { answer });
+    expect(await inbox.list("a")).toEqual([]);
+    const c = await inbox.cursor("a", "s1");
+    expect(c).toMatchObject({
+      done: 3,
+      doneReason: "answered",
+      doneAnswer: answer,
+    });
+    // Never back.
+    await inbox.done("a", "s1", { through: 1, reason: "no_reply" });
+    expect(await inbox.cursor("a", "s1")).toEqual(c);
+
+    const wrong = (o: Parameters<typeof inbox.done>[2], why: string) =>
+      expect(inbox.done("a", "s1", o)).rejects.toThrow(why);
+    await wrong({ through: 9 }, "through 9");
+    await wrong({ answer: "inbox:entry/none" }, "no entry");
+    await wrong({ answer, reason: "no_reply" }, "answered");
+    // An entry the reader may not see is not one it can name.
+    await inbox.saveStream({
+      ...S1,
+      id: "other",
+      members: [P],
+      bindings: [],
+    });
+    const secret = await inbox.append("other", {
+      author: "p",
+      body: { text: "x" },
+    });
+    if (secret.status !== "added") throw new Error("not posted");
+    await wrong({ answer: `inbox:entry/${secret.entry.id}` }, "no entry");
+  });
+
+  test("the tools: done with a reason; a post that answers elsewhere keeps what, and settles it only as the host says", async () => {
+    const { inbox, tg, waits } = await rig();
+    const call = async (
+      tools: readonly InboxTool[],
+      name: string,
+      input: unknown,
+    ) => {
+      const tool = tools.find((t) => t.name === name) as InboxTool;
+      return (await invoke(tool, input, { scope: { reader: "a", turn: "t" } }))
+        .result;
+    };
+    await tg("1", "budget?");
+    await tg("2", "and when?");
+    const [first] = await inbox.history("s1", { limit: 1 });
+    await inbox.read("a", "s1");
+    const answers = [`inbox:entry/${first?.id}`];
+    const plain = inboxTools(inbox);
+    const post = { target: "inbox:stream/s2", text: "500", answers };
+    expect((await call(plain, "message_post", post)).ok).toBe(true);
+    expect((await inbox.history("s2", { limit: 5 }))[0]?.data).toEqual({
+      answers,
+    });
+    expect(await waits()).toBe(2);
+    const settling = inboxTools(inbox, { answered: settleAnswered(inbox) });
+    expect(
+      (await call(settling, "message_post", { ...post, text: "500 a night" }))
+        .ok,
+    ).toBe(true);
+    expect(await waits()).toBe(1);
+    expect(await inbox.cursor("a", "s1")).toMatchObject({
+      done: 1,
+      doneReason: "answered",
+    });
+    expect(
+      await call(settling, "message_post", {
+        ...post,
+        text: "x",
+        answers: ["inbox:entry/none"],
+      }),
+    ).toMatchObject({ error: { code: "invalid_input" } });
+    const done = { target: "s1", through: 2, reason: "no_reply" };
+    expect((await call(settling, "inbox_done", done)).ok).toBe(true);
+    expect(await waits()).toBe(0);
+  });
+});
+
 describe("sync", () => {
   test("parts in order, a retry resumes after the parts sent, then done", async () => {
     const { inbox, clock, events } = setup();
     await inbox.saveStream(S1);
     await inbox.ingest({
-      channel: "tg",
+      bridge: "tg",
       chat: "123",
       externalId: "501",
       author: P,
       body: { text: "q" },
     });
     await inbox.read("a", "s1");
-    const tg = scriptedChannel({
+    const tg = scriptedBridge({
       id: "tg",
       maxChars: 12,
       failSend: (n) =>
         n === 1
-          ? new ChannelError("429", { retryable: true, retryAfterMs: 30_000 })
+          ? new BridgeError("429", { retryable: true, retryAfterMs: 30_000 })
           : undefined,
     });
     await inbox.append("s1", {
@@ -392,10 +548,10 @@ describe("sync", () => {
     expect(events.filter((e) => e.kind === "synced")).toHaveLength(2);
   });
 
-  test("edits and retractions use the channel's ids; unsupported fails", async () => {
+  test("edits and retractions use the bridge's ids; unsupported fails", async () => {
     const { inbox } = setup();
     await inbox.saveStream(S1);
-    const tg = scriptedChannel({ id: "tg", edit: true });
+    const tg = scriptedBridge({ id: "tg", edit: true });
     await inbox.append("s1", { author: "a", body: { text: "原文" } });
     await inbox.sync([tg]);
     await inbox.append("s1", {
@@ -423,9 +579,9 @@ describe("sync", () => {
   test("a permanent failure fails at once", async () => {
     const { inbox, events } = setup();
     await inbox.saveStream(S1);
-    const tg = scriptedChannel({
+    const tg = scriptedBridge({
       id: "tg",
-      failSend: () => new ChannelError("chat gone", { retryable: false }),
+      failSend: () => new BridgeError("chat gone", { retryable: false }),
     });
     await inbox.append("s1", { author: "a", body: { text: "hi" } });
     expect(await inbox.sync([tg])).toEqual({ sent: 0, retried: 0, failed: 1 });
@@ -642,7 +798,7 @@ describe("replies, mentions, edits and quick replies", () => {
     id: "c",
     kind: "chat",
     members: [P, { id: "a", kind: "agent" }, SYS],
-    bindings: [{ channel: "tg", chat: "1" }],
+    bindings: [{ bridge: "tg", chat: "1" }],
   };
 
   test("a reply to a system member's card is for it and whoever it mentions; mentions narrow a message", async () => {
@@ -726,7 +882,7 @@ describe("replies, mentions, edits and quick replies", () => {
             : undefined,
     });
     await inbox.saveStream(chat);
-    const tg = scriptedChannel({ id: "tg", edit: true });
+    const tg = scriptedBridge({ id: "tg", edit: true });
     await inbox.append(
       "c",
       { author: "bot", body: { text: "ok?", data: { open: true } } },

@@ -24,7 +24,9 @@ export function screen(o: ScreenPluginOptions): AgentPlugin {
     setup: (ctx) => ({
       screen: judgeScreen({ ...judge, store: ctx.kv() }),
       classify: (item) =>
-        item.waiting === 0 && (when?.(item) ?? true) ? "screen" : undefined,
+        item.waitingUnread === 0 && (when?.(item) ?? true)
+          ? "screen"
+          : undefined,
     }),
   };
 }
