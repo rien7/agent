@@ -840,10 +840,18 @@ describe("screen", () => {
     );
     await run.close();
 
+    // Its own inbox: what the first run still had in flight cannot reach it.
+    const quiet = createInbox({ store: createMemoryStore() });
+    await quiet.saveStream(G);
+    await quiet.append(
+      "g",
+      { author: "p", body: { text: "x" } },
+      { basis: null },
+    );
     const hung = createRun({
       reader: "a",
       conversation: "c2",
-      inbox,
+      inbox: quiet,
       driver: scriptedDriver(),
       engine: { send: async () => {} },
       wake: {
@@ -862,14 +870,62 @@ describe("screen", () => {
     await hung.start();
     await until(() => seen.some((x) => x.kind === "screened"), "hung screened");
     const cut = seen.find((x) => x.kind === "screened");
-    const results = cut?.kind === "screened" ? cut.results : [];
-    expect(results.length).toBeGreaterThan(0);
-    for (const r of results)
-      expect(r).toMatchObject({
+    expect(cut?.kind === "screened" && cut.results).toEqual([
+      {
+        stream: "g",
         verdict: "skip",
+        from: 1,
+        to: 1,
         error: "the screen timed out",
-      });
+      },
+    ]);
     await hung.close();
+  });
+
+  test("a run closed during a screen drops its verdicts: nothing is seen, nothing screened", async () => {
+    const inbox = createInbox({ store: createMemoryStore() });
+    await inbox.saveStream(G);
+    await inbox.append(
+      "g",
+      { author: "p", body: { text: "x" } },
+      { basis: null },
+    );
+    const events: RunEvent[] = [];
+    let asked = false;
+    let aborted = false;
+    const run = createRun({
+      reader: "a",
+      conversation: "c",
+      inbox,
+      driver: scriptedDriver(),
+      engine: { send: async () => {} },
+      wake: {
+        quietMs: 5,
+        maxWaitMs: 20,
+        screenWindowMs: 5,
+        classify: () => "screen",
+      },
+      // Would skip everything, once aborted.
+      screen: (items, signal) => {
+        asked = true;
+        return new Promise((resolve) =>
+          signal.addEventListener("abort", () => {
+            aborted = true;
+            resolve(items.map(() => "skip"));
+          }),
+        );
+      },
+      screenTimeoutMs: 60_000,
+      tickMs: 0,
+    });
+    run.on((e) => events.push(e));
+    await run.start();
+    await until(() => asked, "screening");
+    await run.close();
+    expect(aborted).toBe(true);
+    await sleep(20);
+    expect(events.filter((e) => e.kind === "screened")).toEqual([]);
+    expect((await inbox.cursor("a", "g")).seen).toBe(0);
   });
 });
 
