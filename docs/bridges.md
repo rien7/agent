@@ -101,6 +101,16 @@ The inbox already keeps the conversation as one record and syncs it with outside
     - `inbox_done({ target, through?, reason?, answer? })`: `through` marks done up to one entry instead of the whole stream; `reason` is `no_reply` (nothing to say) or `answered`; `answer` is the ref of the entry that answered it, in any stream (`inbox:entry/<id>`). The reason and the answer are kept with the reader's `done` position, for the reader and the host; nothing is written into the stream.
     - `message_post({ target, text, answers? })`: `answers` names the entries this post answers, in other streams. The entry keeps them (`data.answers`). The record draws no conclusion from it; the kit's default policy marks those streams done up to them (reason `answered`), so the reply reminder and the inbox treat them as answered. A host may replace the policy.
 
+17. **A wait lasts until it is answered or settled, not only while unread.** An entry that waits on the reader (`awaits`) keeps waiting until the reader posts in that stream after it, or the reader's `done` passes it (decision 16, by hand or by the kit's policy for `answers`). Reading it no longer ends the wait. This replaces "waiting is about unread only" (`docs/inbox.md`, decision 4). It is still positional: whether the post really answered is not inferred.
+
+18. **Settled after the first implementation (2026-12-28):**
+    - **Our read receipts go out too:** `Bridge.read?(target, externalId)`, optional, the outbound side of `port.read`; `sync` calls it when the reader's `seen` moves in a bound stream.
+    - **Chats the other side starts:** with `contacts`, a chat from a contact's identity gets a stream without a host `route` (the kit routes it); a stranger's still goes to the host's `route`, and without one it is ignored.
+    - **Only contacts are written to** is the kit's default policy, not a rule of the record; a host can relax it.
+    - **Trust:** the kit defines one level, `stranger` (the lowest, given to identities no contact lists). Other levels and what they allow are the host's policies.
+    - **The budget counts turns,** not messages: what it guards is cost, and cost comes in turns.
+    - **Mentions across bridges** wait for `identify` (decision 14): then a bridge translates them to and from its platform's ids.
+
 ## The bridge protocol
 
 The contract on the wire, so any client (an app, a web page, another agent built on these packages) is a bridge without code here. Sketch:
