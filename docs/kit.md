@@ -175,7 +175,7 @@ createAgent({
   bridges: [bridge],
   plugins: [
     contacts({ contacts: [{ name, description, kind: "person" | "agent", identities: [{ bridge, id }], reach?: { bridge, target?, peer? } }] }),
-    agentPeers({ notice?, limit?, levels?, agentPerMinute?, note?, status? }),
+    agentPeers({ notice?, limit?, levels?, agentPerMinute?, note?, readIsEnough?, status? }),
   ],
 })
 ```
@@ -189,6 +189,7 @@ createAgent({
   - `"contacts"` (the default with `bridges` or `contacts`): only where every chat an entry goes to is known to a plugin (`knows`). Anything else is refused (`denied`), whatever tool wrote it. Streams bound to nothing are not concerned. An agent with bridges and no contacts writes to nobody outside until the host says otherwise.
   - `"anyone"`: no rule.
   - `({ stream, to, known }) => boolean`: the host's own.
+  - It is a rule for the agent and its plugins, whose tools cannot name chats. A plugin that names them on `ctx.inbox` (`append({ deliver })`) is held to it too. The host's code is trusted and is not: what it appends to its own inbox (`agent.inbox`), and where `createInbox({ deliver })` sends an entry, are its word.
 
 **`contacts({ contacts?, prefix?, kind? })`** (`/contacts`): who someone is and how to reach them.
 
@@ -207,6 +208,7 @@ createAgent({
 - Without `contacts`, a person is whoever the bridge says is one. An agent on the other side that names people of its own can restart its budget; the host's `identify` can prevent that.
 - **Rate.** At most `agentPerMinute` (30) turns a minute driven by agents. The host's own `wake.agentPerMinute` goes first.
 - **The note.** The first message the agent opens a conversation with starts with `inboxDefaults.agents.note` (`note` replaces it, `null` leaves it out). It is part of that message in the record too.
+- **Read and not answered**, a peer's message still waits: it is listed until the agent posts there or marks it done, but wakes nobody and gets no reminder. With `readIsEnough` (off), it is done (reason `no_reply`) at the end of the turn that read it, unless a person waits there too.
 - **Status** (`status`, off): while a peer works on a reply or is gone, the agent's context says so, where it is the only one on the other side.
 - `usage(member)` gives the count for a UI.
 

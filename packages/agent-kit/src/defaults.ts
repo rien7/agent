@@ -120,6 +120,8 @@ export const kitDefaults = {
     agentPerMinute: 30,
     /** Who writes the notices. */
     member: { id: "agent-peers", kind: "system", name: "agent-peers" },
+    /** Whether a peer's messages stop waiting once read. */
+    readIsEnough: false,
     /** Whether the agent sees that a peer is working on a reply, or gone. */
     status: false,
     /** How often to look for a person's attention from other processes while something is parked. */
