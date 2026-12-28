@@ -38,7 +38,7 @@ import {
   type Page,
 } from "./inbox.ts";
 import type { ViewEntry } from "./project.ts";
-import type { Attachment } from "./types.ts";
+import { type Attachment, type Entry, ref } from "./types.ts";
 
 export interface InboxScope {
   reader: string;
@@ -57,6 +57,9 @@ export interface InboxFiles {
   open?(attachment: Attachment, reader: string): Promise<string | null>;
 }
 
+/** An entry a post answers, as seen in its stream. */
+export type Answered = ViewEntry & { stream: string };
+
 export interface InboxToolsOptions {
   /** Tool name prefix. Default: inboxDefaults.inboxTools.prefix (none). */
   prefix?: string;
@@ -65,7 +68,30 @@ export interface InboxToolsOptions {
   files?: InboxFiles;
   /** What a page with other agents' messages is followed by (`fromAgents`). Default: `inboxText(prefix)`. */
   text?: InboxText;
+  /**
+   * A post said which entries of other streams it answers (`answers`; the
+   * entry keeps them as `data.answers`). What follows from that is the
+   * host's: `settleAnswered` marks them done. Default: nothing.
+   */
+  answered?: (
+    post: Entry,
+    answers: readonly Answered[],
+  ) => Promise<void> | void;
 }
+
+/** For `InboxToolsOptions.answered`: the streams the answered entries are in are done up to them, for the post's author. */
+export const settleAnswered =
+  (inbox: Pick<Inbox, "done">) =>
+  async (post: Entry, answers: readonly Answered[]): Promise<void> => {
+    const last = new Map<string, number>();
+    for (const e of answers)
+      last.set(e.stream, Math.max(e.seq, last.get(e.stream) ?? 0));
+    for (const [stream, through] of last)
+      await inbox.done(post.author.id, stream, {
+        through,
+        answer: ref.entry(post.id),
+      });
+  };
 
 const STREAM_PREFIX = "inbox:stream/";
 
@@ -145,11 +171,12 @@ export function inboxText(
             : e.retracted
               ? " (retracted)"
               : "";
-          const who =
-            e.author.kind === "person"
-              ? ""
-              : ` (${authorName(e.author)}${e.author.kind === "agent" ? ", agent" : ""})`;
-          return `[${e.at}]${who}${mark} ${entryText(e.text)}${files}`.trimEnd();
+          const who = [
+            e.author.kind === "person" ? "" : authorName(e.author),
+            e.author.kind === "agent" ? "agent" : "",
+            viaText(e.via),
+          ].filter(Boolean);
+          return `[${e.at}]${who.length ? ` (${who.join(", ")})` : ""}${mark} ${entryText(e.text)}${files}`.trimEnd();
         })
         .join("\n"),
   };
@@ -198,6 +225,18 @@ export function oneLine(text: string): string {
 }
 
 const authorName = (a: ViewEntry["author"]) => oneLine(a.name ?? a.id);
+const viaText = (via: string | undefined) =>
+  via === undefined ? "" : `via ${oneLine(via)}`;
+
+/** Who wrote an entry, and through which bridge: `Ann via telegram`. */
+export const writer = (e: Pick<ViewEntry, "author" | "via">): string =>
+  [
+    authorName(e.author),
+    e.author.kind === "agent" ? "(agent)" : "",
+    viaText(e.via),
+  ]
+    .filter(Boolean)
+    .join(" ");
 
 /** Whether some of these are messages by agents other than the reader. */
 export const hasAgents = (
@@ -212,7 +251,6 @@ export const hasAgents = (
   );
 
 export function entryLine(e: ViewEntry): string {
-  const who = `${authorName(e.author)}${e.author.kind === "agent" ? " (agent)" : ""}`;
   const marks = [
     e.edited ? "edited" : "",
     e.retracted ? "retracted" : "",
@@ -226,7 +264,7 @@ export function entryLine(e: ViewEntry): string {
   const files = e.attachments?.length
     ? ` [files: ${e.attachments.map((a) => oneLine(a.name)).join(", ")}]`
     : "";
-  return `#${e.seq} ${e.at} ${who}${e.kind === "event" ? " [event]" : ""}${marks.length ? ` (${marks.join("; ")})` : ""} id=${e.id}: ${entryText(e.text)}${files}`;
+  return `#${e.seq} ${e.at} ${writer(e)}${e.kind === "event" ? " [event]" : ""}${marks.length ? ` (${marks.join("; ")})` : ""} id=${e.id}: ${entryText(e.text)}${files}`;
 }
 
 export function itemLine(it: InboxItem, now: string): string {
@@ -235,9 +273,14 @@ export function itemLine(it: InboxItem, now: string): string {
       ? ` · waiting ${duration(Date.parse(now) - Date.parse(it.waitingSince))}`
       : "";
   const latest = it.latest
-    ? ` · latest ${authorName(it.latest.author)}: "${oneLine(it.latest.text)}" (preview, not read)`
+    ? ` · latest ${[authorName(it.latest.author), viaText(it.latest.via)].filter(Boolean).join(" ")}: "${oneLine(it.latest.text)}" (preview, not read)`
     : "";
-  const state = it.unread > 0 ? `${it.unread} unread` : "not done";
+  const state =
+    it.unread > 0
+      ? `${it.unread} unread`
+      : it.waiting > 0
+        ? "read, not answered"
+        : "not done";
   return `${it.ref} [${oneLine(it.kind)}${it.title ? `: ${oneLine(it.title)}` : ""}] ${state}${it.mentionsYou ? " · mentions you" : ""}${wait}${latest}`;
 }
 
@@ -300,6 +343,7 @@ export function inboxTools(
       text: string;
       replyTo?: number;
       attachments?: Attachment[];
+      answers?: Answered[];
     }
   >();
   const now = () => new Date().toISOString();
@@ -383,6 +427,12 @@ export function inboxTools(
           .string()
           .describe("A held proposal's id: send it as it was.")
           .optional(),
+        answers: s
+          .array(s.string(), { max: 20 })
+          .describe(
+            "Entries of other streams this answers (inbox:entry/<id>), so they no longer wait on you.",
+          )
+          .optional(),
         ...(files?.attach
           ? {
               files: s
@@ -426,6 +476,16 @@ export function inboxTools(
             issues: [{ path: "text", message: "required" }],
           });
         const replyTo = proposal?.replyTo ?? input.replyTo;
+        const answers: Answered[] = proposal?.answers ?? [];
+        if (!proposal)
+          for (const [i, at] of (input.answers ?? []).entries()) {
+            const e = await answerable(inbox, reader, at);
+            if (!e)
+              return fail("invalid_input", `no entry ${at}`, {
+                issues: [{ path: `answers.${i}`, message: "not found" }],
+              });
+            answers.push(e);
+          }
         const key =
           ctx.scope.turn === undefined
             ? undefined
@@ -435,7 +495,13 @@ export function inboxTools(
         try {
           const r = await inbox.append(stream, {
             author: reader,
-            body: { text, ...(attachments?.length ? { attachments } : {}) },
+            body: {
+              text,
+              ...(attachments?.length ? { attachments } : {}),
+              ...(answers.length
+                ? { data: { answers: answers.map((e) => ref.entry(e.id)) } }
+                : {}),
+            },
             ...(replyTo === undefined ? {} : { replyTo }),
             ...(key === undefined ? {} : { key }),
           });
@@ -447,6 +513,7 @@ export function inboxTools(
               text,
               ...(replyTo === undefined ? {} : { replyTo }),
               ...(attachments?.length ? { attachments } : {}),
+              ...(answers.length ? { answers } : {}),
             });
             if (proposals.size > 200)
               proposals.delete(proposals.keys().next().value as string);
@@ -463,6 +530,7 @@ export function inboxTools(
             );
           }
           if (input.resend !== undefined) proposals.delete(input.resend);
+          if (answers.length > 0) await options.answered?.(r.entry, answers);
           return ok(
             {
               seq: r.entry.seq,
@@ -479,11 +547,25 @@ export function inboxTools(
     defineTool({
       name: names.done,
       description:
-        "Mark a stream done: read up to its last entry, and out of the inbox until something new arrives.",
+        "Mark a stream done: read, nothing in it waiting on you, and out of the inbox until something new arrives. Default: up to its last entry; `through` stops at an earlier one.",
       input: s.object({
         target: s
           .string()
           .describe("A stream ref (inbox:stream/<id>).")
+          .optional(),
+        through: s
+          .integer({ min: 1 })
+          .describe("Done up to this #seq; later entries keep waiting.")
+          .optional(),
+        reason: s
+          .enum(["no_reply", "answered"])
+          .describe("no_reply: nothing to say; answered: it was answered.")
+          .optional(),
+        answer: s
+          .string()
+          .describe(
+            "The entry that answered it, in any stream (inbox:entry/<id>).",
+          )
           .optional(),
       }),
       effect: "write",
@@ -492,7 +574,11 @@ export function inboxTools(
         const stream = streamOf(input.target, ctx.scope);
         if (!stream) return noTarget();
         try {
-          await inbox.done(ctx.scope.reader, stream);
+          await inbox.done(ctx.scope.reader, stream, {
+            ...(input.through === undefined ? {} : { through: input.through }),
+            ...(input.reason === undefined ? {} : { reason: input.reason }),
+            ...(input.answer === undefined ? {} : { answer: input.answer }),
+          });
           return ok({ stream }, "Done.");
         } catch (e) {
           return denied(e);
@@ -501,6 +587,21 @@ export function inboxTools(
     }),
     ...(files?.open ? [openTool(inbox, names.open, files.open)] : []),
   ];
+}
+
+/** An entry by its ref, as the reader may name it: in a stream it is in. */
+async function answerable(
+  inbox: Inbox,
+  reader: string,
+  at: string,
+): Promise<Answered | null> {
+  const id = at.trim();
+  const prefix = ref.entry("");
+  const e = await inbox.get(
+    id.startsWith(prefix) ? id.slice(prefix.length) : id,
+  );
+  const st = e && (await inbox.stream(e.stream));
+  return e && st?.members.some((m) => m.id === reader) ? e : null;
 }
 
 function openTool(

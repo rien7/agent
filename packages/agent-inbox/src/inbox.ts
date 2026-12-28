@@ -3,11 +3,13 @@
  * and the record's sync with outside chats, through bridges.
  *
  * - Unread: entries after the reader's `seen` written by someone else.
- * - Waiting on you: unread entries `awaits` says expect the reader (by
- *   default: a message in a two-party stream, or one that mentions you).
- *   Only unread counts; whether the reader answered is not inferred.
- * - The inbox (`list`): streams with something unread, or not yet done when
- *   they settle by `done`; waiting ones first, longest wait first, then the
+ * - Waiting on you: entries `awaits` says expect the reader (by default: a
+ *   message in a two-party stream, or one that mentions you), until the
+ *   reader has posted in the stream after them or marked them done. Reading
+ *   does not end a wait. It goes by position: whether the post was an answer
+ *   is not inferred.
+ * - The inbox (`list`): streams with something unread or waiting, or not yet
+ *   done when they settle by `done`; waiting ones first, longest wait first, then the
  *   newest activity first.
  * - Held: an append carries the author's `seen` as its basis; when someone
  *   else spoke after it, nothing is written and the newer entries are given
@@ -49,6 +51,7 @@ import {
   type Binding,
   type Cursor,
   type Delivery,
+  type DoneReason,
   type Entry,
   type EntryBody,
   type EntryKind,
@@ -82,6 +85,58 @@ export const defaultAwaits: Awaits = (entry, stream, reader, replied) => {
   if (entry.mentions?.length) return false;
   return stream.members.filter((m) => m.kind !== "system").length <= 2;
 };
+
+/** Who wrote (or read) on a bridge's platform, as the bridge reports it. */
+export interface Identity {
+  bridge: string;
+  chat: string;
+  thread?: string;
+  /** The platform's id for them. */
+  id: string;
+  /** Absent for a read receipt. */
+  kind?: AuthorKind;
+  /** The name shown there: anyone may choose it, so it proves nothing. */
+  name?: string;
+}
+
+/** The member an identity is; null: the identity itself, as reported. */
+export type Identify = (
+  who: Identity,
+) => Member | null | Promise<Member | null>;
+
+/** An entry about to be sent out, for `Deliver`. */
+export interface Outgoing {
+  entry: Entry;
+  stream: StreamState;
+  /** The outside chat it came from; null: written in the record. */
+  from: Binding | null;
+  /** The entries before it in the stream, newest first. */
+  recent(limit: number): Promise<Entry[]>;
+}
+
+/**
+ * Which outside chats an entry is sent to. Runs inside the transaction that
+ * writes the entry: what it throws leaves nothing written, and calling the
+ * inbox from it waits forever (`recent` is there for what was said before).
+ */
+export type Deliver = (
+  out: Outgoing,
+) => readonly Binding[] | Promise<readonly Binding[]>;
+
+const sameBinding = (a: Binding, b: Binding) =>
+  a.bridge === b.bridge &&
+  a.chat === b.chat &&
+  (a.thread ?? null) === (b.thread ?? null);
+
+/** Every binding of the stream but the one the entry came from; an event: none. */
+export const defaultDeliver = ({
+  entry,
+  stream,
+  from,
+}: Pick<Outgoing, "entry" | "stream" | "from">): Binding[] =>
+  entry.kind === "event"
+    ? []
+    : stream.bindings.filter((b) => !from || !sameBinding(b, from));
 
 export type InboxErrorCode =
   | "not_found"
@@ -141,6 +196,8 @@ export interface AppendOptions {
    * no check (the author decided to speak regardless).
    */
   basis?: number | null;
+  /** The outside chats it is sent to, instead of what `InboxOptions.deliver` says; `[]`: it stays in the record. */
+  deliver?: readonly Binding[];
 }
 
 export type AppendResult =
@@ -159,7 +216,7 @@ export interface InboxItem {
   unread: number;
   /** Unread entries the reader was not yet told about. */
   untold: number;
-  /** Unread entries waiting on the reader. */
+  /** Entries waiting on the reader, read or not. */
   waiting: number;
   /** The same, by who wrote them: a person waits differently from an agent. */
   waitingBy: Record<AuthorKind, number>;
@@ -167,6 +224,12 @@ export interface InboxItem {
   messagesBy: Record<AuthorKind, number>;
   /** When the oldest of them was written. */
   waitingSince?: string;
+  /** Those of them still unread: what is new to wake for. */
+  waitingUnread: number;
+  /** The same, by who wrote them. */
+  waitingUnreadBy: Record<AuthorKind, number>;
+  /** When the oldest of those was written. */
+  waitingUnreadSince?: string;
   mentionsYou: boolean;
   newestAt: string | null;
   /** The stream's last seq. */
@@ -179,6 +242,8 @@ export interface InboxItem {
     kind: EntryKind;
     text: string;
     at: string;
+    /** The bridge it came in through. */
+    via?: string;
     data?: Record<string, unknown>;
   };
 }
@@ -244,6 +309,15 @@ export interface Consumer {
   close(): void;
 }
 
+export interface DoneOptions {
+  /** Done up to this entry; default the stream's last. */
+  through?: number;
+  /** Default: `answered` with an `answer`, else none. */
+  reason?: DoneReason;
+  /** The entry that answered what was waiting (`inbox:entry/<id>`), in any stream the reader is in. */
+  answer?: string;
+}
+
 export interface SyncResult {
   sent: number;
   retried: number;
@@ -278,6 +352,14 @@ export interface InboxOptions {
   awaits?: Awaits;
   /** A stream for an inbound chat that has none; null: ignore it. */
   route?: (input: IngestInput) => Stream | null | Promise<Stream | null>;
+  /**
+   * Who an identity a bridge reports is here. Asked before anything else is
+   * done with what the bridge brought (`route` gets the member), and for
+   * read receipts. Default: the identity is the member.
+   */
+  identify?: Identify;
+  /** Where entries are sent. Default: `defaultDeliver`. */
+  deliver?: Deliver;
   now?: () => string;
   /** New entry ids; default random. */
   id?: () => string;
@@ -330,8 +412,8 @@ export interface Inbox {
   seen(reader: string, stream: string, upTo: number): Promise<void>;
   /** Move `told` forward. */
   tell(reader: string, stream: string, upTo: number): Promise<void>;
-  /** Mark the stream done (and read) up to its last entry. */
-  done(reader: string, stream: string): Promise<void>;
+  /** Mark the stream done (and read) up to its last entry, or `through` one; never back. Why, and what answered, is kept with the position. */
+  done(reader: string, stream: string, options?: DoneOptions): Promise<void>;
   /** Send what is due to the bridges given (others' deliveries wait). `limit` default: inboxDefaults.sync.limit. */
   sync(
     bridges: readonly Bridge[],
@@ -355,6 +437,10 @@ export interface Inbox {
   ): Consumer;
 }
 
+const ENTRY_PREFIX = ref.entry("");
+const entryId = (at: string) =>
+  at.startsWith(ENTRY_PREFIX) ? at.slice(ENTRY_PREFIX.length) : at;
+
 const EDIT_SCAN = 1000;
 /** Receipts kept for parts whose ids are not stored yet. */
 const EARLY_RECEIPTS = 200;
@@ -368,6 +454,7 @@ const sameBody = (a: EntryBody, b: EntryBody) =>
 export function createInbox(options: InboxOptions): Inbox {
   const { store } = options;
   const awaits = options.awaits ?? defaultAwaits;
+  const deliver = options.deliver ?? defaultDeliver;
   const now = options.now ?? (() => new Date().toISOString());
   const newId = options.id ?? randomId;
   const backoff = options.backoff ?? inboxDefaults.inbox.backoff;
@@ -467,6 +554,20 @@ export function createInbox(options: InboxOptions): Inbox {
   const receiptKey = (bridge: string, chat: string, externalId: string) =>
     JSON.stringify([bridge, chat, externalId]);
 
+  /** The member an identity a bridge reports is; null: the identity itself. */
+  const identified = async (
+    at: BridgeTarget & { bridge: string },
+    who: Pick<Identity, "id" | "kind" | "name">,
+  ): Promise<Member | null> =>
+    (await options.identify?.({
+      bridge: at.bridge,
+      chat: at.chat,
+      ...(at.thread === undefined ? {} : { thread: at.thread }),
+      id: who.id,
+      ...(who.kind === undefined ? {} : { kind: who.kind }),
+      ...(who.name === undefined ? {} : { name: who.name }),
+    })) ?? null;
+
   /** `by` read up to an outside message: move its `seen`. */
   async function receipt(
     bridge: string,
@@ -511,12 +612,36 @@ export function createInbox(options: InboxOptions): Inbox {
     return st;
   }
 
-  /** Insert at the next seq; deliveries to every binding but `from`; the author's cursor follows when it was current. */
+  /** An entry by its ref (`inbox:entry/<id>`), in a stream the reader is in; null: none such for it. */
+  async function readable(tx: InboxTx, reader: string, at: string) {
+    const e = await tx.byId(entryId(at));
+    const st = e && (await tx.stream(e.stream));
+    return st?.members.some((m) => m.id === reader) ? e : null;
+  }
+
+  /** Of the chats a change is to go to, those that have the message it changes. */
+  async function having(
+    tx: InboxTx,
+    stream: string,
+    target: number,
+    to: readonly Binding[],
+  ) {
+    const there = [
+      ...(await tx.externalsOf(stream, target)),
+      ...(await tx.deliveries(stream, target)),
+    ];
+    return to.filter((b) =>
+      there.some((t) => t.bridge === b.bridge && t.chat === b.chat),
+    );
+  }
+
+  /** Insert at the next seq; deliveries to `named`, else to where `deliver` says; the author's cursor follows when it was current. */
   async function write(
     tx: InboxTx,
     st: StreamState,
     entry: Omit<Entry, "seq" | "stream" | "rev">,
     from: Binding | null,
+    named?: readonly Binding[],
   ): Promise<Appended> {
     const prev = st.seq;
     const full: Entry = {
@@ -526,28 +651,36 @@ export function createInbox(options: InboxOptions): Inbox {
       rev: await tx.nextRev(),
     };
     await tx.insert(full);
-    if (full.kind !== "event")
-      for (const b of st.bindings) {
-        if (
-          from &&
-          b.bridge === from.bridge &&
-          b.chat === from.chat &&
-          (b.thread ?? null) === (from.thread ?? null)
-        )
-          continue;
-        const d: Delivery = {
-          stream: st.id,
-          seq: full.seq,
-          bridge: b.bridge,
-          chat: b.chat,
-          state: "pending",
-          externalIds: [],
-          attempts: 0,
-          nextAt: full.at,
-        };
-        if (b.thread !== undefined) d.thread = b.thread;
-        await tx.addDelivery(d);
-      }
+    let to =
+      named ??
+      (await deliver({
+        entry: full,
+        stream: st,
+        from,
+        recent: (limit) =>
+          tx.entries(st.id, { before: full.seq, limit, desc: true }),
+      }));
+    if (
+      full.target !== undefined &&
+      (full.kind === "edit" || full.kind === "retract")
+    )
+      to = await having(tx, st.id, full.target, to);
+    for (const [i, b] of to.entries()) {
+      // Named twice is sent once.
+      if (to.findIndex((x) => sameBinding(x, b)) < i) continue;
+      const d: Delivery = {
+        stream: st.id,
+        seq: full.seq,
+        bridge: b.bridge,
+        chat: b.chat,
+        state: "pending",
+        externalIds: [],
+        attempts: 0,
+        nextAt: full.at,
+      };
+      if (b.thread !== undefined) d.thread = b.thread;
+      await tx.addDelivery(d);
+    }
     const c =
       (await tx.cursor(full.author.id, st.id)) ?? zero(full.author.id, st.id);
     if (c.seen >= prev)
@@ -655,15 +788,35 @@ export function createInbox(options: InboxOptions): Inbox {
     const settle = st.settle ?? inboxDefaults.stream.settle;
     const unread = await tx.count(id, c.seen, reader);
     const open = settle === "done" && (await tx.count(id, c.done, reader)) > 0;
-    if (unread === 0 && !open) return null;
+    // Read, but neither answered nor marked done: the newest of them.
+    const settled =
+      c.seen > c.done ? Math.max(c.done, await tx.lastBy(id, reader)) : c.seen;
+    const read =
+      settled < c.seen
+        ? (
+            await tx.entries(id, {
+              after: settled,
+              before: c.seen + 1,
+              limit: 200,
+              desc: true,
+            })
+          )
+            .reverse()
+            .filter((e) => e.author.id !== reader)
+        : [];
+    // Taken back, a message needs no answer.
+    const gone = new Set(
+      read.map((e) => (e.kind === "retract" ? e.target : undefined)),
+    );
+    if (unread === 0 && !open && read.length === 0) return null;
     const recent = (await tx.entries(id, { after: c.seen, limit: 200 })).filter(
       (e) => e.author.id !== reader,
     );
     const replied = new Map<number, Entry | null>();
-    for (const e of recent)
+    for (const e of [...read, ...recent])
       if (e.replyTo !== undefined && !replied.has(e.replyTo))
         replied.set(e.replyTo, await tx.entry(id, e.replyTo));
-    const waitingOn = recent.filter((e) =>
+    const waits = (e: Entry) =>
       awaits(
         e,
         st,
@@ -671,8 +824,13 @@ export function createInbox(options: InboxOptions): Inbox {
         e.replyTo === undefined
           ? undefined
           : (replied.get(e.replyTo) ?? undefined),
-      ),
-    );
+      );
+    const fresh = recent.filter(waits);
+    const waitingOn = [
+      ...read.filter((e) => !gone.has(e.seq) && waits(e)),
+      ...fresh,
+    ];
+    if (unread === 0 && !open && waitingOn.length === 0) return null;
     let latest = recent.at(-1);
     if (!latest)
       latest = (
@@ -687,6 +845,8 @@ export function createInbox(options: InboxOptions): Inbox {
       untold: await tx.count(id, Math.max(c.told, c.seen), reader),
       waiting: waitingOn.length,
       waitingBy: byKind(waitingOn),
+      waitingUnread: fresh.length,
+      waitingUnreadBy: byKind(fresh),
       messagesBy: byKind(recent.filter((e) => e.kind === "message")),
       mentionsYou: recent.some((e) => e.mentions?.includes(reader)),
       newestAt: st.lastAt,
@@ -696,12 +856,15 @@ export function createInbox(options: InboxOptions): Inbox {
     if (st.title !== undefined) it.title = st.title;
     const since = waitingOn[0]?.at;
     if (since) it.waitingSince = since;
+    const freshSince = fresh[0]?.at;
+    if (freshSince) it.waitingUnreadSince = freshSince;
     if (latest)
       it.latest = {
         author: latest.author,
         kind: latest.kind,
         text: preview(latest.body.text),
         at: latest.at,
+        ...(latest.via === undefined ? {} : { via: latest.via }),
         ...(latest.body.data ? { data: latest.body.data } : {}),
       };
     return it;
@@ -826,7 +989,11 @@ export function createInbox(options: InboxOptions): Inbox {
     }
   }
 
-  async function ingest(input: IngestInput): Promise<IngestResult> {
+  async function ingest(reported: IngestInput): Promise<IngestResult> {
+    const input: IngestInput = {
+      ...reported,
+      author: (await identified(reported, reported.author)) ?? reported.author,
+    };
     const routed =
       (await store.transaction((tx) =>
         tx.bound(input.bridge, input.chat, input.thread ?? null),
@@ -890,6 +1057,7 @@ export function createInbox(options: InboxOptions): Inbox {
           at: input.at ?? now(),
           kind,
           body: input.body,
+          via: input.bridge,
         };
         if (input.mentions?.length) entry.mentions = input.mentions;
         if (replyTo !== undefined) entry.replyTo = replyTo;
@@ -939,8 +1107,10 @@ export function createInbox(options: InboxOptions): Inbox {
       let last: Promise<unknown> = Promise.resolve();
       return {
         ingest: (input) => ingest({ ...input, bridge }),
-        read: (target, externalId, by) =>
-          receipt(bridge, target.chat, externalId, by),
+        async read(target, externalId, by) {
+          const who = await identified({ ...target, bridge }, { id: by });
+          await receipt(bridge, target.chat, externalId, who?.id ?? by);
+        },
         status(target, state) {
           last = last
             .then(async () => {
@@ -1038,7 +1208,7 @@ export function createInbox(options: InboxOptions): Inbox {
           if (input.replyTo !== undefined) entry.replyTo = input.replyTo;
           if (input.target !== undefined) entry.target = input.target;
           if (input.key !== undefined) entry.key = input.key;
-          const ev = await write(tx, st, entry, null);
+          const ev = await write(tx, st, entry, null, opts.deliver);
           events.push(ev);
           return { status: "added", entry: ev.entry };
         },
@@ -1143,13 +1313,38 @@ export function createInbox(options: InboxOptions): Inbox {
         told: Math.max(c.told, Math.min(upTo, seq)),
       })),
 
-    done: (reader, stream) =>
-      bump(reader, stream, (c, seq) => ({
-        ...c,
-        seen: Math.max(c.seen, seq),
-        told: Math.max(c.told, seq),
-        done: Math.max(c.done, seq),
-      })),
+    async done(reader, stream, opts = {}) {
+      const { through, answer } = opts;
+      const reason =
+        opts.reason ?? (answer === undefined ? undefined : "answered");
+      if (answer !== undefined && reason !== "answered")
+        throw new InboxError("invalid", `an answer goes with \`answered\``);
+      const events = await store.transaction(async (tx) => {
+        const st = await member(tx, stream, reader);
+        if (through !== undefined && (through < 1 || through > st.seq))
+          throw new InboxError(
+            "invalid",
+            `through ${through} is not in ${stream}`,
+          );
+        if (answer !== undefined && !(await readable(tx, reader, answer)))
+          throw new InboxError("not_found", `no entry ${answer}`);
+        const c = (await tx.cursor(reader, stream)) ?? zero(reader, stream);
+        const to = through ?? st.seq;
+        if (to < c.done) return [];
+        const next: Cursor = {
+          reader,
+          stream,
+          seen: Math.max(c.seen, to),
+          told: Math.max(c.told, to),
+          done: to,
+        };
+        if (reason !== undefined) next.doneReason = reason;
+        if (answer !== undefined) next.doneAnswer = answer;
+        await tx.saveCursor(next);
+        return moved(c, next);
+      });
+      emit(events);
+    },
 
     async sync(bridges, opts = {}) {
       const byId = new Map(bridges.map((c) => [c.id, c]));

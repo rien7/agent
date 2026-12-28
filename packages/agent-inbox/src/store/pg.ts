@@ -14,6 +14,7 @@ import {
   renameBindings,
   schema,
   sqlTx,
+  viaMigration,
 } from "./sql.ts";
 import type { InboxStore } from "./types.ts";
 
@@ -36,17 +37,23 @@ const execOf =
       unknown
     >[];
 
-/** Rename a database's `channel` columns and fields (see `bridgeMigration`); nothing to do in any other. */
+/** Bring an older database up to date (`bridgeMigration`, `viaMigration`); nothing to do in any other. */
 async function migrate(tx: PgQueryable, p: string): Promise<void> {
   const q = execOf(tx);
   const m = bridgeMigration(p, "pg");
-  if (!(await q(m.old)).length) return;
-  await q(`LOCK TABLE ${p}stream, ${p}binding IN ACCESS EXCLUSIVE MODE`);
+  const via = viaMigration(p, "pg");
+  const is = async (old: string) => (await q(old)).length > 0;
+  if (!(await is(m.old)) && !(await is(via.old))) return;
+  await q(
+    `LOCK TABLE ${p}stream, ${p}binding, ${p}entry, ${p}cursor IN ACCESS EXCLUSIVE MODE`,
+  );
   // Another process may have done it while this one waited for the lock.
-  if (!(await q(m.old)).length) return;
-  for (const s of m.renames) await q(s);
-  for (const r of await q(m.streams))
-    await q(m.update, [renameBindings(String(r.bindings)), String(r.id)]);
+  if (await is(m.old)) {
+    for (const s of m.renames) await q(s);
+    for (const r of await q(m.streams))
+      await q(m.update, [renameBindings(String(r.bindings)), String(r.id)]);
+  }
+  if (await is(via.old)) for (const s of via.steps) await q(s);
 }
 
 export async function createPgStore({

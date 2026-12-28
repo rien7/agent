@@ -13,6 +13,7 @@ import {
   renameBindings,
   schema,
   sqlTx,
+  viaMigration,
 } from "./sql.ts";
 import type { InboxStore, InboxTx } from "./types.ts";
 
@@ -22,14 +23,16 @@ export interface SqliteInboxOptions {
   prefix?: string;
 }
 
-/** Rename a database's `channel` columns and fields (see `bridgeMigration`); nothing to do in any other. */
+/** Bring an older database up to date (`bridgeMigration`, `viaMigration`); nothing to do in any other. */
 function migrate(db: SqlDatabase, p: string): void {
   const m = bridgeMigration(p, "sqlite");
-  if (!db.prepare(m.old).all().length) return;
+  const via = viaMigration(p, "sqlite");
+  const is = (old: string) => db.prepare(old).all().length > 0;
+  if (!is(m.old) && !is(via.old)) return;
   db.exec("BEGIN IMMEDIATE");
   try {
     // Another process may have done it while this one waited for the lock.
-    if (db.prepare(m.old).all().length) {
+    if (is(m.old)) {
       for (const s of m.renames) db.exec(s);
       const rows = db.prepare(m.streams).all() as {
         id: string;
@@ -38,6 +41,7 @@ function migrate(db: SqlDatabase, p: string): void {
       for (const r of rows)
         db.prepare(m.update).run(renameBindings(r.bindings), r.id);
     }
+    if (is(via.old)) for (const s of via.steps) db.exec(s);
     db.exec("COMMIT");
   } catch (e) {
     db.exec("ROLLBACK");

@@ -87,6 +87,8 @@ export interface Entry {
   at: string;
   kind: EntryKind;
   body: EntryBody;
+  /** The bridge it came in through; absent: written in the record. */
+  via?: string;
   /** Member ids the entry names. */
   mentions?: string[];
   /** The seq it answers, in the same stream. */
@@ -108,7 +110,14 @@ export interface Cursor {
   seen: number;
   told: number;
   done: number;
+  /** Why it was marked done there, when that was said. */
+  doneReason?: DoneReason;
+  /** The entry that answered what was waiting (`inbox:entry/<id>`), in any stream. */
+  doneAnswer?: string;
 }
+
+/** `no_reply`: nothing to say; `answered`: it was answered, here or elsewhere. */
+export type DoneReason = "no_reply" | "answered";
 
 /** Entries `from` … `to` (seqs, both included) of one stream: what a reader was given to read at once. */
 export interface ReadSpan {

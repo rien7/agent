@@ -18,6 +18,8 @@ export interface ViewEntry {
   at: string;
   kind: EntryKind;
   text: string;
+  /** The bridge it came in through; absent: written in the record. */
+  via?: string;
   attachments?: Attachment[];
   refs?: string[];
   data?: Record<string, unknown>;
@@ -41,6 +43,7 @@ export function view(e: Entry): ViewEntry {
     kind: e.kind,
     text: e.body.text,
   };
+  if (e.via !== undefined) v.via = e.via;
   if (e.body.attachments?.length) v.attachments = e.body.attachments;
   if (e.body.refs?.length) v.refs = e.body.refs;
   if (e.body.data) v.data = e.body.data;

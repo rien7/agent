@@ -1,6 +1,6 @@
 # Bridges
 
-Status: design agreed (2026-12-28). Built: the rename and the contract (decisions 1–8, 10, `@rien7/agent/inbox`), contacts and the rules for agents (decisions 8, 9, 12, `@rien7/agent/run` and `@rien7/agent/kit/contacts`). Adapters for particular platforms wait until the interface has settled.
+Status: design agreed (2026-12-28). Built: the rename and the contract (decisions 1–8, 10), `via`, `identify`, `deliver`, settling and waits (decisions 13–17), in `@rien7/agent/inbox`; contacts and the rules for agents (decisions 8, 9, 12, `@rien7/agent/run` and `@rien7/agent/kit/contacts`). Contacts are being reworked: the kit's side of 14 and of 18 waits for that. Adapters for particular platforms wait until the interface has settled.
 
 ## Problem
 
@@ -83,6 +83,23 @@ The inbox already keeps the conversation as one record and syncs it with outside
     - The bridge protocol (below) is `@rien7/agent/bridges/protocol`: a bridge that speaks it, and a request handler that serves it over an inbox. A relay that stores and forwards for agents that are not always online is an example on top of the handler, not a package.
 
 12. **Contacts (kit).** The kit keeps the agent's contacts: name, description, the bridge and target that reach them, trust, and the budget of decision 9. The agent opens a conversation and writes by a contact's name, without knowing which bridge is underneath; a peer not in the contacts is not written to.
+
+13. **Where a message came from is part of what the agent reads.** An entry taken in by `ingest` keeps the bridge it came through (`via`), and the agent sees it with the author (`#12 … Owner via telegram`). It is already in the record (`ExternalRef`); this only shows it. Entries written in the record (`append`) have no `via`.
+
+14. **A bridge reports who wrote on its platform; the host decides who that is.**
+    - The author a bridge gives `ingest` is the platform's identity (`telegram:12345`, with the name shown there). The name is for showing, never proof.
+    - `createInbox({ identify })` maps it to a member before anything else happens: the same person writing from two platforms can be one member, and one stream can hold them. Without `identify`, the platform identity is the member, as today.
+    - The kit's `identify` reads the contacts (decision 12): a contact, person or agent, lists the platform identities that are theirs. An identity no contact lists is a stranger: a member with the lowest trust, which the host's policies can hold or screen.
+
+15. **Where a message goes is the host's choice; the record sets no rule.**
+    - A stream may have several bindings (one conversation on two platforms), and the agent may write in any stream it is a member of, so a person can write on one platform and be answered on another, in the same stream or another one.
+    - Which bindings an entry is sent to is a hook: `createInbox({ deliver })` gets the entry, the stream and where the entry came from, and returns the bindings. The default is today's: every binding but the one it came from. `append` may also name them (`{ deliver }`), overriding the hook for that entry. An empty list keeps the entry in the record only.
+    - Events are not sent by default; the hook may send them.
+    - Rules such as "answer where they last wrote" or "a reply in another stream answers this one" (for `answerReminder` and `inbox_done`) belong to the kit or the host, as policies, not to the inbox.
+
+16. **The agent can say a wait is settled, and how.**
+    - `inbox_done({ target, through?, reason?, answer? })`: `through` marks done up to one entry instead of the whole stream; `reason` is `no_reply` (nothing to say) or `answered`; `answer` is the ref of the entry that answered it, in any stream (`inbox:entry/<id>`). The reason and the answer are kept with the reader's `done` position, for the reader and the host; nothing is written into the stream.
+    - `message_post({ target, text, answers? })`: `answers` names the entries this post answers, in other streams. The entry keeps them (`data.answers`). The record draws no conclusion from it; the kit's default policy marks those streams done up to them (reason `answered`), so the reply reminder and the inbox treat them as answered. A host may replace the policy.
 
 ## The bridge protocol
 

@@ -5,10 +5,11 @@
  * - Each item is `person` (someone waits on the reader), `agent` (only other
  *   agents do), `auto` (something happened that the product wants handled
  *   now), `never` (it waits in the inbox for the next turn) or `parked` (as
- *   `never`, and not told during a turn either). Default: waiting → person
- *   or agent by who waits, else never.
+ *   `never`, and not told during a turn either). Default: an unread entry
+ *   waiting → person or agent by who wrote it, else never. What was read and
+ *   still waits wakes nobody again.
  * - Person items wait for a burst to end: quiet for `quietMs` after the
- *   newest, at most `maxWaitMs` after the oldest waiting one. They are not
+ *   newest, at most `maxWaitMs` after the oldest unread one that waits. They are not
  *   capped and ignore quiet hours.
  * - Agent items gather a burst the same way. They honour quiet hours and at
  *   most `agentPerMinute` turns, and neither meet `autoPerHour` nor use it
@@ -55,11 +56,11 @@ export interface WakePolicy {
   screenWindowMs: number;
 }
 
-/** Someone waits on the reader: `person`, unless only other agents do (`agent`). Nobody: `never`. */
+/** Someone waits on the reader with something unread: `person`, unless only other agents do (`agent`). Nobody: `never`. */
 export const defaultClassify = (item: InboxItem): WakeClass =>
-  item.waiting === 0
+  item.waitingUnread === 0
     ? "never"
-    : item.waiting > item.waitingBy.agent
+    : item.waitingUnread > item.waitingUnreadBy.agent
       ? "person"
       : "agent";
 
@@ -142,6 +143,13 @@ export function decide(
   for (const it of items) {
     const cls = policy.classify(it);
     if (cls === "never" || cls === "parked") continue;
+    // It waits, but was read: a wait is not a new reason each time.
+    if (
+      (cls === "person" || cls === "agent") &&
+      it.waiting > 0 &&
+      it.unread === 0
+    )
+      continue;
     let memo = state.streams[it.stream];
     if (memo?.parkedAt !== undefined) {
       if (it.seq <= memo.parkedAt) continue;
@@ -170,7 +178,7 @@ export function decide(
     }
     if (cls === "person" || cls === "agent") {
       const newest = Date.parse(it.latest?.at ?? it.newestAt ?? "") || now;
-      const oldest = Date.parse(it.waitingSince ?? "") || newest;
+      const oldest = Date.parse(it.waitingUnreadSince ?? "") || newest;
       const readyAt = Math.min(
         newest + policy.quietMs,
         oldest + policy.maxWaitMs,
