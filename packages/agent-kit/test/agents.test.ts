@@ -6,25 +6,23 @@
 
 import { expect, test } from "bun:test";
 import {
+  type Peer,
+  protocolBridge,
+  serveBridge,
+} from "@rien7/agent-bridges/protocol";
+import {
   createInbox,
   createMemoryStore,
   type Inbox,
   inboxDefaults,
   type Stream,
+  type StreamState,
 } from "@rien7/agent-inbox";
 import type { Bridge } from "@rien7/agent-inbox/bridges";
-import { createAgent, memoryKv } from "@rien7/agent-kit";
-import {
-  type Contact,
-  type ContactsOptions,
-  contacts,
-} from "@rien7/agent-kit/contacts";
-import { scriptedAdapter } from "@rien7/agent-kit/testing";
-import {
-  type Peer,
-  protocolBridge,
-  serveBridge,
-} from "../src/protocol/index.ts";
+import { createAgent, memoryKv } from "../src/index.ts";
+import { agentPeers } from "../src/plugins/agent-peers.ts";
+import { type Contact, contacts } from "../src/plugins/contacts.ts";
+import { scriptedAdapter } from "../src/testing.ts";
 
 const until = async (
   cond: () => boolean | Promise<boolean>,
@@ -39,6 +37,12 @@ const until = async (
 };
 
 const OWNER = { id: "owner", kind: "person" as const };
+const OWN: Contact = {
+  name: "owner",
+  description: "whom it works for",
+  kind: "person",
+  identities: [],
+};
 const HOME: Stream = {
   id: "home",
   kind: "chat",
@@ -50,20 +54,23 @@ const HOME: Stream = {
 async function agentOf(
   id: string,
   inbox: Inbox,
-  options: ContactsOptions,
+  o: { bridge: Bridge; contact: Contact; limit: number },
   answer: (turn: {
     streams: readonly string[];
     call: (name: string, input: unknown) => Promise<unknown>;
   }) => Promise<void>,
 ) {
-  const book = contacts({ reconnectMs: [5], ...options });
+  const peers = agentPeers({ limit: o.limit });
+  const book = contacts({ contacts: [o.contact, OWN] });
   const runtime = scriptedAdapter();
   const agent = await createAgent({
     id,
     inbox,
     runtime,
     store: memoryKv(),
-    plugins: [book],
+    bridges: [o.bridge],
+    bridging: { reconnectMs: [5] },
+    plugins: [book, peers],
     wake: { quietMs: 1, maxWaitMs: 5 },
     run: { noticeMs: 2, tickMs: 0 },
   });
@@ -92,12 +99,12 @@ async function agentOf(
       );
   }, 2);
   const sending = setInterval(
-    () => void inbox.sync(options.bridges).catch((e) => errors.push(e)),
+    () => void agent.sync().catch((e) => errors.push(e)),
     5,
   );
   return {
     inbox,
-    book,
+    peers,
     agent,
     reasons,
     errors,
@@ -123,9 +130,6 @@ async function agentOf(
 
 /** `asker` and `helper`; `limit`: turns before a conversation waits for a person. */
 async function pair(o: { limit: number; helperSays: (n: number) => string }) {
-  const people = [OWNER];
-  const budget = { limit: o.limit };
-
   const there = createInbox({ store: createMemoryStore() });
   const ASKER: Peer = { id: "asker", kind: "agent" };
   const served = serveBridge({
@@ -144,22 +148,22 @@ async function pair(o: { limit: number; helperSays: (n: number) => string }) {
         : null,
     everyMs: 20,
   });
+  /** The other agent: the same id on the bridge as here. */
   const contact = (name: string, bridge: string): Contact => ({
     name,
     description: "another agent",
     kind: "agent",
-    bridge,
-    peer: name,
-    budget,
+    identities: [{ bridge, id: name }],
+    reach: { bridge, peer: name },
   });
   let replies = 0;
   const helper = await agentOf(
     "helper",
     there,
     {
-      bridges: [served.bridge(ASKER)],
-      contacts: [contact("asker", "asker")],
-      people,
+      bridge: served.bridge(ASKER),
+      contact: contact("asker", "asker"),
+      limit: o.limit,
     },
     async ({ streams, call }) => {
       for (const target of streams)
@@ -189,7 +193,7 @@ async function pair(o: { limit: number; helperSays: (n: number) => string }) {
   const asker = await agentOf(
     "asker",
     here,
-    { bridges: [wire], contacts: [contact("helper", "far")], people },
+    { bridge: wire, contact: contact("helper", "far"), limit: o.limit },
     async ({ streams, call }) => {
       for (const target of streams)
         if (target === "home") {
@@ -242,11 +246,16 @@ test("two agents are each other's bridge: one asks, the other answers, and each 
   expect((await helper.inbox.stream((await helper.talk()).id))?.title).toBe(
     "The job",
   );
-  // What helper read shows at asker's.
+  // What each read shows at the other's.
   await until(
     async () =>
       (await asker.inbox.cursor("helper", (await asker.talk()).id)).seen >= 1,
     "the receipt",
+  );
+  await until(
+    async () =>
+      (await helper.inbox.cursor("asker", (await helper.talk()).id)).seen >= 2,
+    "the receipt back",
   );
   expect(line.requests).toContain("POST /chats");
 
@@ -290,8 +299,8 @@ test("two agents that always answer stop: the budget parks the conversation unti
   const { asker, helper } = p;
   await p.go();
   const usage = () => [
-    asker.book.usage("helper")?.parked,
-    helper.book.usage("asker")?.parked,
+    asker.peers.usage("helper")?.parked,
+    helper.peers.usage("asker")?.parked,
   ];
   await until(() => usage().includes(true), "parked");
   const settled = async () => [
@@ -320,8 +329,11 @@ test("two agents that always answer stop: the budget parks the conversation unti
   expect(events).toContainEqual(
     expect.objectContaining({ budget: "parked", limit: 3 }),
   );
-  const { seq } = (await waits.inbox.stream(id)) as { seq: number };
-  await waits.inbox.seen("owner", id, seq);
+  const st = (await waits.inbox.stream(id)) as StreamState;
+  // Asker's owner is not in the conversation asker opened, until the host lets them in.
+  if (!st.members.some((m) => m.id === "owner"))
+    await waits.inbox.saveStream({ ...st, members: [...st.members, OWNER] });
+  await waits.inbox.seen("owner", id, st.seq);
   await until(
     async () => ((await settled())[0] ?? 0) > (quiet[0] ?? 0),
     "it goes on",

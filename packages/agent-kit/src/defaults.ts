@@ -10,6 +10,9 @@ export const kitDefaults = {
     trace: true,
     /** Receipts for writes, so a resumed turn does not do them again. */
     receipts: true,
+    /** Why a post was refused: `writesTo` did not let it go there. */
+    refused:
+      "this chat is not one you may write to: it reaches someone who is not a contact",
   },
   /** The kit's telemetry (`KitOptions.telemetry`). */
   telemetry: {
@@ -104,20 +107,23 @@ export const kitDefaults = {
   contacts: {
     /** Before the tools' names. */
     prefix: "",
-    /** Turns for an agent contact since a person looked, at which it and the person are told (`Contact.budget.notice`). */
-    notice: 30,
-    /** Turns since a person looked, at which its conversations wake no more turns until one does (`Contact.budget.limit`). */
-    limit: 60,
-    /** Who writes the notices. */
-    member: { id: "contacts", kind: "system", name: "contacts" },
     /** `Stream.kind` of a conversation it creates. */
     kind: "chat",
+  },
+  /** The `agent-peers` plugin (`AgentPeersOptions`). */
+  agentPeers: {
+    /** Turns for an agent's streams since a person looked, at which the stream is told. */
+    notice: 30,
+    /** Turns since a person looked, at which its streams wake no more turns until one does. */
+    limit: 60,
+    /** Most turns a minute driven by other agents' messages: a ceiling on cost only. */
+    agentPerMinute: 30,
+    /** Who writes the notices. */
+    member: { id: "agent-peers", kind: "system", name: "agent-peers" },
+    /** Whether the agent sees that a peer is working on a reply, or gone. */
+    status: false,
     /** How often to look for a person's attention from other processes while something is parked. */
     checkMs: 30_000,
-    /** Waits before a bridge whose `connect` ended is connected again; the last repeats, and a connection that outlived its wait starts over. */
-    reconnectMs: [1_000, 5_000, 30_000, 60_000],
-    /** How long closing waits for bridges to stop. */
-    closeMs: 3_000,
   },
   /** The `crew` plugin (`CrewPluginOptions`, `CrewPlugin`). */
   crew: {

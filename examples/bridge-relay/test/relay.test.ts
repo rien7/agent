@@ -6,7 +6,7 @@ import {
   createMemoryStore,
   createSqliteStore,
 } from "@rien7/agent-inbox";
-import type { BridgeError } from "@rien7/agent-inbox/bridges";
+import { type BridgeError, runBridges } from "@rien7/agent-inbox/bridges";
 import { createRelay, type RelayMember } from "../src/relay.ts";
 
 const until = async (cond: () => Promise<boolean>, what: string) => {
@@ -46,20 +46,15 @@ async function side(
   });
   const place = new Map<string, unknown>();
   const connect = () => {
-    const ctrl = new AbortController();
-    const ended = bridge.connect?.(
-      inbox.port("relay", {
-        kv: {
-          get: async (k) => place.get(k),
-          set: async (k, v) => void place.set(k, v),
-        },
+    const running = runBridges({
+      inbox,
+      bridges: [bridge],
+      kv: () => ({
+        get: async (k) => place.get(k),
+        set: async (k, v) => void place.set(k, v),
       }),
-      ctrl.signal,
-    );
-    return async () => {
-      ctrl.abort();
-      await ended;
-    };
+    });
+    return () => running.close();
   };
   const said = async (chat: string) =>
     (await inbox.history(chat, { limit: 50 })).map((e) => [

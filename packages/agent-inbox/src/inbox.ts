@@ -359,11 +359,26 @@ export type InboxEvent =
 
 type Appended = Extract<InboxEvent, { kind: "appended" }>;
 
+/** A stream for an inbound chat that has none; null: none here. */
+export type Route = (
+  input: IngestInput,
+) => Stream | null | Promise<Stream | null>;
+
+/**
+ * Hooks for what comes through one port, asked before the inbox's own;
+ * null leaves it to those. So whoever runs a bridge (an agent) can know its
+ * people without speaking for everyone who shares the inbox.
+ */
+export interface PortHooks {
+  identify?: Identify;
+  route?: Route;
+}
+
 export interface InboxOptions {
   store: InboxStore;
   awaits?: Awaits;
-  /** A stream for an inbound chat that has none; null: ignore it. */
-  route?: (input: IngestInput) => Stream | null | Promise<Stream | null>;
+  /** A stream for an inbound chat that has none. Null, or no hook: what comes from there is ignored. */
+  route?: Route;
   /**
    * Who an identity a bridge reports is here. Asked before anything else is
    * done with what the bridge brought (`route` gets the member), and for
@@ -409,8 +424,8 @@ export interface Inbox {
   refs(stream: string, seq: number): Promise<ExternalRef[]>;
   /** The stream bound to an outside chat (and thread); null: none. */
   bound(binding: Binding): Promise<string | null>;
-  /** What a bridge's `connect` gets: this inbox, for the bridge with this id. `kv`: where it keeps its own place (the host's). */
-  port(bridge: string, options: { kv: BridgeKv }): BridgePort;
+  /** What a bridge's `connect` gets: this inbox, for the bridge with this id. `kv`: where it keeps its own place (the host's). `runBridges` calls it. */
+  port(bridge: string, options: { kv: BridgeKv } & PortHooks): BridgePort;
   append(
     stream: string,
     input: AppendInput,
@@ -581,15 +596,22 @@ export function createInbox(options: InboxOptions): Inbox {
   const identified = async (
     at: BridgeTarget & { bridge: string },
     who: Pick<Identity, "id" | "kind" | "name">,
-  ): Promise<Member | null> =>
-    (await options.identify?.({
+    hooks: PortHooks = {},
+  ): Promise<Member | null> => {
+    const reported: Identity = {
       bridge: at.bridge,
       chat: at.chat,
       ...(at.thread === undefined ? {} : { thread: at.thread }),
       id: who.id,
       ...(who.kind === undefined ? {} : { kind: who.kind }),
       ...(who.name === undefined ? {} : { name: who.name }),
-    })) ?? null;
+    };
+    return (
+      (await hooks.identify?.(reported)) ??
+      (await options.identify?.(reported)) ??
+      null
+    );
+  };
 
   /** `by` read up to an outside message: move its `seen`. */
   async function receipt(
@@ -1091,17 +1113,19 @@ export function createInbox(options: InboxOptions): Inbox {
 
   async function ingest(
     reported: IngestInput,
-    opts: { identified?: boolean } = {},
+    opts: { identified?: boolean } & PortHooks = {},
   ): Promise<IngestResult> {
     const member = opts.identified
       ? null
-      : await identified(reported, reported.author);
+      : await identified(reported, reported.author, opts);
     const input = { ...reported, author: member ?? reported.author };
     const routed =
       (await store.transaction((tx) =>
         tx.bound(input.bridge, input.chat, input.thread ?? null),
-      )) === null && options.route
-        ? await options.route(input)
+      )) === null
+        ? ((await opts.route?.(input)) ??
+          (await options.route?.(input)) ??
+          null)
         : null;
     const events: InboxEvent[] = [];
     const result = await store.transaction(
@@ -1200,7 +1224,8 @@ export function createInbox(options: InboxOptions): Inbox {
         return out;
       }),
 
-    ingest,
+    ingest: (input, { identified = false } = {}) =>
+      ingest(input, { identified }),
 
     find: (at) =>
       store.transaction(async (tx) => {
@@ -1214,13 +1239,17 @@ export function createInbox(options: InboxOptions): Inbox {
     bound: (b) =>
       store.transaction((tx) => tx.bound(b.bridge, b.chat, b.thread ?? null)),
 
-    port(bridge, { kv }) {
+    port(bridge, { kv, ...hooks }) {
       // Statuses go out in the order they came (their streams are looked up).
       let last: Promise<unknown> = Promise.resolve();
       return {
-        ingest: (input) => ingest({ ...input, bridge }),
+        ingest: (input) => ingest({ ...input, bridge }, hooks),
         async read(target, externalId, by) {
-          const who = await identified({ ...target, bridge }, { id: by });
+          const who = await identified(
+            { ...target, bridge },
+            { id: by },
+            hooks,
+          );
           await receipt(bridge, target.chat, externalId, who?.id ?? by);
         },
         status(target, state) {

@@ -103,7 +103,7 @@ inbox.earlier(reader, stream, { before?, limit?, maxChars? }) // a page back fro
 inbox.seen / tell(reader, stream, upTo) / cursor(reader, stream)
 inbox.done(reader, stream, { through?, reason?, answer? })
 inbox.sync(bridges, { limit?, reader? })
-inbox.port(bridge, { kv })    // what a bridge's `connect` gets: { ingest, read, status, kv }
+inbox.port(bridge, { kv, identify?, route? })                 // what a bridge's `connect` gets: { ingest, read, status, kv }
 inbox.bound({ bridge, chat, thread? })                        // the stream of an outside chat, or null
 inbox.find({ bridge, chat, externalId }) / refs(stream, seq)  // an entry by its outside id; an entry's outside ids
 inbox.on(listener)   // appended { entry, stream, behind } | seen { reader, stream, seen } | status | synced | sync_failed
@@ -129,10 +129,15 @@ inbox.consume(name, handler, { from?, everyMs?, maxFailures?, onError? })  // { 
 - **Recall:** `inboxArchive(inbox, { reader, streams })` is a `ConversationArchive` over the record, with refs `inbox:entry/<id>`.
 - **Bridges** (`/bridges`; the design is in `bridges.md`):
   - `Bridge { id, limits, send, edit?, retract?, read?, typing?, open?, connect? }`, `OutPart { text, attachments?, actions?, replyTo? }`, `BridgeError` and `splitText`. Every optional member is a capability: absent, the bridge does not have it.
-  - `connect(port, signal)` runs the inbound side until `signal` aborts. The host runs it and gives it `inbox.port(bridge.id, { kv })`:
+  - `connect(port, signal)` runs the inbound side until `signal` aborts, on the port it is given (`inbox.port(bridge.id, { kv })`):
     - `ingest` is `inbox.ingest` with the bridge's id filled in. A bridge catches up from its own place (`kv`) after a restart, and reading back too far adds nothing.
     - `read(target, externalId, by)` moves the `seen` of the member `by` is (`identify`) to the message's entry; any part of a longer entry counts for the entry. Someone who is not a member moves nothing. A receipt that comes before the send has stored the message's id is kept in memory until it has.
     - `status(target, "working" | "idle" | "gone")` is a `status` event with the bound stream. It is never recorded.
+  - `runBridges({ inbox, bridges, kv, identify?, route?, reconnectMs?, closeMs?, onError? })` gives `{ close }`. It keeps each bridge with `connect` connected, for anything that has an inbox: an agent (the kit does it), a relay, a host with only a record.
+    - `kv(bridge)` is each bridge's own place, the caller's to keep.
+    - A bridge whose `connect` ended is connected again after 1 s, 5 s, 30 s, then every minute. A `status` it had reported is `idle` from then.
+    - `identify` and `route` are asked before the inbox's own, for what comes through these bridges only; `null` leaves it to those.
+    - It sends nothing: that is `inbox.sync`, when the host wants it.
   - `bridgeContract` in `/testkit`: a fixture drives the other side (`other.say`, `read?`, `wasRead?`, `status?`), and a bridge with `connect` must bring each message in once across a dropped connection.
   - `scriptedBridge` in `/testing`, with `open`, `connect` and `read` as options, and `say`, `receipt`, `status` to play the other side.
   - A database from before (a `channel` column, or no `via`) is migrated in place when it is opened (SQLite and Postgres). What readers had read by then is marked done, so that old messages do not all come back as waiting. Versions before it cannot open it afterwards.

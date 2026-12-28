@@ -16,7 +16,7 @@
 3. **Waking is a pure function.** `decide(items, state, now, policy)` returns a wake (its focus and reason), when to decide again, and the streams it parks.
    - Each item is `person`, `agent`, `auto`, `never`, `parked` or `screen` by `classify`. Default (`defaultClassify`): an unread entry waiting on you (`waitingUnread`) → `person`, or `agent` when only other agents wrote those; otherwise `never`. What was read and still waits stays in the inbox, and wakes nobody again.
    - Person items wait for a burst to end: quiet for 2 s, at most 8 s after the oldest. They are never capped and ignore quiet hours.
-   - Agent items wait for a burst to end too. They honour quiet hours and at most 30 turns a minute (`agentPerMinute`, a ceiling on cost), and neither meet the hourly cap for auto wakes nor use it up. What keeps two agents from answering each other forever is the budget of the kit's `contacts`.
+   - Agent items wait for a burst to end too. They honour quiet hours and `agentPerMinute` (a ceiling on cost; none by default, the kit's `agentPeers` sets 30), and neither meet the hourly cap for auto wakes nor use it up. What keeps two agents from answering each other forever is the budget of the kit's `agentPeers`.
    - `parked` is `never`, and not told during a turn either.
    - Auto items honour quiet hours and at most 6 wakes an hour, which guards against event storms.
    - Loop guard: a stream woken 3 times while the reader's position there did not move is parked until it grows.

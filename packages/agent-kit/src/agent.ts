@@ -19,6 +19,7 @@ import {
 } from "@rien7/agent-context/sources";
 import {
   type Attachment,
+  type Binding,
   type Inbox,
   InboxError,
   type InboxFiles,
@@ -29,8 +30,15 @@ import {
   inboxSource,
   inboxText,
   inboxTools,
+  type SyncResult,
   settleAnswered,
 } from "@rien7/agent-inbox";
+import {
+  type Bridge,
+  type RunBridgesOptions,
+  type RunningBridges,
+  runBridges,
+} from "@rien7/agent-inbox/bridges";
 import { createMemoryIndex, type SearchIndex } from "@rien7/agent-index";
 import {
   answerReminder,
@@ -92,6 +100,7 @@ import type {
   ToolEntry,
   ToolSet,
   TurnScope,
+  WritesTo,
 } from "./types.ts";
 
 /** The call path of every kit tool. */
@@ -199,19 +208,37 @@ const wordsOf = (o: {
   ...o.inboxText,
 });
 
-/** The inbox as the agent's own tools and plugins write to it: what `agent` writes passes every plugin's `posting`. */
+/**
+ * The inbox as the agent's own tools and plugins write to it: what `agent`
+ * writes goes only where `writesTo` lets it, and passes every plugin's
+ * `posting`.
+ */
 const asAgent = (
   inbox: Inbox,
-  agent: string,
+  spec: AssembleSpec,
   parts: readonly PluginParts[],
 ): Inbox => ({
   ...inbox,
   async append(id, input, options) {
+    if (input.author !== spec.agent) return inbox.append(id, input, options);
     const guards = parts.flatMap((p) => (p.posting ? [p] : []));
-    if (input.author !== agent || guards.length === 0)
+    const rule =
+      spec.writesTo ??
+      (spec.bridges || parts.some((p) => p.knows) ? "contacts" : "anyone");
+    if (guards.length === 0 && rule === "anyone")
       return inbox.append(id, input, options);
     const stream = await inbox.stream(id);
     if (!stream) return inbox.append(id, input, options);
+    const to = options?.deliver ?? stream.bindings;
+    if (to.length > 0 && rule !== "anyone") {
+      const known = (b: Binding) =>
+        parts.some((p) => p.knows?.(stream, b) ?? false);
+      const may =
+        rule === "contacts"
+          ? to.every(known)
+          : await rule({ stream, to, known });
+      if (!may) throw new InboxError("denied", kitDefaults.agent.refused);
+    }
     let given = input;
     for (const p of guards) {
       const r = await p.posting?.(stream, given);
@@ -244,7 +271,7 @@ export async function assemble(
   spec: AssembleSpec,
 ): Promise<Assembled> {
   const parts: PluginParts[] = spec.own ? [spec.own] : [];
-  const inbox = asAgent(kit.inbox, spec.agent, parts);
+  const inbox = asAgent(kit.inbox, spec, parts);
   const now = kit.now ?? (() => new Date());
   const plugins = spec.plugins ?? [];
   const installed = new Set(plugins.map((p) => p.name));
@@ -282,10 +309,7 @@ export async function assemble(
       turn: spec.turn,
       kv: (name) =>
         kvOf(kit, `${spec.agent}/${p.name}${name ? `/${name}` : ""}`),
-      bridgeKv: (id) => {
-        const kv = kvOf(kit, `${spec.agent}/bridge/${id}`);
-        return { get: (k) => kv.get(k), set: (k, v) => kv.put(k, v) };
-      },
+      bridges: spec.bridges ?? [],
       poke: () => spec.poke?.(),
       trace: async (c) => {
         const store = contextStoreOf(kit, c);
@@ -556,6 +580,9 @@ export async function assemble(
       })
     : () => undefined;
 
+  const rates = parts.flatMap((p) =>
+    p.agentPerMinute === undefined ? [] : [p.agentPerMinute],
+  );
   const classifiers = parts.flatMap((p) => (p.classify ? [p.classify] : []));
   const screens = parts.flatMap((p) => (p.screen ? [p.screen] : []));
   if (screens.length > 1) throw new Error("two plugins give a screen");
@@ -571,6 +598,23 @@ export async function assemble(
     driver,
     source: inboxCtx,
     tools: () => bound,
+    hooks: {
+      identify: async (who) => {
+        for (const p of parts) {
+          const m = await p.identify?.(who);
+          if (m) return m;
+        }
+        return null;
+      },
+      route: async (input) => {
+        for (const p of parts) {
+          const st = await p.route?.(input);
+          if (st) return st;
+        }
+        return null;
+      },
+    },
+    ...(rates.length ? { agentPerMinute: Math.min(...rates) } : {}),
     classify: (item) => {
       for (const c of classifiers) {
         const r = c(item);
@@ -687,6 +731,16 @@ export interface AgentOptions extends KitOptions, Capabilities {
   inboxText?: Partial<InboxText>;
   /** What follows when a post answers entries of other streams (`message_post` answers). Default: they are done (`settleAnswered`). */
   answered?: NonNullable<InboxToolsOptions["answered"]>;
+  /**
+   * The other sides it talks to. While it runs, the kit keeps those with
+   * `connect` connected (`runBridges`), with their places in its store under
+   * `kv/<agent>/bridge/<id>/`. Sending is `Agent.sync`.
+   */
+  bridges?: readonly Bridge[];
+  /** How they are run. */
+  bridging?: Pick<RunBridgesOptions, "reconnectMs" | "closeMs" | "onError">;
+  /** Whom it may write to in outside chats. Default: `contacts` when it has bridges or a plugin that knows some, else `anyone`. */
+  writesTo?: WritesTo;
   /** Files the agent sends and opens; `open` also brings images to the runtime unless `run.image` is given. */
   files?: InboxFiles;
   /** Recall over its streams and plugins' resolvers. Default: kitDefaults.agent.recall. */
@@ -733,6 +787,8 @@ export interface Agent {
   call(name: string, input: unknown): Promise<CallOutcome>;
   /** Answer a runtime permission request `approve` left pending (when the runtime can). */
   answer(requestId: string, decision: RuntimeDecision): Promise<void>;
+  /** Send what is due through its bridges, and tell them what it read (`inbox.sync`, with itself as `reader`): the host's to call, after a turn or as often as it likes. */
+  sync(options?: { limit?: number }): Promise<SyncResult>;
   start(): Promise<void>;
   close(): Promise<void>;
   on(listener: (e: RunEvent) => void): () => void;
@@ -741,6 +797,9 @@ export interface Agent {
 /** An agent: a participant with its own run. */
 export async function createAgent(options: AgentOptions): Promise<Agent> {
   let run: Run | null = null;
+  const bridges = options.bridges ?? [];
+  if (new Set(bridges.map((b) => b.id)).size < bridges.length)
+    throw new Error("two bridges have one id");
   const given = options.approve;
   // "Deny and stop" stops this agent's turn, unless whoever routes the request stops something else.
   const o: AgentOptions = given
@@ -790,6 +849,8 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
     ...(o.inboxTools === undefined ? {} : { inboxTools: o.inboxTools }),
     ...(o.inboxText ? { inboxText: o.inboxText } : {}),
     poke: () => run?.poke(),
+    ...(o.bridges ? { bridges: o.bridges } : {}),
+    ...(o.writesTo ? { writesTo: o.writesTo } : {}),
     ...(o.answered ? { answered: o.answered } : {}),
     ...(o.files ? { files: o.files } : {}),
     ...(o.recall === undefined ? {} : { recall: o.recall }),
@@ -819,7 +880,13 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
       : o.store
         ? { store: kvRunStore(o.store, `run/${o.id}`) }
         : {}),
-    wake: { ...o.wake, classify },
+    wake: {
+      ...(a.agentPerMinute === undefined
+        ? {}
+        : { agentPerMinute: a.agentPerMinute }),
+      ...o.wake,
+      classify,
+    },
     ...(o.approve || o.run?.onApproval
       ? {
           onApproval: (r, t) => {
@@ -838,6 +905,8 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
     ...(o.now ? { now: () => (o.now as () => Date)().getTime() } : {}),
   });
   run = theRun;
+  let bridging: RunningBridges | null = null;
+  let closed = false;
   a.bindRun(theRun);
   for (const [name, task] of waiting.splice(0)) theRun.background(name, task);
   const unobserve = theRun.on((e) => a.observeRun(e));
@@ -918,9 +987,24 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
     async start() {
       await a.start();
       await theRun.start();
+      // Last: what comes in finds the plugins' hooks, and a run to wake.
+      if (!closed)
+        bridging ??= runBridges({
+          ...o.bridging,
+          inbox: o.inbox,
+          bridges,
+          kv: (id) => {
+            const kv = kvOf(o, `${o.id}/bridge/${id}`);
+            return { get: (k) => kv.get(k), set: (k, v) => kv.put(k, v) };
+          },
+          ...a.hooks,
+        });
     },
+    sync: (options) => o.inbox.sync(bridges, { ...options, reader: o.id }),
     answer,
     async close() {
+      closed = true;
+      await bridging?.close();
       unobserve();
       offDriver();
       for (const id of [...open.keys()]) settle(id);

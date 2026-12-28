@@ -9,8 +9,5 @@
   },
   "dependencies": {
     "@rien7/agent-inbox": "workspace:*"
-  },
-  "devDependencies": {
-    "@rien7/agent-kit": "workspace:*"
   }
 }

@@ -50,9 +50,6 @@
       "dependencies": {
         "@rien7/agent-inbox": "workspace:*",
       },
-      "devDependencies": {
-        "@rien7/agent-kit": "workspace:*",
-      },
     },
     "packages/agent-context": {
       "name": "@rien7/agent-context",
@@ -92,6 +89,7 @@
       },
       "devDependencies": {
         "@modelcontextprotocol/sdk": "^1.32.3",
+        "@rien7/agent-bridges": "workspace:*",
         "@rien7/agent-judge": "workspace:*",
         "@rien7/agent-memory": "workspace:*",
       },

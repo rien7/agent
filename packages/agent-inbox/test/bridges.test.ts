@@ -4,7 +4,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
-import { BridgeError, type BridgeKv } from "../src/bridges.ts";
+import { BridgeError, type BridgeKv, runBridges } from "../src/bridges.ts";
 import {
   type AppendInput,
   type AppendOptions,
@@ -641,6 +641,153 @@ describe("deliver", () => {
     await expect(say("x")).rejects.toThrow("no idea");
     await expect(from(TG, "y")).rejects.toThrow("no idea");
     expect((await inbox.stream("s"))?.seq).toBe(0);
+  });
+});
+
+describe("runBridges", () => {
+  const until = async (
+    cond: () => boolean | Promise<boolean>,
+    what: string,
+  ) => {
+    const end = Date.now() + 2_000;
+    while (!(await cond())) {
+      if (Date.now() > end) throw new Error(`timed out: ${what}`);
+      await new Promise((r) => setTimeout(r, 2));
+    }
+  };
+  const said = (n: number, chat = "1") => ({
+    chat,
+    externalId: `r${chat}-${n}`,
+    author: P,
+    body: { text: `said ${n}` },
+  });
+
+  test("each bridge is connected until closed, with the place the caller gives it; one without an inbound side is left alone", async () => {
+    const { inbox } = await setup();
+    const tg = scriptedBridge({ id: "tg", connect: true });
+    const places: Record<string, BridgeKv> = {};
+    const running = runBridges({
+      inbox,
+      bridges: [tg, scriptedBridge({ id: "out" })],
+      kv: (id) => {
+        places[id] = kv();
+        return places[id];
+      },
+    });
+    await until(() => tg.connected, "connected");
+    await tg.say(said(1));
+    expect((await inbox.stream("s"))?.seq).toBe(1);
+    expect(Object.keys(places)).toEqual(["tg"]);
+    expect(await places.tg?.get("at")).toBe(1);
+    await running.close();
+    expect(tg.connected).toBe(false);
+  });
+
+  test("a connection that fails is reported and made again, and catches up", async () => {
+    const { inbox } = await setup();
+    const tg = scriptedBridge({ id: "tg", connect: true });
+    const connect = tg.connect as NonNullable<typeof tg.connect>;
+    let calls = 0;
+    tg.connect = async (port, signal) => {
+      if (++calls < 3) throw new Error(`down ${calls}`);
+      await connect(port, signal);
+    };
+    await tg.say(said(1));
+    const errors: string[] = [];
+    const running = runBridges({
+      inbox,
+      bridges: [tg],
+      kv,
+      reconnectMs: [1],
+      onError: (id, e) => {
+        errors.push(`${id}: ${(e as Error).message}`);
+        throw new Error("a listener's own trouble");
+      },
+    });
+    await until(async () => (await inbox.stream("s"))?.seq === 1, "caught up");
+    expect(errors).toEqual(["tg: down 1", "tg: down 2"]);
+    await running.close();
+  });
+
+  test("a status does not outlive its connection", async () => {
+    const { inbox, events } = await setup();
+    let drop = () => {};
+    const running = runBridges({
+      inbox,
+      bridges: [
+        {
+          ...scriptedBridge({ id: "tg" }),
+          connect: async (port) => {
+            port.status(target, "working");
+            await new Promise<void>((r) => {
+              drop = r;
+            });
+          },
+        },
+      ],
+      kv,
+      reconnectMs: [60_000],
+    });
+    const states = () =>
+      events.flatMap((e) => (e.kind === "status" ? [e.state] : []));
+    await until(() => states().length === 1, "working");
+    drop();
+    await until(() => states().length === 2, "idle");
+    expect(states()).toEqual(["working", "idle"]);
+    await running.close();
+  });
+
+  test("its hooks are asked before the inbox's; null leaves it to those", async () => {
+    const stream = (id: string): Stream => ({
+      id,
+      kind: "chat",
+      members: [{ id: "a", kind: "agent" }],
+      bindings: [],
+    });
+    const inbox = createInbox({
+      store: createMemoryStore(),
+      identify: (who) => ({ id: `host:${who.id}`, kind: "person" }),
+      route: (i) => stream(`host-${i.chat}`),
+    });
+    const tg = scriptedBridge({ id: "tg", connect: true });
+    const running = runBridges({
+      inbox,
+      bridges: [tg],
+      kv,
+      identify: (who) =>
+        who.id === "p" ? { id: "pat", kind: "person" } : null,
+      route: (i) => (i.author.id === "pat" ? stream(`own-${i.chat}`) : null),
+    });
+    await until(() => tg.connected, "connected");
+    await tg.say(said(1, "7"));
+    await tg.say({ ...said(2, "8"), author: { id: "z", kind: "person" } });
+    const members = async (id: string) =>
+      (await inbox.stream(id))?.members.map((m) => m.id);
+    expect(await members("own-7")).toEqual(["a", "pat"]);
+    expect(await members("host-8")).toEqual(["a", "host:z"]);
+    // A receipt is the same member's.
+    await inbox.append(
+      "own-7",
+      { author: "a", body: { text: "hi" } },
+      { basis: null },
+    );
+    await inbox.sync([tg]);
+    await tg.receipt({ chat: "7" }, tg.sent[0]?.externalId ?? "", "p");
+    expect((await inbox.cursor("pat", "own-7")).seen).toBe(2);
+    await running.close();
+  });
+
+  test("one that does not stop does not hold up closing; two with one id are refused", async () => {
+    const { inbox } = await setup();
+    const stuck = {
+      ...scriptedBridge({ id: "tg" }),
+      connect: () => new Promise<void>(() => {}),
+    };
+    const running = runBridges({ inbox, bridges: [stuck], kv, closeMs: 5 });
+    await running.close();
+    expect(() => runBridges({ inbox, bridges: [stuck, stuck], kv })).toThrow(
+      "one id",
+    );
   });
 });
 
