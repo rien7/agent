@@ -114,6 +114,8 @@ The inbox already keeps the conversation as one record and syncs it with outside
     - **Trust:** the kit defines no levels. It knows only whether an identity is a contact; a stranger is one that is not. Levels and what they allow are the host's policies, keyed by member.
     - **The budget counts turns,** not messages: what it guards is cost, and cost comes in turns.
     - **Mentions across bridges** wait for `identify` (decision 14): then a bridge translates them to and from its platform's ids.
+    - **An agent's entry read and not answered still waits** (decision 17 holds for every author): it stays listed until a post or `done` passes it, but by decision 9 it wakes no `person` turn and gets no reminder. A peer-specific "read is enough" belongs to the agent-peers plugin, not the inbox.
+    - **Whose reads go out:** `sync` sends one reader's `seen`, named by the caller (`sync(bridges, { reader })`, none sent without it); the kit names the agent itself.
 
 ## Boundaries
 
