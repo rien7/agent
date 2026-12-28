@@ -400,6 +400,142 @@ describe("agentPeers: the budget", () => {
   });
 });
 
+describe("agentPeers: parked, until the host's person says go on", () => {
+  /** Bob, parked at its limit with a message waiting; the member the host was told of. */
+  const parked = async () => {
+    const asked: { stream: string; peer: string }[] = [];
+    const inbox = createInbox({ store: createMemoryStore() });
+    inbox.on((e) => {
+      if (e.kind !== "appended" || e.entry.kind !== "event") return;
+      const data = e.entry.body.data as { budget?: string; peer: string };
+      if (data?.budget === "parked")
+        asked.push({ stream: e.stream.id, peer: data.peer });
+    });
+    const r = await rig({ inbox, peers: { notice: 1, limit: 2 } });
+    for (const t of ["1", "2"]) await r.round(t);
+    await until(() => asked.length === 1, "the host is told");
+    await r.say("3");
+    await sleep(20);
+    expect(r.agent.run.current()).toBeNull();
+    expect(asked).toEqual([{ stream: STREAM, peer: "bob" }]);
+    // The event is for the host and the record: the other side is not sent it.
+    await r.agent.sync();
+    expect(r.x.sent).toEqual([]);
+    return { r, peer: asked[0]?.peer ?? "" };
+  };
+
+  test("it hears the event, asks, and calls `attention`: what waited wakes the agent, and the count starts again", async () => {
+    const { r, peer } = await parked();
+    await r.agent.peers?.attention(peer);
+    await r.active("woken");
+    expect(r.c.sent().at(-1)).toContain(": 3");
+    expect(r.peers.usage("bob")).toMatchObject({ turns: 1, parked: false });
+    await r.end();
+    await r.agent.close();
+  });
+
+  test("or it lets the person into the stream, and they read or write there", async () => {
+    for (const how of ["read", "write"]) {
+      const { r } = await parked();
+      const st = (await r.inbox.stream(STREAM)) as Stream;
+      await r.inbox.saveStream({ ...st, members: [...st.members, OWNER] });
+      // Being let in is no attention yet.
+      await sleep(10);
+      expect(r.agent.run.current()).toBeNull();
+      if (how === "write") await r.owner(STREAM, "go on");
+      else await r.inbox.seen("owner", STREAM, 3);
+      await r.active(`woken by a ${how}`);
+      expect(r.peers.usage("bob")).toMatchObject({ turns: 1, parked: false });
+      await r.end();
+      await r.agent.close();
+    }
+  });
+});
+
+describe("agentPeers: installed with bridges", () => {
+  const make = async (o: Partial<Parameters<typeof createAgent>[0]>) => {
+    const x = scriptedBridge({ id: "x", connect: true });
+    const runtime = scriptedAdapter();
+    const inbox = createInbox({ store: createMemoryStore() });
+    await inbox.saveStream({
+      id: "s",
+      kind: "chat",
+      members: [
+        { id: "a", kind: "agent" },
+        { id: "b-1", kind: "agent" },
+      ],
+      bindings: [{ bridge: "x", chat: "1" }],
+    });
+    const agent = await createAgent({
+      id: "a",
+      inbox,
+      runtime,
+      bridges: [x],
+      writesTo: "anyone",
+      wake: { quietMs: 1, maxWaitMs: 5 },
+      run: { tickMs: 0 },
+      ...o,
+    });
+    await agent.start();
+    /** A turn for the other agent's message, with `f` in it. */
+    const turn = async <T>(f: () => Promise<T>) => {
+      await until(() => x.connected, "connected");
+      await x.say({
+        chat: "1",
+        externalId: "1",
+        author: { id: "b-1", kind: "agent" },
+        body: { text: "hello" },
+      });
+      await until(() => agent.run.current()?.state === "active", "a turn");
+      const out = await f();
+      runtime.conversations
+        .get("agent:a")
+        ?.driver.emit({ kind: "turn_ended", outcome: "completed" });
+      await until(() => agent.run.current() === null, "idle");
+      return out;
+    };
+    return { agent, turn };
+  };
+
+  test("by itself, with the defaults", async () => {
+    const { agent, turn } = await make({});
+    await turn(async () => {});
+    expect(agent.peers?.usage("b-1")).toEqual({
+      turns: 1,
+      notice: 30,
+      limit: 60,
+      parked: false,
+    });
+    await agent.close();
+  });
+
+  test("not with `false`, nor for an agent without bridges", async () => {
+    const off = await make({ agentPeers: false });
+    expect(off.agent.peers).toBeNull();
+    await off.turn(async () => {});
+    await off.agent.close();
+    const alone = await createAgent({
+      id: "a",
+      inbox: createInbox({ store: createMemoryStore() }),
+      runtime: scriptedAdapter(),
+    });
+    expect(alone.peers).toBeNull();
+    await alone.close();
+  });
+
+  test("one of the host's own takes its place: one instance, counting once", async () => {
+    const own = agentPeers({ levels: { "b-1": { limit: 9 } } });
+    const { agent, turn } = await make({ plugins: [own] });
+    expect(agent.peers).toBe(own);
+    await turn(async () => {});
+    expect(own.usage("b-1")).toMatchObject({ turns: 1, limit: 9 });
+    await agent.close();
+    await expect(
+      make({ plugins: [agentPeers()], agentPeers: false }),
+    ).rejects.toThrow("agentPeers: false");
+  });
+});
+
 describe("agentPeers: status", () => {
   test("in the context only where the host switched it on, for one peer", async () => {
     const shown = async (status?: boolean, third = false) => {
