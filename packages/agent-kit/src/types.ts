@@ -63,7 +63,7 @@ export interface TurnScope {
   turn: string;
   /** The stream the turn is about (the default target). */
   stream?: string;
-  /** The entries the turn was given, per stream (`Turn.read` in `@rien7/agent-run`). */
+  /** The entries the turn was given, per stream (`Turn.read` in `@rien7/agent/run`). */
   read?: readonly ReadSpan[];
 }
 

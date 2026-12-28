@@ -1,6 +1,6 @@
 # Telemetry
 
-`@rien7/agent-telemetry` records what agents did as one stream of facts: turns, what each turn's context held, model calls, tool calls (kit, MCP and the runtime's own), the context engine's decisions, and what plugins did in their own work. It does not judge any of it. Reading the data (dashboards, statistics, comparisons) is for whoever receives it.
+`@rien7/agent/telemetry` records what agents did as one stream of facts: turns, what each turn's context held, model calls, tool calls (kit, MCP and the runtime's own), the context engine's decisions, and what plugins did in their own work. It does not judge any of it. Reading the data (dashboards, statistics, comparisons) is for whoever receives it.
 
 ## Decisions
 
@@ -94,7 +94,7 @@ An `error` or `aborted` span has status code 2 and `error.type` (the tool's outc
 | usage between turns | `usage`, on its own |
 | screenings, parked streams | `screened`, `parked` |
 
-**Tools tell their own facts.** `Tool.observe(input, result)` (`@rien7/agent-tools`) returns facts about a finished call: ids, keys, counts, versions, never the content. They arrive as `ToolEvent.facts` and are recorded as `facts.<key>`. The packages' tools give them:
+**Tools tell their own facts.** `Tool.observe(input, result)` (`@rien7/agent/tools`) returns facts about a finished call: ids, keys, counts, versions, never the content. They arrive as `ToolEvent.facts` and are recorded as `facts.<key>`. The packages' tools give them:
 
 | Tools | Facts |
 | --- | --- |
@@ -116,13 +116,13 @@ An `error` or `aborted` span has status code 2 and `error.type` (the tool's outc
 
 | Package | Gives |
 | --- | --- |
-| `@rien7/agent-tools` | `Tool.observe`, and `ToolEvent.ended` with `retry`, `issues`, `policy`, `asked`, `maxChars`, `facts` |
-| `@rien7/agent-context` | `ContextOptions.observe` and `ContextEvent`: `opened`, `open_failed`, `resumed`, `sent`, `decided`, `compacted`, `synced`, `sync_failed`, `recorded` (the runtime's events as the trace records them) |
-| `@rien7/agent-run` | the driver's optional `model` event: one model call's `model`, `provider`, `tokens`, `startedAt`, `ms`, `stop`, `error`, `output`; its optional `subagent` event (`SubagentEvent`: `started`, `ended`, `tool_started`, `tool_ended`, `text`, `model`, `turn_ended`); `usage`'s `own`, and the run's `usage` with `session` and `unattributed` |
-| `@rien7/agent-oar` | `subagent` events from oar's records (`subagentEvents`): a task names its sub-agent (`childSessionId`, `childAgentPath`), its own records follow; `usage`'s `own` from oar's `tokens` beside its `total` |
-| `@rien7/agent-pi` | `model` events, one per answer of the model (`modelCall`) |
-| `@rien7/agent-kit` | `KitOptions.telemetry`, the mapping (`telemetry.ts`), `ctx.telemetry`, `connectMcp`'s `onEvent` (`McpEvent`) |
-| `@rien7/agent-telemetry` | the events, the recorder, the sinks, `tree`, OTLP |
+| `@rien7/agent/tools` | `Tool.observe`, and `ToolEvent.ended` with `retry`, `issues`, `policy`, `asked`, `maxChars`, `facts` |
+| `@rien7/agent/context` | `ContextOptions.observe` and `ContextEvent`: `opened`, `open_failed`, `resumed`, `sent`, `decided`, `compacted`, `synced`, `sync_failed`, `recorded` (the runtime's events as the trace records them) |
+| `@rien7/agent/run` | the driver's optional `model` event: one model call's `model`, `provider`, `tokens`, `startedAt`, `ms`, `stop`, `error`, `output`; its optional `subagent` event (`SubagentEvent`: `started`, `ended`, `tool_started`, `tool_ended`, `text`, `model`, `turn_ended`); `usage`'s `own`, and the run's `usage` with `session` and `unattributed` |
+| `@rien7/agent/oar` | `subagent` events from oar's records (`subagentEvents`): a task names its sub-agent (`childSessionId`, `childAgentPath`), its own records follow; `usage`'s `own` from oar's `tokens` beside its `total` |
+| `@rien7/agent/pi` | `model` events, one per answer of the model (`modelCall`) |
+| `@rien7/agent/kit` | `KitOptions.telemetry`, the mapping (`telemetry.ts`), `ctx.telemetry`, `connectMcp`'s `onEvent` (`McpEvent`) |
+| `@rien7/agent/telemetry` | the events, the recorder, the sinks, `tree`, OTLP |
 
 The packages under the kit do not depend on telemetry. Each one exposes its own events, and the kit turns them into telemetry.
 

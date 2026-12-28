@@ -1,4 +1,4 @@
-/** Every default of @rien7/agent-judge, in one place (docs/defaults.md lists them). */
+/** Every default of @rien7/agent/judge, in one place (docs/defaults.md lists them). */
 export const judgeDefaults = {
   /** `openaiDecisions` and `systemOne` (`HttpJudgeOptions`). */
   http: {

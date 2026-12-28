@@ -1,5 +1,5 @@
 /**
- * A personal agent you text, on `@rien7/agent-kit`: one chat with its
+ * A personal agent you text, on `@rien7/agent/kit`: one chat with its
  * owner, memory, recall, reminders, and a crew of workers for longer jobs.
  * The shape is only this: which streams exist, and which plugins are on.
  *

@@ -1,4 +1,4 @@
-/** Every default of @rien7/agent-index, in one place (docs/defaults.md lists them). */
+/** Every default of @rien7/agent/index, in one place (docs/defaults.md lists them). */
 export const indexDefaults = {
   /** `createMemoryIndex`. */
   memory: {

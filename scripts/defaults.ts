@@ -97,7 +97,10 @@ export function renderDefaults(): string {
         if (!init || !ts.isObjectLiteralExpression(init)) continue;
         const groups: { name: string; what: string; rows: Row[] }[] = [];
         rowsOf(init, sf, [], groups);
-        out.push(`## @rien7/${pkg}: \`${d.name.getText(sf)}\``, "");
+        out.push(
+          `## @rien7/${pkg.replace(/^agent-/, "agent/")}: \`${d.name.getText(sf)}\``,
+          "",
+        );
         for (const g of groups) {
           out.push(`### \`${g.name}\`${g.what ? `: ${g.what}` : ""}`, "");
           out.push("| Key | Default | What |", "| --- | --- | --- |");

@@ -5,14 +5,14 @@
  * - `context_resolve`: a reference (full, or short with an alias) to its
  *   card, paged within a budget.
  * - `context_search`: earlier messages, by words, in this conversation or
- *   every conversation, over `@rien7/agent-index`; also what compaction or
+ *   every conversation, over `@rien7/agent/index`; also what compaction or
  *   a new session left out of the context.
  * - `context_read`: the messages around one.
  *
  * The engine builds these when it has resolvers or recall; their presence is
- * what makes lowered blocks retrievable. They are `@rien7/agent-tools`
+ * what makes lowered blocks retrievable. They are `@rien7/agent/tools`
  * definitions with scope `{ conversation }`; bind them with
- * a runtime adapter (`toHostTools` in `@rien7/agent-oar`). Tool text describes mechanisms only.
+ * a runtime adapter (`toHostTools` in `@rien7/agent/oar`). Tool text describes mechanisms only.
  */
 
 import type { SearchIndex } from "@rien7/agent-index";

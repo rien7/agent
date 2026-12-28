@@ -1,7 +1,15 @@
 {
-  "name": "agent",
+  "name": "@rien7/agent",
+  "version": "0.0.0",
+  "description": "Reusable building blocks for long-lived LLM agents",
   "private": true,
+  "license": "MIT",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rien7/agent.git"
+  },
+  "packageManager": "bun@1.4.3",
   "workspaces": [
     "packages/*",
     "examples/*"
@@ -9,7 +17,8 @@
   "scripts": {
     "check": "biome check . && tsc --noEmit -p . && bun test",
     "test": "bun test",
-    "format": "biome check --write ."
+    "format": "biome check --write .",
+    "release:verify": "bun scripts/release.ts verify"
   },
   "devDependencies": {
     "@biomejs/biome": "2.2.6",

@@ -1,7 +1,7 @@
 /**
  * The kit's telemetry: one agent's events (its run, its tool calls, its
  * context engine, its runtime's model calls, its plugins) as spans and
- * points of a `Telemetry` (`@rien7/agent-telemetry`). Facts only: what
+ * points of a `Telemetry` (`@rien7/agent/telemetry`). Facts only: what
  * happened, never a judgement of it.
  *
  * - A turn is a trace: one `turn` span per send (a resend is another span

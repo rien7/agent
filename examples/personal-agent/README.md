@@ -1,6 +1,6 @@
 # Example: a personal agent you text
 
-`createPersonalAgent(…)` is about 200 lines on `@rien7/agent-kit`. It creates:
+`createPersonalAgent(…)` is about 200 lines on `@rien7/agent/kit`. It creates:
 
 - a chat stream with the owner;
 - an agent in chat mode, with the plugins `memory`, `reminders`, `crew`, `asks` (`ask_person`) and `journal` (`agent.journal`);

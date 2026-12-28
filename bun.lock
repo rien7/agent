@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "agent",
+      "name": "@rien7/agent",
       "devDependencies": {
         "@biomejs/biome": "2.2.6",
         "@electric-sql/pglite": "0.6.4",

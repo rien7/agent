@@ -1,6 +1,6 @@
 # agent-run
 
-`@rien7/agent-run`: one agent's loop. A run reads as one inbox reader, through one context conversation, with one runtime session at a time and one turn at a time.
+`@rien7/agent/run`: one agent's loop. A run reads as one inbox reader, through one context conversation, with one runtime session at a time and one turn at a time.
 
 | Who | Does what |
 | --- | --- |
@@ -69,7 +69,7 @@ Entries not addressed to the agent (outside events, a group's other talk) can be
 
 ## Crew
 
-`@rien7/agent-run/crew`: a lead agent hands work to workers that run on their own, so it keeps talking while they work. It is built from the inbox and runs; it stores nothing else.
+`@rien7/agent/run/crew`: a lead agent hands work to workers that run on their own, so it keeps talking while they work. It is built from the inbox and runs; it stores nothing else.
 
 - **A task is a stream** (`kind: "task"`): the lead, its worker, and the crew (a `system` member). Nobody else is in it, so a worker reaches people only through the lead. The lead's messages there are the worker's instructions.
 - **A worker is another agent** with its own run, in chat mode on the task stream: the brief and later instructions are its turns' text, steered in while it works. The host starts it: `start({ task, conversation, policy, observe }) → { stop, close }`, resolved once it runs. The crew says when, and gives the worker its report reminder (`policy`, first among its turn policies) and what it watches (`observe`, every event of the worker's run); it never runs the worker itself. The kit builds a full agent (`createAgent`); without the kit, `startWorkerRun(request, { inbox, engine, driver, source?, store?, run? })` runs a bare one. Its context conversation is `task:<id>`. `workerSource()` tells it its task and how to report (stable).
@@ -129,8 +129,8 @@ run.background(name, task) / current() / on(listener)
 
 - **Driver port:** `{ bind, events, steer(text, images?), abort, close }`. It reports `activity`, `turn_ended`, `approval`, `approval_answered`, `exited`, `usage`, `runtime_turn`, `task_started` and `task_ended` for the root agent. Optionally it also reports `model`, one model call: `model`, `provider`, that call's own `tokens`, `startedAt`, `ms`, `stop`, `error`, `output`. The run treats it as activity, and the kit records it (`telemetry.md`). pi's driver reports it; oar reports only running totals, so it sends none. `usage` is a running total since the session was opened here, tagged with the `session`. oar's `total` is used where the runtime has one, because it covers sub-agents; otherwise the root's `tokens`. With both, the root's own part goes as `own`, and the run's `usage` event says what grew outside it (`unattributed`). Optionally a driver also reports `subagent`: what a sub-agent did (its task's start and end, its tool calls, words, model, turns), for observers; the run takes it as activity.
 - **Usage and time.** The run takes each session's growth past its last total. It emits that as `usage` events (`turn: null` between turns), and sums it per turn into `TurnEnd.usage`. `TurnEnd.ms` is the time from the send to the end. `addUsage(a, b)` adds two counts.
-  - `@rien7/agent-oar` has `oarDriver({ engine, live, conversation })`. It follows the engine's current session, and on a new session it replays that session's retained events, so a turn that ended before the bind is not missed.
+  - `@rien7/agent/oar` has `oarDriver({ engine, live, conversation })`. It follows the engine's current session, and on a new session it replays that session's retained events, so a turn that ended before the bind is not missed.
   - A runtime whose sub-agents are sessions of their own (codex child threads) reports their records in the same stream, under the child's `sessionId`. Only the root session's facts are the run's: a child's turn ending is not the turn's end, and its words and tools are not the root's trace. Its `usage` is reported under its own `session`, so a turn's tokens include what its sub-agents spent, as claude's total does. Its approval requests and the process exit still reach the run.
   - `/testkit` has `driverContract`; `/testing` has `scriptedDriver`.
-- **Words:** what the run says (a turn's text, notices, the default reminder) comes from `inboxText()` of `@rien7/agent-inbox`; pass `words: inboxText(prefix)` (and `answerReminder({ text })` in your own policies) when the tools have a prefix.
+- **Words:** what the run says (a turn's text, notices, the default reminder) comes from `inboxText()` of `@rien7/agent/inbox`; pass `words: inboxText(prefix)` (and `answerReminder({ text })` in your own policies) when the tools have a prefix.
 - **Stores:** `memoryRunStore()`, and `kvRunStore(kv, key)` over any JSON key-value store, such as a `ContextStore`.

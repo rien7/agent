@@ -1,4 +1,4 @@
-/** Every default of @rien7/agent-inbox, in one place (docs/defaults.md lists them). */
+/** Every default of @rien7/agent/inbox, in one place (docs/defaults.md lists them). */
 export const inboxDefaults = {
   /** `createInbox` (`InboxOptions`). */
   inbox: {

@@ -7,7 +7,7 @@ What the model sees each turn, and how it gets into any runtime. Same rules as t
 "Conversation" means three things across the packages; they are kept apart:
 
 - **context conversation** (`engine.send(conversation, …)`, `ContextScope.conversation`): one agent's continuous context, the ledger and records of the sessions that carried it. A run has exactly one.
-- **stream** (`@rien7/agent-inbox`): a record of entries people and agents share (a chat, a job, a group). One context conversation reads many streams.
+- **stream** (`@rien7/agent/inbox`): a record of entries people and agents share (a chat, a job, a group). One context conversation reads many streams.
 - **archived conversation** (`ConversationArchive`, `conversationCorpus`): what recall searches and resolves, by id. Over the inbox (`inboxArchive`), one archived conversation is one stream.
 
 ## Pieces
@@ -18,10 +18,10 @@ Discussed and built in this order; each depends only on the ones above it.
 | --- | --- | --- | --- |
 | 1 | blocks + delivery | The unit of context and how each unit is delivered | done (`core/blocks`) |
 | 2 | budget + pack | Budgets from the window; which blocks go out at which level | done (`core/budget`, `core/pack`, `core/render`) |
-| 3 | surface | What a runtime can do, by presence, filled from oar declarations | done (`core/surface`; oar in `@rien7/agent-oar`) |
+| 3 | surface | What a runtime can do, by presence, filled from oar declarations | done (`core/surface`; oar in `@rien7/agent/oar`) |
 | 4 | ledger + lifecycle | What the session's context still holds; when to refresh or recycle | done (`core/ledger`, `core/lifecycle`) |
 | 5 | sources + engine | Where context comes from; the pieces run together, a recycled session opening from the same sources | done (`core/source`, `core/plan`, `core/trace`, engine, `/sources`, `/testkit`, `/testing`) |
-| 6 | references + recall | Resolve refs to cards; search old conversation after compaction (over `@rien7/agent-index`) | done (`core/card`, `recall`, conversation resolver + corpus, `memoryResolver`) |
+| 6 | references + recall | Resolve refs to cards; search old conversation after compaction (over `@rien7/agent/index`) | done (`core/card`, `recall`, conversation resolver + corpus, `memoryResolver`) |
 
 ## Decisions
 
@@ -75,7 +75,7 @@ The stable delta keeps full priority; if it ever does not fit, removed and chang
 - `planTools`: tool changes that apply now and those that wait.
 - `windowOf` / `budgetFor`: the reported window, else the declared one, else 128k.
 
-`@rien7/agent-oar` (the oar adapter, its own package; agent-context does not depend on oar): `surfaceFromOar({ runtime, declaration, prefer })` reads `refusedSessionOptions`, `resumedSessionOptions`, `mcpToolsListChanged` and `manualCompaction`, never runtime names; `openingOptions(plan)`, `composeInput(context, text)`, `onCompaction(session, listener)` (completed only, of the root session: a child session's compaction is its own), `observe(session)` (context usage). Tools bind through the same package (`toHostTools`).
+`@rien7/agent/oar` (the oar adapter, its own package; agent-context does not depend on oar): `surfaceFromOar({ runtime, declaration, prefer })` reads `refusedSessionOptions`, `resumedSessionOptions`, `mcpToolsListChanged` and `manualCompaction`, never runtime names; `openingOptions(plan)`, `composeInput(context, text)`, `onCompaction(session, listener)` (completed only, of the root session: a child session's compaction is its own), `observe(session)` (context usage). Tools bind through the same package (`toHostTools`).
 
 Measured in oar 0.159.1 (pinned by `test/oar.test.ts`):
 
@@ -95,8 +95,8 @@ A block may carry `standing` (`live` state read now, the agent's `own` earlier n
 
 | Source | Package | Gives |
 | --- | --- | --- |
-| `memorySource(space)` | `@rien7/agent-memory` | stable: the entry note (ref `memory:doc/<key>`), the notes catalog (`- key: title`, no times so edits elsewhere are not drift); every note resolves |
-| `inboxSource({ inbox, reader, focus })` | `@rien7/agent-inbox` | turn: each focused stream's unread entries (`record`), one line per other inbox item; once per session (so again after a compaction): the focused stream's last read entries |
+| `memorySource(space)` | `@rien7/agent/memory` | stable: the entry note (ref `memory:doc/<key>`), the notes catalog (`- key: title`, no times so edits elsewhere are not drift); every note resolves |
+| `inboxSource({ inbox, reader, focus })` | `@rien7/agent/inbox` | turn: each focused stream's unread entries (`record`), one line per other inbox item; once per session (so again after a compaction): the focused stream's last read entries |
 | `traceSource({ read })` | `/sources` | opening, on a recycle: the replaced session's last actions (`record`, failed ones `!`); when warm, the open steps of its todo list if written within 2 h (`own`) and its last words of its last turns (`own`) |
 | the host's own | the host | e.g. its work items, open questions, running workers, as `live` blocks |
 
@@ -128,12 +128,12 @@ A reference is `domain:noun/id`. In a link target the id may be a path (`[旅行
 | Resolver | Package | Kinds |
 | --- | --- | --- |
 | `conversationResolver({ archive, kinds })` | `/sources` | the host's message kind: text, `from`, `at`, conversation |
-| `memoryResolver(space)` | `@rien7/agent-memory` | `memory:note`: title, last change, text, links |
+| `memoryResolver(space)` | `@rien7/agent/memory` | `memory:note`: title, last change, text, links |
 | `scriptedResolver` | `/testing` | fixed records |
 
 The host's `ConversationArchive { versions, messages, get, around?, find? }` (read-only, one agent's conversations) also feeds `conversationCorpus`: one search document per conversation, one chunk per message (`from`, `ref`), synced into a `SearchIndex` at every idle point.
 
-With `resolvers` or `recall`, the engine has `tools` (absent otherwise); the host registers them with every session (`toHostTools` from `@rien7/agent-oar` on oar, scope `{ conversation }`). Their presence makes lowered blocks whose ref has a resolver retrievable, so the ledger holds them; with `aliases`, such refs are shown short.
+With `resolvers` or `recall`, the engine has `tools` (absent otherwise); the host registers them with every session (`toHostTools` from `@rien7/agent/oar` on oar, scope `{ conversation }`). Their presence makes lowered blocks whose ref has a resolver retrievable, so the ledger holds them; with `aliases`, such refs are shown short.
 
 | Tool | Does |
 | --- | --- |

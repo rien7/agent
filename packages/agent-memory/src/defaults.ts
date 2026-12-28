@@ -1,7 +1,7 @@
 /** Ref kind of a note (`memory:note/<key>`), shared by the source and the resolver. */
 const noteRefKind = "memory:note";
 
-/** Every default of @rien7/agent-memory, in one place (docs/defaults.md lists them). */
+/** Every default of @rien7/agent/memory, in one place (docs/defaults.md lists them). */
 export const memoryDefaults = {
   /** `Layout` (`defaultLayout`). */
   layout: {

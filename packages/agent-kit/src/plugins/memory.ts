@@ -1,5 +1,5 @@
 /**
- * Memory: the agent's notes (`@rien7/agent-memory`) as stable context, its
+ * Memory: the agent's notes (`@rien7/agent/memory`) as stable context, its
  * tools (writes attributed to the turn), and its notes readable by ref.
  *
  * Upkeep, as the memory's schedule decides it:

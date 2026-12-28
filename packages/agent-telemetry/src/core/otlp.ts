@@ -194,7 +194,7 @@ export function otlpRequest(
         resource: { attributes: kv("service.name", o.service) },
         scopeSpans: [
           {
-            scope: { name: o.scope ?? "@rien7/agent-telemetry" },
+            scope: { name: o.scope ?? "@rien7/agent/telemetry" },
             spans: [...spans],
           },
         ],

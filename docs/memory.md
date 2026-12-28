@@ -23,19 +23,19 @@ An LLM agent's context is finite and gets lost (sessions end, compact, switch mo
 ## Packages
 
 ```
-@rien7/agent-context   core: refs, token estimate (done); blocks + delivery (stable | turn | once), pack,
+@rien7/agent/context   core: refs, token estimate (done); blocks + delivery (stable | turn | once), pack,
                  handoff brief schema; shell: per-session delivery ledger; references registry; recall
-@rien7/agent-memory    core (done): lines, lineage, links, guard, catalog, budget, health,
+@rien7/agent/memory    core (done): lines, lineage, links, guard, catalog, budget, health,
                  upkeep (plan / verify / advance with applied | nothing | failed), schedule decide;
                  stores + MemorySpace + tool/file views (done); ContextSource binding (next)
                        (replica is the file view: createFileView over any MemoryStore)
-@rien7/agent-index     SearchIndex contract + memory / SQLite FTS5 backends + syncIndex + testkit (done);
+@rien7/agent/index     SearchIndex contract + memory / SQLite FTS5 backends + syncIndex + testkit (done);
                        memoryCorpus (in agent-memory) indexes notes; conversation corpus (with context)
 ```
 
 ## Storage
 
-`MemoryStore` is a provider-independent contract in the spirit of oar: documents with versions, compare-and-swap writes that carry an attribution, soft deletion. Capabilities are expressed by presence (`commit`, `history`, `changes`, `search`, `meta`, `state`); callers read the member, never the backend's name. Revisions are the record stream; blame, line metadata and the catalog are projections over it. Every backend passes `@rien7/agent-memory/testkit`.
+`MemoryStore` is a provider-independent contract in the spirit of oar: documents with versions, compare-and-swap writes that carry an attribution, soft deletion. Capabilities are expressed by presence (`commit`, `history`, `changes`, `search`, `meta`, `state`); callers read the member, never the backend's name. Revisions are the record stream; blame, line metadata and the catalog are projections over it. Every backend passes `@rien7/agent/memory/testkit`.
 
 | Backend | commit (atomic) | history | changes | search | meta | state |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -48,7 +48,7 @@ An LLM agent's context is finite and gets lost (sessions end, compact, switch mo
 
 ## Search index
 
-Retrieval indexes are derived: nothing lives only in an index, and dropping one and syncing again gives the same answers. `@rien7/agent-index` defines `SearchIndex` (upsert / remove documents of chunks, `search`, per-source `versions` and `state`) with one matching rule on every backend — every whitespace-separated query term occurs in the chunk, ignoring case — so CJK text needs no tokenizer. Ranking may differ (BM25 on SQLite, density in memory). Queries filter by source, document key, chunk attributes and an `at` time range, and sort by relevance or time.
+Retrieval indexes are derived: nothing lives only in an index, and dropping one and syncing again gives the same answers. `@rien7/agent/index` defines `SearchIndex` (upsert / remove documents of chunks, `search`, per-source `versions` and `state`) with one matching rule on every backend — every whitespace-separated query term occurs in the chunk, ignoring case — so CJK text needs no tokenizer. Ranking may differ (BM25 on SQLite, density in memory). Queries filter by source, document key, chunk attributes and an `at` time range, and sort by relevance or time.
 
 | Backend | Matching | Ranking |
 | --- | --- | --- |
@@ -56,7 +56,7 @@ Retrieval indexes are derived: nothing lives only in an index, and dropping one 
 | `createSqliteIndex` (injected bun:sqlite or node:sqlite) | FTS5 trigram for terms ≥ 3 characters, `instr` for shorter ones | BM25 |
 | `createPgIndex` (`/pg`; same clients as the PG store) | `LIKE '%term%'`; `trigram: true` adds `pg_trgm` and a GIN index | same as in memory, in SQL |
 
-PG clients are one small interface (`query` plus `transaction`, in `@rien7/agent-index/pg`): PGlite fits it as is, `fromNodePg(pool)` and `fromBunSql(sql)` adapt the others. Both PG backends take a table `prefix`, send only text parameters (JSON as `$n::text::jsonb`) and read JSON back as text, so driver type parsing never matters; opaque JSON (state, line metadata, attributions) is stored as text so it round-trips byte for byte. Tests run the contracts on PGlite, and on node-postgres and Bun.sql over the wire through pglite-socket.
+PG clients are one small interface (`query` plus `transaction`, in `@rien7/agent/index/pg`): PGlite fits it as is, `fromNodePg(pool)` and `fromBunSql(sql)` adapt the others. Both PG backends take a table `prefix`, send only text parameters (JSON as `$n::text::jsonb`) and read JSON back as text, so driver type parsing never matters; opaque JSON (state, line metadata, attributions) is stored as text so it round-trips byte for byte. Tests run the contracts on PGlite, and on node-postgres and Bun.sql over the wire through pglite-socket.
 
 A `Corpus` lists its documents with versions and loads chunks on demand; `syncIndex(index, corpus)` re-reads only documents whose version changed and removes the gone ones, so it can run before every search. `memoryCorpus(space)` makes one document per live note and one chunk per distinct line (id = line id; attrs `line`, `author`, `origin`; `at` = when the line was written). `memoryTools(space, { index })` searches through it and returns lines with author and time; without an index it falls back to the store's own `search`. A conversation corpus (messages after compaction, searchable by text and resolvable by ref) belongs with the context package and uses the same index.
 
@@ -66,7 +66,7 @@ A `Corpus` lists its documents with versions and loads chunks on demand; `syncIn
 - **Catalog** replaces hand-kept index links: every `notes/*.md` with title and last change; other files in the space are strays.
 - **Health** findings are recomputed, never stored, each with a stable `key` (hint cooldown) and `weight` (order under a short budget): entry over budget, note too large, stray file, exact/near duplicates among notes (the entry note may repeat a note), repeats of a shared space, unsourced lines, stale notes (neither changed nor confirmed for 90 days).
 - **Job**: `plan` takes evidence after the checkpoint cursors (system-written text excluded; stops at the first item over budget so each conversation's prefix is contiguous; one item always taken) and the oldest unchecked agent lines with job-local handles. `verify` runs the guard in job mode, carries lineage with the job's evidence as provenance, applies the report, computes stats from the diff, and warns (not fails) when the entry note is still over budget. `advance` merges cursors monotonically on `applied` / `nothing`; `failed` keeps them and counts toward the local day. `begin` / `recover` record a job interrupted by a restart as failed.
-- **Schedule** (`decide`, pure): `idle` → hint when findings exist, suppressed for 24 h unless findings are new or the entry note grew 25%; `recycle` → job before a session recycle when work is pending (job level); `manual` → always (unless busy or running). Clock-driven runs (a nightly job, catch-up, retries) are host glue: a timer starts the job as idle work (`run.background` in `@rien7/agent-run`, which yields to turns) and reads `runs.daily` / `failures` from the checkpoint.
+- **Schedule** (`decide`, pure): `idle` → hint when findings exist, suppressed for 24 h unless findings are new or the entry note grew 25%; `recycle` → job before a session recycle when work is pending (job level); `manual` → always (unless busy or running). Clock-driven runs (a nightly job, catch-up, retries) are host glue: a timer starts the job as idle work (`run.background` in `@rien7/agent/run`, which yields to turns) and reads `runs.daily` / `failures` from the checkpoint.
 
 ## Open
 

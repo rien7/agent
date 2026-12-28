@@ -1,4 +1,4 @@
-/** Every default of @rien7/agent-tools, in one place (docs/defaults.md lists them). */
+/** Every default of @rien7/agent/tools, in one place (docs/defaults.md lists them). */
 export const toolDefaults = {
   /** `Tool` (`defineTool`, run by `invoke`). */
   tool: {

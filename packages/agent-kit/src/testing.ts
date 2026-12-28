@@ -1,7 +1,7 @@
 /**
  * A scripted runtime adapter for tests: each conversation gets a scripted
- * context host (`@rien7/agent-context/testing`) and a scripted driver
- * (`@rien7/agent-run/testing`); the test plays the runtime.
+ * context host (`@rien7/agent/context/testing`) and a scripted driver
+ * (`@rien7/agent/run/testing`); the test plays the runtime.
  */
 
 import type { Surface } from "@rien7/agent-context/core";

@@ -76,7 +76,7 @@ export type Screen = (
   signal: AbortSignal,
 ) => Promise<readonly ScreenVerdict[]>;
 
-/** What the run needs from the context engine (`@rien7/agent-context`). */
+/** What the run needs from the context engine (`@rien7/agent/context`). */
 /** An image for the runtime: a path on its machine. */
 export interface RunImage {
   path: string;

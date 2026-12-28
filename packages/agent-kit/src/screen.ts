@@ -1,6 +1,6 @@
 /**
  * `judgeScreen`: a run `screen` (`createAgent({ run: { screen } })`) that
- * asks a judge (`@rien7/agent-judge`) one yes-or-no question per stream:
+ * asks a judge (`@rien7/agent/judge`) one yes-or-no question per stream:
  * is this worth a turn now? Yes at `threshold` or more wakes; a refused
  * answer is a no.
  *

@@ -1,5 +1,5 @@
 /**
- * The inbox as tools (`@rien7/agent-tools`), scope `{ reader, stream?, turn? }`:
+ * The inbox as tools (`@rien7/agent/tools`), scope `{ reader, stream?, turn? }`:
  * the binding says who is reading and which stream the turn is about.
  *
  * - `inbox_check`: what needs attention, in order; lists, reads nothing.

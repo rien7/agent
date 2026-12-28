@@ -1,10 +1,10 @@
 /**
  * A conversation archive read for recall: `conversationResolver` (a message
  * ref resolves to its card) and `conversationCorpus` (every conversation as
- * a search document, one chunk per message, over `@rien7/agent-index`).
+ * a search document, one chunk per message, over `@rien7/agent/index`).
  *
  * Recent context after a new session or compaction is the inbox's job
- * (`@rien7/agent-inbox`'s `inboxSource` repeats each focused stream's last
+ * (`@rien7/agent/inbox`'s `inboxSource` repeats each focused stream's last
  * read entries), not this module's.
  */
 

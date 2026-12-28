@@ -3,7 +3,7 @@
  * the host prefers tools). The same definitions work on the live space and
  * on an upkeep job's staged copy.
  *
- * Tools are `@rien7/agent-tools` definitions: schemas checked before the
+ * Tools are `@rien7/agent/tools` definitions: schemas checked before the
  * handler, errors with codes (the old reason in `details.reason`), the
  * attribution from the call's scope. Descriptions are short and mechanical.
  * `edit` is an exact string replacement, the way runtimes' own Edit tools
