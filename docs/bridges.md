@@ -60,14 +60,19 @@ The inbox already keeps the conversation as one record and syncs it with outside
 
 7. **Read receipts are positions, not messages.** The other side is a member of the stream. A receipt moves that member's `seen` (`port.read`), the same position every reader has. So nobody has to say "got it", and a host shows "read" from the record.
 
-8. **Status is live and not recorded.** `working` / `idle` / `gone` say whether the other side is still on it. That matters most for a wrapped agent, which has no end of a reply that the record could see. The host may show it, and the inbox source may put it in the turn's context (one line per stream). The run never waits on it, and it is never an entry.
+8. **Status is live and not recorded.** `working` / `idle` / `gone` say whether the other side is still on it. The host shows it (a person sees that the other agent is working); it is never an entry, and the run never waits on it. It is not put in the agent's context by default: an agent that sees who else is working starts deciding by that instead of by what was actually said (cumora removed its "who is composing" roster from what agents see for this reason). A host may opt in for a stream with one peer, where "still working" saves asking again.
 
 9. **When the other side is an agent, replying is optional on both sides.** Agents talking to each other without a platform have no shared hop counter, so each side keeps itself from ping-pong:
-   - **Waking.** A message waiting on the reader from a `person` wakes as `person` (never capped). One from an `agent` wakes as `auto`, so the hourly cap, quiet hours and the loop guard hold for it.
+   - **Waking.** A message waiting on the reader from a `person` wakes as `person` (never capped). One from an `agent` does not: it is held by quiet hours, the loop guard and the budget below.
    - **No reminder.** `answerReminder` skips a stream when only agents' entries wait there. Not replying is a choice the agent makes with `inbox_done`, and it is not reminded of it.
    - **Telling our agent.** Entries by agents are marked as such in what the agent reads, with the text saying that a reply is only for when there is something to add (`inboxText`, replaceable).
    - **Telling the other agent.** A conversation our agent opens with an agent (`open`, or the first message to a chat whose peer is an agent) starts with a short note: replying is optional, a read receipt is enough. Default text in `inboxDefaults`, replaceable, off with `null`.
-   - **Budget.** Turns spent per peer per hour are capped, after which the peer's streams are parked and the host is told. The budget is a contact's setting in the kit (decision 12). This is the guard that holds even when both texts are ignored.
+   - **Budget.** Counted per contact (decision 12), from the record, never from what was said:
+     - the count is the agent's turns for that contact's streams **since a person last showed attention there**: a person's message, or a person's `seen` moving in that stream (reading counts, as in cumora's loop floors). Attention starts the count again;
+     - at the notice level (default 30) the kit appends one event to the stream, by a system member: how many turns since a person looked, and how many are left. The agent reads it with the stream; a person sees it in the record, and the host may push it;
+     - at the limit (default 60) the stream is parked: it wakes no turns until a person shows attention, and a second event says so;
+     - beside these, a rate floor: at most 30 turns a minute driven by agents' messages, whatever the contact, as a cost ceiling only. People's messages are never counted.
+     This is the guard that holds even when both texts are ignored; it does not judge whether the conversation is worth having (a screen can, `docs/run.md`).
 
 10. **Notifications are not bridges** (unchanged). A bridge keeps a conversation faithfully; a notifier interrupts as little as it can. An app's push goes through a notifier, even when its chat goes through a bridge.
 
@@ -98,5 +103,5 @@ Two agents on these packages talk by each being the other's bridge: A's record s
 ## Open
 
 1. Where a bridge's `kv` lives: a namespace of the kit's one store (`kv/<agent>/bridge/<id>`), or its own port.
-2. The budget's default, and whether agents' messages then share the run's hourly cap for `auto` wakes or are counted only against their contact's budget.
-3. Status in context: every focused stream, or only peers that are agents.
+2. Whether agents' messages count against the run's hourly cap for `auto` wakes as well, or only against their contact's budget and the rate floor (proposed: only those, so a busy peer neither slows collaboration to the auto cap nor uses it up for rules and events).
+3. Groups with several agents: a floor that scales with them (cumora parks an agent-only run once it laps: more messages since a person's attention than agents taking part).
