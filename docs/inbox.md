@@ -30,8 +30,8 @@ The inbox is the list derived from positions. The outbox is the pending deliveri
 4. **A wait lasts until it is answered or settled.**
    - `awaits(entry, stream, reader, replied?)` decides which entries expect the reader. It is replaceable. By default: a message that mentions you, one that replies to your own entry, or, mentioning nobody, one in a two-party stream (system members do not count). A reply to a system member's entry is for that member and whoever that entry mentions.
    - An entry waits while it is unread, and after that until the reader has posted a message in the stream after it, or marked the stream done up to it. Reading does not end a wait. A message taken back stops waiting.
-   - It goes by position: whether the post really answered is not inferred. A post written without having read an entry does not end its wait.
-   - An item says how many wait (`waiting`, `waitingSince`) and how many of them are unread (`waitingUnread`, `waitingUnreadSince`). Waking is about the unread ones: a wait that was read is no new reason to wake.
+   - It goes by position: whether the post really answered is not inferred. A post written without having read an entry does not end its wait: the writer may not know it is there.
+   - An item says how many wait (`waiting`, `waitingSince`) and how many of them are unread (`waitingUnread`, `waitingUnreadSince`). Waking is about the unread ones: a wait that was read is no new reason to wake. A host's own `wake.classify` should therefore go by `waitingUnread`; `waiting` is for lists and reminders.
    - A wait is looked for among the last 200 entries read.
    - A reminder to answer belongs to the run loop, as a policy at turn end.
 5. **The inbox is derived and ordered.**
@@ -48,9 +48,9 @@ The inbox is the list derived from positions. The outbox is the pending deliveri
    - Outbound, an append's `key` is unique per stream: the same content returns the entry, other content is `conflict`.
    - Entries carry ids, and the tools tell the model that an id already handled needs nothing more.
 8. **Sync is one table in two directions.**
-   - Inbound: a bridge calls `ingest` (through its port, below). The author a bridge reports is its platform's identity; `createInbox({ identify })` says which member that is, before anything else is done with it (`null`, or no hook: the identity itself is the member). An unbound chat goes to `route`, which may create its stream. The author becomes a member. The entry keeps the bridge it came through (`via`), and the reader sees it with the author (`Ann via telegram`). Replies and edits are resolved through `ExternalRef`.
+   - Inbound: a bridge calls `ingest` (through its port, below). The author a bridge reports is its platform's identity; `createInbox({ identify })` says which member that is, before anything else is done with it (`null`, or no hook: the identity itself is the member). An unbound chat goes to `route`, which may create its stream. The author becomes a member. The entry keeps the bridge it came through (`via`, a column of its own: an entry's `ExternalRef`s do not tell the chat it came from from those it was sent to), and the reader sees it with the author (`Ann via telegram`). Replies and edits are resolved through `ExternalRef`.
    - Outbound: an entry is said when appended. `sync` then sends it where `createInbox({ deliver })` says. Default (`defaultDeliver`): every binding but the one it came from, and events nowhere. `append(…, { deliver: [...] })` names the chats itself; `[]` keeps the entry in the record.
-     - The hook gets `{ entry, stream, from, recent(limit) }` and returns bindings. It runs in the transaction that writes the entry: what it throws leaves nothing written, and it must not call the inbox (`recent` reads what was said before). Rules such as "answer where they last wrote" are the host's.
+     - The hook gets `{ entry, stream, from, recent(limit) }` and returns bindings. It runs in the transaction that writes the entry, so an entry and where it goes are kept together or not at all: what it throws leaves nothing written, and it must not call the inbox (`recent` reads what was said before). Rules such as "answer where they last wrote" are the host's.
      - An edit or a retraction goes only to chats that have the message it changes.
      - What goes to one chat is:
        - split into parts at paragraph, line, sentence or space;
