@@ -9,6 +9,11 @@
  * still be there costs tokens; believing something is there when it is not
  * would leave the model without it.
  *
+ * A message on its way is not in the context yet: what it carries is
+ * `pending` (`stageTurn`) until its turn starts (`commitTurn`) or the model
+ * turns out never to get it (`withdrawTurn`). Pending counts as not held, so
+ * a message packed behind it carries the same again.
+ *
  * Every function returns a new ledger; `ledgerToJson` / `ledgerFromJson`
  * persist it through any state store.
  *
@@ -60,17 +65,30 @@ export type RecycleReason =
   /** The host changed what the session runs on (model, runtime). */
   | "switch";
 
+/** What a message carries whose turn has not started. */
+export interface PendingTurn {
+  messageId: string;
+  at: string;
+  /** Their epoch is the one they were packed in; a commit gives them its own. */
+  entries: LedgerEntry[];
+  tokens: number;
+  deltaComplete?: boolean;
+}
+
 export interface Ledger {
   session: string;
   epoch: number;
   opening: OpeningState;
   /** This epoch's deliveries: every once key, the latest delivery of each turn block. */
   entries: LedgerEntry[];
+  /** Messages sent whose turn has not started, in the order they were sent. */
+  pending: PendingTurn[];
   /** Recent message ids with a record, so a retry keeps the first one. */
   messages: string[];
   /** Turn and once tokens sent this epoch, and completed compactions this session. */
   used: { tokens: number; compactions: number };
   turns: number;
+  /** When the last turn ended, or was sent while no end is known (`recordTurnEnd`). */
   lastTurnAt: string | null;
   /** A recycle that is due at the next idle point. */
   recycle: { reason: RecycleReason; since: string } | null;
@@ -88,6 +106,7 @@ export function openLedger(session: string, stable: StableSnapshot): Ledger {
     epoch: 0,
     opening: opened(stable),
     entries: [],
+    pending: [],
     messages: [],
     used: { tokens: 0, compactions: 0 },
     turns: 0,
@@ -98,16 +117,55 @@ export function openLedger(session: string, stable: StableSnapshot): Ledger {
   };
 }
 
-/** What packing may skip: this epoch's deliveries the model has in full or can fetch. */
+/** The block that tells the stable context's change (`deltaBlock`, `restoredBlock`). */
+export const stableDeltaId = "stable.delta";
+/** Its key when nothing differs from the opening any more. */
+export const stableRestoredKey = "stable-delta@none";
+
+/**
+ * What packing may skip: this epoch's deliveries the model has in full or can
+ * fetch. Of a turn block and of the stable delta only the latest delivery
+ * counts, and it does not while a pending message carries another one: that
+ * one may or may not come to replace it.
+ */
 export function held(ledger: Ledger): Held {
   const once = new Set<string>();
   const turn = new Map<string, string>();
+  let delta: string | null = null;
   for (const e of ledger.entries) {
-    if (e.epoch !== ledger.epoch || !e.retrievable) continue;
+    if (e.epoch !== ledger.epoch) continue;
+    if (e.id === stableDeltaId) {
+      delta = e.retrievable ? (e.key ?? null) : null;
+      continue;
+    }
+    if (!e.retrievable) continue;
     if (e.delivery === "once" && e.key !== undefined) once.add(e.key);
     else if (e.delivery === "turn") turn.set(e.id, e.hash);
   }
+  for (const p of ledger.pending)
+    for (const e of p.entries) {
+      if (e.id === stableDeltaId) {
+        if (e.key !== delta) delta = null;
+      } else if (e.delivery === "turn" && turn.get(e.id) !== e.hash)
+        turn.delete(e.id);
+    }
+  if (delta !== null) once.add(delta);
   return { once, turn };
+}
+
+/**
+ * Whether the model was told of a stable change that it has not been told is
+ * gone (or a pending message may tell it so).
+ */
+export function deltaTold(ledger: Ledger): boolean {
+  const told = (e: LedgerEntry | undefined) =>
+    e !== undefined && e.key !== stableRestoredKey;
+  const ours = (e: LedgerEntry) => e.id === stableDeltaId;
+  return (
+    told(
+      ledger.entries.filter((e) => ours(e) && e.epoch === ledger.epoch).at(-1),
+    ) || ledger.pending.some((p) => told(p.entries.find(ours)))
+  );
 }
 
 export interface TurnInput {
@@ -123,10 +181,8 @@ export interface TurnInput {
   deltaComplete?: boolean;
 }
 
-/** Record one turn's context. A message already recorded (a retry) changes nothing. */
-export function recordTurn(ledger: Ledger, input: TurnInput): Ledger {
-  if (ledger.messages.includes(input.messageId)) return ledger;
-  const fresh = input.delivered.map(
+const entriesOf = (ledger: Ledger, input: TurnInput) =>
+  input.delivered.map(
     (d): LedgerEntry => ({
       id: d.id,
       delivery: d.delivery,
@@ -141,33 +197,111 @@ export function recordTurn(ledger: Ledger, input: TurnInput): Ledger {
       messageId: input.messageId,
     }),
   );
+
+/** Record one turn's context. A message already recorded (a retry) changes nothing. */
+export function recordTurn(ledger: Ledger, input: TurnInput): Ledger {
+  if (ledger.messages.includes(input.messageId)) return ledger;
+  return commitTurn(stageTurn(ledger, input), input.messageId);
+}
+
+/**
+ * A message is on its way: what it carries is pending. Sent again while
+ * pending, the later one counts; one already committed changes nothing.
+ */
+export function stageTurn(ledger: Ledger, input: TurnInput): Ledger {
+  if (ledger.messages.includes(input.messageId)) return ledger;
+  return {
+    ...ledger,
+    pending: [
+      ...ledger.pending.filter((p) => p.messageId !== input.messageId),
+      {
+        messageId: input.messageId,
+        at: input.at,
+        entries: entriesOf(ledger, input),
+        tokens: input.tokens,
+        ...(input.deltaComplete === undefined
+          ? {}
+          : { deltaComplete: input.deltaComplete }),
+      },
+    ],
+  };
+}
+
+/** A pending message's turn started: the context holds what it carried. Not pending: nothing changes. */
+export function commitTurn(ledger: Ledger, messageId: string): Ledger {
+  const turn = ledger.pending.find((p) => p.messageId === messageId);
+  if (!turn) return ledger;
+  // In the epoch it starts in: a compaction before its turn did not take it.
+  const fresh = turn.entries.map((e) => ({ ...e, epoch: ledger.epoch }));
   const replaced = new Set(
     fresh.filter((e) => e.delivery === "turn").map((e) => e.id),
   );
-  const entries = [
-    ...ledger.entries.filter(
-      (e) =>
-        e.epoch === ledger.epoch &&
-        !(e.delivery === "turn" && replaced.has(e.id)),
-    ),
-    ...fresh,
-  ];
   return {
     ...ledger,
-    entries,
-    messages: [...ledger.messages, input.messageId].slice(-RECENT_MESSAGES),
-    used: { ...ledger.used, tokens: ledger.used.tokens + input.tokens },
+    pending: ledger.pending.filter((p) => p !== turn),
+    entries: [
+      ...ledger.entries.filter(
+        (e) =>
+          e.epoch === ledger.epoch &&
+          !(e.delivery === "turn" && replaced.has(e.id)),
+      ),
+      ...fresh,
+    ],
+    messages: [...ledger.messages, messageId].slice(-RECENT_MESSAGES),
+    used: { ...ledger.used, tokens: ledger.used.tokens + turn.tokens },
     turns: ledger.turns + 1,
-    lastTurnAt: input.at,
+    lastTurnAt: later(ledger.lastTurnAt, turn.at),
     recycle:
       ledger.recycle ??
-      (input.deltaComplete === false
-        ? { reason: "drift_overflow", since: input.at }
+      (turn.deltaComplete === false
+        ? { reason: "drift_overflow", since: turn.at }
         : null),
   };
 }
 
-/** A compaction completed: a new epoch; a pending opening becomes active. */
+/**
+ * The model never got this message, or the runtime took it back out of the
+ * context: what it carried is not held. It may be sent again.
+ */
+export function withdrawTurn(ledger: Ledger, messageId: string): Ledger {
+  if (
+    !ledger.messages.includes(messageId) &&
+    !ledger.pending.some((p) => p.messageId === messageId)
+  )
+    return ledger;
+  return {
+    ...ledger,
+    pending: ledger.pending.filter((p) => p.messageId !== messageId),
+    entries: ledger.entries.filter((e) => e.messageId !== messageId),
+    messages: ledger.messages.filter((m) => m !== messageId),
+  };
+}
+
+/** A turn ended: idle time counts from here. */
+export function recordTurnEnd(ledger: Ledger, at: string): Ledger {
+  return { ...ledger, lastTurnAt: later(ledger.lastTurnAt, at) };
+}
+
+const later = (a: string | null, b: string) =>
+  a !== null && !(Date.parse(b) > Date.parse(a)) ? a : b;
+
+/**
+ * The session goes on in another process than the one that wrote the ledger.
+ * What was in flight may or may not have arrived, and a compaction may have
+ * gone unseen: nothing delivered counts as held.
+ */
+export function recordRestart(ledger: Ledger): Ledger {
+  return {
+    ...ledger,
+    pending: [],
+    entries: ledger.entries.map((e) => ({ ...e, retrievable: false })),
+  };
+}
+
+/**
+ * A compaction completed: a new epoch; a pending opening becomes active.
+ * Pending messages were not in the context, so it took nothing of theirs.
+ */
 export function recordCompaction(ledger: Ledger): Ledger {
   return {
     ...ledger,
@@ -184,7 +318,19 @@ export function recordResume(
   surface: Surface,
   supplied: StableSnapshot,
 ): Ledger {
-  return { ...ledger, opening: resumed(surface, ledger.opening, supplied) };
+  const opening = resumed(surface, ledger.opening, supplied);
+  if (opening.active === ledger.opening.active) return { ...ledger, opening };
+  // Deltas told so far were measured against an opening the model no longer has.
+  const ours = (e: LedgerEntry) => e.id !== stableDeltaId;
+  return {
+    ...ledger,
+    opening,
+    entries: ledger.entries.filter(ours),
+    pending: ledger.pending.map((p) => ({
+      ...p,
+      entries: p.entries.filter(ours),
+    })),
+  };
 }
 
 /** Mark a recycle due (the host may also decide one itself). */
@@ -245,7 +391,7 @@ export function deltaBlock(
   const text = render(kept);
   return {
     block: {
-      id: "stable.delta",
+      id: stableDeltaId,
       source: "stable",
       delivery: "once",
       text,
@@ -253,6 +399,18 @@ export function deltaBlock(
       key: `stable-delta@${contentHash(render(lines))}`,
     },
     complete: kept.length === lines.length,
+  };
+}
+
+/** Tells that nothing differs from the opening any more, after a delta said something did. */
+export function restoredBlock(): Block {
+  return {
+    id: stableDeltaId,
+    source: "stable",
+    delivery: "once",
+    text: "= opening",
+    priority: Number.MAX_SAFE_INTEGER - 1,
+    key: stableRestoredKey,
   };
 }
 
@@ -274,6 +432,7 @@ export function ledgerFromJson(json: unknown): Ledger {
   const j = json as LedgerJson;
   return {
     ...j,
+    pending: j.pending ?? [],
     compactAsked: j.compactAsked ?? null,
     recycleFailed: j.recycleFailed ?? null,
     opening: {

@@ -6,6 +6,8 @@ export const contextDefaults = {
     separator: "\n\n",
     /** Turn records kept per conversation (to replay a resend); at least 1. */
     keepTurns: 20,
+    /** How `opening` blocks reach a new session: with the stable ones, or in front of its first message. */
+    openingBlocks: "opening",
   },
   /** `deriveContextBudget` / `windowOf`. */
   budget: {

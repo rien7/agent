@@ -62,6 +62,8 @@ export interface Gathered {
   /** Which source gave each block id. */
   from: Map<string, string>;
   failed: { source: string; error: string }[];
+  /** What each failed source threw. */
+  errors: Map<string, unknown>;
 }
 
 /** Ask every source, in order; failures are collected, not thrown. */
@@ -70,11 +72,17 @@ export async function gather(
   scope: ContextScope,
 ): Promise<Gathered> {
   const results = await Promise.allSettled(sources.map((s) => s.blocks(scope)));
-  const out: Gathered = { blocks: [], from: new Map(), failed: [] };
+  const out: Gathered = {
+    blocks: [],
+    from: new Map(),
+    failed: [],
+    errors: new Map(),
+  };
   results.forEach((r, i) => {
     const source = sources[i] as ContextSource;
     if (r.status === "rejected") {
       out.failed.push({ source: source.id, error: errorText(r.reason) });
+      out.errors.set(source.id, r.reason);
       return;
     }
     for (const b of r.value) {
