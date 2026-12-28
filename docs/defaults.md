@@ -271,6 +271,7 @@ Every value a package uses when an option is not given, by package. Each package
 | `recall` | `true` | Recall over the agent's streams and plugins' resolvers. |
 | `trace` | `true` | The runtime trace as opening context. |
 | `receipts` | `true` | Receipts for writes, so a resumed turn does not do them again. |
+| `refused` | (text, 78 characters) | Why a post was refused: `writesTo` did not let it go there. |
 
 ### `telemetry`: The kit's telemetry (`KitOptions.telemetry`).
 
@@ -367,13 +368,18 @@ Every value a package uses when an option is not given, by package. Each package
 | Key | Default | What |
 | --- | --- | --- |
 | `prefix` | `""` | Before the tools' names. |
-| `notice` | `30` | Turns for an agent contact since a person looked, at which it and the person are told (`Contact.budget.notice`). |
-| `limit` | `60` | Turns since a person looked, at which its conversations wake no more turns until one does (`Contact.budget.limit`). |
-| `member` | `{ id: "contacts", kind: "system", name: "contacts" }` | Who writes the notices. |
 | `kind` | `"chat"` | `Stream.kind` of a conversation it creates. |
+
+### `agentPeers`: The `agent-peers` plugin (`AgentPeersOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `notice` | `30` | Turns for an agent's streams since a person looked, at which the stream is told. |
+| `limit` | `60` | Turns since a person looked, at which its streams wake no more turns until one does. |
+| `agentPerMinute` | `30` | Most turns a minute driven by other agents' messages: a ceiling on cost only. |
+| `member` | `{ id: "agent-peers", kind: "system", name: "agent-peers" }` | Who writes the notices. |
+| `status` | `false` | Whether the agent sees that a peer is working on a reply, or gone. |
 | `checkMs` | `30_000` | How often to look for a person's attention from other processes while something is parked. |
-| `reconnectMs` | `[1_000, 5_000, 30_000, 60_000]` | Waits before a bridge whose `connect` ended is connected again; the last repeats, and a connection that outlived its wait starts over. |
-| `closeMs` | `3_000` | How long closing waits for bridges to stop. |
 
 ### `crew`: The `crew` plugin (`CrewPluginOptions`, `CrewPlugin`).
 
@@ -591,7 +597,7 @@ Every value a package uses when an option is not given, by package. Each package
 | `quietMs` | `2_000` | A person burst ends after this long quiet after its newest item. |
 | `maxWaitMs` | `8_000` | A person burst ends at most this long after its oldest waiting item. |
 | `autoPerHour` | `6` | Most auto wakes in an hour. |
-| `agentPerMinute` | `30` | Most turns a minute driven by other agents' messages: a ceiling on cost only. |
+| `agentPerMinute` | `Number.POSITIVE_INFINITY` | Most turns a minute driven by other agents' messages: no ceiling (the kit's `agentPeers` sets one). |
 | `loopStrikes` | `3` | Wakes in a row with the reader's position unmoved before a stream is parked. |
 | `focus` | `3` | Most streams per turn. |
 | `screenWindowMs` | `30_000` | How long `screen` items gather before they are screened together. |

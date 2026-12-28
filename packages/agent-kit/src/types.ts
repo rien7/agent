@@ -22,6 +22,7 @@ import type {
 import type { ContextSource, Resolver, Trace } from "@rien7/agent-context/core";
 import type {
   AppendInput,
+  Binding,
   EntryBody,
   Inbox,
   InboxEvent,
@@ -29,10 +30,11 @@ import type {
   InboxItem,
   InboxText,
   InboxToolsOptions,
+  PortHooks,
   ReadSpan,
   Stream,
 } from "@rien7/agent-inbox";
-import type { BridgeKv } from "@rien7/agent-inbox/bridges";
+import type { Bridge } from "@rien7/agent-inbox/bridges";
 import type {
   Driver,
   Run,
@@ -328,8 +330,8 @@ export interface PluginContext {
   turn(): TurnScope | null;
   /** Storage of its own, from the host's (`kv` option): the agent's and plugin's names namespace it. */
   kv(name?: string): KeyValue;
-  /** A bridge's own place in its outside platform (`BridgePort.kv`), in the kit's store under `kv/<agent>/bridge/<id>/`. */
-  bridgeKv(id: string): BridgeKv;
+  /** The agent's bridges (`createAgent({ bridges })`); the kit runs their inbound side. */
+  bridges: readonly Bridge[];
   /** Decide again now whether to wake: something `classify` reads changed. */
   poke(): void;
   /** A conversation's stored trace (what its agent did), where the kit keeps contexts; null: none kept. */
@@ -381,8 +383,36 @@ export interface Capabilities {
   resolvers?: readonly Resolver[];
 }
 
-/** What a plugin adds: capabilities, and hooks only code can give. */
-export interface PluginParts extends Capabilities {
+/** What the agent is about to write into a stream with outside chats, for `WritesTo`. */
+export interface OutsidePost {
+  stream: Stream;
+  /** The chats it would be sent to. */
+  to: readonly Binding[];
+  /** One of them reaches people a plugin knows (its contacts), and nobody else. */
+  known(chat: Binding): boolean;
+}
+
+/**
+ * Whom the agent may write to in outside chats. `contacts`: only where every
+ * chat it goes to is known to a plugin (`PluginParts.knows`). `anyone`: no
+ * rule. A function: the host's own.
+ */
+export type WritesTo =
+  | "contacts"
+  | "anyone"
+  | ((post: OutsidePost) => boolean | Promise<boolean>);
+
+/**
+ * What a plugin adds: capabilities, and hooks only code can give.
+ * `identify` and `route` are for what comes in through the agent's bridges:
+ * the first plugin that answers wins, and what none answers is left to the
+ * inbox's own.
+ */
+export interface PluginParts extends Capabilities, PortHooks {
+  /** Whether an outside chat of a stream reaches only people it knows (for `writesTo`). */
+  knows?(stream: Stream, chat: Binding): boolean;
+  /** Most turns a minute driven by other agents' messages; the least of the plugins' holds, and the host's own `wake.agentPerMinute` before it. */
+  agentPerMinute?: number;
   /** Capabilities the host takes from the runtime. */
   owns?: Ownership;
   /** Wake an inbox item as this class; undefined: ask the next plugin, then the default. */
@@ -435,6 +465,10 @@ export interface AssembleSpec {
   inboxTools?: false | { prefix?: string };
   /** What the agent is told about the inbox, over `inboxText(prefix)`. */
   inboxText?: Partial<InboxText>;
+  /** The agent's bridges, for its plugins. */
+  bridges?: readonly Bridge[];
+  /** Whom it may write to in outside chats. Default: `contacts` when it has bridges or a plugin that `knows`, else `anyone`. */
+  writesTo?: WritesTo;
   /** Decide again whether to wake (`ctx.poke`); absent: nothing to do. */
   poke?(): void;
   /** What follows when a post answers entries of other streams. Default: `settleAnswered`. */
@@ -462,6 +496,10 @@ export interface Assembled {
   /** What sessions carry now (the always tools and, with discoverable ones, the catalog tools). */
   tools(): readonly BoundTool[];
   classify(item: InboxItem): WakeClass | undefined;
+  /** The plugins' `identify` and `route`, as one. */
+  hooks: Required<PortHooks>;
+  /** The least of the plugins'; absent: none gave one. */
+  agentPerMinute?: number;
   turnPolicies: readonly TurnPolicy[];
   /** Call any of its tools, discoverable ones too, as the current turn. */
   call(name: string, input: unknown): Promise<CallOutcome>;

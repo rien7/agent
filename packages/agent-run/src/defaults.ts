@@ -27,8 +27,8 @@ export const runDefaults = {
     maxWaitMs: 8_000,
     /** Most auto wakes in an hour. */
     autoPerHour: 6,
-    /** Most turns a minute driven by other agents' messages: a ceiling on cost only. */
-    agentPerMinute: 30,
+    /** Most turns a minute driven by other agents' messages: no ceiling (the kit's `agentPeers` sets one). */
+    agentPerMinute: Number.POSITIVE_INFINITY,
     /** Wakes in a row with the reader's position unmoved before a stream is parked. */
     loopStrikes: 3,
     /** Most streams per turn. */

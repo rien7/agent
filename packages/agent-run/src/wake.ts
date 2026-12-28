@@ -15,7 +15,7 @@
  *   most `agentPerMinute` turns, and neither meet `autoPerHour` nor use it
  *   up. Replying to an agent is optional, so what keeps two agents from
  *   answering each other forever is a budget, not this (the kit's
- *   `contacts`, through `parked`).
+ *   `agentPeers`, through `parked`; it sets `agentPerMinute` too).
  * - Auto items honour quiet hours and at most `autoPerHour` wakes.
  * - Loop guard: a stream woken `loopStrikes` times while the reader's
  *   position there did not move is parked until something new arrives.

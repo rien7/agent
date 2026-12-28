@@ -181,8 +181,10 @@ describe("decide", () => {
     });
   });
 
-  test("the rate floor: at most 30 agent turns a minute; people are neither held nor counted", () => {
-    expect(d.agentPerMinute).toBe(30);
+  test("the rate floor, when one is set: people are neither held nor counted", () => {
+    // No ceiling of the run's own: it is a policy.
+    expect(defaultWakePolicy.agentPerMinute).toBe(Number.POSITIVE_INFINITY);
+    const d = { ...defaultWakePolicy, agentPerMinute: 30 };
     let s = emptyWakeState();
     const t = T0 + 10_000;
     for (let i = 0; i < 30; i++)

@@ -108,7 +108,7 @@ interface AgentPlugin { name: string; requires?: string[]; setup(ctx: PluginCont
 | `kv(name?)` | its own storage, under `kv/<agent>/<plugin>[/<name>]/` in the kit's `store` |
 | `background(name, task)` | idle-time work: the run gives way to a turn (`task(signal)` is aborted) |
 | `toolsChanged()` | read the tool sets again |
-| `bridgeKv(id)` | a bridge's own place (`BridgePort.kv`), under `kv/<agent>/bridge/<id>/` |
+| `bridges` | the agent's bridges; the kit runs their inbound side |
 | `poke()` | decide again whether to wake: something `classify` reads changed |
 | `signal` | aborts at close |
 | `telemetry` | facts about its own work for the kit's telemetry: `point(type, attrs)`, `span(type, name, attrs)` (`point`, `end`), `blob(text)`, `content`. Types get the plugin's name as a prefix. A record goes into the running turn, else the running idle work, else stands alone. Without `KitOptions.telemetry` it does nothing |
@@ -123,20 +123,23 @@ interface AgentPlugin { name: string; requires?: string[]; setup(ctx: PluginCont
 | `owns` | capabilities the host takes from the runtime's context (`memory`, `schedule`) |
 | `classify(item)` | a wake class for an inbox item, or undefined to pass to the next plugin and then the default |
 | `posting(stream, input)` | before an entry the agent writes, by whatever tool: refuse it (`denied`) or give it another body. What others write does not pass here |
+| `identify` / `route` | who wrote on a bridge, and a stream for a new chat, for what comes in through the agent's bridges; the first that answers wins, then the inbox's own |
+| `knows(stream, chat)` | whether an outside chat reaches only people it knows (`writesTo`) |
+| `agentPerMinute` | most turns a minute driven by other agents |
 | `screen` | decides what `classify` marked `screen` (the run's `screen`); one per agent |
 | `observe` | `{ inbox?, run?, tool? }`: they see, they do not steer; a throwing observer is ignored |
 | `start` / `close` | lifecycle |
 
 `requires` names plugins that must be installed with it; a plugin offers an API through its own object (`crew().crew()`, `memory().space()`), not a registry.
 
-Not plugins: bridges (Telegram, Feishu…) belong to the inbox, not to an agent; the host syncs them. `contacts` runs the inbound side of the ones it is given.
+Not plugins: bridges (Telegram, Feishu…). They are given to the agent (`createAgent({ bridges })`), which runs their inbound side; see "Bridges, contacts and other agents".
 
 Ours, each its own entry point (`@rien7/agent/kit/<name>`), so a host pulls in only what it installs (`agent-memory` and `agent-judge` are optional peers):
 
 - `memory({ store?, space?, index?, upkeep? })` gives notes as stable context, `memory_*` tools attributed to the turn, and notes readable by ref. Upkeep is decided by the memory's schedule (`upkeep: false` turns it off):
   - **Hints** (on by default): when the agent goes idle and its notes have health findings, they are written into its own `memory:<agent>` stream by the `memory` system member, mentioning the agent, which wakes it. A hint is not repeated for a day unless a finding is new or the entry note grew. When it went out last is kept in the plugin's kv.
   - **Jobs** (`upkeep.job`): the host's `execute(stage, signal)` edits a staged copy, for example an LLM session with `stageTools(stage)`. The memory verifies it and commits all or nothing. Jobs run as idle work once a local day after `dailyAt` (minutes after midnight in `timeZone`; at most `maxFailures` failed runs a day), and when `memory().upkeep()` is called. Evidence is what the agent's streams said since the last job; `evidence(cursors)` replaces it. A job cut short by a restart is recorded as failed at start.
-- `contacts({ bridges, contacts?, people?, … })` is whom the agent can reach through bridges, by name (see "Contacts").
+- `contacts({ contacts? })` is who the agent knows, on which bridges, and how to reach them by name; `agentPeers({ … })` keeps its conversations with other agents in bounds (see "Bridges, contacts and other agents").
 - `crew({ … })` adds the lead tools and the open-tasks block, and wakes the lead for reports. Each worker is an agent (`ctx.spawn`) in chat mode on its task, with only `task_report` plus its plugins, so it has what any agent has: `approve` for its runtime's requests, observers, background work, the kit's kv and tool policies. Workers do not start workers: `crew` among the worker or profile plugins fails assembly. `crew()` returns the `Crew` for a UI (tasks, `timeline`, `stop`; see "Watching a task" in `run.md`). `activity(task, { actions? })` is what the worker did, from its trace: `{ plan, actions, notes, running, live }`, the runtime's own tools included; live while it runs, then as kept in the kit's store (none with contexts in memory). Live tool calls come through `calls.onEvent`, with the worker's id as `turn.agent`. Plugins read a conversation's stored trace with `ctx.trace(conversation)` (`readTrace` in `@rien7/agent/context`). Options:
 
   | Option | What it changes |
@@ -163,31 +166,49 @@ Always on, and configurable:
 - recall over the agent's streams plus every plugin's resolvers (`recall: false`);
 - the runtime trace (`trace: false`).
 
-## Contacts
+## Bridges, contacts and other agents
 
-`contacts({ bridges, contacts })` (`/contacts`) keeps whom the agent can reach through bridges, and holds the rules for talking with other agents (`bridges.md`, decisions 9 and 12).
+Three pieces, each with one question (`bridges.md`, "Boundaries"):
 
 ```ts
-contacts({
+createAgent({
   bridges: [bridge],
-  contacts: [{ name, description, kind: "person" | "agent", bridge, target?, peer?, member?, trust?, budget?, status? }],
-  people?, note?, text?, prefix?, onError?, …
+  plugins: [
+    contacts({ contacts: [{ name, description, kind: "person" | "agent", identities: [{ bridge, id }], reach?: { bridge, target?, peer? } }] }),
+    agentPeers({ notice?, limit?, levels?, agentPerMinute?, note?, status? }),
+  ],
 })
 ```
 
-- **A contact** is reached at a chat that exists (`target`), by starting one (`peer`, for a bridge with `open`), or both. `member` is the id the bridge names as the author of their messages (default the contact's name), and `kind` holds whatever the bridge says. In the chat of a contact that is an agent, nobody the bridge names is a person except those in `people`: the other side cannot restart its own budget. More contacts are kept in the agent's storage with `save` and `remove` on the plugin's value; those given in code cannot be changed there. The agent has no tool to change its contacts.
-- **By name.** `contact_list` lists them, `contact_send({ contact, text, new?, title? })` writes in the latest conversation with one, or starts one. An answer is a message in that conversation; from there the inbox tools work as anywhere.
-- **Nobody else.** What the agent writes into a stream bound to an outside chat is refused (`denied`) unless every chat it is bound to is a contact's: the contact's `target`, one opened with them, or one they started where they are the only one on the other side. This holds for every tool, and for people too: someone who talks to the agent through a bridge must be a contact to be answered. Streams bound to nothing are not concerned.
-- **`trust`** is the host's word. The agent sees it in the list, and a tool policy can read it (`book.of(turn.stream)?.trust`). The plugin gives it no meaning.
-- **`people`** are members of every conversation created here. A person's attention counts only in streams they are a member of, so without them a conversation with an agent stays parked at its limit.
+**Bridges** (`createAgent({ bridges, bridging?, writesTo? })`): how it is connected.
 
-With a contact that is an agent:
+- While the agent runs, each bridge with `connect` is kept connected (`runBridges` of `@rien7/agent/inbox/bridges`), with its place in the kit's store under `kv/<agent>/bridge/<id>/`. `bridging` is `{ reconnectMs?, closeMs?, onError? }`.
+- `agent.sync({ limit? })` sends what is due through them. When is the host's choice: after a turn, or on a timer.
+- What comes in is asked of the plugins' `identify` and `route` first, then of the inbox's own. A stranger's new chat therefore goes to the host's `route`, and is passed over without one.
+- **`writesTo`: whom the agent may write to in outside chats.**
+  - `"contacts"` (the default with `bridges` or `contacts`): only where every chat an entry goes to is known to a plugin (`knows`). Anything else is refused (`denied`), whatever tool wrote it. Streams bound to nothing are not concerned. An agent with bridges and no contacts writes to nobody outside until the host says otherwise.
+  - `"anyone"`: no rule.
+  - `({ stream, to, known }) => boolean`: the host's own.
 
-- **Budget.** The agent's turns for their conversations are counted since a person last showed attention in one of them: wrote there, or read on (`seen` moved). At `budget.notice` (default 30) an event by the `contacts` system member says so in the stream. At `budget.limit` (default 60) the conversations are parked: they wake no turn, and are not told during one, until a person shows attention; an event says that too. The count is kept in the store. Attention is heard live, and looked for in the record at start, after each turn, and every `checkMs` while something is parked (what other processes did). A follow-up turn counts, a resend does not. `usage(name)` gives the count for a UI.
+**`contacts({ contacts?, prefix?, kind? })`** (`/contacts`): who someone is and how to reach them.
+
+- **A contact is one member**, whose id is the contact's `name`. `identities` are what they are called on each bridge; whichever they write from, they are that member, with the contact's `kind` and name whatever the platform says. The owner is a contact like any other; `identities: []` is for someone met only in the record. When the inbox already has a member for them, give the contact that id as its name.
+- **A stranger** is an identity no contact lists. It stays what the platform calls it. If that is a contact's name or the agent's own id, the bridge's id goes before it (`<bridge>:<id>`), so nobody passes for a member. Levels of trust are the host's policies, by member.
+- In the chat of a contact that is an agent, a stranger the bridge calls a person is taken for an agent: the other side cannot restart its own budget.
+- **Chats.** A chat given in `reach.target` has its stream from the start. One a contact begins gets a stream (`contact:<bridge>:<chat>`). A chat is a contact's when it was given or opened with them, or when everyone in its stream is a contact; so a chat they began is not written to once a stranger is in it.
+- **By name.** `contact_list` lists them. `contact_send({ contact, text, new?, title? })` writes in the latest conversation with one, or opens one (`reach.peer`, for a bridge with `open`). An answer is a message in that conversation; from there the inbox tools work as anywhere.
+- More contacts are kept in the agent's storage with `save` and `remove` on the plugin's value; those given in code cannot be changed there. The agent has no tool to change its contacts. `of(stream)` says whose conversation it is.
+- A host that runs its bridges itself passes the value's `identify` and `route` on.
+
+**`agentPeers({ … })`** (`/agent-peers`): what keeps conversations with other agents in bounds. It is not installed by itself. It looks at streams with an outside chat where another member is an agent, so it needs no contacts.
+
+- **Budget.** The agent's turns for a peer's streams are counted per member since a person last showed attention in one of them: wrote there, or read on (`seen` moved). At `notice` (30) an event by the `agent-peers` system member says so in the stream. At `limit` (60) the peer's streams are parked: they wake no turn, and are not told during one, until a person shows attention; an event says that too. `levels: { <member>: { notice?, limit? } }` sets others for some. A follow-up turn counts, a resend does not.
+- **Attention** counts from people who are members of the stream. The host makes them members, or calls `attention(member)` when a person looked somewhere the record does not show. Without either, a parked conversation stays parked. It is heard live, and looked for in the record at start, after each turn, and every `checkMs` while something is parked (what other processes did).
+- Without `contacts`, a person is whoever the bridge says is one. An agent on the other side that names people of its own can restart its budget; the host's `identify` can prevent that.
+- **Rate.** At most `agentPerMinute` (30) turns a minute driven by agents. The host's own `wake.agentPerMinute` goes first.
 - **The note.** The first message the agent opens a conversation with starts with `inboxDefaults.agents.note` (`note` replaces it, `null` leaves it out). It is part of that message in the record too.
-- **Status** (`status: true` on a contact, default off): while they work on a reply or are gone, the agent's context says so, in conversations where they are the only one on the other side.
-
-**Bridges.** While the agent runs, each bridge with `connect` is connected, and again when it ends (after 1 s, 5 s, 30 s, then every minute). Its place is in the kit's store. Sending is still `inbox.sync(bridges)`, by the host.
+- **Status** (`status`, off): while a peer works on a reply or is gone, the agent's context says so, where it is the only one on the other side.
+- `usage(member)` gives the count for a UI.
 
 ## Instructions and skills
 
