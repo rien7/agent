@@ -15,6 +15,13 @@
  *   spans with `origin: "runtime"`; a kit tool the runtime calls by the
  *   same id is one span, and one it calls under another name (an MCP host
  *   tool) is nested in the runtime's span.
+ * - A sub-agent of the runtime's (the driver's `subagent` events) is an
+ *   `agent` span in the tool call that started it (else the turn), from
+ *   its task's start to its end; its tool calls and words are in it. One
+ *   seen without a task ends with the turn.
+ * - Each usage report is a `usage` point where it happened (a sub-agent's
+ *   that is a session of its own goes in that sub-agent's span): what grew,
+ *   not which call it was.
  *
  * Content follows the recorder's level: `none` keeps facts; `masked` adds
  * masked inputs, one-line summaries and notes; `full` adds texts as blobs
@@ -27,6 +34,7 @@ import type {
   DriverEvent,
   Run,
   RunEvent,
+  SubagentEvent,
   Tokens,
   Turn,
 } from "@rien7/agent-run";
@@ -75,22 +83,30 @@ export interface AgentWatch {
   plugin(name: string): PluginTelemetry;
 }
 
-const tokens = (t: Tokens | undefined): Attrs =>
+const tokens = (t: Tokens | undefined, prefix = "tokens"): Attrs =>
   t
     ? {
-        "tokens.input": t.input,
-        "tokens.output": t.output,
+        [`${prefix}.input`]: t.input,
+        [`${prefix}.output`]: t.output,
         ...(t.reasoning === undefined
           ? {}
-          : { "tokens.reasoning": t.reasoning }),
+          : { [`${prefix}.reasoning`]: t.reasoning }),
         ...(t.cacheRead === undefined
           ? {}
-          : { "tokens.cacheRead": t.cacheRead }),
+          : { [`${prefix}.cacheRead`]: t.cacheRead }),
         ...(t.cacheWrite === undefined
           ? {}
-          : { "tokens.cacheWrite": t.cacheWrite }),
+          : { [`${prefix}.cacheWrite`]: t.cacheWrite }),
       }
     : {};
+
+const agentStatus = (
+  status: Extract<SubagentEvent, { kind: "ended" }>["status"],
+): SpanStatus =>
+  status === "completed" ? "ok" : status === "stopped" ? "aborted" : "error";
+
+/** Sub-agents followed at once; past it the oldest is let go. */
+const SUBAGENTS = 200;
 
 const factsOf = (f: Facts | undefined): Attrs => {
   if (!f) return {};
@@ -186,6 +202,21 @@ export function watchAgent(
   let text = "";
   let surfaceSeen = "";
   const known = new Map<string, SurfaceTool>();
+  /** Sub-agents by name: their span, their words since their last tool call, whether a task started them. */
+  const agents = new Map<
+    string,
+    {
+      ref: SpanRef;
+      text: string;
+      ended: boolean;
+      task: boolean;
+      /** Facts learned after its span began (its model, a late start): they go on the end. */
+      extra: Record<string, Value>;
+    }
+  >();
+  /** Sub-agents' open tool calls, by `<agent>\u0000<call>`. */
+  const subCalls = new Map<string, { ref: SpanRef; agent: string }>();
+  const subKey = (agent: string, call: string) => `${agent}\u0000${call}`;
 
   const here = (): SpanRef | null => turn?.ref ?? background;
   const remember = (id: string, ref: SpanRef) => {
@@ -448,6 +479,165 @@ export function watchAgent(
     }
   }
 
+  /** A sub-agent's words so far, as one point in its span. */
+  function subSaid(a: { ref: SpanRef; text: string }, at?: string) {
+    if (!a.text) return;
+    const words = a.text;
+    a.text = "";
+    point(
+      "text",
+      {
+        chars: words.length,
+        ...(full ? blobAttr("text", maskTokens(words)) : {}),
+      },
+      at,
+      a.ref,
+    );
+  }
+
+  function endAgent(
+    name: string,
+    status: SpanStatus,
+    attrs: Attrs = {},
+    at?: string,
+  ) {
+    const a = agents.get(name);
+    if (!a || a.ended) return;
+    subSaid(a, at);
+    for (const [k, c] of subCalls)
+      if (c.agent === name) {
+        t.end(c.ref, { status: "aborted", ...(at ? { at } : {}) });
+        subCalls.delete(k);
+      }
+    a.ended = true;
+    t.end(a.ref, {
+      status,
+      ...(at ? { at } : {}),
+      attrs: { ...a.extra, ...attrs },
+    });
+  }
+
+  function subagent(e: Extract<DriverEvent, { kind: "subagent" }>) {
+    const ev = e.event;
+    const at = new Date(ev.at).toISOString();
+    const had = agents.get(e.agent);
+    const live = had && !had.ended ? had : undefined;
+    const startedFacts = (s: Extract<SubagentEvent, { kind: "started" }>) => ({
+      ...(s.type ? { type: s.type } : {}),
+      ...(s.model ? { model: s.model } : {}),
+      ...(masked && s.title ? { title: maskTokens(s.title) } : {}),
+    });
+    const open = (facts: Record<string, Value>, task: boolean) => {
+      const parent =
+        (e.call
+          ? e.parent
+            ? subCalls.get(subKey(e.parent, e.call))?.ref
+            : calls.get(e.call)?.ref
+          : undefined) ??
+        (e.parent
+          ? (() => {
+              const p = agents.get(e.parent);
+              return p && !p.ended ? p.ref : undefined;
+            })()
+          : undefined) ??
+        here();
+      const ref = t.begin({
+        type: spanTypes.agent,
+        name: typeof facts.type === "string" ? facts.type : "agent",
+        agent,
+        parent,
+        at,
+        ...(had ? { links: [had.ref] } : {}),
+        attrs: {
+          subagent: e.agent,
+          ...(e.call ? { call: e.call } : {}),
+          ...(e.parent ? { parentAgent: e.parent } : {}),
+          ...facts,
+        },
+      });
+      const a = {
+        ref,
+        text: "",
+        ended: false,
+        task,
+        extra: {} as Record<string, Value>,
+      };
+      agents.delete(e.agent);
+      agents.set(e.agent, a);
+      if (agents.size > SUBAGENTS) {
+        const oldest = agents.keys().next().value as string;
+        endAgent(oldest, "aborted");
+        agents.delete(oldest);
+      }
+      return a;
+    };
+    if (ev.kind === "started") {
+      if (live) {
+        // Seen before its task said so: what the start says goes on the end.
+        live.task = true;
+        Object.assign(live.extra, startedFacts(ev));
+      } else open(startedFacts(ev), true);
+      return;
+    }
+    if (ev.kind === "ended") {
+      endAgent(
+        e.agent,
+        agentStatus(ev.status),
+        {
+          state: ev.status,
+          ...(masked && ev.summary ? { summary: maskTokens(ev.summary) } : {}),
+        },
+        at,
+      );
+      return;
+    }
+    const a = live ?? open({}, false);
+    switch (ev.kind) {
+      case "tool_started": {
+        subSaid(a, at);
+        const input = ev.input === undefined ? undefined : maskTokens(ev.input);
+        const ref = t.begin({
+          type: spanTypes.tool,
+          name: ev.tool,
+          agent,
+          parent: a.ref,
+          at,
+          attrs: {
+            call: ev.callId,
+            origin: "runtime",
+            subagent: e.agent,
+            ...(input === undefined ? {} : { inputHash: blobId(input) }),
+            ...(masked && input !== undefined ? { input } : {}),
+          },
+        });
+        subCalls.set(subKey(e.agent, ev.callId), { ref, agent: e.agent });
+        return;
+      }
+      case "tool_ended": {
+        const k = subKey(e.agent, ev.callId);
+        const c = subCalls.get(k);
+        if (!c) return;
+        subCalls.delete(k);
+        t.end(c.ref, {
+          status: ev.failed ? "error" : "ok",
+          at,
+          attrs: { failed: ev.failed },
+        });
+        return;
+      }
+      case "text":
+        a.text += ev.text;
+        return;
+      case "model":
+        a.extra.model = ev.model;
+        return;
+      case "turn_ended":
+        subSaid(a, at);
+        point("turn_ended", { outcome: ev.outcome }, at, a.ref);
+        return;
+    }
+  }
+
   function begin(tn: Turn) {
     const prior = turns.get(tn.id);
     const parent = tn.parent ? turns.get(tn.parent) : undefined;
@@ -512,6 +702,10 @@ export function watchAgent(
               t.end(c.ref, { status: "aborted" });
               calls.delete(id);
             }
+          // A sub-agent no task started ends with the turn; one a task started ends with its task.
+          for (const [name, a] of agents)
+            if (!a.ended && !a.task && a.ref.trace === ref.trace)
+              endAgent(name, "aborted");
           t.end(ref, {
             status: turnStatus(end.outcome),
             ...(end.outcome === "completed"
@@ -555,9 +749,21 @@ export function watchAgent(
             ...(masked && e.summary ? { summary: maskTokens(e.summary) } : {}),
           });
           return;
-        case "usage":
-          if (!e.turn) point("usage", tokens(e.tokens));
+        case "usage": {
+          // Where it happened: a sub-agent session's in its span.
+          const a = e.session ? agents.get(e.session) : undefined;
+          point(
+            "usage",
+            {
+              ...(e.session ? { session: e.session } : {}),
+              ...tokens(e.tokens),
+              ...tokens(e.unattributed, "unattributed"),
+            },
+            undefined,
+            a && !a.ended ? a.ref : here(),
+          );
           return;
+        }
         case "parked":
           point("parked", { streams: e.streams }, undefined, null);
           return;
@@ -721,6 +927,10 @@ export function watchAgent(
       contextPoint(e, background);
     },
     driver(e) {
+      if (e.kind === "subagent") {
+        subagent(e);
+        return;
+      }
       if (e.kind !== "model") return;
       // When the call began, as the runtime says; else counted back from now.
       const start = new Date(e.startedAt ?? Date.now() - (e.ms ?? 0));

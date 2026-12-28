@@ -634,6 +634,8 @@ describe("engine: observe", () => {
     host
       .sink("s1")
       .record({ kind: "tool_started", at: "t", callId: "x", tool: "Read" });
+    // Told as the runtime said it, before the trace is stored: in order with the runtime's other events.
+    expect(events.at(-1)).toMatchObject({ kind: "recorded" });
     await settle();
     expect(events.at(-1)).toMatchObject({
       kind: "recorded",

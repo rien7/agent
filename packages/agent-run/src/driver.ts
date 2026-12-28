@@ -2,7 +2,8 @@
  * The driver port: the few things a run needs from the runtime session of
  * its conversation. The context engine opens, resumes and recycles that
  * session; the driver follows whichever is current (`bind`) and reports
- * what the runtime says, root agent only.
+ * what the runtime says: the root agent's facts, and (for observers) what
+ * its sub-agents did.
  *
  * Every driver must pass `driverContract` (`/testkit`).
  */
@@ -16,6 +17,36 @@ export interface Tokens {
   cacheRead?: number;
   cacheWrite?: number;
 }
+
+/** One thing a sub-agent did. Times are epoch milliseconds. */
+export type SubagentEvent =
+  /** It started, or took up work again: its kind, its task's title, its model, as the runtime says. */
+  | {
+      kind: "started";
+      at: number;
+      type?: string;
+      title?: string;
+      model?: string;
+    }
+  /** Its task settled. */
+  | {
+      kind: "ended";
+      at: number;
+      status: "completed" | "failed" | "stopped";
+      summary?: string;
+    }
+  | {
+      kind: "tool_started";
+      at: number;
+      callId: string;
+      tool: string;
+      input?: string;
+    }
+  | { kind: "tool_ended"; at: number; callId: string; failed: boolean }
+  | { kind: "text"; at: number; text: string }
+  | { kind: "model"; at: number; model: string }
+  /** A turn of its own ended (a sub-agent that is a session of its own). */
+  | { kind: "turn_ended"; at: number; outcome: string };
 
 export type DriverEvent =
   /** Anything the root agent did: text, a tool call, usage. Keeps the watchdog quiet. */
@@ -35,8 +66,23 @@ export type DriverEvent =
   /**
    * What the session has used: a running total since it was opened here.
    * `session` tells totals of different sessions apart (each counts from 0).
+   * `own`: the root agent's own part, when `tokens` covers more (sub-agents
+   * the runtime does not attribute one by one); also a running total.
    */
-  | { kind: "usage"; tokens: Tokens; session?: string }
+  | { kind: "usage"; tokens: Tokens; session?: string; own?: Tokens }
+  /**
+   * What a sub-agent of the root agent did, for observers (the run takes it
+   * as activity). `agent` names it for as long as it lives: a child
+   * session's id, or its path in the session. `call` is the tool call that
+   * started it, made by `parent` (another sub-agent; absent: the root).
+   */
+  | {
+      kind: "subagent";
+      agent: string;
+      call?: string;
+      parent?: string;
+      event: SubagentEvent;
+    }
   /**
    * One model call of the root agent, when the runtime reports calls one by
    * one (optional: a runtime that only reports running totals sends none).

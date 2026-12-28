@@ -564,6 +564,155 @@ describe("kit telemetry", () => {
     expect(flushed).toBe(1);
   });
 
+  test("sub-agents are spans in the call that started them, with their calls, words and usage; each usage report is a point", async () => {
+    const r = await rig();
+    await r.inbox.append(
+      "chat",
+      { author: "p", body: { text: "x" } },
+      { basis: null },
+    );
+    await until(() => r.agent.run.current()?.state === "active", "turn");
+    const c = r.conv();
+    if (!c) throw new Error("no conversation");
+    const session = c.host.opens.at(-1)?.session as string;
+    const rec = c.host.sink(session);
+    const now = Date.now();
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const sub = (
+      agent: string,
+      event: Record<string, unknown>,
+      via: { call?: string; parent?: string } = {},
+    ) => c.driver.emit({ kind: "subagent", agent, ...via, event } as never);
+    // A sub-agent in the same session, started by the runtime's own call.
+    rec.record({
+      kind: "tool_started",
+      at: iso(now),
+      callId: "call-1",
+      tool: "Agent",
+    });
+    sub(
+      "call-1",
+      {
+        kind: "started",
+        at: now + 1,
+        type: "general-purpose",
+        title: "look around",
+      },
+      { call: "call-1" },
+    );
+    sub("call-1", { kind: "model", at: now + 2, model: "m-small" });
+    sub("call-1", {
+      kind: "tool_started",
+      at: now + 3,
+      callId: "b1",
+      tool: "Bash",
+      input: "ls",
+    });
+    sub("call-1", {
+      kind: "tool_ended",
+      at: now + 4,
+      callId: "b1",
+      failed: true,
+    });
+    sub("call-1", { kind: "text", at: now + 5, text: "found" });
+    sub(
+      "call-1",
+      { kind: "ended", at: now + 6, status: "completed", summary: "two" },
+      { call: "call-1" },
+    );
+    rec.record({
+      kind: "tool_ended",
+      at: iso(now + 7),
+      callId: "call-1",
+      failed: false,
+    });
+    // A sub-agent that is a session of its own: its usage goes in its span.
+    sub(
+      "c1",
+      { kind: "started", at: now + 8, type: "subAgent" },
+      { call: "item-7" },
+    );
+    c.driver.emit({
+      kind: "usage",
+      session: "c1",
+      tokens: { input: 50, output: 1 },
+    });
+    sub("c1", { kind: "turn_ended", at: now + 9, outcome: "completed" });
+    // One no task started ends with the turn.
+    sub("z", { kind: "text", at: now + 10, text: "hm" });
+    // The root's report: what no agent's own count covers comes with it.
+    c.driver.emit({
+      kind: "usage",
+      session,
+      tokens: { input: 300, output: 9 },
+      own: { input: 200, output: 7 },
+    });
+    c.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => r.agent.run.current() === null, "idle");
+    await settle(r.sink, r.telemetry);
+    const { root } = await turnTree(r.sink);
+
+    const agentCall = root.children.find((k) => k.name === "Agent");
+    const claude = agentCall?.children[0];
+    expect(claude).toMatchObject({
+      type: "agent",
+      name: "general-purpose",
+      status: "ok",
+      start: iso(now + 1),
+      end: iso(now + 6),
+    });
+    expect(claude?.attrs).toMatchObject({
+      subagent: "call-1",
+      call: "call-1",
+      type: "general-purpose",
+      model: "m-small",
+      state: "completed",
+    });
+    // Content stays out at `none`.
+    expect(claude?.attrs).not.toHaveProperty("title");
+    expect(claude?.attrs).not.toHaveProperty("summary");
+    expect(claude?.children[0]).toMatchObject({
+      type: "tool",
+      name: "Bash",
+      status: "error",
+      attrs: { origin: "runtime", subagent: "call-1", failed: true },
+    });
+    expect(pointsOf(claude as SpanNode, "text").map((p) => p.attrs)).toEqual([
+      { chars: 5 },
+    ]);
+
+    const codex = root.children.find((k) => k.attrs.subagent === "c1");
+    expect(codex).toMatchObject({ type: "agent", name: "subAgent" });
+    expect(codex?.end).toBeUndefined();
+    expect(pointsOf(codex as SpanNode, "usage")[0]?.attrs).toEqual({
+      session: "c1",
+      "tokens.input": 50,
+      "tokens.output": 1,
+    });
+    expect(pointsOf(codex as SpanNode, "turn_ended")[0]?.attrs).toEqual({
+      outcome: "completed",
+    });
+
+    const loose = root.children.find((k) => k.attrs.subagent === "z");
+    expect(loose).toMatchObject({
+      type: "agent",
+      name: "agent",
+      status: "aborted",
+    });
+    expect(pointsOf(loose as SpanNode, "text")).toHaveLength(1);
+
+    expect(pointsOf(root, "usage").map((p) => p.attrs)).toEqual([
+      {
+        session,
+        "tokens.input": 300,
+        "tokens.output": 9,
+        "unattributed.input": 100,
+        "unattributed.output": 2,
+      },
+    ]);
+    await r.agent.close();
+  });
+
   test("a kit tool nests in a runtime call only under the runtime's prefix for its name", () => {
     expect(hostsName("mcp__kit__save", "save")).toBe(true);
     expect(hostsName("kit-save", "save")).toBe(true);

@@ -551,6 +551,9 @@ export function createContext(options: ContextOptions): ContextEngine {
   function sink(conversation: string, session: string): SessionSink {
     return {
       record: (event) => {
+        // Told as it happens, in the order the runtime said it: an observer
+        // reading this beside the runtime's other events sees them in turn.
+        tellRecorded(conversation, session, event);
         void lock(`trace/${conversation}`, async () => {
           const st = await load(conversation);
           if (st && st.session !== session) return;
@@ -577,7 +580,7 @@ export function createContext(options: ContextOptions): ContextEngine {
     return traceSession(cached ?? openTrace(c, session), session);
   }
 
-  async function applyRecord(c: string, session: string, event: TraceEvent) {
+  function tellRecorded(c: string, session: string, event: TraceEvent) {
     tell(() => ({
       kind: "recorded",
       at: now(),
@@ -585,6 +588,9 @@ export function createContext(options: ContextOptions): ContextEngine {
       session,
       event,
     }));
+  }
+
+  async function applyRecord(c: string, session: string, event: TraceEvent) {
     const next = applyTrace(await loadTrace(c, session), event);
     traces.set(c, next);
     if (event.kind !== "text") await store.put(key.trace(c), next);
@@ -1114,6 +1120,7 @@ export function createContext(options: ContextOptions): ContextEngine {
     record: (conversation, event) =>
       lock(`trace/${conversation}`, async () => {
         const st = await load(conversation);
+        tellRecorded(conversation, st?.session ?? "", event);
         await applyRecord(conversation, st?.session ?? "", event);
       }),
 

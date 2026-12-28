@@ -501,6 +501,35 @@ describe("otlp", () => {
     expect(errors.map((e) => (e as Error).message)).toEqual(["collector down"]);
   });
 
+  test("a sub-agent span is invoke_agent with its kind and model", async () => {
+    const { sent, t } = await run();
+    const turn = t.begin({ type: "turn", name: "t", agent: "helper" });
+    const sub = t.begin({
+      type: "agent",
+      name: "general-purpose",
+      agent: "helper",
+      parent: turn,
+      attrs: { subagent: "call-1", model: "m-small" },
+    });
+    t.end(sub);
+    t.end(turn);
+    await t.flush();
+    const spans = sent.flatMap(
+      (r) => r.resourceSpans[0]?.scopeSpans[0]?.spans ?? [],
+    );
+    const s = spans.find((x) => x.name === "invoke_agent general-purpose");
+    const attr = (key: string) =>
+      s?.attributes.find((a) => a.key === key)?.value;
+    expect(attr("gen_ai.operation.name")).toEqual({
+      stringValue: "invoke_agent",
+    });
+    expect(attr("gen_ai.agent.name")).toEqual({
+      stringValue: "general-purpose",
+    });
+    expect(attr("gen_ai.request.model")).toEqual({ stringValue: "m-small" });
+    expect(s?.parentSpanId).toBe(turn.span);
+  });
+
   test("a point after its span was sent goes as its child", async () => {
     const { sent, t } = await run();
     const span = t.begin({ type: "turn", name: "t" });

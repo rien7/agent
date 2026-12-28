@@ -48,13 +48,14 @@ The default ids are random hex: 32 characters for traces, 16 for spans and point
 
 ### OTLP
 
-Every fact is sent as `agent.<key>`. Objects and mixed arrays are sent as JSON text. The kit's three main span types also carry the GenAI conventions' names. Those conventions are still in development, so only their stable core is used:
+Every fact is sent as `agent.<key>`. Objects and mixed arrays are sent as JSON text. The kit's main span types also carry the GenAI conventions' names. Those conventions are still in development, so only their stable core is used:
 
 | type | span name | also |
 | --- | --- | --- |
 | `turn` | `invoke_agent <agent>` | `gen_ai.operation.name`, `gen_ai.agent.name`, `gen_ai.conversation.id`, `gen_ai.usage.input_tokens` / `output_tokens` |
 | `model` | `chat <model>` (kind client) | `gen_ai.request.model`, `gen_ai.provider.name`, `gen_ai.response.finish_reasons`, usage |
 | `tool` | `execute_tool <tool>` | `gen_ai.tool.name`, `gen_ai.tool.call.id` |
+| `agent` (a sub-agent) | `invoke_agent <its kind>` | `gen_ai.operation.name`, `gen_ai.agent.name` (its kind), `gen_ai.request.model` |
 
 An `error` or `aborted` span has status code 2 and `error.type` (the tool's outcome code, or the status).
 
@@ -74,6 +75,8 @@ An `error` or `aborted` span has status code 2 and `error.type` (the tool's outc
 | a kit tool call | `tool` span, `origin: "kit"` | `call`, `parentCall`, `effect`, `from` (who gave it), `exposure`, `title`, `inputHash`; at the end `outcome`, `retry`, `issues` (paths), `policy` (that denied or held it), `asked` (what the ask answered), `chars`, `maxChars`, `ms`, `facts.*` (the tool's own); `input`, `detail`, `summary` from `masked`; `output` at `full` |
 | the runtime's own tool call | `tool` span, `origin: "runtime"` | `call`, `session`, `inputHash`, `failed`; `input` (token-masked) from `masked`. A kit tool the runtime calls by the same id is one span; one it calls under its own prefix for the name (an MCP host tool: `mcp__kit__save` for `save`, not `autosave`) is nested in it |
 | the runtime's words | `text` | `chars`; the text at `full` |
+| a sub-agent of the runtime's | `agent` span in the tool call that started it (else the turn), from its task's start to its end | `subagent` (its name: a child session's id, or its path in the session), `call`, `parentAgent`, `type` (its kind), `model`; at the end `state`; `title` and `summary` from `masked`. In it: its tool calls (`tool` spans, `origin: "runtime"`, `subagent`), its words (`text`), its turns' ends (`turn_ended`, a sub-agent that is a session of its own), its usage. One seen without a task ends with the turn (`aborted`); a later one under the same name links to the one before |
+| each usage report | `usage` (in the sub-agent's span when its session is a sub-agent's) | `session`, what grew (`tokens.*`), and `unattributed.*`: the part no agent's own count covers, when the runtime says what the root's own part is. Where it happened, not which call it was |
 | its todo list | `plan` | `steps`, `open`; the items from `masked` |
 | notices, stalls, recoveries, approvals, background tasks, errors | `notice`, `stalled`, `recovered`, `approval`, `task`, `error` | as the run reports them |
 | a plugin's own facts | `<plugin>.<type>` | the plugin's |
@@ -88,7 +91,7 @@ An `error` or `aborted` span has status code 2 and `error.type` (the tool's outc
 | the tools a session carries, on assembly and whenever they change | `tools` point: `count`, `always`, `schemaChars` (schemas and descriptions carried), and per tool `name`, `from`, `exposure`, `effect`, `schemaChars`, `descriptionChars`, `idempotent`, `external`, `dispatches` |
 | an idle decision on a tick that did something, a recycle by the host | `context.decided` (with `context.opened` or `context.open_failed`) |
 | recall syncs | `context.synced` (`upserted`, `removed`) in the last turn's trace; `context.sync_failed` |
-| usage between turns | `usage` |
+| usage between turns | `usage`, on its own |
 | screenings, parked streams | `screened`, `parked` |
 
 **Tools tell their own facts.** `Tool.observe(input, result)` (`@rien7/agent-tools`) returns facts about a finished call: ids, keys, counts, versions, never the content. They arrive as `ToolEvent.facts` and are recorded as `facts.<key>`. The packages' tools give them:
@@ -115,7 +118,8 @@ An `error` or `aborted` span has status code 2 and `error.type` (the tool's outc
 | --- | --- |
 | `@rien7/agent-tools` | `Tool.observe`, and `ToolEvent.ended` with `retry`, `issues`, `policy`, `asked`, `maxChars`, `facts` |
 | `@rien7/agent-context` | `ContextOptions.observe` and `ContextEvent`: `opened`, `open_failed`, `resumed`, `sent`, `decided`, `compacted`, `synced`, `sync_failed`, `recorded` (the runtime's events as the trace records them) |
-| `@rien7/agent-run` | the driver's optional `model` event: one model call's `model`, `provider`, `tokens`, `ms`, `stop`, `error`, `output` |
+| `@rien7/agent-run` | the driver's optional `model` event: one model call's `model`, `provider`, `tokens`, `startedAt`, `ms`, `stop`, `error`, `output`; its optional `subagent` event (`SubagentEvent`: `started`, `ended`, `tool_started`, `tool_ended`, `text`, `model`, `turn_ended`); `usage`'s `own`, and the run's `usage` with `session` and `unattributed` |
+| `@rien7/agent-oar` | `subagent` events from oar's records (`subagentEvents`): a task names its sub-agent (`childSessionId`, `childAgentPath`), its own records follow; `usage`'s `own` from oar's `tokens` beside its `total` |
 | `@rien7/agent-pi` | `model` events, one per answer of the model (`modelCall`) |
 | `@rien7/agent-kit` | `KitOptions.telemetry`, the mapping (`telemetry.ts`), `ctx.telemetry`, `connectMcp`'s `onEvent` (`McpEvent`) |
 | `@rien7/agent-telemetry` | the events, the recorder, the sinks, `tree`, OTLP |
@@ -127,3 +131,5 @@ The packages under the kit do not depend on telemetry. Each one exposes its own 
 - Exact token counts per block: placed blocks carry the engine's estimate.
 - What the runtime itself sends the model beyond the context (its system prompt, the transcript): that is the runtime's record. `context.sent` is what the engine sent.
 - A link from a lead's turn to its workers' traces: `crew.worker` names the worker's agent and conversation, and their traces are found by those.
+- A sub-agent's own tokens where the runtime does not attribute them (claude: only the turn's `unattributed`); its words where the runtime does not report them (claude's come back as the starting call's result); anything of a runtime that shows only its root (oar's `opaque` tier).
+- A sub-agent span in the call that started it when that call's id is not the task's (it is then in the turn, with `call`).

@@ -9,6 +9,7 @@
  * | `turn` | `invoke_agent <agent>` | `invoke_agent` | `gen_ai.agent.name`, `gen_ai.conversation.id`, usage |
  * | `model` | `chat <model>` | `chat` | `gen_ai.request.model`, `gen_ai.provider.name`, `gen_ai.response.finish_reasons`, usage |
  * | `tool` | `execute_tool <tool>` | `execute_tool` | `gen_ai.tool.name`, `gen_ai.tool.call.id` |
+ * | `agent` | `invoke_agent <name>` | `invoke_agent` | `gen_ai.agent.name` (its kind), `gen_ai.request.model` |
  *
  * Usage is read from `tokens.input` / `tokens.output`. A point inside a
  * span is a span event; a point on its own is a span of no duration. Ids
@@ -110,6 +111,13 @@ export function otlpSpan(node: SpanNode): OtlpSpan {
       ),
       ...usage(a),
     );
+  } else if (node.type === spanTypes.agent) {
+    name = `invoke_agent ${node.name}`;
+    gen.push(
+      ...kv("gen_ai.operation.name", "invoke_agent"),
+      ...kv("gen_ai.agent.name", node.name),
+      ...kv("gen_ai.request.model", str(a.model)),
+    );
   } else if (node.type === spanTypes.tool) {
     name = `execute_tool ${node.name}`;
     gen.push(
@@ -118,7 +126,11 @@ export function otlpSpan(node: SpanNode): OtlpSpan {
       ...kv("gen_ai.tool.call.id", str(a.call)),
     );
   }
-  if (node.agent && node.type !== spanTypes.turn)
+  if (
+    node.agent &&
+    node.type !== spanTypes.turn &&
+    node.type !== spanTypes.agent
+  )
     gen.push(...kv("gen_ai.agent.name", node.agent));
   const error = node.status === "error" || node.status === "aborted";
   return {

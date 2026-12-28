@@ -303,6 +303,47 @@ describe("run", () => {
     expect(events.at(-1)).toMatchObject({ kind: "usage", turn: null });
   });
 
+  test("usage: a report names its session, and what no agent's own count covers", async () => {
+    const { inbox, driver, run, say, events } = setup();
+    await inbox.saveStream(S1);
+    await run.start();
+    await say("hi");
+    await until(() => run.current()?.state === "active", "active");
+    driver.emit({
+      kind: "usage",
+      session: "x",
+      tokens: { input: 100, output: 10 },
+      own: { input: 60, output: 6 },
+    });
+    driver.emit({
+      kind: "usage",
+      session: "x",
+      tokens: { input: 180, output: 20 },
+      own: { input: 120, output: 12 },
+    });
+    // All of it the root's own: nothing unattributed.
+    driver.emit({
+      kind: "usage",
+      session: "x",
+      tokens: { input: 190, output: 21 },
+      own: { input: 130, output: 13 },
+    });
+    const usage = events.filter((e) => e.kind === "usage");
+    expect(usage).toEqual([
+      expect.objectContaining({
+        session: "x",
+        tokens: { input: 100, output: 10 },
+        unattributed: { input: 40, output: 4 },
+      }),
+      expect.objectContaining({
+        tokens: { input: 80, output: 10 },
+        unattributed: { input: 20, output: 4 },
+      }),
+      expect.objectContaining({ tokens: { input: 10, output: 1 } }),
+    ]);
+    expect(usage[2]).not.toHaveProperty("unattributed");
+  });
+
   test("a reply (or done) means no reminder", async () => {
     const { inbox, driver, run, sends, say, ends } = setup();
     await inbox.saveStream(S1);
