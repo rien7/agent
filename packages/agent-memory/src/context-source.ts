@@ -1,5 +1,5 @@
 /**
- * The memory for the context engine (`@rien7/agent-context`):
+ * The memory for the context engine (`@rien7/agent/context`):
  * - `memorySource`: the entry note and the catalog of notes in every
  *   session's stable context;
  * - `memoryResolver`: `memory:note/<key>` resolves to the note's card, so

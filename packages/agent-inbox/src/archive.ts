@@ -1,5 +1,5 @@
 /**
- * One reader's streams as a `ConversationArchive` (`@rien7/agent-context`),
+ * One reader's streams as a `ConversationArchive` (`@rien7/agent/context`),
  * so recall (search, read around) and ref resolution work over the record
  * itself: a stream is a conversation, an entry a message (ref
  * `inbox:entry/<id>`), edits folded in.

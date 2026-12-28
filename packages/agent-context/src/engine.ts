@@ -6,7 +6,7 @@
  *
  * The host supplies three ports:
  * - `ContextHost`: opens, resumes, prompts, compacts and closes sessions of
- *   its runtime (`oarHost` in `@rien7/agent-oar` implements it for oar);
+ *   its runtime (`oarHost` in `@rien7/agent/oar` implements it for oar);
  * - `ContextSource`s: where context comes from;
  * - `ContextStore`: where the engine keeps its state (ledger, turn records,
  *   trace) as JSON.

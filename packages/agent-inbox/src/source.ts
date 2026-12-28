@@ -1,5 +1,5 @@
 /**
- * The inbox as a context source (`@rien7/agent-context`), at turn delivery:
+ * The inbox as a context source (`@rien7/agent/context`), at turn delivery:
  *
  * - each stream the turn is about: its unread entries in full, oldest
  *   first, within a budget, then how many are left;

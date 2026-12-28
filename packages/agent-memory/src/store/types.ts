@@ -9,7 +9,7 @@
  *
  * Capabilities are expressed by presence, as in oar: an optional member that
  * is absent is not available, and callers decide by reading the member, never
- * by the backend's name. Every backend must pass `@rien7/agent-memory/testkit`.
+ * by the backend's name. Every backend must pass `@rien7/agent/memory/testkit`.
  *
  * Pure types: no IO.
  */

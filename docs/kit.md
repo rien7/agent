@@ -1,6 +1,6 @@
 # Kit
 
-`@rien7/agent-kit` puts the packages together into agents without fixing what kind of agent they are.
+`@rien7/agent/kit` puts the packages together into agents without fixing what kind of agent they are.
 
 ## What is fixed
 
@@ -9,14 +9,14 @@ An agent is **a member of inbox streams with one run**. It is woken by entries, 
 | Choice | Where it is made |
 | --- | --- |
 | The product's shape (one chat, a team group, many customers, a crew) | Which streams the host creates and who is in them; `chat` puts one stream's messages straight into the turn's text |
-| Which runtime | A `RuntimeAdapter`: `oarAdapter` (`@rien7/agent-oar`), `scriptedAdapter` (`/testing`), or your own |
+| Which runtime | A `RuntimeAdapter`: `oarAdapter` (`@rien7/agent/oar`), `scriptedAdapter` (`/testing`), or your own |
 | Where state lives | The inbox, plus one `store` for the rest (see "Persistence"); `contextStore`, `kv` and `runStore` override parts of it |
 | What the agent can do and knows | Capabilities: given directly (`tools`, `mcp`, `sources`…) or by plugins |
 | What its tools may do | Tool policies and `approve` |
 
 ## Tools: one call path
 
-The kit owns the call path; `@rien7/agent-tools` owns the call (see "The boundary with the kit" in `tools.md`). Every kit tool, whoever calls it, goes through `invoke` with:
+The kit owns the call path; `@rien7/agent/tools` owns the call (see "The boundary with the kit" in `tools.md`). Every kit tool, whoever calls it, goes through `invoke` with:
 
 1. the scope: `TurnScope { agent, conversation, turn, stream?, read? }` from the run (`read`: the entries the turn was given, per stream), then the set's own scope derived from it (null between turns or when a set refuses: `denied`);
 2. tool policies, in order: the kit's (`calls.policies`), the participant's (`toolPolicies`, a profile's for workers), the plugins' (`toolPolicies`). All of them see `TurnScope`;
@@ -128,12 +128,12 @@ interface AgentPlugin { name: string; requires?: string[]; setup(ctx: PluginCont
 
 Not plugins: channels (Telegram, Feishu…) belong to the inbox, not to an agent; the host syncs them.
 
-Ours, each its own entry point (`@rien7/agent-kit/<name>`), so a host pulls in only what it installs (`agent-memory` and `agent-judge` are optional peers):
+Ours, each its own entry point (`@rien7/agent/kit/<name>`), so a host pulls in only what it installs (`agent-memory` and `agent-judge` are optional peers):
 
 - `memory({ store?, space?, index?, upkeep? })` gives notes as stable context, `memory_*` tools attributed to the turn, and notes readable by ref. Upkeep is decided by the memory's schedule (`upkeep: false` turns it off):
   - **Hints** (on by default): when the agent goes idle and its notes have health findings, they are written into its own `memory:<agent>` stream by the `memory` system member, mentioning the agent, which wakes it. A hint is not repeated for a day unless a finding is new or the entry note grew. When it went out last is kept in the plugin's kv.
   - **Jobs** (`upkeep.job`): the host's `execute(stage, signal)` edits a staged copy, for example an LLM session with `stageTools(stage)`. The memory verifies it and commits all or nothing. Jobs run as idle work once a local day after `dailyAt` (minutes after midnight in `timeZone`; at most `maxFailures` failed runs a day), and when `memory().upkeep()` is called. Evidence is what the agent's streams said since the last job; `evidence(cursors)` replaces it. A job cut short by a restart is recorded as failed at start.
-- `crew({ … })` adds the lead tools and the open-tasks block, and wakes the lead for reports. Each worker is an agent (`ctx.spawn`) in chat mode on its task, with only `task_report` plus its plugins, so it has what any agent has: `approve` for its runtime's requests, observers, background work, the kit's kv and tool policies. Workers do not start workers: `crew` among the worker or profile plugins fails assembly. `crew()` returns the `Crew` for a UI (tasks, `timeline`, `stop`; see "Watching a task" in `run.md`). `activity(task, { actions? })` is what the worker did, from its trace: `{ plan, actions, notes, running, live }`, the runtime's own tools included; live while it runs, then as kept in the kit's store (none with contexts in memory). Live tool calls come through `calls.onEvent`, with the worker's id as `turn.agent`. Plugins read a conversation's stored trace with `ctx.trace(conversation)` (`readTrace` in `@rien7/agent-context`). Options:
+- `crew({ … })` adds the lead tools and the open-tasks block, and wakes the lead for reports. Each worker is an agent (`ctx.spawn`) in chat mode on its task, with only `task_report` plus its plugins, so it has what any agent has: `approve` for its runtime's requests, observers, background work, the kit's kv and tool policies. Workers do not start workers: `crew` among the worker or profile plugins fails assembly. `crew()` returns the `Crew` for a UI (tasks, `timeline`, `stop`; see "Watching a task" in `run.md`). `activity(task, { actions? })` is what the worker did, from its trace: `{ plan, actions, notes, running, live }`, the runtime's own tools included; live while it runs, then as kept in the kit's store (none with contexts in memory). Live tool calls come through `calls.onEvent`, with the worker's id as `turn.agent`. Plugins read a conversation's stored trace with `ctx.trace(conversation)` (`readTrace` in `@rien7/agent/context`). Options:
 
   | Option | What it changes |
   | --- | --- |
@@ -189,7 +189,7 @@ How they reach the runtime is the adapter's:
 
 ## External plugins
 
-Plugins come from two places: code (`AgentPlugin`, the kit's own `crew`, `memory`…) and directories. `@rien7/agent-kit/external` loads a directory in the common layout:
+Plugins come from two places: code (`AgentPlugin`, the kit's own `crew`, `memory`…) and directories. `@rien7/agent/kit/external` loads a directory in the common layout:
 
 ```
 plugin.json              (or .claude-plugin/plugin.json, .codex-plugin/plugin.json): { name, description?, version? }
@@ -228,7 +228,7 @@ The `journal()` plugin keeps the newest 50 turns (`keep`) in its kv. Each `TurnJ
 
 ## Telemetry
 
-`createAgent({ telemetry: createTelemetry({ sinks, content?, blobs? }) })` (`@rien7/agent-telemetry`) records every participant's facts: the agent and the workers it spawns. Each turn is a trace. It holds the context the turn was sent with (each block's level, what was lowered or skipped), its model calls, its tool calls (kit, MCP and the runtime's own, nested by parent, with each tool's own `facts`), notices, approvals and the idle decision after it. Idle work is a span of its own, and the tools a session carries are a point whenever they change. Plugins add their own through `ctx.telemetry` (`memory` its hints and upkeep jobs, `crew` its workers, MCP plugins their connections). Content is off by default: `masked` adds masked inputs and summaries, `full` adds texts as blobs. Without `telemetry` nothing is recorded. The details are in `telemetry.md`.
+`createAgent({ telemetry: createTelemetry({ sinks, content?, blobs? }) })` (`@rien7/agent/telemetry`) records every participant's facts: the agent and the workers it spawns. Each turn is a trace. It holds the context the turn was sent with (each block's level, what was lowered or skipped), its model calls, its tool calls (kit, MCP and the runtime's own, nested by parent, with each tool's own `facts`), notices, approvals and the idle decision after it. Idle work is a span of its own, and the tools a session carries are a point whenever they change. Plugins add their own through `ctx.telemetry` (`memory` its hints and upkeep jobs, `crew` its workers, MCP plugins their connections). Content is off by default: `masked` adds masked inputs and summaries, `full` adds texts as blobs. Without `telemetry` nothing is recorded. The details are in `telemetry.md`.
 
 ## Files
 
@@ -259,22 +259,22 @@ assemble(kit, spec)   // the parts without a run: { engine, driver, source, tool
 
 A `RuntimeAdapter` is `attach(conversation, meta?, wants?)` returning `{ host, driver(engine), setTools(tools), answer?, close() }`, and `carries?: { mcp?, deny?, skills? }`. `meta` is a worker's task and profile plus what the profile adds; `wants` is the plugins' `mcp` and `deny`. An agent's `runtime` and `meta` are its own, so a spawned worker can run elsewhere.
 
-Adapters are packages of their own, and the kit and the packages under it name no runtime. Two adapters exist: `@rien7/agent-oar` (oar, and through it the runtimes oar runs) and `@rien7/agent-pi` (pi's agent loop, in this process). A root test (`test/runtimes.test.ts`) keeps any other package from naming a runtime's SDK. An adapter gives:
+Adapters are packages of their own, and the kit and the packages under it name no runtime. Two adapters exist: `@rien7/agent/oar` (oar, and through it the runtimes oar runs) and `@rien7/agent/pi` (pi's agent loop, in this process). A root test (`test/runtimes.test.ts`) keeps any other package from naming a runtime's SDK. An adapter gives:
 
 - a `ContextHost`: open, resume, send, `holds`, `observed`, and `compact` where the runtime can, over its sessions, with the `Surface` it really has;
-- a `Driver`: the runtime's events as the run's, steer, abort (`driverContract` in `@rien7/agent-run/testkit`);
+- a `Driver`: the runtime's events as the run's, steer, abort (`driverContract` in `@rien7/agent/run/testkit`);
 - `setTools`: the kit's bound tools, served to its sessions the way that runtime takes tools (an MCP server for oar, in-process tools for pi);
 - where it can, `describe`, `answer` and `answerQuestion` for the runtime's own requests, and the `carries` it really supports.
 
 Every adapter passes `runtimeAdapterContract` (`/testkit`). Its fixture gives the adapter over a model that runs until aborted on "wait" and answers otherwise, and a `callTool` that calls a tool the way the runtime's model would. The contract checks that a message runs a turn to its end, that tools reach the runtime and run through the kit's policies (a denied call and an invalid input are refused), that a stop ends the turn, and that what the adapter does not carry fails assembly.
 
-- `piAdapter({ session(conversation, meta) => ({ model, streamFn, thinkingLevel?, getApiKey? }), store? })` (`@rien7/agent-pi`). One pi `Agent` is one session.
+- `piAdapter({ session(conversation, meta) => ({ model, streamFn, thinkingLevel?, getApiKey? }), store? })` (`@rien7/agent/pi`). One pi `Agent` is one session.
   - The opening is the system prompt's `opening` section. A refresh appends a system message that replaces that section, so the transcript and the provider's cache of it stay.
   - pi keeps no transcript, so the adapter keeps one per session in `store` (pass the kit's kv, `prefixKv(kv, "pi/")`). A session recorded there resumes after a restart; with the default in-memory store a restart opens a new one. A session that a newer one replaced is forgotten when it is closed.
   - pi has no compaction, so the engine recycles instead.
   - It carries only `deny`, since pi has no tools of its own to disable. MCP servers go through the kit (`mcpPlugin`), and skills are listed in the opening with `skill_read`.
   - `meta.session` is laid over the session options, for example a profile's model. `adapter.host` gives the live pi sessions.
 
-- `oarAdapter` (`@rien7/agent-oar`) passes `meta` to `sessionOptions(conversation, meta)` and lays `meta.session` over the result (a shallow merge). It shares one `oarHost`, serves each conversation's tools over MCP (`serve: serveMcpTools`), adds the plugins' servers to `mcpServers` and their denials to `disallowedTools`, writes skills under `skills.root` when given (see "Instructions and skills"), answers approvals through `Session.answerApproval`, and closes the session and server on `close`.
+- `oarAdapter` (`@rien7/agent/oar`) passes `meta` to `sessionOptions(conversation, meta)` and lays `meta.session` over the result (a shallow merge). It shares one `oarHost`, serves each conversation's tools over MCP (`serve: serveMcpTools`), adds the plugins' servers to `mcpServers` and their denials to `disallowedTools`, writes skills under `skills.root` when given (see "Instructions and skills"), answers approvals through `Session.answerApproval`, and closes the session and server on `close`.
 
 See `examples/personal-agent`, about 200 lines on the kit: a chat, memory, reminders, a crew, asks, the journal and screening.

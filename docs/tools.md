@@ -1,6 +1,6 @@
 # agent-tools
 
-`@rien7/agent-tools`: tools an agent calls, independent of the runtime and the transport. A definition carries its schema, effect and limits. `invoke` is the one call path, and binding to a runtime (oar's `serveMcpTools` today, a stdio bridge later) only adapts that path.
+`@rien7/agent/tools`: tools an agent calls, independent of the runtime and the transport. A definition carries its schema, effect and limits. `invoke` is the one call path, and binding to a runtime (oar's `serveMcpTools` today, a stdio bridge later) only adapts that path.
 
 ## Decisions
 
@@ -34,7 +34,7 @@
 
 ## Binding to oar
 
-`@rien7/agent-oar` (the oar adapter, its own package; agent-tools does not depend on oar):
+`@rien7/agent/oar` (the oar adapter, its own package; agent-tools does not depend on oar):
 
 - `hostTool(tool, call)` is the transport alone: the tool's name, description, schema and annotations, with `call(input, { signal })` running it and `hostResult` mapping the outcome (text, image parts as MCP image content, failures as `isError`). It binds nothing; a host that binds calls itself (the kit) uses this.
 - `toHostTools(tools, { scope, policies?, ask?, onEvent? })` is the plain binding on top of it, returning oar `HostTool`s.
@@ -46,11 +46,11 @@ Errors reach the model as `isError` content: `{"error":{code,message,retry,...}}
 
 This package is about **one tool and one call**: what a tool is, and how a call runs (validate, policies, ask, run under a timeout, measure, events). It has no turn, agent, inbox, plugin or runtime session; the scope is a type parameter the caller supplies. `renamed(tool, name)` is the only helper over a tool's identity.
 
-`@rien7/agent-kit` decides **which tools an agent has in a turn, under which rules, and how they reach the runtime**: it collects the sets, derives each scope from the turn, composes the policies and approval, picks what is discoverable, checks names, and hands adapters bound calls. It runs nothing itself: every call is `invoke`.
+`@rien7/agent/kit` decides **which tools an agent has in a turn, under which rules, and how they reach the runtime**: it collects the sets, derives each scope from the turn, composes the policies and approval, picks what is discoverable, checks names, and hands adapters bound calls. It runs nothing itself: every call is `invoke`.
 
 Tools a runtime has on its own (its shell, its file tools) and MCP servers a plugin brings are not `Tool`s and never pass through `invoke`, so these policies do not cover them; the kit only declares them, and the runtime's own permission requests cover them.
 
 ## Users in this repo
 
-- `@rien7/agent-memory` `memoryTools` and `stageTools`, with scope `{ attribution }`.
-- `@rien7/agent-context` `engine.tools` (`context_resolve`, `context_search`, `context_read`), with scope `{ conversation }`.
+- `@rien7/agent/memory` `memoryTools` and `stageTools`, with scope `{ attribution }`.
+- `@rien7/agent/context` `engine.tools` (`context_resolve`, `context_search`, `context_read`), with scope `{ conversation }`.

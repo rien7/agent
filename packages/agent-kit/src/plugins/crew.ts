@@ -1,6 +1,6 @@
 /**
  * A crew: the agent hands tasks to workers that run on their own
- * (`@rien7/agent-run/crew`). Each worker is assembled with its own plugins,
+ * (`@rien7/agent/run/crew`). Each worker is assembled with its own plugins,
  * on the profile's runtime (default the agent's), and has no inbox tools,
  * only the report tool.
  *
@@ -67,7 +67,7 @@ export interface WorkerProfile extends Capabilities {
 export type WorkerApprovals = "owner" | "deny";
 
 export interface CrewPluginOptions {
-  /** Workers at once. Default: runDefaults.crew.max (`@rien7/agent-run`). */
+  /** Workers at once. Default: runDefaults.crew.max (`@rien7/agent/run`). */
   max?: number;
   /** What every worker gets on top of reporting (tools, MCP servers… given directly, or plugins). */
   worker?: Capabilities & {
@@ -78,19 +78,19 @@ export interface CrewPluginOptions {
     toolPolicies?: readonly ToolPolicy<TurnScope>[];
     /** Default: kitDefaults.crew.approvals. */
     approvals?: WorkerApprovals;
-    /** Its member in the task; default `createCrew`'s (`@rien7/agent-run/crew`): `{ id: "worker:<task>", kind: "agent" }`. */
+    /** Its member in the task; default `createCrew`'s (`@rien7/agent/run/crew`): `{ id: "worker:<task>", kind: "agent" }`. */
     member?: (task: string) => Member;
   };
   /** Kinds of worker the lead may choose from. */
   profiles?: Readonly<Record<string, WorkerProfile>>;
   /** The profile when the lead names none. */
   choose?: (input: { title: string; brief: string }) => string | undefined;
-  /** Reports that wake the lead. Default: runDefaults.taskClassify.on (`@rien7/agent-run`). */
+  /** Reports that wake the lead. Default: runDefaults.taskClassify.on (`@rien7/agent/run`). */
   wakeOn?: readonly Report[];
-  /** Tool name prefix. Default: runDefaults.crew.prefix (`@rien7/agent-run`). */
+  /** Tool name prefix. Default: runDefaults.crew.prefix (`@rien7/agent/run`). */
   prefix?: string;
   text?: Partial<CrewText>;
-  /** How much of what people said goes with a brief or an instruction as written. Default: runDefaults.quote (`@rien7/agent-run`). */
+  /** How much of what people said goes with a brief or an instruction as written. Default: runDefaults.quote (`@rien7/agent/run`). */
   quote?: CrewOptions["quote"];
   /** What the lead's sessions are told about tasks; false: nothing. */
   instructions?: false | string;

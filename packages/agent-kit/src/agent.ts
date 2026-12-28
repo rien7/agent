@@ -121,7 +121,7 @@ export interface KitOptions {
   approve?: Approve;
   /**
    * Where every participant's telemetry goes (`createTelemetry` in
-   * `@rien7/agent-telemetry`): turns, context packing, model and tool
+   * `@rien7/agent/telemetry`): turns, context packing, model and tool
    * calls, plugins' own facts. Absent: nothing is recorded.
    */
   telemetry?: Telemetry;
@@ -624,7 +624,7 @@ function instructionsSource(
 const setOf = (e: ToolEntry): ToolSet =>
   "run" in e ? { tools: [e], scope: (t: TurnScope) => t } : e;
 
-/** The inbox tools' scope from the turn: for tools built on `@rien7/agent-inbox`. */
+/** The inbox tools' scope from the turn: for tools built on `@rien7/agent/inbox`. */
 export const inboxScope = (t: TurnScope) => ({
   reader: t.agent,
   turn: t.turn,

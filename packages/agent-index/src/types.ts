@@ -10,7 +10,7 @@
  * Ranking may differ by backend (BM25, term frequency…).
  *
  * Capabilities by presence, as everywhere in this repo. Every backend passes
- * `@rien7/agent-index/testkit`.
+ * `@rien7/agent/index/testkit`.
  *
  * Pure types: no IO.
  */

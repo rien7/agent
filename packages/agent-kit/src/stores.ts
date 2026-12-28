@@ -73,7 +73,7 @@ export function sqliteKv({
 }
 
 export interface PgKvOptions {
-  /** PGlite, node-postgres (`fromNodePg`), Bun.sql (`fromBunSql`); see `@rien7/agent-index/pg`. */
+  /** PGlite, node-postgres (`fromNodePg`), Bun.sql (`fromBunSql`); see `@rien7/agent/index/pg`. */
   client: PgClient;
   /** Table name prefix: the table is `<prefix>kv`. Default: kitDefaults.kv.prefix. */
   prefix?: string;

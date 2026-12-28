@@ -6,7 +6,7 @@ Some things reach an agent that are worth knowing but rarely worth a turn: event
 
 A judge settles this cheaply. It is a decision model, not a chat session: it answers fixed questions about some evidence with probabilities, and runs no tools.
 
-## Contract (`@rien7/agent-judge`)
+## Contract (`@rien7/agent/judge`)
 
 - `Judge.judge({ instructions, evidence, questions }, signal) → Judgment { answers, refused, model, usage, ms }`.
 - There are three kinds of question:

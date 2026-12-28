@@ -14,7 +14,7 @@
  *
  * Clock-driven runs (a nightly job, catching up a missed one, retrying a
  * failure) are the host's: its timer starts the job as idle-time work (in
- * `@rien7/agent-run`, `run.background`, which yields to a turn), and the
+ * `@rien7/agent/run`, `run.background`, which yields to a turn), and the
  * checkpoint says what already ran (`runs.daily`) and how often it failed
  * today (`failures`).
  *

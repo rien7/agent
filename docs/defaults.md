@@ -2,7 +2,7 @@
 
 Every value a package uses when an option is not given, by package. Each package keeps its defaults in one exported object in `src/defaults.ts` (`runDefaults`, `kitDefaults`…); code and option comments refer to it, so a value is written once. This file is generated from those modules (`bun scripts/defaults.ts`); a test fails when it is out of date.
 
-## @rien7/agent-context: `contextDefaults`
+## @rien7/agent/context: `contextDefaults`
 
 ### `context`: `createContext` (`ContextOptions`).
 
@@ -104,7 +104,7 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `toolChanges` | `"none"` | How a running session takes a changed tool list, when unknown. |
 
-## @rien7/agent-inbox: `inboxDefaults`
+## @rien7/agent/inbox: `inboxDefaults`
 
 ### `inbox`: `createInbox` (`InboxOptions`).
 
@@ -195,7 +195,7 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `prefix` | `"inbox_"` | Table name prefix; several inboxes share a database by prefix. |
 
-## @rien7/agent-index: `indexDefaults`
+## @rien7/agent/index: `indexDefaults`
 
 ### `memory`: `createMemoryIndex`.
 
@@ -222,7 +222,7 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `batch` | `100` | Documents loaded and upserted at a time. |
 
-## @rien7/agent-judge: `judgeDefaults`
+## @rien7/agent/judge: `judgeDefaults`
 
 ### `http`: `openaiDecisions` and `systemOne` (`HttpJudgeOptions`).
 
@@ -248,7 +248,7 @@ Every value a package uses when an option is not given, by package. Each package
 | `model` | `"jev-latest"` | The model asked. |
 | `url` | `"https://api.typesafe.ai/v1/systemone"` | The TypeSafe System One endpoint. |
 
-## @rien7/agent-kit: `kitDefaults`
+## @rien7/agent/kit: `kitDefaults`
 
 ### `agent`: `createAgent` (`AgentOptions`) and `assemble` (`AssembleSpec`).
 
@@ -365,7 +365,7 @@ Every value a package uses when an option is not given, by package. Each package
 | `timeZone` | `"UTC"` | For evidence times and the daily run (`upkeep.timeZone`). |
 | `maxFailures` | `3` | Failed daily runs a day before it waits for the next (`upkeep.job.maxFailures`). |
 
-## @rien7/agent-memory: `memoryDefaults`
+## @rien7/agent/memory: `memoryDefaults`
 
 ### `layout`: `Layout` (`defaultLayout`).
 
@@ -508,7 +508,7 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `busyTimeoutMs` | `5000` | `PRAGMA busy_timeout` (ms): wait this long for another process's write lock. |
 
-## @rien7/agent-oar: `oarDefaults`
+## @rien7/agent/oar: `oarDefaults`
 
 ### `adapter`: `oarAdapter` (`OarAdapterOptions`).
 
@@ -528,7 +528,7 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `separator` | `"\n\n"` | Between the packed turn context and the user's text. |
 
-## @rien7/agent-pi: `piDefaults`
+## @rien7/agent/pi: `piDefaults`
 
 ### `userMessage`: `userMessage` (and prompts and steers through it).
 
@@ -543,7 +543,7 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `onError` | `(error: unknown): void => console.error(error)` | Where a failure to save a transcript goes (the run goes on). |
 
-## @rien7/agent-run: `runDefaults`
+## @rien7/agent/run: `runDefaults`
 
 ### `run`: `createRun` (`RunOptions`).
 
@@ -610,7 +610,7 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `on` | `["question", "done", "failed"]` | Worker reports that wake the lead now. |
 
-## @rien7/agent-telemetry: `telemetryDefaults`
+## @rien7/agent/telemetry: `telemetryDefaults`
 
 ### `telemetry`: `createTelemetry` (`TelemetryOptions`).
 
@@ -635,7 +635,7 @@ Every value a package uses when an option is not given, by package. Each package
 | `intervalMs` | `5000` | Milliseconds a span waits for its batch at most. |
 | `openSpans` | `10_000` | Spans begun and not ended that are held; past it the oldest are let go. |
 
-## @rien7/agent-tools: `toolDefaults`
+## @rien7/agent/tools: `toolDefaults`
 
 ### `tool`: `Tool` (`defineTool`, run by `invoke`).
 

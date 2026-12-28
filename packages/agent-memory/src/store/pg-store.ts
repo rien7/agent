@@ -1,6 +1,6 @@
 /**
  * Postgres store over an injected client (PGlite, node-postgres via
- * `fromNodePg`, Bun.sql via `fromBunSql`; see `@rien7/agent-index/pg`).
+ * `fromNodePg`, Bun.sql via `fromBunSql`; see `@rien7/agent/index/pg`).
  * Every capability; `commit` is one transaction.
  *
  * Writers of one space are serialised by locking that space's sequence row

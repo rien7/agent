@@ -1,6 +1,6 @@
 # agent-inbox
 
-`@rien7/agent-inbox`: what reaches a long-lived agent and what it says, as one record.
+`@rien7/agent/inbox`: what reaches a long-lived agent and what it says, as one record.
 
 There is no separate inbox table and no separate outbox table. There are four kinds of fact:
 
@@ -55,7 +55,7 @@ The inbox is the list derived from positions. The outbox is the pending deliveri
 9. **Membership is permission.** Only members read a stream or write to it.
 10. **No scheduling here.** When to wake the agent (debounce, hourly caps, quiet hours, loop guards) belongs to the run loop. The inbox gives facts: `list`, and `appended` events with the readers now behind.
 
-11. **The inbox has no approvals.** An approval or a question for a person is an ordinary entry by a system member, and the answer an ordinary reply (`@rien7/agent-kit` asks). Three general rules make that work:
+11. **The inbox has no approvals.** An approval or a question for a person is an ordinary entry by a system member, and the answer an ordinary reply (`@rien7/agent/kit` asks). Three general rules make that work:
     - a reply to a system member's entry is for that member and whoever the entry mentions (see `awaits`), so answering a card does not wake the other agents in the stream;
     - an edit replaces the target's `data` as well as its text, so a card can show it is closed;
     - `createInbox({ actions })` turns an entry into quick replies (`OutPart.actions`), shown as buttons where the channel has them. Pressing one sends its label as a reply. The text must read without them, and an edit sends `[]` to take them away.
@@ -99,14 +99,14 @@ inbox.consume(name, handler, { from?, everyMs?, maxFailures?, onError? })  // { 
 ```
 
 - **Stores:** `createMemoryStore()`, `createSqliteStore({ db })` (`bun:sqlite` or `node:sqlite`) and `createPgStore({ client })` (PGlite, node-postgres, Bun.sql). Every rule lives above the store port, and every backend passes `storeContract` (`/testkit`).
-- **Tools** (`@rien7/agent-tools`): `inboxTools(inbox, { prefix?, files? })` gives `inbox_check`, `inbox_read`, `message_post` and `inbox_done`, with scope `{ reader, stream?, turn? }`. With `files.attach`, `message_post` takes `files`. With `files.open`, `attachment_open` gives an entry's files as local paths.
+- **Tools** (`@rien7/agent/tools`): `inboxTools(inbox, { prefix?, files? })` gives `inbox_check`, `inbox_read`, `message_post` and `inbox_done`, with scope `{ reader, stream?, turn? }`. With `files.attach`, `message_post` takes `files`. With `files.open`, `attachment_open` gives an entry's files as local paths.
   - The scope's stream is the default target.
   - `inbox_read({ before })` pages back through history (newest that fit, oldest first) and marks nothing read.
   - Entries are shown one per line (`entryLine`, a chat's `inboxText().chat`): every line of an entry's text after the first is indented (`entryText`), and names, titles and previews stay on one line (`oneLine`). A line at the margin is always the start of an entry, so what someone writes cannot pass for another entry, author or time.
   - `inboxText(prefix)` gives what hosts say about the inbox (a turn's text, the reminder, notices, "more" lines) naming the tools under the same prefix; `inboxToolNames(prefix)` gives the names.
   - A held post fails `held`, with the newer entries and a proposal id to `resend`.
   - A post within a turn is keyed by turn, stream and text.
-- **Context** (`@rien7/agent-context`): `inboxSource({ inbox, reader, focus, inline?, recent?, text? })` puts each focused stream's unread entries in full, then one line per other inbox item. It reads only. `commit(conversation)` marks what it showed as seen once the turn has started, and returns those unread entries as `ReadSpan { stream, from, to }`s (the run's `read`).
+- **Context** (`@rien7/agent/context`): `inboxSource({ inbox, reader, focus, inline?, recent?, text? })` puts each focused stream's unread entries in full, then one line per other inbox item. It reads only. `commit(conversation)` marks what it showed as seen once the turn has started, and returns those unread entries as `ReadSpan { stream, from, to }`s (the run's `read`).
   - Before a focused stream's unread entries, its last `recent` (default 6) entries already read go out as a `once` block keyed by the stream. A new session, or a compaction that voids what the context held, sends them again; otherwise they go once. This is how a recycled agent still knows what "the second one" refers to, without the model having to notice it is missing context.
   - `inline` streams carry their unread entries in the turn's own text (a chat, `inboxText().chat(entries)`): no unread block for them.
   - Farther back: `inbox_read({ before })` for one stream, recall (`context_search` / `context_read` over `inboxArchive`) across streams.

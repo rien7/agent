@@ -1,6 +1,6 @@
 /**
  * Postgres store over an injected client (PGlite, node-postgres via
- * `fromNodePg`, Bun.sql via `fromBunSql`; see `@rien7/agent-index/pg`).
+ * `fromNodePg`, Bun.sql via `fromBunSql`; see `@rien7/agent/index/pg`).
  * Writers of one stream are serialised by locking its row (`FOR UPDATE`),
  * so the held check and seq allocation hold across connections.
  */
