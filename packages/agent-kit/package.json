@@ -6,6 +6,8 @@
   "license": "MIT",
   "exports": {
     ".": "./src/index.ts",
+    "./agent-peers": "./src/plugins/agent-peers.ts",
+    "./contacts": "./src/plugins/contacts.ts",
     "./crew": "./src/plugins/crew.ts",
     "./memory": "./src/plugins/memory.ts",
     "./reminders": "./src/plugins/reminders.ts",

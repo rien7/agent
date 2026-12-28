@@ -14,11 +14,13 @@
 1. **One way in.** Everything that reaches the agent from outside is an inbox entry: people's messages, a worker's report, a rule firing, a card's answer. The run has no `deliver(text)`, so waking is decided in one place, and every input is in the record and survives a restart. The agent's own unfinished work is not outside and does not go through the inbox. The run carries it, in its store: a follow-up a turn policy asks for, the resend of a failed turn, and background work in the runtime (decision 10).
 2. **One run per agent.** One reader, one context conversation, one session at a time, so context across streams is continuous. A worker is another agent, with its own run.
 3. **Waking is a pure function.** `decide(items, state, now, policy)` returns a wake (its focus and reason), when to decide again, and the streams it parks.
-   - Each item is `person`, `auto` or `never` by `classify`. Default: an unread entry waiting on you (`waitingUnread`) → `person`, otherwise `never`. What was read and still waits stays in the inbox, and wakes nobody again.
+   - Each item is `person`, `agent`, `auto`, `never`, `parked` or `screen` by `classify`. Default (`defaultClassify`): an unread entry waiting on you (`waitingUnread`) → `person`, or `agent` when only other agents wrote those; otherwise `never`. What was read and still waits stays in the inbox, and wakes nobody again.
    - Person items wait for a burst to end: quiet for 2 s, at most 8 s after the oldest. They are never capped and ignore quiet hours.
+   - Agent items wait for a burst to end too. They honour quiet hours and `agentPerMinute` (a ceiling on cost; none by default, the kit's `agentPeers` sets 30), and neither meet the hourly cap for auto wakes nor use it up. What keeps two agents from answering each other forever is the budget of the kit's `agentPeers`.
+   - `parked` is `never`, and not told during a turn either.
    - Auto items honour quiet hours and at most 6 wakes an hour, which guards against event storms.
    - Loop guard: a stream woken 3 times while the reader's position there did not move is parked until it grows.
-   - Focus: at most 3 streams per turn, person ones first, which keeps the context budget and the agent's attention.
+   - Focus: at most 3 streams per turn, person ones first, then agents', which keeps the context budget and the agent's attention.
 4. **A turn commits only what the runtime took.**
    - The engine sends the turn; the inbox source puts the focused streams' new entries in its context.
    - Once the runtime accepted the turn, the source's `commit` marks them seen, and the turn becomes the tools' scope: `scope()` returns `{ reader, stream, turn, read? }`, or null between turns.
@@ -26,7 +28,7 @@
    - A send the runtime refused commits nothing, so the entries stay unread and wake it again; the loop guard bounds that.
 5. **During a turn: notices, not content.** New entries for the reader are batched for 300 ms and steered in as one notice (which streams, how many, how many wait on you), then marked told. Without steer, they wait for the next decision.
 6. **After a turn: the engine's idle point, then policies.** The first policy that answers wins.
-   - `answerReminder` (on by default) reminds once when a turn ended with focused streams that waited on the reader and got neither a post nor `inbox_done`. A follow-up is never reminded again.
+   - `answerReminder` (on by default) reminds once when a turn ended with focused streams that waited on the reader and got neither a post nor `inbox_done`. A stream where only other agents waited is left alone: replying to an agent is optional. A follow-up is never reminded again.
    - `retryTransient` (on by default) resends the same turn for `rate_limited`, `overloaded`, `provider` and `runtime_exited`: at most 3 sends, after 30 s, then 2 min. The same id makes the engine replay the recorded text verbatim. Auth and quota failures are not retried.
    - Posting the agent's last text on its behalf is not a default: that text is often its reasoning.
 7. **Stuck turns.**
@@ -73,6 +75,7 @@ Entries not addressed to the agent (outside events, a group's other talk) can be
 
 - **A task is a stream** (`kind: "task"`): the lead, its worker, and the crew (a `system` member). Nobody else is in it, so a worker reaches people only through the lead. The lead's messages there are the worker's instructions.
 - **A worker is another agent** with its own run, in chat mode on the task stream: the brief and later instructions are its turns' text, steered in while it works. The host starts it: `start({ task, conversation, policy, observe }) → { stop, close }`, resolved once it runs. The crew says when, and gives the worker its report reminder (`policy`, first among its turn policies) and what it watches (`observe`, every event of the worker's run); it never runs the worker itself. The kit builds a full agent (`createAgent`); without the kit, `startWorkerRun(request, { inbox, engine, driver, source?, store?, run? })` runs a bare one. Its context conversation is `task:<id>`. `workerSource()` tells it its task and how to report (stable).
+- **Its lead is an agent, and not optional to answer.** What waits on a worker wakes it as a person's message would (`workerClassify`), and it is not told that a reply is optional (`workerText`).
 - **One level.** Workers do not start workers: only the lead has the task tools.
 - **Origin.** `task_start` records the stream the lead started the task from (`Task.origin`, in the brief's data). People are asked there on the worker's behalf.
 - **Reports** (`task_report`):

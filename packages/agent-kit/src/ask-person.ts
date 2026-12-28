@@ -128,7 +128,7 @@ export function askPersonTool(
       } catch (e) {
         if (e instanceof InboxError)
           return fail(
-            e.code === "not_member"
+            e.code === "not_member" || e.code === "denied"
               ? "denied"
               : e.code === "not_found"
                 ? "not_found"

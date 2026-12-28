@@ -37,7 +37,7 @@ The inbox is the list derived from positions. The outbox is the pending deliveri
 5. **The inbox is derived and ordered.**
    - `list(reader)` holds streams with something unread or waiting, or not yet done.
    - Order: waiting ones first, longest wait first; then the newest activity.
-   - Each item has counts, whether it mentions you, and a preview of the newest entry. A preview is not a read.
+   - Each item has counts (what waits on you and which messages are unread, also by who wrote them: `waitingBy`, `messagesBy`), whether it mentions you, and a preview of the newest entry. A preview is not a read.
 6. **Held is optimistic concurrency.**
    - An append carries the author's `seen` as its basis. When someone else spoke after it, nothing is written. The newer entries are given back, and they are now seen.
    - Events never hold.
@@ -114,6 +114,7 @@ inbox.consume(name, handler, { from?, everyMs?, maxFailures?, onError? })  // { 
   - `inbox_read({ before })` pages back through history (newest that fit, oldest first) and marks nothing read.
   - Entries are shown one per line (`entryLine`, a chat's `inboxText().chat`): every line of an entry's text after the first is indented (`entryText`), and names, titles and previews stay on one line (`oneLine`). A line at the margin is always the start of an entry, so what someone writes cannot pass for another entry, author or time.
   - `inboxText(prefix)` gives what hosts say about the inbox (a turn's text, the reminder, notices, "more" lines) naming the tools under the same prefix; `inboxToolNames(prefix)` gives the names.
+  - Messages by other agents are marked as such, and what shows them (a page, the context, a chat's text) ends with `fromAgents()`: replying is optional. Pass the replaced text as `text`; an empty one says nothing.
   - `inbox_done({ target, through?, reason?, answer? })` marks done up to an entry, and keeps why.
   - `message_post({ answers })` names entries of other streams the post answers. The post keeps them (`data.answers`), and the record concludes nothing from it. `inboxTools({ answered })` is told; `settleAnswered(inbox)` marks those streams done up to them, which the kit does by default.
   - A held post fails `held`, with the newer entries and a proposal id to `resend`.

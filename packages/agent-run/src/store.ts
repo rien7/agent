@@ -7,9 +7,10 @@
 import type { ReadSpan } from "@rien7/agent-inbox";
 import type { WakeState } from "./wake.ts";
 
-/** `runtime`: for the agent's own background work (begun by the runtime, or owed to it). */
+/** `agent`: only other agents' messages drove it. `runtime`: for the agent's own background work (begun by the runtime, or owed to it). */
 export type TurnReason =
   | "person"
+  | "agent"
   | "auto"
   | "follow_up"
   | "retry"

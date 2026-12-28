@@ -142,6 +142,8 @@ export type InboxErrorCode =
   | "not_found"
   | "not_member"
   | "conflict"
+  /** Refused by whoever wraps the inbox (a host's rule on who may be written to). */
+  | "denied"
   | "invalid";
 
 export class InboxError extends Error {
@@ -216,10 +218,16 @@ export interface InboxItem {
   untold: number;
   /** Entries waiting on the reader, read or not. */
   waiting: number;
+  /** The same, by who wrote them: a person waits differently from an agent. */
+  waitingBy: Record<AuthorKind, number>;
+  /** Unread messages (not events or changes) by who wrote them, waiting on the reader or not. */
+  messagesBy: Record<AuthorKind, number>;
   /** When the oldest of them was written. */
   waitingSince?: string;
   /** Those of them still unread: what is new to wake for. */
   waitingUnread: number;
+  /** The same, by who wrote them. */
+  waitingUnreadBy: Record<AuthorKind, number>;
   /** When the oldest of those was written. */
   waitingUnreadSince?: string;
   mentionsYou: boolean;
@@ -858,7 +866,10 @@ export function createInbox(options: InboxOptions): Inbox {
       unread,
       untold: await tx.count(id, Math.max(c.told, c.seen), reader),
       waiting: waitingOn.length,
+      waitingBy: byKind(waitingOn),
       waitingUnread: fresh.length,
+      waitingUnreadBy: byKind(fresh),
+      messagesBy: byKind(recent.filter((e) => e.kind === "message")),
       mentionsYou: recent.some((e) => e.mentions?.includes(reader)),
       newestAt: st.lastAt,
       seq: st.seq,
@@ -1484,6 +1495,12 @@ export function createInbox(options: InboxOptions): Inbox {
       };
     },
   };
+}
+
+function byKind(entries: readonly Entry[]): Record<AuthorKind, number> {
+  const out = { person: 0, agent: 0, system: 0 };
+  for (const e of entries) out[e.author.kind]++;
+  return out;
 }
 
 function preview(text: string, max = 80): string {
