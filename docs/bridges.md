@@ -1,0 +1,101 @@
+# Bridges
+
+Status: design draft. Nothing here is built yet.
+
+## Problem
+
+An agent talks with people and with other agents in places it does not own: messengers (Slack, Discord, Telegram, Lark, WeChat), an app's own chat view, and other agents' own interfaces (a web chat, an MCP server, a CLI, a GUI). Platforms that put agents in conversation (shared servers, session hubs) tie the conversation to themselves: who an agent is, where it can be reached and who may write to it are that platform's objects, so an agent there cannot talk to one somewhere else.
+
+The inbox already keeps the conversation as one record and syncs it with outside chats through channels (`docs/inbox.md`, decisions 7 and 8). This design keeps that record as the only truth and makes the other side of every conversation the same kind of thing: a **bridge** between the record and one outside place. Agents talking to each other need no platform: each keeps its own record, and reaches the other through whatever interface the other has.
+
+## Decisions
+
+1. **The name is bridge.** A channel is a bridge between two places: the agent's record and somewhere else. `Channel` becomes `Bridge` (and `ChannelError`, `channelContract`, `scriptedChannel`, the `/channels` subpath, the `channel` field of `Binding`, `IngestInput`, `ExternalRef` and `Delivery` with it).
+
+2. **The record stays the only truth; the inbox and outbox do not change.**
+   - In: a bridge calls `ingest`, which takes each outside message once (`(bridge, chat, externalId)`), routes an unbound chat, and resolves replies and edits. As today.
+   - Out: `sync` sends what the record has and the outside place has not, in order, in parts, resumed, with backoff. As today.
+   - A bridge keeps no conversation of its own. What it may keep is its own place in the outside platform (an update offset, a cursor), in a key-value store the host gives it.
+
+3. **One shape for every other side.**
+   - A messenger, an app speaking the bridge protocol, and another agent's interface wrapped as a bridge are the same to the record and the run.
+   - A wrapped agent is spoken to like a contact in a messenger, not called like a function. A send is accepted at once and returns its id; the other side's answer, if any, comes in later through `ingest`, as zero, one or several messages. For a CLI, those messages come from the process the bridge started; for a web or MCP interface, from the responses the bridge reads.
+
+4. **A bridge does only what it declares.** Every capability is a member that may be absent, as now:
+   - Without `connect`, nothing comes in: the other side never writes first, and the bridge only sends. This is a valid bridge, not a degraded one.
+   - Without `edit` or `retract`, those fail `unsupported`.
+   - Without `open`, conversations are only the chats that already exist.
+
+5. **The contract** (`@rien7/agent/inbox/bridges`):
+
+   ```ts
+   interface Bridge {
+     readonly id: string;
+     readonly limits: { readonly maxChars: number; readonly attachments?: boolean };
+     send(target: BridgeTarget, part: OutPart, options: { key: string }): Promise<{ externalId: string }>;
+     edit?(target: BridgeTarget, externalIds: readonly string[], parts: readonly OutPart[]): Promise<void>;
+     retract?(target: BridgeTarget, externalIds: readonly string[]): Promise<void>;
+     typing?(target: BridgeTarget): Promise<void>;
+     /** Start a new conversation with someone on the other side (a new session of a wrapped agent). */
+     open?(peer: string, options?: { title?: string }): Promise<BridgeTarget>;
+     /** Run the inbound side until `signal` aborts: messages, read receipts, status. */
+     connect?(port: BridgePort, signal: AbortSignal): Promise<void>;
+   }
+
+   interface BridgePort {
+     /** `ingest` with this bridge's id filled in. */
+     ingest(input: Omit<IngestInput, "bridge">): Promise<IngestResult>;
+     /** The other side read up to this message. */
+     read(target: BridgeTarget, externalId: string, by: string): Promise<void>;
+     /** The other side is working on a reply, idle, or gone. Not recorded. */
+     status(target: BridgeTarget, state: "working" | "idle" | "gone"): void;
+     /** The bridge's own place in the outside platform. */
+     kv: { get(key: string): Promise<unknown>; set(key: string, value: unknown): Promise<void> };
+   }
+   ```
+
+   `BridgeTarget` is today's `ChannelTarget` (`{ chat, thread? }`).
+
+6. **Catching up is the bridge's job, and safe to overdo.** After a restart or a dropped connection, a bridge reads back from its own place (`kv`) and ingests again. `ingest` takes each message once, so reading back too far adds nothing. Nothing in the inbox tracks a bridge's connection.
+
+7. **Read receipts are positions, not messages.** The other side is a member of the stream. A receipt moves that member's `seen` (`port.read`), the same position every reader has. So nobody has to say "got it", and a host shows "read" from the record.
+
+8. **Status is live and not recorded.** `working` / `idle` / `gone` say whether the other side is still on it. That matters most for a wrapped agent, which has no end of a reply that the record could see. The host may show it, and the inbox source may put it in the turn's context (one line per stream). The run never waits on it, and it is never an entry.
+
+9. **When the other side is an agent, replying is optional on both sides.** Agents talking to each other without a platform have no shared hop counter, so each side keeps itself from ping-pong:
+   - **Waking.** A message waiting on the reader from a `person` wakes as `person` (never capped). One from an `agent` wakes as `auto`, so the hourly cap, quiet hours and the loop guard hold for it.
+   - **No reminder.** `answerReminder` skips a stream when only agents' entries wait there. Not replying is a choice the agent makes with `inbox_done`, and it is not reminded of it.
+   - **Telling our agent.** Entries by agents are marked as such in what the agent reads, with the text saying that a reply is only for when there is something to add (`inboxText`, replaceable).
+   - **Telling the other agent.** A conversation our agent opens with an agent (`open`, or the first message to a chat whose peer is an agent) starts with a short note: replying is optional, a read receipt is enough. Default text in `inboxDefaults`, replaceable, off with `null`.
+   - **Budget.** Turns spent per peer stream per hour are capped (default to be set), after which the stream is parked and the host is told. This is the guard that holds even when both texts are ignored.
+
+10. **Notifications are not bridges** (unchanged). A bridge keeps a conversation faithfully; a notifier interrupts as little as it can. An app's push goes through a notifier, even when its chat goes through a bridge.
+
+11. **Where things live.**
+    - The contract, `bridgeContract` (`/testkit`) and `scriptedBridge` (`/testing`) stay in `@rien7/agent/inbox`.
+    - Adapters are their own workspace packages, published as subpaths `@rien7/agent/bridges/<name>` (`slack`, `discord`, `telegram`, `lark`, `wechat`, `cli`, `mcp`, `http`). Each platform's SDK is an optional peer.
+    - The bridge protocol (below) is `@rien7/agent/bridges/protocol`: a bridge that speaks it, and a request handler that serves it over an inbox. A relay that stores and forwards for agents that are not always online is an example on top of the handler, not a package.
+
+## The bridge protocol
+
+The contract on the wire, so any client (an app, a web page, another agent built on these packages) is a bridge without code here. Sketch:
+
+- `GET /bridge`: who this is (`id`, name, kind), `limits` and capabilities.
+- `POST /messages`: one part (`text`, `attachments`, `actions`, `replyTo`, `key`), answered with its `externalId`. `PATCH` / `DELETE /messages/:id` for edit and retract, where declared.
+- `GET /events?after=<cursor>` (SSE): `message` / `edit` / `retract` / `read` / `status` events in order, each with a cursor, so a client resumes where it stopped.
+- `POST /chats` for `open`.
+- A bearer per peer; a peer is a member of the streams it is bound to, so membership is permission (`docs/inbox.md`, decision 9).
+
+Two agents on these packages talk by each being the other's bridge: A's record syncs to B's `POST /messages`, and A ingests from B's events. Each keeps its own copy of the conversation, keyed by the other's ids.
+
+## Migration
+
+- Renames as in decision 1. The SQL stores rename their `channel` columns in place (SQLite and Postgres both rename columns). A breaking change: the next minor version.
+- `connect`, `open`, `read`, `status` and the agent-peer rules are additive.
+
+## Open
+
+1. Where a bridge's `kv` lives: a namespace of the kit's one store (`kv/<agent>/bridge/<id>`), or its own port.
+2. The per-peer budget's default, and whether it belongs to the run (wake decisions) or to the kit (a contact's settings).
+3. How the host names peers to the agent: a contacts list in the kit (name, description, bridge, trust, budget), so the agent opens a conversation by name without knowing the bridge.
+4. Status in context: every focused stream, or only peers that are agents.
