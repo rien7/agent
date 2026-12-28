@@ -319,6 +319,17 @@ export interface DoneOptions {
   answer?: string;
 }
 
+export interface SyncOptions {
+  /** Most deliveries taken. Default: inboxDefaults.sync.limit. */
+  limit?: number;
+  /**
+   * Whose reading the other sides are told of (`Bridge.read`): as this
+   * member's `seen` moves, up to the last message that came from there.
+   * Default: nobody's.
+   */
+  reader?: string;
+}
+
 export interface SyncResult {
   sent: number;
   retried: number;
@@ -428,10 +439,7 @@ export interface Inbox {
   /** Mark the stream done (and read) up to its last entry, or `through` one; never back. Why, and what answered, is kept with the position. */
   done(reader: string, stream: string, options?: DoneOptions): Promise<void>;
   /** Send what is due to the bridges given (others' deliveries wait). `limit` default: inboxDefaults.sync.limit. */
-  sync(
-    bridges: readonly Bridge[],
-    options?: { limit?: number },
-  ): Promise<SyncResult>;
+  sync(bridges: readonly Bridge[], options?: SyncOptions): Promise<SyncResult>;
   on(listener: (event: InboxEvent) => void): () => void;
   /** The whole record in rev order, for the host (not a reader's view: no membership check). `limit` default: inboxDefaults.changes.limit. */
   changes(options?: { after?: number; limit?: number }): Promise<Changes>;
@@ -455,6 +463,8 @@ const entryId = (at: string) =>
   at.startsWith(ENTRY_PREFIX) ? at.slice(ENTRY_PREFIX.length) : at;
 
 const EDIT_SCAN = 1000;
+/** Entries looked back through for the last one a receipt can name. */
+const RECEIPT_SCAN = 200;
 /** Receipts kept for parts whose ids are not stored yet. */
 const EARLY_RECEIPTS = 200;
 
@@ -1006,6 +1016,79 @@ export function createInbox(options: InboxOptions): Inbox {
     }
   }
 
+  /** Receipts that failed: not again before (ms). */
+  const receiptsHeld = new Map<string, number>();
+
+  /** Tell the bridges how far `reader` read what came from them; what was told is kept, so each is told once. */
+  async function tellRead(
+    bridges: ReadonlyMap<string, Bridge>,
+    reader: string,
+  ) {
+    if (![...bridges.values()].some((b) => b.read)) return;
+    const owed = await store.transaction(async (tx) => {
+      const out: {
+        name: string;
+        to: Binding;
+        externalId: string;
+        seq: number;
+      }[] = [];
+      for (const id of await tx.streamsOf(reader)) {
+        const st = await tx.stream(id);
+        const seen = (await tx.cursor(reader, id))?.seen ?? 0;
+        if (!st || seen === 0) continue;
+        for (const b of st.bindings) {
+          if (!bridges.get(b.bridge)?.read) continue;
+          const name = `read:${JSON.stringify([reader, id, b.bridge, b.chat, b.thread ?? null])}`;
+          const told = (await tx.position(name)) ?? 0;
+          if (seen <= told) continue;
+          const span = await tx.entries(id, {
+            after: told,
+            before: seen + 1,
+            limit: RECEIPT_SCAN,
+            desc: true,
+          });
+          let last: { externalId: string; seq: number } | null = null;
+          for (const e of span) {
+            if (e.via !== b.bridge || e.kind !== "message") continue;
+            if (e.author.id === reader) continue;
+            // It came from another chat of the same bridge, and we sent it here.
+            if ((await tx.deliveries(id, e.seq)).some((d) => sameBinding(d, b)))
+              continue;
+            const from = (await tx.externalsOf(id, e.seq)).find(
+              (r) => r.bridge === b.bridge && r.chat === b.chat,
+            );
+            if (!from) continue;
+            last = { externalId: from.externalId, seq: e.seq };
+            break;
+          }
+          if (last) out.push({ name, to: b, ...last });
+          else await tx.savePosition(name, seen);
+        }
+      }
+      return out;
+    });
+    for (const { name, to, externalId, seq } of owed) {
+      if ((receiptsHeld.get(name) ?? 0) > Date.parse(now())) continue;
+      const target: BridgeTarget = { chat: to.chat };
+      if (to.thread !== undefined) target.thread = to.thread;
+      try {
+        await bridges.get(to.bridge)?.read?.(target, externalId);
+      } catch (e) {
+        // A receipt is a courtesy: one that cannot be given is let go, and none holds up a message.
+        if (!(e instanceof BridgeError) || e.retryable) {
+          const wait =
+            (e instanceof BridgeError ? e.retryAfterMs : undefined) ??
+            backoff[0] ??
+            60_000;
+          receiptsHeld.set(name, Date.parse(now()) + wait);
+          continue;
+        }
+      }
+      receiptsHeld.delete(name);
+      await store.transaction((tx) => tx.savePosition(name, seq));
+    }
+  }
+
   async function ingest(
     reported: IngestInput,
     opts: { identified?: boolean } = {},
@@ -1401,6 +1484,7 @@ export function createInbox(options: InboxOptions): Inbox {
           stalled.add(chatKey);
         }
       }
+      if (opts.reader !== undefined) await tellRead(byId, opts.reader);
       return out;
     },
 

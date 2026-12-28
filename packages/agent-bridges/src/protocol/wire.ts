@@ -9,6 +9,7 @@
  * | `POST /messages` (`WireSend`) | `{ externalId }` |
  * | `PATCH /messages/<id>` (`WireEdit`) | 204 |
  * | `DELETE /messages/<id>?chat=&thread=` | 204 |
+ * | `POST /messages/<id>/read` (`BridgeTarget`) | 204: the peer read up to it |
  * | `POST /chats` (`WireOpen`) | `BridgeTarget` |
  * | `GET /events?after=<cursor>` | server-sent events, each a `WireEvent` |
  *
@@ -42,7 +43,13 @@ export interface WireAbout {
   name?: string;
   kind: AuthorKind;
   limits: { maxChars: number; attachments: boolean };
-  can: { edit: boolean; retract: boolean; open: boolean; events: boolean };
+  can: {
+    edit: boolean;
+    retract: boolean;
+    read: boolean;
+    open: boolean;
+    events: boolean;
+  };
 }
 
 export interface WireAuthor {
@@ -238,6 +245,7 @@ export function readAbout(v: unknown): WireAbout {
     can: {
       edit: flag(can, "edit"),
       retract: flag(can, "retract"),
+      read: flag(can, "read"),
       open: flag(can, "open"),
       events: flag(can, "events"),
     },

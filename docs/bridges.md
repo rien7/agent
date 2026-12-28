@@ -35,6 +35,8 @@ The inbox already keeps the conversation as one record and syncs it with outside
      send(target: BridgeTarget, part: OutPart, options: { key: string }): Promise<{ externalId: string }>;
      edit?(target: BridgeTarget, externalIds: readonly string[], parts: readonly OutPart[]): Promise<void>;
      retract?(target: BridgeTarget, externalIds: readonly string[]): Promise<void>;
+     /** What the other side wrote was read here, up to this message. */
+     read?(target: BridgeTarget, externalId: string): Promise<void>;
      typing?(target: BridgeTarget): Promise<void>;
      /** Start a new conversation with someone on the other side (a new session of a wrapped agent). */
      open?(peer: string, options?: { title?: string }): Promise<BridgeTarget>;

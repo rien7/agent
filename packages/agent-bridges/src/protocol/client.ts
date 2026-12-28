@@ -243,6 +243,10 @@ export async function protocolBridge(
     bridge.retract = async (target, ids) => {
       for (const id of ids) await retractOne(target, id);
     };
+  if (about.can.read)
+    bridge.read = async (target, id) => {
+      await call("POST", `${messagePath(id)}/read`, target);
+    };
   if (about.can.open)
     bridge.open = async (peer, o = {}) => {
       const body: WireOpen = {

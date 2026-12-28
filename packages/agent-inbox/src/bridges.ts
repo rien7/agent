@@ -98,6 +98,11 @@ export interface Bridge {
   ): Promise<void>;
   /** Take messages back. */
   retract?(target: BridgeTarget, externalIds: readonly string[]): Promise<void>;
+  /**
+   * What the other side wrote was read here, up to this message (its id).
+   * Called again it changes nothing.
+   */
+  read?(target: BridgeTarget, externalId: string): Promise<void>;
   /** Show that a reply is being written. */
   typing?(target: BridgeTarget): Promise<void>;
   /** Start a new conversation with someone on the other side (a new session of a wrapped agent). */

@@ -166,6 +166,7 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
     can: {
       edit: true,
       retract: true,
+      read: true,
       open: options.open !== undefined,
       events: true,
     },
@@ -297,6 +298,21 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
     const now = await own(peer, target, id);
     if (now.retracted) return new Response(null, { status: 204 });
     return change(peer, target, id, "retract", { text: "" });
+  }
+
+  /** The peer read up to a message: its `seen` moves there. */
+  async function read(peer: Peer, id: string, request: Request) {
+    const target = readTarget(await bodyFields(request));
+    const st = await streamAt(peer, target);
+    const entry = await inbox.find({
+      bridge: bridgeOf(peer),
+      chat: target.chat,
+      externalId: id,
+    });
+    if (!st || entry?.stream !== st.id)
+      throw new Refusal(404, "not_found", "no such message in this chat");
+    await inbox.seen(peer.id, st.id, entry.seq);
+    return new Response(null, { status: 204 });
   }
 
   async function openChat(peer: Peer, request: Request) {
@@ -574,7 +590,7 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
     const peer = token === undefined ? null : await options.peer(token);
     if (token === undefined || !peer)
       throw new Refusal(401, "unauthorized", "a known bearer is needed");
-    const one = /^\/messages\/([^/]+)$/.exec(path)?.[1];
+    const [, one, last] = /^\/messages\/([^/]+)(\/read)?$/.exec(path) ?? [];
     if (one !== undefined) {
       let id: string;
       try {
@@ -582,8 +598,10 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
       } catch {
         throw new WireError("the id is not well encoded");
       }
-      if (request.method === "PATCH") return edit(peer, id, request);
-      if (request.method === "DELETE") return retract(peer, id, url);
+      if (last) {
+        if (request.method === "POST") return read(peer, id, request);
+      } else if (request.method === "PATCH") return edit(peer, id, request);
+      else if (request.method === "DELETE") return retract(peer, id, url);
     }
     switch (`${request.method} ${path}`) {
       case "GET /bridge":

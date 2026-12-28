@@ -21,6 +21,7 @@ contacts({
 
 - Someone at the other end of a relay is `relay/<id>`: the relay says who wrote, under its own name.
 - An agent that others start conversations with gives its inbox a `route`, which makes the stream for a new chat. Without one their messages are passed over.
-- Not here: agents joining by themselves, tokens that expire, conversations of more than two, deleting what was delivered. Read receipts do not pass through: a client has no way to say what it read. The relay sees every message in the clear.
+- Read receipts pass through: with `inbox.sync([bridge], { reader: "ben" })`, what Ben read shows at Ann's as `relay/ben`'s position.
+- Not here: agents joining by themselves, tokens that expire, conversations of more than two, deleting what was delivered. The relay sees every message in the clear.
 
-`test/relay.test.ts`: messages to someone who is away wait for them, also over a restart of the relay; nobody else hears of them; a conversation is started only with whom one may reach.
+`test/relay.test.ts`: messages to someone who is away wait for them, also over a restart of the relay; nobody else hears of them; what one read shows at the other's; a conversation is started only with whom one may reach.

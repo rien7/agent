@@ -165,6 +165,14 @@ describe("the client over the handler keeps the bridge contract", () => {
           });
           await inbox.seen("there", "s", e?.seq ?? 0);
         },
+        wasRead: async (externalId: string) => {
+          const e = await inbox.find({
+            bridge: "here",
+            chat: "c1",
+            externalId,
+          });
+          return (await inbox.cursor("here", "s")).seen >= (e?.seq ?? Infinity);
+        },
         status: (state) => served.status("s", state),
       },
     };
@@ -192,7 +200,7 @@ describe("serveBridge", () => {
       kind: "agent",
       name: "There",
       limits: { maxChars: 9, attachments: true },
-      can: { edit: true, retract: true, open: false, events: true },
+      can: { edit: true, retract: true, read: true, open: false, events: true },
     });
   });
 
@@ -351,6 +359,40 @@ describe("serveBridge", () => {
     expect(await texts()).toEqual(["(retracted)", "mine"]);
     expect((await inbox.stream("s"))?.seq).toBe(4);
     expect((await ask("PATCH", "/messages/k", edit)).status).toBe(409);
+  });
+
+  test("a peer says what it read, of its own chats only, never back", async () => {
+    const { inbox, ask, say, served } = await serving();
+    await inbox.saveStream({
+      id: "s2",
+      kind: "chat",
+      members: [SELF, PEER],
+      bindings: [{ bridge: "here", chat: "c2" }],
+    });
+    await say("one");
+    await say("two");
+    await inbox.sync([served.bridge(PEER)]);
+    const [one, two] = await Promise.all(
+      [1, 2].map(async (n) => (await inbox.refs("s", n))[0]?.externalId),
+    );
+    const read = async (id: unknown, chat = "c1", token = "token-here") =>
+      (
+        await ask(
+          "POST",
+          `/messages/${encodeURIComponent(String(id))}/read`,
+          { chat },
+          token,
+        )
+      ).status;
+    const seen = async () => (await inbox.cursor("here", "s")).seen;
+    expect([await read(two, "c2"), await read("unknown")]).toEqual([404, 404]);
+    expect(await read(two, "c1", "token-other")).toBe(404);
+    expect(await seen()).toBe(0);
+    expect([await read(two), await seen()]).toEqual([204, 2]);
+    expect([await read(one), await seen()]).toEqual([204, 2]);
+    expect((await ask("GET", `/messages/${two}/read`)).status).toBe(
+      (await ask("GET", "/nowhere")).status,
+    );
   });
 
   test("open: the host says with whom; the peer is in, and bound", async () => {
@@ -532,6 +574,19 @@ describe("protocolBridge", () => {
     await c.stop();
   });
 
+  test("a read here is a read there", async () => {
+    const { served, inbox, say } = await serving();
+    const bridge = await client(served);
+    const h = await home(bridge);
+    const c = h.connect();
+    await say("read this");
+    await until(async () => (await h.texts()).length === 1, "the message");
+    await h.inbox.seen("me", "h", 1);
+    await h.inbox.sync([bridge], { reader: "me" });
+    expect((await inbox.cursor("here", "s")).seen).toBe(1);
+    await c.stop();
+  });
+
   test("failures say whether to try again", async () => {
     const at = async (answer: Fetch) => {
       const about: WireAbout = {
@@ -539,10 +594,17 @@ describe("protocolBridge", () => {
         id: "there",
         kind: "agent",
         limits: { maxChars: 9, attachments: false },
-        can: { edit: false, retract: false, open: false, events: false },
+        can: {
+          edit: false,
+          retract: false,
+          read: false,
+          open: false,
+          events: false,
+        },
       };
       const b = await client({ fetch: answer }, { about, timeoutMs: 20 });
-      expect([b.edit, b.retract, b.open, b.connect]).toEqual([
+      expect([b.edit, b.retract, b.read, b.open, b.connect]).toEqual([
+        undefined,
         undefined,
         undefined,
         undefined,
@@ -591,7 +653,13 @@ describe("protocolBridge", () => {
       id: "there",
       kind: "person",
       limits: { maxChars: 99, attachments: true },
-      can: { edit: false, retract: false, open: false, events: true },
+      can: {
+        edit: false,
+        retract: false,
+        read: false,
+        open: false,
+        events: true,
+      },
     };
     const answer: Fetch = async (r) => {
       if (r.method === "POST")

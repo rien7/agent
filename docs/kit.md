@@ -187,7 +187,7 @@ With a contact that is an agent:
 - **The note.** The first message the agent opens a conversation with starts with `inboxDefaults.agents.note` (`note` replaces it, `null` leaves it out). It is part of that message in the record too.
 - **Status** (`status: true` on a contact, default off): while they work on a reply or are gone, the agent's context says so, in conversations where they are the only one on the other side.
 
-**Bridges.** While the agent runs, each bridge with `connect` is connected, and again when it ends (after 1 s, 5 s, 30 s, then every minute). Its place is in the kit's store. Sending is still `inbox.sync(bridges)`, by the host.
+**Bridges.** While the agent runs, each bridge with `connect` is connected, and again when it ends (after 1 s, 5 s, 30 s, then every minute). Its place is in the kit's store. Sending is still `inbox.sync(bridges)`, by the host; with `{ reader: <agent> }` the other sides also hear what the agent read.
 
 ## Instructions and skills
 

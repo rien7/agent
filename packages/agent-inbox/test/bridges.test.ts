@@ -4,7 +4,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
-import type { BridgeKv } from "../src/bridges.ts";
+import { BridgeError, type BridgeKv } from "../src/bridges.ts";
 import {
   type AppendInput,
   type AppendOptions,
@@ -65,6 +65,7 @@ describe("bridge contract", () => {
         retract: true,
         open: true,
         connect: true,
+        read: true,
       });
       let n = 0;
       return {
@@ -79,7 +80,8 @@ describe("bridge contract", () => {
               author: P,
               body: { text },
             }),
-          read: (id) => bridge.read(target, id, "p"),
+          read: (id) => bridge.receipt(target, id, "p"),
+          wasRead: (id) => bridge.receipts.some((r) => r.externalId === id),
           status: async (state) => bridge.status(target, state),
         },
       };
@@ -286,6 +288,134 @@ describe("sync, with more than one bridge about", () => {
       "one",
     );
     expect(await inbox.find({ ...at, externalId: "?" })).toBeNull();
+  });
+});
+
+describe("what was read here is told there", () => {
+  const come = (inbox: Awaited<ReturnType<typeof setup>>["inbox"], n: number) =>
+    inbox.ingest({
+      bridge: "tg",
+      ...target,
+      externalId: `m${n}`,
+      author: P,
+      body: { text: `number ${n}` },
+    });
+
+  test("up to the last message from there, once, as the reader's seen moves", async () => {
+    const { inbox } = await setup();
+    const tg = scriptedBridge({ id: "tg", read: true });
+    const sync = () => inbox.sync([tg], { reader: "a" });
+    await come(inbox, 1);
+    await come(inbox, 2);
+    await sync();
+    expect(tg.receipts).toEqual([]);
+    await inbox.seen("a", "s", 1);
+    await sync();
+    await sync();
+    expect(tg.receipts).toEqual([{ target, externalId: "m1" }]);
+    // What was written here is not theirs to hear about; the message before it is.
+    await inbox.append("s", { author: "p", body: { text: "from the app" } });
+    await inbox.seen("a", "s", 3);
+    await sync();
+    expect(tg.receipts.slice(1)).toEqual([{ target, externalId: "m2" }]);
+    await inbox.append("s", { author: "p", body: { text: "again" } });
+    await inbox.seen("a", "s", 4);
+    await sync();
+    expect(tg.receipts).toHaveLength(2);
+  });
+
+  test("nobody's unless a reader is named, and not to a bridge that takes none", async () => {
+    const { inbox } = await setup();
+    const tg = scriptedBridge({ id: "tg", read: true });
+    await come(inbox, 1);
+    await inbox.seen("a", "s", 1);
+    await inbox.sync([tg]);
+    await inbox.sync([tg], { reader: "p" });
+    await inbox.sync([scriptedBridge({ id: "tg" })], { reader: "a" });
+    expect(tg.receipts).toEqual([]);
+    await inbox.sync([tg], { reader: "a" });
+    expect(tg.receipts).toHaveLength(1);
+  });
+
+  test("a message that came from another chat of the bridge is told there only", async () => {
+    const { inbox } = await setup();
+    await inbox.saveStream({
+      ...S,
+      bindings: [
+        { bridge: "tg", chat: "1" },
+        { bridge: "tg", chat: "2", thread: "t" },
+      ],
+    });
+    const tg = scriptedBridge({ id: "tg", read: true });
+    await inbox.ingest({
+      bridge: "tg",
+      chat: "2",
+      thread: "t",
+      externalId: "m1",
+      author: P,
+      body: { text: "from the second" },
+    });
+    await inbox.seen("a", "s", 1);
+    await inbox.sync([tg], { reader: "a" });
+    expect(tg.sent.map((s) => s.target.chat)).toEqual(["1"]);
+    expect(tg.receipts).toEqual([
+      { target: { chat: "2", thread: "t" }, externalId: "m1" },
+    ]);
+  });
+
+  test("one that fails is tried again later or let go, and holds up no message", async () => {
+    let time = Date.parse("2026-01-01T00:00:00Z");
+    const inbox = createInbox({
+      store: createMemoryStore(),
+      now: () => new Date(time).toISOString(),
+    });
+    await inbox.saveStream(S);
+    let calls = 0;
+    let fail: Error | null = new BridgeError("busy", {
+      retryable: true,
+      retryAfterMs: 1_000,
+    });
+    const tg = {
+      ...scriptedBridge({ id: "tg" }),
+      read: async () => {
+        calls++;
+        if (fail) throw fail;
+      },
+    };
+    const sync = () => inbox.sync([tg], { reader: "a" });
+    await come(inbox, 1);
+    await inbox.seen("a", "s", 1);
+    await inbox.append("s", { author: "a", body: { text: "hello" } });
+    expect((await sync()).sent).toBe(1);
+    await sync();
+    expect(calls).toBe(1);
+    time += 1_001;
+    fail = new BridgeError("no receipts here", { retryable: false });
+    await sync();
+    await sync();
+    expect(calls).toBe(2);
+    fail = null;
+    await come(inbox, 2);
+    await inbox.seen("a", "s", 3);
+    await sync();
+    expect(calls).toBe(3);
+  });
+
+  test("what was told is kept over a restart, in each store", async () => {
+    const stores: InboxStore[] = [
+      createSqliteStore({ db: new Database(":memory:") }),
+      await createPgStore({ client: new PGlite() }),
+    ];
+    for (const store of stores) {
+      const inbox = createInbox({ store });
+      await inbox.saveStream(S);
+      await come(inbox, 1);
+      await inbox.seen("a", "s", 1);
+      const tg = scriptedBridge({ id: "tg", read: true });
+      await inbox.sync([tg], { reader: "a" });
+      await createInbox({ store }).sync([tg], { reader: "a" });
+      expect(tg.receipts).toHaveLength(1);
+    }
   });
 });
 

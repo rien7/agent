@@ -30,10 +30,11 @@ Every request has `Authorization: Bearer <token>`. Paths are under a base URL (`
 
 | Request | Answer |
 | --- | --- |
-| `GET /bridge` | who this is, `limits`, and what it can do (`can`: `edit`, `retract`, `open`, `events`) |
+| `GET /bridge` | who this is, `limits`, and what it can do (`can`: `edit`, `retract`, `read`, `open`, `events`) |
 | `POST /messages` `{ chat, thread?, key, text, attachments?, actions?, replyTo? }` | `{ externalId }` |
 | `PATCH /messages/<id>` `{ chat, thread?, text, attachments?, actions? }` | 204 |
 | `DELETE /messages/<id>?chat=&thread=` | 204 |
+| `POST /messages/<id>/read` `{ chat, thread? }` | 204: the peer read up to this message |
 | `POST /chats` `{ peer, title? }` | `{ chat }` |
 | `GET /events?after=<cursor>` | server-sent events: `message`, `edit`, `retract`, `read`, `status` |
 
@@ -49,6 +50,7 @@ Every request has `Authorization: Bearer <token>`. Paths are under a base URL (`
 - **The record is the only state.** Events are read from the record in its order, after the cursor. What goes to a peer gets its id there through `inbox.sync`, over a bridge that only says yes. So nothing is kept per connection, and several connections of one peer each get everything.
 - A peer gets what the inbox sends to its chat (`createInbox({ deliver })`). By default that leaves out events of the record; one that is sent arrives as a message. Entries from before the peer's chat was bound are not sent.
 - Quick replies come in as `data.actions` of the entry, and go out from there unless `actions` says otherwise. No other data crosses.
+- **What a peer says it read moves its `seen`,** forward only, in a chat it is a member of. The members of the stream hear of it as of any reader's.
 - `status(stream, state)` tells the peers connected now. `bridge(peer)` is the peer as a bridge of this inbox, for `contacts` and for a host that syncs all its bridges alike.
 - A host whose server ends quiet connections lets these be quiet longer than `heartbeatMs`.
 
@@ -56,10 +58,10 @@ Every request has `Authorization: Bearer <token>`. Paths are under a base URL (`
 
 - Capabilities follow `GET /bridge`: a side that cannot edit gives a bridge without `edit`. `about` skips the request.
 - **What the other side says does not reach past the conversation.** The one it names as itself is `member` here (by default the bridge's id); anyone else is `<member>/<their id>`, so nobody there writes as someone here. Its messages that carry one of our ids, and its changes to our messages, are passed over. Whoever is not a person is an agent. A time later than now is now.
+- **`read` tells the other side what was read here.** The host names whose reading that is: `inbox.sync(bridges, { reader })`. The other way, how far everyone there has read comes with the events.
 - `connect` keeps its cursor in `port.kv`, and rejects when the stream ends or is silent for `silenceMs`; `contacts` connects it again. A conversation the other side starts needs the inbox's `route`: without a stream for it, its messages are passed over for good.
 
 ## Not in it
 
-- What the client has read: receipts go from the handler to the client only. The bridge contract has no member for a bridge to be told what was read here.
 - Mentions: ids are each side's own.
 - The bytes of attachments: an attachment is its `uri`, which the other side must be able to open.

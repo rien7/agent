@@ -1,6 +1,6 @@
 /**
  * A scripted bridge for tests: records what it was asked to do, fails where
- * the script says, and plays the other side (`say`, `read`, `status`).
+ * the script says, and plays the other side (`say`, `receipt`, `status`).
  */
 
 import {
@@ -19,9 +19,11 @@ export interface ScriptedBridgeOptions {
   failSend?: (n: number, part: OutPart) => BridgeError | Error | undefined;
   edit?: boolean;
   retract?: boolean;
+  /** It takes read receipts (`receipts`). */
+  read?: boolean;
   /** It can start conversations: `open` gives the chats `open-1`, `open-2`… */
   open?: boolean;
-  /** It has an inbound side; `say`, `read` and `status` reach its port while it is connected. */
+  /** It has an inbound side; `say`, `receipt` and `status` reach its port while it is connected. */
   connect?: boolean;
 }
 
@@ -37,6 +39,8 @@ export interface ScriptedBridge extends Bridge {
   }[];
   edited: { target: BridgeTarget; externalIds: string[]; parts: OutPart[] }[];
   retracted: { target: BridgeTarget; externalIds: string[] }[];
+  /** The receipts given to it: up to which message was read here. */
+  receipts: { target: BridgeTarget; externalId: string }[];
   opened: { peer: string; title?: string; target: BridgeTarget }[];
   /** Whether `connect` is running. */
   readonly connected: boolean;
@@ -47,7 +51,7 @@ export interface ScriptedBridge extends Bridge {
    */
   say(message: ScriptedMessage): Promise<void>;
   /** `by` read up to a message; kept and handed over like a message. */
-  read(target: BridgeTarget, externalId: string, by: string): Promise<void>;
+  receipt(target: BridgeTarget, externalId: string, by: string): Promise<void>;
   /** Live only: lost while not connected. */
   status(target: BridgeTarget, state: BridgeState): void;
 }
@@ -80,6 +84,7 @@ export function scriptedBridge(
     sent: [],
     edited: [],
     retracted: [],
+    receipts: [],
     opened: [],
     get connected() {
       return live !== null;
@@ -94,7 +99,7 @@ export function scriptedBridge(
       return { externalId };
     },
     say: (message) => happen((port) => port.ingest(message)),
-    read: (target, externalId, by) =>
+    receipt: (target, externalId, by) =>
       happen((port) => port.read(target, externalId, by)),
     status: (target, state) => live?.status(target, state),
   };
@@ -109,6 +114,10 @@ export function scriptedBridge(
   if (options.retract)
     b.retract = async (target, externalIds) => {
       b.retracted.push({ target, externalIds: [...externalIds] });
+    };
+  if (options.read)
+    b.read = async (target, externalId) => {
+      b.receipts.push({ target, externalId });
     };
   if (options.open)
     b.open = async (peer, o) => {

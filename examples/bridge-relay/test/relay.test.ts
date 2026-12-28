@@ -81,7 +81,14 @@ async function side(
     });
     return target.chat;
   };
-  return { connect, said, say, open, place };
+  /** All of a chat is read, and the other end is told. */
+  const read = async (chat: string) => {
+    await inbox.read(id, chat);
+    await inbox.sync([bridge], { reader: id });
+  };
+  const seen = async (who: string, chat: string) =>
+    (await inbox.cursor(who, chat)).seen;
+  return { connect, said, say, open, read, seen, place, inbox };
 }
 
 test("what is said to someone who is away waits for them, also over a restart of the relay", async () => {
@@ -120,6 +127,27 @@ test("what is said to someone who is away waits for them, also over a restart of
   await until(async () => Number(cat.place.get("after")) >= 3, "the end");
   await catOff();
   expect(await cat.said(chat)).toEqual([]);
+  relay.close();
+});
+
+test("what one read shows at the other's, through the relay", async () => {
+  const relay = createRelay({ members: MEMBERS });
+  const ann = await side("ann", () => relay);
+  const ben = await side("ben", () => relay);
+  const chat = await ann.open("ben");
+  await ann.say(chat, "read this");
+  const benOff = ben.connect();
+  await until(async () => (await ben.said(chat)).length === 1, "the message");
+  await ben.say(chat, "will do");
+  const annOff = ann.connect();
+  await until(async () => (await ann.said(chat)).length === 2, "the answer");
+  expect(await ann.seen("relay/ben", chat)).toBe(0);
+  await ben.read(chat);
+  await until(
+    async () => (await ann.seen("relay/ben", chat)) >= 1,
+    "the receipt",
+  );
+  await Promise.all([annOff(), benOff()]);
   relay.close();
 });
 

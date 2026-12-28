@@ -59,6 +59,7 @@ The inbox is the list derived from positions. The outbox is the pending deliveri
        - backoff of 5 s, 30 s, 2 min, then 10 min, up to 8 attempts;
        - a `BridgeError` with `retryable: false` fails it at once.
      - Only what is due to the bridges given is taken, so one that is not connected does not hold up the others.
+   - Read receipts out: `sync(bridges, { reader })` tells each bridge with `read` how far that member read, by the last message that came in through it. A stream can have several readers, so the host says whose reading the other side is told of; without `reader`, nobody's. How far was told is kept, so each is told once. A receipt that fails is tried again later, or let go when trying again is no use; it never holds up a message.
    - Edits and retractions use the bridge's ids. A bridge without `edit` or `retract` fails them `unsupported`.
 9. **Membership is permission.** Only members read a stream or write to it.
 10. **No scheduling here.** When to wake the agent (debounce, hourly caps, quiet hours, loop guards) belongs to the run loop. The inbox gives facts: `list`, and `appended` events with the readers now behind.
@@ -101,7 +102,7 @@ inbox.read(reader, stream, { limit?, maxChars?, peek? })      // a page after `s
 inbox.earlier(reader, stream, { before?, limit?, maxChars? }) // a page back from `seen`; moves nothing
 inbox.seen / tell(reader, stream, upTo) / cursor(reader, stream)
 inbox.done(reader, stream, { through?, reason?, answer? })
-inbox.sync(bridges, { limit? })
+inbox.sync(bridges, { limit?, reader? })
 inbox.port(bridge, { kv })    // what a bridge's `connect` gets: { ingest, read, status, kv }
 inbox.bound({ bridge, chat, thread? })                        // the stream of an outside chat, or null
 inbox.find({ bridge, chat, externalId }) / refs(stream, seq)  // an entry by its outside id; an entry's outside ids
@@ -127,13 +128,13 @@ inbox.consume(name, handler, { from?, everyMs?, maxFailures?, onError? })  // { 
   - Farther back: `inbox_read({ before })` for one stream, recall (`context_search` / `context_read` over `inboxArchive`) across streams.
 - **Recall:** `inboxArchive(inbox, { reader, streams })` is a `ConversationArchive` over the record, with refs `inbox:entry/<id>`.
 - **Bridges** (`/bridges`; the design is in `bridges.md`):
-  - `Bridge { id, limits, send, edit?, retract?, typing?, open?, connect? }`, `OutPart { text, attachments?, actions?, replyTo? }`, `BridgeError` and `splitText`. Every optional member is a capability: absent, the bridge does not have it.
+  - `Bridge { id, limits, send, edit?, retract?, read?, typing?, open?, connect? }`, `OutPart { text, attachments?, actions?, replyTo? }`, `BridgeError` and `splitText`. Every optional member is a capability: absent, the bridge does not have it.
   - `connect(port, signal)` runs the inbound side until `signal` aborts. The host runs it and gives it `inbox.port(bridge.id, { kv })`:
     - `ingest` is `inbox.ingest` with the bridge's id filled in. A bridge catches up from its own place (`kv`) after a restart, and reading back too far adds nothing.
     - `read(target, externalId, by)` moves the `seen` of the member `by` is (`identify`) to the message's entry; any part of a longer entry counts for the entry. Someone who is not a member moves nothing. A receipt that comes before the send has stored the message's id is kept in memory until it has.
     - `status(target, "working" | "idle" | "gone")` is a `status` event with the bound stream. It is never recorded.
-  - `bridgeContract` in `/testkit`: a fixture drives the other side (`other.say`, `read?`, `status?`), and a bridge with `connect` must bring each message in once across a dropped connection.
-  - `scriptedBridge` in `/testing`, with `open` and `connect` as options, and `say`, `read`, `status` to play the other side.
+  - `bridgeContract` in `/testkit`: a fixture drives the other side (`other.say`, `read?`, `wasRead?`, `status?`), and a bridge with `connect` must bring each message in once across a dropped connection.
+  - `scriptedBridge` in `/testing`, with `open`, `connect` and `read` as options, and `say`, `receipt`, `status` to play the other side.
   - A database from before (a `channel` column, or no `via`) is migrated in place when it is opened (SQLite and Postgres). What readers had read by then is marked done, so that old messages do not all come back as waiting. Versions before it cannot open it afterwards.
 
   Adapters for particular platforms are their own packages.
