@@ -75,6 +75,13 @@ export const inboxDefaults = {
     /** Characters per read page. */
     pageChars: 8000,
   },
+  /** `runBridges` (`RunBridgesOptions`). */
+  bridges: {
+    /** Waits before a bridge whose `connect` ended is connected again; the last repeats, and a connection that outlived its wait starts over. */
+    reconnectMs: [1_000, 5_000, 30_000, 60_000],
+    /** How long closing waits for bridges to stop. */
+    closeMs: 3_000,
+  },
   /** `createSqliteStore` (`SqliteInboxOptions`). */
   sqliteStore: {
     /** Table name prefix; several inboxes share a file by prefix. */

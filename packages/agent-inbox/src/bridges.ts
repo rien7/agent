@@ -18,12 +18,16 @@
  * like a function: `send` is accepted at once, and what it answers, if
  * anything, comes in later through the port.
  *
+ * `runBridges` keeps bridges connected for anything that has an inbox.
+ *
  * Notifications to people (push, alerts) are not bridges: a bridge keeps a
  * conversation faithfully, a notifier interrupts as little as it can.
  */
 
 import type { IngestInput, IngestResult } from "./inbox.ts";
 import type { Attachment } from "./types.ts";
+
+export * from "./running.ts";
 
 export interface BridgeTarget {
   chat: string;

@@ -1,6 +1,6 @@
 # Bridges
 
-Status: design agreed (2026-12-28). Built: the rename and the contract (decisions 1–8, 10), `via`, `identify`, `deliver`, settling and waits (decisions 13–17), in `@rien7/agent/inbox`. The kit's side of 14 (contacts) is not built. Adapters for particular platforms wait until the interface has settled.
+Status: design agreed (2026-12-28). Built: the rename and the contract (decisions 1–8, 10), running bridges (11), `via`, `identify`, `deliver`, settling and waits (13–17), in `@rien7/agent/inbox`. The kit's side (9, 12, 14, 18) is not built. Adapters for particular platforms wait until the interface has settled.
 
 ## Problem
 

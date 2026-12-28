@@ -182,6 +182,13 @@ Every value a package uses when an option is not given, by package. Each package
 | `prefix` | `""` | Tool name prefix: none. |
 | `pageChars` | `8000` | Characters per read page. |
 
+### `bridges`: `runBridges` (`RunBridgesOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `reconnectMs` | `[1_000, 5_000, 30_000, 60_000]` | Waits before a bridge whose `connect` ended is connected again; the last repeats, and a connection that outlived its wait starts over. |
+| `closeMs` | `3_000` | How long closing waits for bridges to stop. |
+
 ### `sqliteStore`: `createSqliteStore` (`SqliteInboxOptions`).
 
 | Key | Default | What |
