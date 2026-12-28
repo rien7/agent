@@ -19,19 +19,31 @@ import {
 } from "@rien7/agent-context/sources";
 import {
   type Attachment,
+  type Binding,
   type Inbox,
+  InboxError,
   type InboxFiles,
   type InboxItem,
   type InboxText,
+  type InboxToolsOptions,
   inboxArchive,
   inboxSource,
   inboxText,
   inboxTools,
+  type SyncResult,
+  settleAnswered,
 } from "@rien7/agent-inbox";
+import {
+  type Bridge,
+  type RunBridgesOptions,
+  type RunningBridges,
+  runBridges,
+} from "@rien7/agent-inbox/bridges";
 import { createMemoryIndex, type SearchIndex } from "@rien7/agent-index";
 import {
   answerReminder,
   createRun,
+  defaultClassify,
   kvRunStore,
   type Run,
   type RunEvent,
@@ -58,6 +70,11 @@ import {
   toolCatalog,
 } from "@rien7/agent-tools";
 import { kitDefaults } from "./defaults.ts";
+import {
+  type AgentPeers,
+  agentPeers,
+  isAgentPeers,
+} from "./plugins/agent-peers.ts";
 import { createReceipts, hasReceipts, type Receipts } from "./receipts.ts";
 import {
   combineSkills,
@@ -88,6 +105,7 @@ import type {
   ToolEntry,
   ToolSet,
   TurnScope,
+  WritesTo,
 } from "./types.ts";
 
 /** The call path of every kit tool. */
@@ -186,6 +204,57 @@ const quiet = (f: () => void) => {
   }
 };
 
+/** What the agent is told about its inbox: the tools' names, then the host's own words. */
+const wordsOf = (o: {
+  inboxTools?: false | { prefix?: string };
+  inboxText?: Partial<InboxText>;
+}): InboxText => ({
+  ...inboxText(o.inboxTools === false ? undefined : o.inboxTools?.prefix),
+  ...o.inboxText,
+});
+
+/**
+ * The inbox as the agent's own tools and plugins write to it: what `agent`
+ * writes goes only where `writesTo` lets it, and passes every plugin's
+ * `posting`.
+ */
+const asAgent = (
+  inbox: Inbox,
+  spec: AssembleSpec,
+  parts: readonly PluginParts[],
+): Inbox => ({
+  ...inbox,
+  async append(id, input, options) {
+    if (input.author !== spec.agent) return inbox.append(id, input, options);
+    const guards = parts.flatMap((p) => (p.posting ? [p] : []));
+    const rule =
+      spec.writesTo ??
+      (spec.bridges || parts.some((p) => p.knows) ? "contacts" : "anyone");
+    if (guards.length === 0 && rule === "anyone")
+      return inbox.append(id, input, options);
+    const stream = await inbox.stream(id);
+    if (!stream) return inbox.append(id, input, options);
+    const to = options?.deliver ?? stream.bindings;
+    if (to.length > 0 && rule !== "anyone") {
+      const known = (b: Binding) =>
+        parts.some((p) => p.knows?.(stream, b) ?? false);
+      const may =
+        rule === "contacts"
+          ? to.every(known)
+          : await rule({ stream, to, known });
+      if (!may) throw new InboxError("denied", kitDefaults.agent.refused);
+    }
+    let given = input;
+    for (const p of guards) {
+      const r = await p.posting?.(stream, given);
+      if (!r) continue;
+      if ("refuse" in r) throw new InboxError("denied", r.refuse);
+      given = { ...given, body: r.body };
+    }
+    return inbox.append(id, given, options);
+  },
+});
+
 /** The kit's part of an agent's options. */
 const kitOf = (k: KitOptions): KitOptions => ({
   inbox: k.inbox,
@@ -206,7 +275,8 @@ export async function assemble(
   kit: KitOptions,
   spec: AssembleSpec,
 ): Promise<Assembled> {
-  const { inbox } = kit;
+  const parts: PluginParts[] = spec.own ? [spec.own] : [];
+  const inbox = asAgent(kit.inbox, spec, parts);
   const now = kit.now ?? (() => new Date());
   const plugins = spec.plugins ?? [];
   const installed = new Set(plugins.map((p) => p.name));
@@ -230,7 +300,6 @@ export async function assemble(
     ((_name: string, task: (signal: AbortSignal) => Promise<void>) => {
       void task(closing.signal).catch(() => undefined);
     });
-  const parts: PluginParts[] = spec.own ? [spec.own] : [];
   /** Who gave each part: `host`, or the plugin's name. */
   const givers: string[] = spec.own ? ["host"] : [];
   for (const p of plugins) {
@@ -245,6 +314,8 @@ export async function assemble(
       turn: spec.turn,
       kv: (name) =>
         kvOf(kit, `${spec.agent}/${p.name}${name ? `/${name}` : ""}`),
+      bridges: spec.bridges ?? [],
+      poke: () => spec.poke?.(),
       trace: async (c) => {
         const store = contextStoreOf(kit, c);
         return store ? readTrace(store, c) : null;
@@ -293,9 +364,7 @@ export async function assemble(
     servers.add(m.name);
   }
 
-  const words: InboxText = inboxText(
-    spec.inboxTools === false ? undefined : spec.inboxTools?.prefix,
-  );
+  const words = wordsOf(spec);
   const inboxCtx = inboxSource({
     inbox,
     reader: () => spec.agent,
@@ -372,6 +441,8 @@ export async function assemble(
         tools: inboxTools(inbox, {
           ...(prefix ? { prefix } : {}),
           ...(spec.files ? { files: spec.files } : {}),
+          text: words,
+          answered: spec.answered ?? settleAnswered(inbox),
         }),
         scope: inboxScope,
       },
@@ -514,6 +585,9 @@ export async function assemble(
       })
     : () => undefined;
 
+  const rates = parts.flatMap((p) =>
+    p.agentPerMinute === undefined ? [] : [p.agentPerMinute],
+  );
   const classifiers = parts.flatMap((p) => (p.classify ? [p.classify] : []));
   const screens = parts.flatMap((p) => (p.screen ? [p.screen] : []));
   if (screens.length > 1) throw new Error("two plugins give a screen");
@@ -529,6 +603,23 @@ export async function assemble(
     driver,
     source: inboxCtx,
     tools: () => bound,
+    hooks: {
+      identify: async (who) => {
+        for (const p of parts) {
+          const m = await p.identify?.(who);
+          if (m) return m;
+        }
+        return null;
+      },
+      route: async (input) => {
+        for (const p of parts) {
+          const st = await p.route?.(input);
+          if (st) return st;
+        }
+        return null;
+      },
+    },
+    ...(rates.length ? { agentPerMinute: Math.min(...rates) } : {}),
     classify: (item) => {
       for (const c of classifiers) {
         const r = c(item);
@@ -641,6 +732,26 @@ export interface AgentOptions extends KitOptions, Capabilities {
   chat?: string;
   /** The inbox tools; false: none. */
   inboxTools?: false | { prefix?: string };
+  /** What it is told about the inbox (a turn's text, notices, the reminder, other agents' messages), over `inboxText(prefix)`. */
+  inboxText?: Partial<InboxText>;
+  /** What follows when a post answers entries of other streams (`message_post` answers). Default: they are done (`settleAnswered`). */
+  answered?: NonNullable<InboxToolsOptions["answered"]>;
+  /**
+   * The other sides it talks to. While it runs, the kit keeps those with
+   * `connect` connected (`runBridges`), with their places in its store under
+   * `kv/<agent>/bridge/<id>/`. Sending is `Agent.sync`.
+   */
+  bridges?: readonly Bridge[];
+  /** How they are run. */
+  bridging?: Pick<RunBridgesOptions, "reconnectMs" | "closeMs" | "onError">;
+  /**
+   * With `bridges`, what keeps its conversations with other agents in
+   * bounds (`agentPeers()`) is installed by itself. One of your own among
+   * `plugins` takes its place; `false`: none, so they have no budget.
+   */
+  agentPeers?: false;
+  /** Whom it may write to in outside chats. Default: `contacts` when it has bridges or a plugin that knows some, else `anyone`. */
+  writesTo?: WritesTo;
   /** Files the agent sends and opens; `open` also brings images to the runtime unless `run.image` is given. */
   files?: InboxFiles;
   /** Recall over its streams and plugins' resolvers. Default: kitDefaults.agent.recall. */
@@ -681,12 +792,16 @@ export interface Agent {
   inbox: Inbox;
   run: Run;
   engine: ContextEngine;
+  /** Its rules for other agents, the default's or yours: `attention(member)` lets a parked conversation go on. Null: none installed. */
+  peers: AgentPeers | null;
   /** The tools its sessions carry now. */
   tools(): readonly BoundTool[];
   /** Call any of its tools as the current turn (tests, or another binding): the same path as the runtime's. */
   call(name: string, input: unknown): Promise<CallOutcome>;
   /** Answer a runtime permission request `approve` left pending (when the runtime can). */
   answer(requestId: string, decision: RuntimeDecision): Promise<void>;
+  /** Send what is due through its bridges, and tell them what it read (`inbox.sync`, with itself as `reader`): the host's to call, after a turn or as often as it likes. */
+  sync(options?: { limit?: number }): Promise<SyncResult>;
   start(): Promise<void>;
   close(): Promise<void>;
   on(listener: (e: RunEvent) => void): () => void;
@@ -695,6 +810,17 @@ export interface Agent {
 /** An agent: a participant with its own run. */
 export async function createAgent(options: AgentOptions): Promise<Agent> {
   let run: Run | null = null;
+  const bridges = options.bridges ?? [];
+  if (new Set(bridges.map((b) => b.id)).size < bridges.length)
+    throw new Error("two bridges have one id");
+  const plugins = [...(options.plugins ?? [])];
+  let peers = plugins.find(isAgentPeers) ?? null;
+  if (options.agentPeers === false) {
+    if (peers) throw new Error("`agentPeers: false`, and one among `plugins`");
+  } else if (options.bridges && !peers) {
+    peers = agentPeers();
+    plugins.push(peers);
+  }
   const given = options.approve;
   // "Deny and stop" stops this agent's turn, unless whoever routes the request stops something else.
   const o: AgentOptions = given
@@ -730,7 +856,7 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
   const a = await assemble(o, {
     agent: o.id,
     conversation,
-    plugins: o.plugins ?? [],
+    plugins,
     own: capabilitiesOf(o),
     turn,
     background: (name, task) => {
@@ -742,18 +868,20 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
     focus: () => run?.focus() ?? [],
     ...(o.chat ? { chat: o.chat } : {}),
     ...(o.inboxTools === undefined ? {} : { inboxTools: o.inboxTools }),
+    ...(o.inboxText ? { inboxText: o.inboxText } : {}),
+    poke: () => run?.poke(),
+    ...(o.bridges ? { bridges: o.bridges } : {}),
+    ...(o.writesTo ? { writesTo: o.writesTo } : {}),
+    ...(o.answered ? { answered: o.answered } : {}),
     ...(o.files ? { files: o.files } : {}),
     ...(o.recall === undefined ? {} : { recall: o.recall }),
     ...(o.trace === undefined ? {} : { trace: o.trace }),
     ...(o.receipts === undefined ? {} : { receipts: o.receipts }),
   });
-  const words = inboxText(
-    o.inboxTools === false ? undefined : o.inboxTools?.prefix,
-  );
+  const words = wordsOf(o);
   const base = o.wake?.classify;
   const classify = (item: InboxItem): WakeClass =>
-    a.classify(item) ??
-    (base ? base(item) : item.waiting > 0 ? "person" : "never");
+    a.classify(item) ?? (base ?? defaultClassify)(item);
   const theRun = createRun({
     ...o.run,
     reader: o.id,
@@ -773,7 +901,13 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
       : o.store
         ? { store: kvRunStore(o.store, `run/${o.id}`) }
         : {}),
-    wake: { ...o.wake, classify },
+    wake: {
+      ...(a.agentPerMinute === undefined
+        ? {}
+        : { agentPerMinute: a.agentPerMinute }),
+      ...o.wake,
+      classify,
+    },
     ...(o.approve || o.run?.onApproval
       ? {
           onApproval: (r, t) => {
@@ -792,6 +926,8 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
     ...(o.now ? { now: () => (o.now as () => Date)().getTime() } : {}),
   });
   run = theRun;
+  let bridging: RunningBridges | null = null;
+  let closed = false;
   a.bindRun(theRun);
   for (const [name, task] of waiting.splice(0)) theRun.background(name, task);
   const unobserve = theRun.on((e) => a.observeRun(e));
@@ -867,14 +1003,30 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
     inbox: o.inbox,
     run: theRun,
     engine: a.engine,
+    peers,
     tools: a.tools,
     call: a.call,
     async start() {
       await a.start();
       await theRun.start();
+      // Last: what comes in finds the plugins' hooks, and a run to wake.
+      if (!closed)
+        bridging ??= runBridges({
+          ...o.bridging,
+          inbox: o.inbox,
+          bridges,
+          kv: (id) => {
+            const kv = kvOf(o, `${o.id}/bridge/${id}`);
+            return { get: (k) => kv.get(k), set: (k, v) => kv.put(k, v) };
+          },
+          ...a.hooks,
+        });
     },
+    sync: (options) => o.inbox.sync(bridges, { ...options, reader: o.id }),
     answer,
     async close() {
+      closed = true;
+      await bridging?.close();
       unobserve();
       offDriver();
       for (const id of [...open.keys()]) settle(id);

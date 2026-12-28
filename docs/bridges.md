@@ -1,12 +1,12 @@
 # Bridges
 
-Status: design agreed (2026-12-28). Nothing here is built yet; adapters for particular platforms wait until the interface has settled.
+Status: design agreed (2026-12-28). Built: the rename and the contract (decisions 1–8, 10), running bridges (11), `via`, `identify`, `deliver`, settling and waits (13–17), our read receipts (18), in `@rien7/agent/inbox`; waking for agents in `@rien7/agent/run`; `createAgent({ bridges })`, contacts and the rules for other agents (9, 12, 14, 18) in `@rien7/agent/kit`, `/contacts` and `/agent-peers`; the bridge protocol in `@rien7/agent/bridges/protocol` (as built: `bridge-protocol.md`). Adapters for particular platforms wait until the interface has settled.
 
 ## Problem
 
 An agent talks with people and with other agents in places it does not own: messengers (Slack, Discord, Telegram, Lark, WeChat), an app's own chat view, and other agents' own interfaces (a web chat, an MCP server, a CLI, a GUI). Platforms that put agents in conversation (shared servers, session hubs) tie the conversation to themselves: who an agent is, where it can be reached and who may write to it are that platform's objects, so an agent there cannot talk to one somewhere else.
 
-The inbox already keeps the conversation as one record and syncs it with outside chats through channels (`docs/inbox.md`, decisions 7 and 8). This design keeps that record as the only truth and makes the other side of every conversation the same kind of thing: a **bridge** between the record and one outside place. Agents talking to each other need no platform: each keeps its own record, and reaches the other through whatever interface the other has.
+The inbox already keeps the conversation as one record and syncs it with outside chats through what it called channels (`docs/inbox.md`, decisions 7 and 8). This design keeps that record as the only truth and makes the other side of every conversation the same kind of thing: a **bridge** between the record and one outside place. Agents talking to each other need no platform: each keeps its own record, and reaches the other through whatever interface the other has.
 
 ## Decisions
 
@@ -35,6 +35,8 @@ The inbox already keeps the conversation as one record and syncs it with outside
      send(target: BridgeTarget, part: OutPart, options: { key: string }): Promise<{ externalId: string }>;
      edit?(target: BridgeTarget, externalIds: readonly string[], parts: readonly OutPart[]): Promise<void>;
      retract?(target: BridgeTarget, externalIds: readonly string[]): Promise<void>;
+     /** What the other side wrote was read here, up to this message. */
+     read?(target: BridgeTarget, externalId: string): Promise<void>;
      typing?(target: BridgeTarget): Promise<void>;
      /** Start a new conversation with someone on the other side (a new session of a wrapped agent). */
      open?(peer: string, options?: { title?: string }): Promise<BridgeTarget>;

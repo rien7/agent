@@ -10,6 +10,9 @@ export const kitDefaults = {
     trace: true,
     /** Receipts for writes, so a resumed turn does not do them again. */
     receipts: true,
+    /** Why a post was refused: `writesTo` did not let it go there. */
+    refused:
+      "this chat is not one you may write to: it reaches someone who is not a contact",
   },
   /** The kit's telemetry (`KitOptions.telemetry`). */
   telemetry: {
@@ -99,6 +102,30 @@ export const kitDefaults = {
     clock: { id: "clock", kind: "system", name: "reminder" },
     /** The key of the default store, `kvReminderStore(ctx.kv(), storeKey)`. */
     storeKey: "reminders",
+  },
+  /** The `contacts` plugin (`ContactsOptions`, `Contact`). */
+  contacts: {
+    /** Before the tools' names. */
+    prefix: "",
+    /** `Stream.kind` of a conversation it creates. */
+    kind: "chat",
+  },
+  /** The `agent-peers` plugin (`AgentPeersOptions`). */
+  agentPeers: {
+    /** Turns for an agent's streams since a person looked, at which the stream is told. */
+    notice: 30,
+    /** Turns since a person looked, at which its streams wake no more turns until one does. */
+    limit: 60,
+    /** Most turns a minute driven by other agents' messages: a ceiling on cost only. */
+    agentPerMinute: 30,
+    /** Who writes the notices. */
+    member: { id: "agent-peers", kind: "system", name: "agent-peers" },
+    /** Whether a peer's messages stop waiting once read. */
+    readIsEnough: false,
+    /** Whether the agent sees that a peer is working on a reply, or gone. */
+    status: false,
+    /** How often to look for a person's attention from other processes while something is parked. */
+    checkMs: 30_000,
   },
   /** The `crew` plugin (`CrewPluginOptions`, `CrewPlugin`). */
   crew: {

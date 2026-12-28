@@ -6,6 +6,8 @@
   "license": "MIT",
   "exports": {
     ".": "./src/index.ts",
+    "./agent-peers": "./src/plugins/agent-peers.ts",
+    "./contacts": "./src/plugins/contacts.ts",
     "./crew": "./src/plugins/crew.ts",
     "./memory": "./src/plugins/memory.ts",
     "./reminders": "./src/plugins/reminders.ts",
@@ -43,6 +45,7 @@
   },
   "devDependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",
+    "@rien7/agent-bridges": "workspace:*",
     "@rien7/agent-judge": "workspace:*",
     "@rien7/agent-memory": "workspace:*"
   }

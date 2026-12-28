@@ -12,6 +12,7 @@ import { invoke } from "@rien7/agent-tools";
 import {
   createRun,
   decide,
+  defaultClassify,
   defaultWakePolicy,
   emptyWakeState,
   memoryRunStore,
@@ -43,6 +44,10 @@ const item = (over: Partial<InboxItem>): InboxItem => ({
   unread: 1,
   untold: 1,
   waiting: 1,
+  waitingBy: { person: over.waiting ?? 1, agent: 0, system: 0 },
+  waitingUnread: over.waiting ?? 1,
+  waitingUnreadBy: { person: over.waiting ?? 1, agent: 0, system: 0 },
+  messagesBy: { person: 1, agent: 0, system: 0 },
   mentionsYou: false,
   newestAt: "2026-12-25T10:00:00.000Z",
   seq: 1,
@@ -54,6 +59,7 @@ const item = (over: Partial<InboxItem>): InboxItem => ({
     at: "2026-12-25T10:00:00.000Z",
   },
   waitingSince: "2026-12-25T10:00:00.000Z",
+  waitingUnreadSince: "2026-12-25T10:00:00.000Z",
   ...over,
 });
 const T0 = Date.parse("2026-12-25T10:00:00.000Z");
@@ -62,7 +68,7 @@ describe("decide", () => {
   const p: WakePolicy = {
     ...defaultWakePolicy,
     classify: (i) =>
-      i.waiting > 0 ? "person" : i.kind === "job" ? "auto" : "never",
+      i.waitingUnread > 0 ? "person" : i.kind === "job" ? "auto" : "never",
   };
 
   test("a person's burst waits for quiet, at most maxWait", () => {
@@ -76,7 +82,7 @@ describe("decide", () => {
       reason: "person",
     });
     const still = item({
-      waitingSince: "2026-12-25T10:00:00.000Z",
+      waitingUnreadSince: "2026-12-25T10:00:00.000Z",
       latest: {
         author: { id: "p", kind: "person" },
         kind: "message",
@@ -85,6 +91,22 @@ describe("decide", () => {
       },
     });
     expect(decide([still], s, T0 + 8_000, p).wake?.focus).toEqual(["s1"]);
+  });
+
+  test("what was read and still waits wakes nobody, nor hurries what is new", () => {
+    const s = emptyWakeState();
+    const read = item({ unread: 0, untold: 0, waitingUnread: 0, seen: 1 });
+    delete read.waitingUnreadSince;
+    expect(decide([read], s, T0 + 60_000, p)).toEqual({ park: [] });
+    // Nor for a host that classifies by `waiting`.
+    const own = { ...p, classify: () => "person" as const };
+    expect(decide([read], s, T0 + 60_000, own)).toEqual({ park: [] });
+    // An event in the same stream is not the person's message again.
+    expect(decide([{ ...read, unread: 1 }], s, T0 + 60_000, p)).toEqual({
+      park: [],
+    });
+    const more = item({ waiting: 2, waitingSince: "2026-12-25T08:00:00.000Z" });
+    expect(decide([more], s, T0 + 1_000, p).nextAt).toBe(T0 + 2_000);
   });
 
   test("auto wakes: capped per hour, quiet hours; people ignore both", () => {
@@ -115,6 +137,95 @@ describe("decide", () => {
     expect(
       decide([job, ...items], emptyWakeState(), T0 + 5_000, p).wake?.focus,
     ).toEqual(["a", "b", "c"]);
+  });
+
+  const agents = (over: Partial<InboxItem> = {}) =>
+    item({
+      waitingBy: { person: 0, agent: 1, system: 0 },
+      waitingUnreadBy: { person: 0, agent: 1, system: 0 },
+      ...over,
+    });
+  const d = defaultWakePolicy;
+
+  test("who waits decides the class: people and system members as a person, only agents as an agent", () => {
+    const by = (person: number, agent: number, system: number) =>
+      defaultClassify(
+        item({
+          waiting: person + agent + system,
+          waitingBy: { person, agent, system },
+          waitingUnreadBy: { person, agent, system },
+        }),
+      );
+    expect(by(1, 0, 0)).toBe("person");
+    expect(by(0, 0, 1)).toBe("person");
+    expect(by(1, 3, 0)).toBe("person");
+    expect(by(0, 3, 0)).toBe("agent");
+    expect(by(0, 0, 0)).toBe("never");
+  });
+
+  test("agents' messages gather like a burst and honour quiet hours, outside the hourly cap", () => {
+    let s = emptyWakeState();
+    expect(decide([agents()], s, T0 + 1_000, d).nextAt).toBe(T0 + 2_000);
+    for (let i = 0; i < 6; i++)
+      s = noteWake(s, { focus: ["j"], reason: "auto" }, [], T0 + i);
+    const { wake } = decide([agents()], s, T0 + 2_000, d);
+    expect(wake).toEqual({ focus: ["s1"], reason: "agent", agents: true });
+    // Nor does it use the cap up.
+    const after = noteWake(s, wake as NonNullable<typeof wake>, [], T0 + 2_000);
+    expect(after.autoWakes).toHaveLength(6);
+    expect(after.agentWakes).toEqual([T0 + 2_000]);
+    const quiet = { ...d, quietHours: (n: number) => n + 60_000 };
+    expect(decide([agents()], s, T0 + 5_000, quiet)).toEqual({
+      park: [],
+      nextAt: T0 + 65_000,
+    });
+  });
+
+  test("the rate floor, when one is set: people are neither held nor counted", () => {
+    // No ceiling of the run's own: it is a policy.
+    expect(defaultWakePolicy.agentPerMinute).toBe(Number.POSITIVE_INFINITY);
+    const d = { ...defaultWakePolicy, agentPerMinute: 30 };
+    let s = emptyWakeState();
+    const t = T0 + 10_000;
+    for (let i = 0; i < 30; i++)
+      s = noteWake(s, { focus: ["x"], reason: "agent", agents: true }, [], t);
+    expect(decide([agents()], s, t + 1_000, d)).toEqual({
+      park: [],
+      nextAt: t + 60_000,
+    });
+    expect(decide([agents()], s, t + 60_000, d).wake?.reason).toBe("agent");
+    const both = decide([agents(), item({ stream: "p" })], s, t + 1_000, d);
+    expect(both.wake).toEqual({ focus: ["p"], reason: "person" });
+    const mixed = decide(
+      [agents(), item({ stream: "p" })],
+      emptyWakeState(),
+      t,
+      d,
+    ).wake as NonNullable<ReturnType<typeof decide>["wake"]>;
+    expect(mixed).toEqual({ focus: ["p", "s1"], reason: "person" });
+    expect(noteWake(emptyWakeState(), mixed, [], t).agentWakes).toEqual([]);
+  });
+
+  test("with an auto item too, the turn counts for both; parked never wakes", () => {
+    const job = item({ stream: "j", waiting: 0 });
+    const with_ = (cls: "auto" | "parked"): WakePolicy => ({
+      ...d,
+      classify: (i) => (i.stream === "j" ? cls : defaultClassify(i)),
+    });
+    const { wake } = decide(
+      [job, agents()],
+      emptyWakeState(),
+      T0 + 5_000,
+      with_("auto"),
+    );
+    expect(wake).toEqual({
+      focus: ["s1", "j"],
+      reason: "auto",
+      agents: true,
+    });
+    expect(
+      decide([job], emptyWakeState(), T0 + 5_000, with_("parked")),
+    ).toEqual({ park: [] });
   });
 
   test("the loop guard parks a stream woken three times without progress, until it grows", () => {
@@ -342,6 +453,35 @@ describe("run", () => {
       expect.objectContaining({ tokens: { input: 10, output: 1 } }),
     ]);
     expect(usage[2]).not.toHaveProperty("unattributed");
+  });
+
+  test("no reminder where only another agent waits; a person waiting beside it is still reminded of", async () => {
+    const { inbox, driver, run, sends, say, ends } = setup();
+    const B = { id: "b", kind: "agent" as const };
+    await inbox.saveStream({
+      ...S1,
+      id: "s2",
+      members: [B, { id: "a", kind: "agent" }],
+    });
+    await inbox.saveStream(S1);
+    await run.start();
+    const fromB = (text: string) =>
+      inbox.append("s2", { author: "b", body: { text } }, { basis: null });
+    await fromB("fyi");
+    await until(() => run.current()?.state === "active", "active");
+    expect(run.current()?.reason).toBe("agent");
+    expect(sends[0]?.shown).toContain("Replying to them is optional");
+    driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => ends().length === 1, "end");
+    expect(ends()[0]).toMatchObject({ end: { unanswered: [] }, next: null });
+    await say("hello?");
+    await fromB("fyi 2");
+    await until(() => run.current()?.state === "active", "active");
+    expect(run.current()?.reason).toBe("person");
+    driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => ends().length === 2, "second end");
+    expect(ends()[1]).toMatchObject({ next: { focus: ["s1"] } });
+    await run.close();
   });
 
   test("a reply (or done) means no reminder", async () => {
@@ -617,6 +757,24 @@ describe("chat mode", () => {
     expect(sends).toHaveLength(1);
   });
 
+  test("another agent's texts are marked, with what is expected after them", async () => {
+    const { inbox, run, sends } = setup({ chat: true });
+    await inbox.saveStream({
+      ...S1,
+      members: [
+        { id: "b", kind: "agent", name: "B" },
+        { id: "a", kind: "agent" },
+      ],
+    });
+    await run.start();
+    await inbox.append("s1", { author: "b", body: { text: "done" } });
+    await until(() => sends.length === 1, "turn");
+    expect(sends[0]?.text).toMatch(
+      /^\[[^\]]+\] \(B, agent\) done\n\nMessages marked as an agent's/,
+    );
+    await run.close();
+  });
+
   test("bursts end sooner by default", async () => {
     const inbox = createInbox({ store: createMemoryStore() });
     const driver = scriptedDriver();
@@ -672,7 +830,7 @@ describe("screen", () => {
         quietMs: 5,
         maxWaitMs: 20,
         screenWindowMs: 20,
-        classify: (i) => (i.waiting > 0 ? "person" : "screen"),
+        classify: (i) => (i.waitingUnread > 0 ? "person" : "screen"),
       },
       screen: async (items) => {
         const texts = items.flatMap((i) => i.entries.map((e) => e.text));

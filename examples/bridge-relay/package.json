@@ -1,0 +1,14 @@
+{
+  "name": "@rien7/example-bridge-relay",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/relay.ts"
+  },
+  "dependencies": {
+    "@rien7/agent-bridges": "workspace:*",
+    "@rien7/agent-inbox": "workspace:*"
+  }
+}

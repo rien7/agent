@@ -314,7 +314,8 @@ describe("inboxApprove: deny and stop", () => {
     });
     await until(() => c?.answers.length === 1, "answered");
     expect(c?.answers[0]).toEqual({ requestId: "q1", decision: "deny" });
-    await until(() => r.agent.run.current() === null, "stopped", 5_000);
+    // The reply may wake it again at once, so the stop is seen by the abort.
+    await until(() => c?.driver.aborts === 1, "stopped", 5_000);
     const [card] = await r.inbox.history("chat", { after: 1, limit: 1 });
     expect(card?.text).toContain("Deny and stop · p");
     await r.agent.close();
@@ -334,7 +335,8 @@ describe("inboxApprove: deny and stop", () => {
       choice: "stop",
     });
     await until(async () => (await openAsks(r.inbox)).length === 0, "answered");
-    await until(() => r.agent.run.current()?.state !== "active", "stopping");
+    await until(() => r.c()?.driver.aborts === 1, "stopping");
+    await until(() => r.turns() === 2, "woken again");
     await until(
       () => r.agent.run.current() !== null,
       "woken by the reply",

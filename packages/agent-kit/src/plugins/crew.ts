@@ -28,6 +28,8 @@ import {
   taskResumed,
   taskStopped,
   taskWaiting,
+  workerClassify,
+  workerText,
 } from "@rien7/agent-run/crew";
 import type { ToolPolicy } from "@rien7/agent-tools";
 import { capabilitiesOf, mergeCapabilities } from "../agent.ts";
@@ -281,7 +283,8 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
             ],
             // No answer reminder: a worker answers by reporting.
             turnPolicies: policies ?? [retryTransient()],
-            ...(wake ? { wake } : {}),
+            wake: { classify: workerClassify, ...wake },
+            inboxText: workerText,
             run,
           });
           await w.start();

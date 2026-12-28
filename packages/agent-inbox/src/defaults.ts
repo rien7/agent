@@ -75,6 +75,18 @@ export const inboxDefaults = {
     /** Characters per read page. */
     pageChars: 8000,
   },
+  /** Conversations with other agents. */
+  agents: {
+    /** What a conversation opened with an agent starts with, before the first message (the kit's `agentPeers`). */
+    note: "This is a message from an agent. Replying is optional: reply only when you have something to add. Having read it is enough; it needs no acknowledgement.",
+  },
+  /** `runBridges` (`RunBridgesOptions`). */
+  bridges: {
+    /** Waits before a bridge whose `connect` ended is connected again; the last repeats, and a connection that outlived its wait starts over. */
+    reconnectMs: [1_000, 5_000, 30_000, 60_000],
+    /** How long closing waits for bridges to stop. */
+    closeMs: 3_000,
+  },
   /** `createSqliteStore` (`SqliteInboxOptions`). */
   sqliteStore: {
     /** Table name prefix; several inboxes share a file by prefix. */

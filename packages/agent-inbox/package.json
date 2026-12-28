@@ -6,7 +6,7 @@
   "license": "MIT",
   "exports": {
     ".": "./src/index.ts",
-    "./channels": "./src/channels.ts",
+    "./bridges": "./src/bridges.ts",
     "./testkit": "./src/testkit.ts",
     "./testing": "./src/testing.ts"
   },

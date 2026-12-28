@@ -159,7 +159,7 @@ describe("rewriteImports", () => {
     [
       pkg("tools"),
       pkg("inbox", {
-        exports: { ".": "./src/index.ts", "./channels": "./src/channels.ts" },
+        exports: { ".": "./src/index.ts", "./bridges": "./src/bridges.ts" },
       }),
     ],
     ROOT,
@@ -169,7 +169,7 @@ describe("rewriteImports", () => {
   test("workspace imports become relative paths into dist", () => {
     const text = [
       'import { s } from "@x/agent-tools";',
-      'export * from "@x/agent-inbox/channels";',
+      'export * from "@x/agent-inbox/bridges";',
       'export type E = import("@x/agent-inbox").Entry;',
       'import { z } from "zod";',
       'import { readFile } from "node:fs/promises";',
@@ -177,7 +177,7 @@ describe("rewriteImports", () => {
     expect(rewriteImports(text, "kit/plugins/crew.d.ts", by, ROOT)).toBe(
       [
         'import { s } from "../../tools/index.js";',
-        'export * from "../../inbox/channels.js";',
+        'export * from "../../inbox/bridges.js";',
         'export type E = import("../../inbox/index.js").Entry;',
         'import { z } from "zod";',
         'import { readFile } from "node:fs/promises";',

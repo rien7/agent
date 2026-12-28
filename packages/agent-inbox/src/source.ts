@@ -21,7 +21,13 @@ import type {
 } from "@rien7/agent-context/core";
 import { inboxDefaults } from "./defaults.ts";
 import type { Inbox } from "./inbox.ts";
-import { entryLine, type InboxText, inboxText, itemLine } from "./tools.ts";
+import {
+  entryLine,
+  hasAgents,
+  type InboxText,
+  inboxText,
+  itemLine,
+} from "./tools.ts";
 import { type ReadSpan, ref } from "./types.ts";
 
 export interface InboxSourceOptions {
@@ -104,6 +110,8 @@ export function inboxSource(options: InboxSourceOptions): InboxSource {
         const st = await options.inbox.stream(stream);
         const lines = page.entries.map(entryLine);
         if (page.remaining > 0) lines.push(say.moreUnread(page.remaining));
+        const note = hasAgents(page.entries, reader) ? say.fromAgents() : "";
+        if (note) lines.push(note);
         blocks.push({
           id: `${id}.focus.${i}`,
           source: id,

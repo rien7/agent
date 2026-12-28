@@ -330,6 +330,11 @@ describe("crew", () => {
     const wy = first.workers.get(done.id) as Worker;
     await until(() => wy.sends.length === 1, "y runs");
     await first.workerCall(wy, { status: "done", text: "ok" });
+    // x has read its brief, so nothing but the interruption wakes it.
+    await until(
+      async () => (await inbox.cursor(t.worker, t.id)).seen > 0,
+      "x runs",
+    );
     await first.crew.close();
 
     const second = rig({ inbox });
