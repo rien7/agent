@@ -1,6 +1,6 @@
 /**
  * The inbox: a shared record of streams, each reader's positions in them,
- * and the record's sync with outside channels.
+ * and the record's sync with outside chats, through bridges.
  *
  * - Unread: entries after the reader's `seen` written by someone else.
  * - Waiting on you: unread entries `awaits` says expect the reader (by
@@ -13,7 +13,7 @@
  *   else spoke after it, nothing is written and the newer entries are given
  *   back (and are then seen). Events never hold.
  * - Reading is contiguous: a page starts after `seen` and moves it.
- * - Idempotent: an inbound (channel, chat, externalId) is taken once; an
+ * - Idempotent: an inbound (bridge, chat, externalId) is taken once; an
  *   append with a key already used returns that entry, or `conflict` when
  *   the content differs.
  * - Membership is permission: only members read a stream or write to it.
@@ -23,20 +23,24 @@
  *
  * Two ways to follow the record:
  * - `on`: live events, at most once, to this process. With `pollMs`, entries
- *   other processes write come too (read from the change log).
+ *   other processes write come too (read from the change log; positions
+ *   they move do not).
  * - `consume`: every entry in rev order, at least once, from a position the
  *   store keeps under a name: what a consumer missed while it was down it
  *   gets when it starts again.
  */
 
 import {
-  type Channel,
-  ChannelError,
-  type ChannelTarget,
+  type Bridge,
+  BridgeError,
+  type BridgeKv,
+  type BridgePort,
+  type BridgeState,
+  type BridgeTarget,
   type OutAction,
   type OutPart,
   splitText,
-} from "./channels.ts";
+} from "./bridges.ts";
 import { inboxDefaults } from "./defaults.ts";
 import { project, type ViewEntry, view } from "./project.ts";
 import type { InboxStore, InboxTx } from "./store/types.ts";
@@ -94,7 +98,7 @@ export class InboxError extends Error {
 }
 
 export interface IngestInput {
-  channel: string;
+  bridge: string;
   chat: string;
   thread?: string;
   externalId: string;
@@ -104,9 +108,9 @@ export interface IngestInput {
   /** When it was written there; default now. */
   at?: string;
   mentions?: string[];
-  /** The channel's id of the message this answers. */
+  /** The bridge's id of the message this answers. */
   replyTo?: string;
-  /** `edit` / `retract`: the channel's id of the message it changes. */
+  /** `edit` / `retract`: the bridge's id of the message it changes. */
   target?: string;
 }
 
@@ -247,6 +251,16 @@ export type InboxEvent =
       /** Members other than the author whose `seen` is now behind. */
       behind: string[];
     }
+  /** A reader's `seen` moved forward other than by writing: it read, was given the entries, or its receipt came. */
+  | { kind: "seen"; reader: string; stream: string; seen: number }
+  /** A bridge says how its other side is doing (`stream`: bound to the target; null: none). Never recorded. */
+  | {
+      kind: "status";
+      bridge: string;
+      target: BridgeTarget;
+      stream: string | null;
+      state: BridgeState;
+    }
   | { kind: "synced"; delivery: Delivery }
   | { kind: "sync_failed"; delivery: Delivery };
 
@@ -264,7 +278,7 @@ export interface InboxOptions {
   backoff?: readonly number[];
   /** Attempts before a delivery fails. Default: inboxDefaults.inbox.maxAttempts. */
   maxAttempts?: number;
-  /** Quick replies an entry offers in channels (`OutPart.actions`), from its body. */
+  /** Quick replies an entry offers in bridges (`OutPart.actions`), from its body. */
   actions?: (entry: Entry) => OutAction[] | undefined;
   /**
    * Poll the change log this often (ms) while anything listens, so `on`
@@ -280,6 +294,10 @@ export interface Inbox {
   /** Every stream `member` is in. */
   streams(member: string): Promise<StreamState[]>;
   ingest(input: IngestInput): Promise<IngestResult>;
+  /** The stream bound to an outside chat (and thread); null: none. */
+  bound(binding: Binding): Promise<string | null>;
+  /** What a bridge's `connect` gets: this inbox, for the bridge with this id. `kv`: where it keeps its own place (the host's). */
+  port(bridge: string, options: { kv: BridgeKv }): BridgePort;
   append(
     stream: string,
     input: AppendInput,
@@ -307,9 +325,9 @@ export interface Inbox {
   tell(reader: string, stream: string, upTo: number): Promise<void>;
   /** Mark the stream done (and read) up to its last entry. */
   done(reader: string, stream: string): Promise<void>;
-  /** Send what is due to the channels given (others' deliveries wait). `limit` default: inboxDefaults.sync.limit. */
+  /** Send what is due to the bridges given (others' deliveries wait). `limit` default: inboxDefaults.sync.limit. */
   sync(
-    channels: readonly Channel[],
+    bridges: readonly Bridge[],
     options?: { limit?: number },
   ): Promise<SyncResult>;
   on(listener: (event: InboxEvent) => void): () => void;
@@ -331,6 +349,8 @@ export interface Inbox {
 }
 
 const EDIT_SCAN = 1000;
+/** Receipts kept for parts whose ids are not stored yet. */
+const EARLY_RECEIPTS = 200;
 
 const randomId = () =>
   `e${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
@@ -418,6 +438,56 @@ export function createInbox(options: InboxOptions): Inbox {
     };
   }
 
+  /** The `seen` event when a cursor's `seen` moved. */
+  const moved = (before: Cursor, after: Cursor): InboxEvent[] =>
+    after.seen > before.seen
+      ? [
+          {
+            kind: "seen",
+            reader: after.reader,
+            stream: after.stream,
+            seen: after.seen,
+          },
+        ]
+      : [];
+
+  /**
+   * Receipts for messages not known yet, by (bridge, chat, external id): a
+   * receipt can come before the send that made its message has stored the
+   * id. They are taken when it does.
+   */
+  const early = new Map<string, Set<string>>();
+  const receiptKey = (bridge: string, chat: string, externalId: string) =>
+    JSON.stringify([bridge, chat, externalId]);
+
+  /** `by` read up to an outside message: move its `seen`. */
+  async function receipt(
+    bridge: string,
+    chat: string,
+    externalId: string,
+    by: string,
+  ) {
+    const events = await store.transaction(async (tx) => {
+      const r = await tx.external(bridge, chat, externalId);
+      if (!r) {
+        const key = receiptKey(bridge, chat, externalId);
+        const readers = early.get(key) ?? new Set<string>();
+        early.set(key, readers.add(by));
+        if (early.size > EARLY_RECEIPTS)
+          early.delete(early.keys().next().value as string);
+        return [];
+      }
+      const st = await tx.lock(r.stream);
+      if (!st?.members.some((m) => m.id === by)) return [];
+      const c = (await tx.cursor(by, r.stream)) ?? zero(by, r.stream);
+      if (r.seq <= c.seen) return [];
+      const next = { ...c, seen: r.seq, told: Math.max(c.told, r.seq) };
+      await tx.saveCursor(next);
+      return moved(c, next);
+    });
+    emit(events);
+  }
+
   const zero = (reader: string, stream: string): Cursor => ({
     reader,
     stream,
@@ -453,7 +523,7 @@ export function createInbox(options: InboxOptions): Inbox {
       for (const b of st.bindings) {
         if (
           from &&
-          b.channel === from.channel &&
+          b.bridge === from.bridge &&
           b.chat === from.chat &&
           (b.thread ?? null) === (from.thread ?? null)
         )
@@ -461,7 +531,7 @@ export function createInbox(options: InboxOptions): Inbox {
         const d: Delivery = {
           stream: st.id,
           seq: full.seq,
-          channel: b.channel,
+          bridge: b.bridge,
           chat: b.chat,
           state: "pending",
           externalIds: [],
@@ -498,11 +568,14 @@ export function createInbox(options: InboxOptions): Inbox {
     stream: string,
     f: (c: Cursor, seq: number) => Cursor,
   ) {
-    await store.transaction(async (tx) => {
+    const events = await store.transaction(async (tx) => {
       const st = await member(tx, stream, reader);
       const c = (await tx.cursor(reader, stream)) ?? zero(reader, stream);
-      await tx.saveCursor(f(c, st.seq));
+      const next = f(c, st.seq);
+      await tx.saveCursor(next);
+      return moved(c, next);
     });
+    emit(events);
   }
 
   /** A span of entries, oldest first, with later edits and retracts of it folded in. */
@@ -533,7 +606,7 @@ export function createInbox(options: InboxOptions): Inbox {
     reader: string,
     stream: string,
     opts: ReadOptions,
-  ): Promise<Page> {
+  ): Promise<{ page: Page; events: InboxEvent[] }> {
     await member(tx, stream, reader);
     const limit = opts.limit ?? inboxDefaults.read.limit;
     const maxChars = opts.maxChars ?? inboxDefaults.read.maxChars;
@@ -555,13 +628,13 @@ export function createInbox(options: InboxOptions): Inbox {
     }
     const through = taken.at(-1)?.seq ?? c.seen;
     const remaining = await tx.count(stream, through, reader);
-    if (!opts.peek && through > c.seen)
-      await tx.saveCursor({
-        ...c,
-        seen: through,
-        told: Math.max(c.told, through),
-      });
-    return { stream, entries, through, remaining };
+    const events: InboxEvent[] = [];
+    if (!opts.peek && through > c.seen) {
+      const next = { ...c, seen: through, told: Math.max(c.told, through) };
+      await tx.saveCursor(next);
+      events.push(...moved(c, next));
+    }
+    return { page: { stream, entries, through, remaining }, events };
   }
 
   async function item(
@@ -627,16 +700,16 @@ export function createInbox(options: InboxOptions): Inbox {
 
   async function sendOne(
     d: Delivery,
-    channel: Channel,
+    bridge: Bridge,
   ): Promise<"sent" | "retried" | "failed" | "waiting"> {
     const prep = await store.transaction(async (tx) => {
-      if (await tx.pendingBefore(d.stream, d.channel, d.chat, d.seq))
+      if (await tx.pendingBefore(d.stream, d.bridge, d.chat, d.seq))
         return null;
       const entry = await tx.entry(d.stream, d.seq);
       if (!entry) return { entry: null, reply: undefined, targets: [] };
       const chatRefs = async (seq: number) =>
         (await tx.externalsOf(d.stream, seq)).filter(
-          (r) => r.channel === d.channel && r.chat === d.chat,
+          (r) => r.bridge === d.bridge && r.chat === d.chat,
         );
       const reply =
         entry.replyTo === undefined
@@ -649,7 +722,7 @@ export function createInbox(options: InboxOptions): Inbox {
       return { entry, reply, targets };
     });
     if (prep === null) return "waiting";
-    const target: ChannelTarget = { chat: d.chat };
+    const target: BridgeTarget = { chat: d.chat };
     if (d.thread !== undefined) target.thread = d.thread;
     const settleDone = async (patch: Partial<Delivery>) => {
       const next: Delivery = { ...d, ...patch };
@@ -667,16 +740,16 @@ export function createInbox(options: InboxOptions): Inbox {
       if (entry.kind === "edit" || entry.kind === "retract") {
         if (prep.targets.length === 0) return fail("no_target");
         if (entry.kind === "edit") {
-          if (!channel.edit) return fail("unsupported");
-          const parts = splitText(entry.body.text, channel.limits.maxChars).map(
+          if (!bridge.edit) return fail("unsupported");
+          const parts = splitText(entry.body.text, bridge.limits.maxChars).map(
             (text): OutPart => ({ text }),
           );
           if (options.actions && parts[0])
             parts[0].actions = options.actions(entry) ?? [];
-          await channel.edit(target, prep.targets, parts);
+          await bridge.edit(target, prep.targets, parts);
         } else {
-          if (!channel.retract) return fail("unsupported");
-          await channel.retract(target, prep.targets);
+          if (!bridge.retract) return fail("unsupported");
+          await bridge.retract(target, prep.targets);
         }
         const next = await settleDone({
           state: "done",
@@ -686,7 +759,7 @@ export function createInbox(options: InboxOptions): Inbox {
         emit([{ kind: "synced", delivery: next }]);
         return "sent";
       }
-      const texts = splitText(entry.body.text, channel.limits.maxChars);
+      const texts = splitText(entry.body.text, bridge.limits.maxChars);
       const ids = [...d.externalIds];
       for (let i = ids.length; i < texts.length; i++) {
         const part: OutPart = { text: texts[i] as string };
@@ -695,7 +768,7 @@ export function createInbox(options: InboxOptions): Inbox {
         if (i === 0 && prep.reply !== undefined) part.replyTo = prep.reply;
         const actions = i === 0 ? options.actions?.(entry) : undefined;
         if (actions?.length) part.actions = actions;
-        const { externalId } = await channel.send(target, part, {
+        const { externalId } = await bridge.send(target, part, {
           key: `${entry.id}:${i}`,
         });
         ids.push(externalId);
@@ -703,7 +776,7 @@ export function createInbox(options: InboxOptions): Inbox {
         await store.transaction(async (tx) => {
           await tx.saveDelivery(progress);
           await tx.addExternal({
-            channel: d.channel,
+            bridge: d.bridge,
             chat: d.chat,
             externalId,
             stream: d.stream,
@@ -711,6 +784,11 @@ export function createInbox(options: InboxOptions): Inbox {
           });
         });
         d = progress;
+        const key = receiptKey(d.bridge, d.chat, externalId);
+        const readers = early.get(key);
+        early.delete(key);
+        for (const by of readers ?? [])
+          await receipt(d.bridge, d.chat, externalId, by);
       }
       const next = await settleDone({
         state: "done",
@@ -720,14 +798,14 @@ export function createInbox(options: InboxOptions): Inbox {
       return "sent";
     } catch (e) {
       const attempts = d.attempts + 1;
-      const retryable = e instanceof ChannelError ? e.retryable : true;
+      const retryable = e instanceof BridgeError ? e.retryable : true;
       const reason = e instanceof Error ? e.message : String(e);
       if (!retryable || attempts >= maxAttempts) {
         d = { ...d, attempts };
         return fail(reason);
       }
       const wait =
-        (e instanceof ChannelError ? e.retryAfterMs : undefined) ??
+        (e instanceof BridgeError ? e.retryAfterMs : undefined) ??
         backoff[Math.min(attempts - 1, backoff.length - 1)] ??
         60_000;
       await settleDone({
@@ -737,6 +815,92 @@ export function createInbox(options: InboxOptions): Inbox {
       });
       return "retried";
     }
+  }
+
+  async function ingest(input: IngestInput): Promise<IngestResult> {
+    const routed =
+      (await store.transaction((tx) =>
+        tx.bound(input.bridge, input.chat, input.thread ?? null),
+      )) === null && options.route
+        ? await options.route(input)
+        : null;
+    const events: InboxEvent[] = [];
+    const result = await store.transaction(
+      async (tx): Promise<IngestResult> => {
+        const seen = await tx.external(
+          input.bridge,
+          input.chat,
+          input.externalId,
+        );
+        if (seen)
+          return {
+            status: "duplicate",
+            entry: await tx.entry(seen.stream, seen.seq),
+          };
+        let id = await tx.bound(input.bridge, input.chat, input.thread ?? null);
+        if (id === null && routed) {
+          const binding: Binding = {
+            bridge: input.bridge,
+            chat: input.chat,
+          };
+          if (input.thread !== undefined) binding.thread = input.thread;
+          const has = routed.bindings.some(
+            (b) =>
+              b.bridge === binding.bridge &&
+              b.chat === binding.chat &&
+              (b.thread ?? null) === (binding.thread ?? null),
+          );
+          await tx.saveStream(
+            has
+              ? routed
+              : { ...routed, bindings: [...routed.bindings, binding] },
+          );
+          id = routed.id;
+        }
+        if (id === null) return { status: "ignored", reason: "unrouted" };
+        let st = await tx.lock(id);
+        if (!st) return { status: "ignored", reason: "unrouted" };
+        if (!st.members.some((m) => m.id === input.author.id)) {
+          const next = { ...st, members: [...st.members, input.author] };
+          await tx.saveStream(next);
+          st = next;
+        }
+        const local = async (externalId: string | undefined) => {
+          if (externalId === undefined) return undefined;
+          const r = await tx.external(input.bridge, input.chat, externalId);
+          return r && r.stream === id ? r.seq : undefined;
+        };
+        const kind = input.kind ?? inboxDefaults.ingest.kind;
+        const target = await local(input.target);
+        if ((kind === "edit" || kind === "retract") && target === undefined)
+          return { status: "ignored", reason: "unknown_target" };
+        const replyTo = await local(input.replyTo);
+        const entry: Omit<Entry, "seq" | "stream" | "rev"> = {
+          id: newId(),
+          author: input.author,
+          at: input.at ?? now(),
+          kind,
+          body: input.body,
+        };
+        if (input.mentions?.length) entry.mentions = input.mentions;
+        if (replyTo !== undefined) entry.replyTo = replyTo;
+        if (target !== undefined) entry.target = target;
+        const from: Binding = { bridge: input.bridge, chat: input.chat };
+        if (input.thread !== undefined) from.thread = input.thread;
+        const ev = await write(tx, st, entry, from);
+        await tx.addExternal({
+          bridge: input.bridge,
+          chat: input.chat,
+          externalId: input.externalId,
+          stream: st.id,
+          seq: st.seq + 1,
+        });
+        events.push(ev);
+        return { status: "added", entry: ev.entry };
+      },
+    );
+    emit(events);
+    return result;
   }
 
   return {
@@ -756,94 +920,30 @@ export function createInbox(options: InboxOptions): Inbox {
         return out;
       }),
 
-    async ingest(input) {
-      const routed =
-        (await store.transaction((tx) =>
-          tx.bound(input.channel, input.chat, input.thread ?? null),
-        )) === null && options.route
-          ? await options.route(input)
-          : null;
-      const events: InboxEvent[] = [];
-      const result = await store.transaction(
-        async (tx): Promise<IngestResult> => {
-          const seen = await tx.external(
-            input.channel,
-            input.chat,
-            input.externalId,
-          );
-          if (seen)
-            return {
-              status: "duplicate",
-              entry: await tx.entry(seen.stream, seen.seq),
-            };
-          let id = await tx.bound(
-            input.channel,
-            input.chat,
-            input.thread ?? null,
-          );
-          if (id === null && routed) {
-            const binding: Binding = {
-              channel: input.channel,
-              chat: input.chat,
-            };
-            if (input.thread !== undefined) binding.thread = input.thread;
-            const has = routed.bindings.some(
-              (b) =>
-                b.channel === binding.channel &&
-                b.chat === binding.chat &&
-                (b.thread ?? null) === (binding.thread ?? null),
-            );
-            await tx.saveStream(
-              has
-                ? routed
-                : { ...routed, bindings: [...routed.bindings, binding] },
-            );
-            id = routed.id;
-          }
-          if (id === null) return { status: "ignored", reason: "unrouted" };
-          let st = await tx.lock(id);
-          if (!st) return { status: "ignored", reason: "unrouted" };
-          if (!st.members.some((m) => m.id === input.author.id)) {
-            const next = { ...st, members: [...st.members, input.author] };
-            await tx.saveStream(next);
-            st = next;
-          }
-          const local = async (externalId: string | undefined) => {
-            if (externalId === undefined) return undefined;
-            const r = await tx.external(input.channel, input.chat, externalId);
-            return r && r.stream === id ? r.seq : undefined;
-          };
-          const kind = input.kind ?? inboxDefaults.ingest.kind;
-          const target = await local(input.target);
-          if ((kind === "edit" || kind === "retract") && target === undefined)
-            return { status: "ignored", reason: "unknown_target" };
-          const replyTo = await local(input.replyTo);
-          const entry: Omit<Entry, "seq" | "stream" | "rev"> = {
-            id: newId(),
-            author: input.author,
-            at: input.at ?? now(),
-            kind,
-            body: input.body,
-          };
-          if (input.mentions?.length) entry.mentions = input.mentions;
-          if (replyTo !== undefined) entry.replyTo = replyTo;
-          if (target !== undefined) entry.target = target;
-          const from: Binding = { channel: input.channel, chat: input.chat };
-          if (input.thread !== undefined) from.thread = input.thread;
-          const ev = await write(tx, st, entry, from);
-          await tx.addExternal({
-            channel: input.channel,
-            chat: input.chat,
-            externalId: input.externalId,
-            stream: st.id,
-            seq: st.seq + 1,
-          });
-          events.push(ev);
-          return { status: "added", entry: ev.entry };
+    ingest,
+
+    bound: (b) =>
+      store.transaction((tx) => tx.bound(b.bridge, b.chat, b.thread ?? null)),
+
+    port(bridge, { kv }) {
+      // Statuses go out in the order they came (their streams are looked up).
+      let last: Promise<unknown> = Promise.resolve();
+      return {
+        ingest: (input) => ingest({ ...input, bridge }),
+        read: (target, externalId, by) =>
+          receipt(bridge, target.chat, externalId, by),
+        status(target, state) {
+          last = last
+            .then(async () => {
+              const stream = await store.transaction((tx) =>
+                tx.bound(bridge, target.chat, target.thread ?? null),
+              );
+              emit([{ kind: "status", bridge, target, stream, state }]);
+            })
+            .catch(report);
         },
-      );
-      emit(events);
-      return result;
+        kv,
+      };
     },
 
     async append(stream, input, opts = {}) {
@@ -901,12 +1001,15 @@ export function createInbox(options: InboxOptions): Inbox {
                 limit: 200,
               });
               const through = shown.at(-1)?.seq ?? cursor.seen;
-              if (through > cursor.seen)
-                await tx.saveCursor({
+              if (through > cursor.seen) {
+                const next = {
                   ...cursor,
                   seen: through,
                   told: Math.max(cursor.told, through),
-                });
+                };
+                await tx.saveCursor(next);
+                events.push(...moved(cursor, next));
+              }
               return {
                 status: "held",
                 entries: project(shown).filter(
@@ -1006,8 +1109,13 @@ export function createInbox(options: InboxOptions): Inbox {
         });
       }),
 
-    read: (reader, stream, opts = {}) =>
-      store.transaction((tx) => readPage(tx, reader, stream, opts)),
+    async read(reader, stream, opts = {}) {
+      const { page, events } = await store.transaction((tx) =>
+        readPage(tx, reader, stream, opts),
+      );
+      emit(events);
+      return page;
+    },
 
     cursor: (reader, stream) =>
       store.transaction(
@@ -1034,8 +1142,8 @@ export function createInbox(options: InboxOptions): Inbox {
         done: Math.max(c.done, seq),
       })),
 
-    async sync(channels, opts = {}) {
-      const byId = new Map(channels.map((c) => [c.id, c]));
+    async sync(bridges, opts = {}) {
+      const byId = new Map(bridges.map((c) => [c.id, c]));
       // Per chat, oldest first: an earlier entry is sent before a later one.
       const due = (
         await store.transaction((tx) =>
@@ -1047,10 +1155,10 @@ export function createInbox(options: InboxOptions): Inbox {
       const out: SyncResult = { sent: 0, retried: 0, failed: 0 };
       const stalled = new Set<string>();
       for (const d of due) {
-        const channel = byId.get(d.channel);
-        const chatKey = JSON.stringify([d.stream, d.channel, d.chat]);
-        if (!channel || stalled.has(chatKey)) continue;
-        const r = await sendOne(d, channel);
+        const bridge = byId.get(d.bridge);
+        const chatKey = JSON.stringify([d.stream, d.bridge, d.chat]);
+        if (!bridge || stalled.has(chatKey)) continue;
+        const r = await sendOne(d, bridge);
         if (r === "sent") out.sent++;
         else if (r === "failed") out.failed++;
         else if (r === "retried") {

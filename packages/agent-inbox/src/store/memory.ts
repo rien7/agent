@@ -38,10 +38,10 @@ const empty = (): State => ({
 });
 
 const copy = <T>(v: T): T => structuredClone(v);
-const bindingKey = (channel: string, chat: string, thread: string | null) =>
-  JSON.stringify([channel, chat, thread]);
-const dKey = (d: Pick<Delivery, "stream" | "seq" | "channel" | "chat">) =>
-  JSON.stringify([d.stream, d.seq, d.channel, d.chat]);
+const bindingKey = (bridge: string, chat: string, thread: string | null) =>
+  JSON.stringify([bridge, chat, thread]);
+const dKey = (d: Pick<Delivery, "stream" | "seq" | "bridge" | "chat">) =>
+  JSON.stringify([d.stream, d.seq, d.bridge, d.chat]);
 
 export function createMemoryStore(): InboxStore {
   let state = empty();
@@ -64,11 +64,11 @@ export function createMemoryStore(): InboxStore {
         lastAt: prev?.lastAt ?? null,
       });
     },
-    async bound(channel, chat, thread) {
-      const want = bindingKey(channel, chat, thread);
+    async bound(bridge, chat, thread) {
+      const want = bindingKey(bridge, chat, thread);
       for (const st of s.streams.values())
         for (const b of st.bindings)
-          if (bindingKey(b.channel, b.chat, b.thread ?? null) === want)
+          if (bindingKey(b.bridge, b.chat, b.thread ?? null) === want)
             return st.id;
       return null;
     },
@@ -135,12 +135,12 @@ export function createMemoryStore(): InboxStore {
         (e) => e.seq > after && e.author.id !== notAuthor,
       ).length;
     },
-    async external(channel, chat, externalId) {
-      const v = s.externals.get(JSON.stringify([channel, chat, externalId]));
+    async external(bridge, chat, externalId) {
+      const v = s.externals.get(JSON.stringify([bridge, chat, externalId]));
       return v ? copy(v) : null;
     },
     async addExternal(r) {
-      const k = JSON.stringify([r.channel, r.chat, r.externalId]);
+      const k = JSON.stringify([r.bridge, r.chat, r.externalId]);
       if (s.externals.has(k)) throw new Error("duplicate external id");
       s.externals.set(k, copy(r));
     },
@@ -151,12 +151,12 @@ export function createMemoryStore(): InboxStore {
         ),
       );
     },
-    async pendingBefore(stream, channel, chat, seq) {
+    async pendingBefore(stream, bridge, chat, seq) {
       return s.deliveries.some(
         (d) =>
           d.state === "pending" &&
           d.stream === stream &&
-          d.channel === channel &&
+          d.bridge === bridge &&
           d.chat === chat &&
           d.seq < seq,
       );

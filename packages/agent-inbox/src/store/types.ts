@@ -37,7 +37,7 @@ export interface InboxTx {
   saveStream(stream: Stream): Promise<void>;
   /** The stream bound to this chat (and thread; null: no thread). */
   bound(
-    channel: string,
+    bridge: string,
     chat: string,
     thread: string | null,
   ): Promise<string | null>;
@@ -60,7 +60,7 @@ export interface InboxTx {
   count(stream: string, after: number, notAuthor: string): Promise<number>;
 
   external(
-    channel: string,
+    bridge: string,
     chat: string,
     externalId: string,
   ): Promise<ExternalRef | null>;
@@ -76,7 +76,7 @@ export interface InboxTx {
   /** A pending delivery of an earlier entry to the same chat exists (order is kept per chat). */
   pendingBefore(
     stream: string,
-    channel: string,
+    bridge: string,
     chat: string,
     seq: number,
   ): Promise<boolean>;

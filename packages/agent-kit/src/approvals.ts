@@ -276,7 +276,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     return { ask: data, stream, seq: e.seq };
   }
 
-  /** Show how the ask ended, on the ask itself (channels edit it, buttons go). */
+  /** Show how the ask ended, on the ask itself (bridges edit it, buttons go). */
   const mark = (p: Posted, done: "answered" | "closed", status: string) =>
     postAs(
       inbox,

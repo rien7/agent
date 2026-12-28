@@ -2,14 +2,15 @@
  * Conformance suites. Framework-free: pass your runner's `test`.
  *
  *   storeContract((name, fn) => test(name, fn), () => createMyStore());
- *   channelContract((name, fn) => test(name, fn), () => ({ channel, target }));
+ *   bridgeContract((name, fn) => test(name, fn), () => ({ bridge, target }));
  *
  * `storeContract` runs the inbox's own rules over the store, so a backend
  * that passes behaves like every other.
  */
 
-import type { Channel, ChannelTarget } from "./channels.ts";
+import type { Bridge, BridgeState, BridgeTarget } from "./bridges.ts";
 import { createInbox } from "./inbox.ts";
+import { createMemoryStore } from "./store/memory.ts";
 import type { InboxStore } from "./store/types.ts";
 import type { Stream } from "./types.ts";
 
@@ -39,7 +40,7 @@ const pair: Stream = {
     { id: "p", kind: "person", name: "P" },
     { id: "a", kind: "agent" },
   ],
-  bindings: [{ channel: "tg", chat: "123" }],
+  bindings: [{ bridge: "tg", chat: "123" }],
 };
 
 export function storeContract(
@@ -84,7 +85,7 @@ export function storeContract(
     const inbox = await setup();
     for (const text of ["one", "two", "three"])
       await inbox.ingest({
-        channel: "tg",
+        bridge: "tg",
         chat: "123",
         externalId: text,
         author: { id: "p", kind: "person" },
@@ -154,7 +155,7 @@ export function storeContract(
   register("ingest is idempotent and resolves replies", async () => {
     const inbox = await setup();
     const one = {
-      channel: "tg",
+      bridge: "tg",
       chat: "123",
       externalId: "501",
       author: { id: "p", kind: "person" as const },
@@ -186,7 +187,7 @@ export function storeContract(
   register("cursors and the held check", async () => {
     const inbox = await setup();
     await inbox.ingest({
-      channel: "tg",
+      bridge: "tg",
       chat: "123",
       externalId: "1",
       author: { id: "p", kind: "person" },
@@ -216,7 +217,7 @@ export function storeContract(
       await tx.saveStream(pair);
       const base = {
         stream: "s1",
-        channel: "tg",
+        bridge: "tg",
         chat: "123",
         state: "pending" as const,
         externalIds: [],
@@ -244,14 +245,14 @@ export function storeContract(
         "progress saved",
       );
       await tx.addExternal({
-        channel: "tg",
+        bridge: "tg",
         chat: "123",
         externalId: "9",
         stream: "s1",
         seq: 1,
       });
       await tx.addExternal({
-        channel: "tg",
+        bridge: "tg",
         chat: "123",
         externalId: "10",
         stream: "s1",
@@ -417,29 +418,40 @@ async function until(cond: () => boolean, what: string): Promise<void> {
   throw new Error(`timed out: ${what}`);
 }
 
-export interface ChannelFixture {
-  channel: Channel;
-  target: ChannelTarget;
+export interface BridgeFixture {
+  bridge: Bridge;
+  target: BridgeTarget;
+  /** Someone `open` can reach; needed when the bridge has `open`. */
+  peer?: string;
+  /** The other side of `target`, driven by the test; needed when the bridge has `connect`. */
+  other?: {
+    /** Someone there writes a message. */
+    say(text: string): Promise<void>;
+    /** They read up to a message sent to them; absent: this platform has no receipts. */
+    read?(externalId: string): Promise<void>;
+    /** They start, or stop, working on a reply; absent: this platform does not tell. */
+    status?(state: BridgeState): Promise<void>;
+  };
 }
 
-/** For channel adapters (against a sandbox chat or a fake of the service). */
-export function channelContract(
+/** For bridge adapters (against a sandbox chat or a fake of the service). */
+export function bridgeContract(
   register: Register,
-  make: () => Promise<ChannelFixture> | ChannelFixture,
+  make: () => Promise<BridgeFixture> | BridgeFixture,
 ): void {
   register("limits and ids", async () => {
-    const { channel, target } = await make();
-    ok(channel.id.length > 0, "id");
+    const { bridge, target } = await make();
+    ok(bridge.id.length > 0, "id");
     ok(
-      Number.isFinite(channel.limits.maxChars) && channel.limits.maxChars > 0,
+      Number.isFinite(bridge.limits.maxChars) && bridge.limits.maxChars > 0,
       "maxChars",
     );
-    const a = await channel.send(
+    const a = await bridge.send(
       target,
       { text: "contract: one" },
       { key: "contract:1" },
     );
-    const b = await channel.send(
+    const b = await bridge.send(
       target,
       { text: "contract: two" },
       { key: "contract:2" },
@@ -449,12 +461,155 @@ export function channelContract(
       "an external id",
     );
     ok(a.externalId !== b.externalId, "distinct ids");
-    if (channel.edit)
-      await channel.edit(
+    if (bridge.edit)
+      await bridge.edit(
         target,
         [a.externalId],
         [{ text: "contract: one (edited)" }],
       );
-    if (channel.retract) await channel.retract(target, [b.externalId]);
+    if (bridge.retract) await bridge.retract(target, [b.externalId]);
   });
+
+  register("open gives a chat that takes messages", async () => {
+    const { bridge, peer } = await make();
+    if (!bridge.open) return;
+    if (peer === undefined) throw new Error("the fixture needs a `peer`");
+    const target = await bridge.open(peer, { title: "contract" });
+    ok(target.chat.length > 0, "a chat");
+    const { externalId } = await bridge.send(
+      target,
+      { text: "contract: opened" },
+      { key: "contract:open" },
+    );
+    ok(externalId.length > 0, "an external id there");
+  });
+
+  /** The bridge connected to an inbox where `target` is a stream's chat. */
+  const connected = async (f: BridgeFixture) => {
+    const { bridge, target } = f;
+    if (!f.other) throw new Error("the fixture needs `other`");
+    const inbox = createInbox({ store: createMemoryStore() });
+    const reader = "contract-reader";
+    await inbox.saveStream({
+      id: "s",
+      kind: "chat",
+      members: [{ id: reader, kind: "agent" }],
+      bindings: [{ bridge: bridge.id, ...target }],
+    });
+    const reads: { externalId: string; by: string }[] = [];
+    const states: BridgeState[] = [];
+    const place = new Map<string, unknown>();
+    const run = () => {
+      const port = inbox.port(bridge.id, {
+        kv: {
+          get: async (k) => structuredClone(place.get(k)),
+          set: async (k, v) => {
+            if (v === undefined) place.delete(k);
+            else place.set(k, structuredClone(v));
+          },
+        },
+      });
+      const ctrl = new AbortController();
+      let failed: unknown;
+      const ended = (bridge.connect as NonNullable<Bridge["connect"]>)(
+        {
+          ...port,
+          read: async (t, externalId, by) => {
+            reads.push({ externalId, by });
+            await port.read(t, externalId, by);
+          },
+          status: (t, state) => {
+            states.push(state);
+            port.status(t, state);
+          },
+        },
+        ctrl.signal,
+      ).catch((e) => {
+        failed = e ?? new Error("connect rejected");
+      });
+      return async () => {
+        ctrl.abort();
+        await within(ended, "connect resolves once aborted");
+        if (failed) throw failed;
+      };
+    };
+    const texts = async () =>
+      (await inbox.history("s", { limit: 50 })).map((e) => e.text);
+    return { inbox, run, texts, reads, states, other: f.other };
+  };
+
+  register(
+    "connect: messages come in once, across a dropped connection",
+    async () => {
+      const f = await make();
+      if (!f.bridge.connect) return;
+      const { run, texts, other } = await connected(f);
+      const stop = run();
+      await other.say("contract: in one");
+      await untilAsync(async () => (await texts()).length === 1, "the message");
+      await stop();
+      await other.say("contract: in two");
+      const again = run();
+      await untilAsync(
+        async () => (await texts()).length >= 2,
+        "what came while not connected",
+      );
+      await other.say("contract: in three");
+      await untilAsync(async () => (await texts()).length >= 3, "the next one");
+      await again();
+      eq(
+        await texts(),
+        ["contract: in one", "contract: in two", "contract: in three"],
+        "each once, in order",
+      );
+    },
+  );
+
+  register("connect: read receipts and status reach the port", async () => {
+    const f = await make();
+    if (!f.bridge.connect) return;
+    const { run, reads, states, other } = await connected(f);
+    const stop = run();
+    if (other.read) {
+      const { externalId } = await f.bridge.send(
+        f.target,
+        { text: "contract: read me" },
+        { key: "contract:read" },
+      );
+      await other.read(externalId);
+      await until(
+        () => reads.some((r) => r.externalId === externalId && r.by.length > 0),
+        "the receipt",
+      );
+    }
+    if (other.status)
+      for (const state of ["working", "idle"] as const) {
+        await other.status(state);
+        await until(() => states.at(-1) === state, `the status ${state}`);
+      }
+    await stop();
+  });
+}
+
+async function untilAsync(
+  cond: () => Promise<boolean>,
+  what: string,
+): Promise<void> {
+  for (let i = 0; i < 200; i++) {
+    if (await cond()) return;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  throw new Error(`timed out: ${what}`);
+}
+
+async function within(p: Promise<unknown>, what: string): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = await Promise.race([
+    p.then(() => false),
+    new Promise<boolean>((r) => {
+      timer = setTimeout(() => r(true), 5_000);
+    }),
+  ]);
+  clearTimeout(timer);
+  if (late) throw new Error(`timed out: ${what}`);
 }

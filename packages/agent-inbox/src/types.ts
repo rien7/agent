@@ -2,7 +2,7 @@
  * The record: streams (where things are said or happen) and their entries
  * (append-only, numbered per stream by `seq` and across the inbox by `rev`).
  * Readers' positions (`Cursor`, a consumer's `rev`) and the record's ties to
- * outside channels (`ExternalRef`, `Delivery`) are the only state that
+ * outside chats (`ExternalRef`, `Delivery`) are the only state that
  * changes.
  *
  * Pure: no IO.
@@ -16,9 +16,9 @@ export interface Member {
   name?: string;
 }
 
-/** Where a stream meets an outside channel: one chat (and thread) of it. */
+/** Where a stream meets an outside place: one chat (and thread) of a bridge. */
 export interface Binding {
-  channel: string;
+  bridge: string;
   chat: string;
   thread?: string;
 }
@@ -35,7 +35,7 @@ export interface Stream {
   id: string;
   kind: string;
   title?: string;
-  /** The stream this one hangs off (a thread's channel, a job's conversation). */
+  /** The stream this one hangs off (a thread's group, a job's conversation). */
   parent?: string;
   members: Member[];
   bindings: Binding[];
@@ -117,9 +117,9 @@ export interface ReadSpan {
   to: number;
 }
 
-/** An entry's id in an outside channel; unique per (channel, chat). */
+/** An entry's id in an outside chat; unique per (bridge, chat). */
 export interface ExternalRef {
-  channel: string;
+  bridge: string;
   chat: string;
   externalId: string;
   stream: string;
@@ -132,11 +132,11 @@ export type DeliveryState = "pending" | "done" | "failed";
 export interface Delivery {
   stream: string;
   seq: number;
-  channel: string;
+  bridge: string;
   chat: string;
   thread?: string;
   state: DeliveryState;
-  /** The channel's ids of the parts sent so far (an edit: of the target's). */
+  /** The bridge's ids of the parts sent so far (an edit: of the target's). */
   externalIds: string[];
   attempts: number;
   nextAt: string;

@@ -1,7 +1,7 @@
 /**
  * `ask_person`: the agent asks the people in a stream to choose. The ask is
  * the agent's own message with `data.ask` (kind `agent`), so it reads as
- * text and offers its options as buttons where the channel has them
+ * text and offers its options as buttons where the bridge has them
  * (`askActions`). The tool does not wait: the answer is a person's reply
  * to it, which wakes the agent like any message (a reply to its own entry
  * awaits it). Once answered, the agent's ask is edited to show the outcome,

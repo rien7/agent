@@ -38,8 +38,8 @@ export function schema(p: string): string[] {
       stream TEXT NOT NULL, member TEXT NOT NULL, PRIMARY KEY (stream, member))`,
     `CREATE INDEX IF NOT EXISTS ${p}member_by ON ${p}member (member)`,
     `CREATE TABLE IF NOT EXISTS ${p}binding (
-      channel TEXT NOT NULL, chat TEXT NOT NULL, thread TEXT NOT NULL, stream TEXT NOT NULL,
-      PRIMARY KEY (channel, chat, thread))`,
+      bridge TEXT NOT NULL, chat TEXT NOT NULL, thread TEXT NOT NULL, stream TEXT NOT NULL,
+      PRIMARY KEY (bridge, chat, thread))`,
     `CREATE TABLE IF NOT EXISTS ${p}entry (
       stream TEXT NOT NULL, seq INTEGER NOT NULL, id TEXT NOT NULL UNIQUE,
       author TEXT NOT NULL, author_id TEXT NOT NULL, at TEXT NOT NULL, kind TEXT NOT NULL,
@@ -50,19 +50,51 @@ export function schema(p: string): string[] {
     `CREATE TABLE IF NOT EXISTS ${p}consumer (name TEXT PRIMARY KEY, rev INTEGER NOT NULL)`,
     `CREATE UNIQUE INDEX IF NOT EXISTS ${p}entry_key ON ${p}entry (stream, key) WHERE key IS NOT NULL`,
     `CREATE TABLE IF NOT EXISTS ${p}external (
-      channel TEXT NOT NULL, chat TEXT NOT NULL, external_id TEXT NOT NULL,
+      bridge TEXT NOT NULL, chat TEXT NOT NULL, external_id TEXT NOT NULL,
       stream TEXT NOT NULL, seq INTEGER NOT NULL, n INTEGER NOT NULL,
-      PRIMARY KEY (channel, chat, external_id))`,
+      PRIMARY KEY (bridge, chat, external_id))`,
     `CREATE INDEX IF NOT EXISTS ${p}external_of ON ${p}external (stream, seq, n)`,
     `CREATE TABLE IF NOT EXISTS ${p}delivery (
-      stream TEXT NOT NULL, seq INTEGER NOT NULL, channel TEXT NOT NULL, chat TEXT NOT NULL,
+      stream TEXT NOT NULL, seq INTEGER NOT NULL, bridge TEXT NOT NULL, chat TEXT NOT NULL,
       thread TEXT, state TEXT NOT NULL, external_ids TEXT NOT NULL, attempts INTEGER NOT NULL,
-      next_at TEXT NOT NULL, reason TEXT, PRIMARY KEY (stream, seq, channel, chat))`,
+      next_at TEXT NOT NULL, reason TEXT, PRIMARY KEY (stream, seq, bridge, chat))`,
     `CREATE INDEX IF NOT EXISTS ${p}delivery_due ON ${p}delivery (state, next_at)`,
     `CREATE TABLE IF NOT EXISTS ${p}cursor (
       reader TEXT NOT NULL, stream TEXT NOT NULL, seen INTEGER NOT NULL,
       told INTEGER NOT NULL, done INTEGER NOT NULL, PRIMARY KEY (reader, stream))`,
   ];
+}
+
+/**
+ * Databases from before bridges were called that: three tables have a
+ * `channel` column and stored bindings a `channel` field. A backend runs
+ * this before `schema`, in one transaction that holds the write lock:
+ * `old` says whether there is something to do (a row: yes), then the
+ * renames, then every stream's bindings through `renameBindings`.
+ */
+export function bridgeMigration(p: string, dialect: Dialect) {
+  const tables = [`${p}binding`, `${p}external`, `${p}delivery`];
+  return {
+    old:
+      dialect === "pg"
+        ? `SELECT 1 AS x FROM pg_attribute WHERE attrelid = to_regclass('${p}binding') AND attname = 'channel' AND NOT attisdropped`
+        : `SELECT 1 AS x FROM pragma_table_info('${p}binding') WHERE name = 'channel'`,
+    renames: tables.map(
+      (t) => `ALTER TABLE ${t} RENAME COLUMN channel TO bridge`,
+    ),
+    streams: `SELECT id, bindings FROM ${p}stream WHERE bindings <> '[]'`,
+    update: `UPDATE ${p}stream SET bindings = ? WHERE id = ?`,
+  };
+}
+
+/** Stored bindings (JSON) with `channel` renamed to `bridge`. */
+export function renameBindings(text: string): string {
+  const all = JSON.parse(text) as Record<string, unknown>[];
+  return JSON.stringify(
+    all.map(({ channel, ...rest }) =>
+      channel === undefined ? rest : { bridge: channel, ...rest },
+    ),
+  );
 }
 
 const str = (v: unknown): string => String(v);
@@ -114,7 +146,7 @@ function toDelivery(r: Record<string, unknown>): Delivery {
   const d: Delivery = {
     stream: str(r.stream),
     seq: num(r.seq),
-    channel: str(r.channel),
+    bridge: str(r.bridge),
     chat: str(r.chat),
     state: str(r.state) as Delivery["state"],
     externalIds: json(r.external_ids),
@@ -129,7 +161,7 @@ function toDelivery(r: Record<string, unknown>): Delivery {
 }
 
 const toExternal = (r: Record<string, unknown>): ExternalRef => ({
-  channel: str(r.channel),
+  bridge: str(r.bridge),
   chat: str(r.chat),
   externalId: str(r.external_id),
   stream: str(r.stream),
@@ -181,14 +213,14 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
       await q(`DELETE FROM ${p}binding WHERE stream = ?`, [s.id]);
       for (const b of s.bindings)
         await q(
-          `INSERT INTO ${p}binding (channel, chat, thread, stream) VALUES (?, ?, ?, ?)`,
-          [b.channel, b.chat, b.thread ?? "", s.id],
+          `INSERT INTO ${p}binding (bridge, chat, thread, stream) VALUES (?, ?, ?, ?)`,
+          [b.bridge, b.chat, b.thread ?? "", s.id],
         );
     },
-    async bound(channel, chat, thread) {
+    async bound(bridge, chat, thread) {
       const r = await one(
-        `SELECT stream FROM ${p}binding WHERE channel = ? AND chat = ? AND thread = ?`,
-        [channel, chat, thread ?? ""],
+        `SELECT stream FROM ${p}binding WHERE bridge = ? AND chat = ? AND thread = ?`,
+        [bridge, chat, thread ?? ""],
       );
       return r ? str(r.stream) : null;
     },
@@ -287,42 +319,42 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
       );
       return r ? num(r.n) : 0;
     },
-    async external(channel, chat, externalId) {
+    async external(bridge, chat, externalId) {
       const r = await one(
-        `SELECT channel, chat, external_id, stream, seq FROM ${p}external WHERE channel = ? AND chat = ? AND external_id = ?`,
-        [channel, chat, externalId],
+        `SELECT bridge, chat, external_id, stream, seq FROM ${p}external WHERE bridge = ? AND chat = ? AND external_id = ?`,
+        [bridge, chat, externalId],
       );
       return r ? toExternal(r) : null;
     },
     async addExternal(r: ExternalRef) {
       await q(
-        `INSERT INTO ${p}external (channel, chat, external_id, stream, seq, n)
+        `INSERT INTO ${p}external (bridge, chat, external_id, stream, seq, n)
          VALUES (?, ?, ?, ?, ?, (SELECT COUNT(*) FROM ${p}external WHERE stream = ? AND seq = ?))`,
-        [r.channel, r.chat, r.externalId, r.stream, r.seq, r.stream, r.seq],
+        [r.bridge, r.chat, r.externalId, r.stream, r.seq, r.stream, r.seq],
       );
     },
     async externalsOf(stream, seq) {
       const rows = await q(
-        `SELECT channel, chat, external_id, stream, seq FROM ${p}external WHERE stream = ? AND seq = ? ORDER BY n`,
+        `SELECT bridge, chat, external_id, stream, seq FROM ${p}external WHERE stream = ? AND seq = ? ORDER BY n`,
         [stream, seq],
       );
       return rows.map(toExternal);
     },
-    async pendingBefore(stream, channel, chat, seq) {
+    async pendingBefore(stream, bridge, chat, seq) {
       const r = await one(
-        `SELECT 1 AS x FROM ${p}delivery WHERE state = 'pending' AND stream = ? AND channel = ? AND chat = ? AND seq < ? LIMIT 1`,
-        [stream, channel, chat, seq],
+        `SELECT 1 AS x FROM ${p}delivery WHERE state = 'pending' AND stream = ? AND bridge = ? AND chat = ? AND seq < ? LIMIT 1`,
+        [stream, bridge, chat, seq],
       );
       return r !== null;
     },
     async addDelivery(d) {
       await q(
-        `INSERT INTO ${p}delivery (stream, seq, channel, chat, thread, state, external_ids, attempts, next_at, reason)
+        `INSERT INTO ${p}delivery (stream, seq, bridge, chat, thread, state, external_ids, attempts, next_at, reason)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           d.stream,
           d.seq,
-          d.channel,
+          d.bridge,
           d.chat,
           d.thread ?? null,
           d.state,
@@ -336,7 +368,7 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
     async saveDelivery(d) {
       await q(
         `UPDATE ${p}delivery SET state = ?, external_ids = ?, attempts = ?, next_at = ?, reason = ?
-         WHERE stream = ? AND seq = ? AND channel = ? AND chat = ?`,
+         WHERE stream = ? AND seq = ? AND bridge = ? AND chat = ?`,
         [
           d.state,
           JSON.stringify(d.externalIds),
@@ -345,7 +377,7 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
           d.reason ?? null,
           d.stream,
           d.seq,
-          d.channel,
+          d.bridge,
           d.chat,
         ],
       );
@@ -359,7 +391,7 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
     },
     async deliveries(stream, seq) {
       const rows = await q(
-        `SELECT * FROM ${p}delivery WHERE stream = ? AND seq = ? ORDER BY channel, chat`,
+        `SELECT * FROM ${p}delivery WHERE stream = ? AND seq = ? ORDER BY bridge, chat`,
         [stream, seq],
       );
       return rows.map(toDelivery);

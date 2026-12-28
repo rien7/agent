@@ -23,7 +23,7 @@ import type {
   Member,
   ViewEntry,
 } from "@rien7/agent-inbox";
-import type { OutAction } from "@rien7/agent-inbox/channels";
+import type { OutAction } from "@rien7/agent-inbox/bridges";
 import { kitDefaults } from "./defaults.ts";
 
 export interface AskOption {

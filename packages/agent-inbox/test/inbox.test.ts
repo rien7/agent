@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { PGlite } from "@electric-sql/pglite";
 import { invoke } from "@rien7/agent-tools";
-import { splitText } from "../src/channels.ts";
+import { splitText } from "../src/bridges.ts";
 import {
   createInbox,
   createMemoryStore,
@@ -21,7 +21,7 @@ import {
   oneLine,
   type Stream,
 } from "../src/index.ts";
-import { ChannelError, scriptedChannel } from "../src/testing.ts";
+import { BridgeError, scriptedBridge } from "../src/testing.ts";
 import { storeContract } from "../src/testkit.ts";
 
 const pglite = new PGlite();
@@ -43,7 +43,7 @@ const S1: Stream = {
   id: "s1",
   kind: "chat",
   members: [P, { id: "a", kind: "agent" }],
-  bindings: [{ channel: "tg", chat: "123" }],
+  bindings: [{ bridge: "tg", chat: "123" }],
 };
 const S2: Stream = {
   id: "s2",
@@ -56,7 +56,7 @@ const S3: Stream = {
   id: "s3",
   kind: "group",
   members: [P, { id: "a", kind: "agent" }, B],
-  bindings: [{ channel: "fs", chat: "g9" }],
+  bindings: [{ bridge: "fs", chat: "g9" }],
 };
 
 function setup(opts: { route?: boolean } = {}) {
@@ -87,7 +87,7 @@ function setup(opts: { route?: boolean } = {}) {
   const tg = (externalId: string, text: string, extra: object = {}) => {
     clock.advance(1000);
     return inbox.ingest({
-      channel: "tg",
+      bridge: "tg",
       chat: "123",
       externalId,
       author: P,
@@ -180,7 +180,7 @@ describe("record and attention", () => {
       mentions?: string[],
     ) =>
       inbox.ingest({
-        channel: "fs",
+        bridge: "fs",
         chat: "g9",
         externalId,
         author,
@@ -315,7 +315,7 @@ describe("record and attention", () => {
   test("an unbound chat is routed to a new stream, or ignored", async () => {
     const routed = setup({ route: true });
     const r = await routed.inbox.ingest({
-      channel: "tg",
+      bridge: "tg",
       chat: "777",
       externalId: "1",
       author: P,
@@ -323,12 +323,12 @@ describe("record and attention", () => {
     });
     expect(r.status).toBe("added");
     const st = await routed.inbox.stream("chat-777");
-    expect(st?.bindings).toEqual([{ channel: "tg", chat: "777" }]);
+    expect(st?.bindings).toEqual([{ bridge: "tg", chat: "777" }]);
     expect(st?.members.map((m) => m.id)).toEqual(["a", "p"]);
     const plain = setup();
     expect(
       await plain.inbox.ingest({
-        channel: "tg",
+        bridge: "tg",
         chat: "777",
         externalId: "1",
         author: P,
@@ -354,19 +354,19 @@ describe("sync", () => {
     const { inbox, clock, events } = setup();
     await inbox.saveStream(S1);
     await inbox.ingest({
-      channel: "tg",
+      bridge: "tg",
       chat: "123",
       externalId: "501",
       author: P,
       body: { text: "q" },
     });
     await inbox.read("a", "s1");
-    const tg = scriptedChannel({
+    const tg = scriptedBridge({
       id: "tg",
       maxChars: 12,
       failSend: (n) =>
         n === 1
-          ? new ChannelError("429", { retryable: true, retryAfterMs: 30_000 })
+          ? new BridgeError("429", { retryable: true, retryAfterMs: 30_000 })
           : undefined,
     });
     await inbox.append("s1", {
@@ -392,10 +392,10 @@ describe("sync", () => {
     expect(events.filter((e) => e.kind === "synced")).toHaveLength(2);
   });
 
-  test("edits and retractions use the channel's ids; unsupported fails", async () => {
+  test("edits and retractions use the bridge's ids; unsupported fails", async () => {
     const { inbox } = setup();
     await inbox.saveStream(S1);
-    const tg = scriptedChannel({ id: "tg", edit: true });
+    const tg = scriptedBridge({ id: "tg", edit: true });
     await inbox.append("s1", { author: "a", body: { text: "原文" } });
     await inbox.sync([tg]);
     await inbox.append("s1", {
@@ -423,9 +423,9 @@ describe("sync", () => {
   test("a permanent failure fails at once", async () => {
     const { inbox, events } = setup();
     await inbox.saveStream(S1);
-    const tg = scriptedChannel({
+    const tg = scriptedBridge({
       id: "tg",
-      failSend: () => new ChannelError("chat gone", { retryable: false }),
+      failSend: () => new BridgeError("chat gone", { retryable: false }),
     });
     await inbox.append("s1", { author: "a", body: { text: "hi" } });
     expect(await inbox.sync([tg])).toEqual({ sent: 0, retried: 0, failed: 1 });
@@ -642,7 +642,7 @@ describe("replies, mentions, edits and quick replies", () => {
     id: "c",
     kind: "chat",
     members: [P, { id: "a", kind: "agent" }, SYS],
-    bindings: [{ channel: "tg", chat: "1" }],
+    bindings: [{ bridge: "tg", chat: "1" }],
   };
 
   test("a reply to a system member's card is for it and whoever it mentions; mentions narrow a message", async () => {
@@ -726,7 +726,7 @@ describe("replies, mentions, edits and quick replies", () => {
             : undefined,
     });
     await inbox.saveStream(chat);
-    const tg = scriptedChannel({ id: "tg", edit: true });
+    const tg = scriptedBridge({ id: "tg", edit: true });
     await inbox.append(
       "c",
       { author: "bot", body: { text: "ok?", data: { open: true } } },

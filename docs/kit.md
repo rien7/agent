@@ -126,7 +126,7 @@ interface AgentPlugin { name: string; requires?: string[]; setup(ctx: PluginCont
 
 `requires` names plugins that must be installed with it; a plugin offers an API through its own object (`crew().crew()`, `memory().space()`), not a registry.
 
-Not plugins: channels (Telegram, Feishu…) belong to the inbox, not to an agent; the host syncs them.
+Not plugins: bridges (Telegram, Feishu…) belong to the inbox, not to an agent; the host syncs them.
 
 Ours, each its own entry point (`@rien7/agent/kit/<name>`), so a host pulls in only what it installs (`agent-memory` and `agent-judge` are optional peers):
 

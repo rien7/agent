@@ -4,7 +4,7 @@
 
 | Who | Does what |
 | --- | --- |
-| agent-inbox | What is new, who read what, speaking, channel sync |
+| agent-inbox | What is new, who read what, speaking, sync with outside chats |
 | agent-context | Packing the prompt; opening, resuming and recycling the session |
 | oar | The runtime session: steer, abort, events |
 | **agent-run** | When to wake and for which streams, the turn's life, the tools' scope, notices during a turn, what follows a turn, stop, watchdog, recovery, background work |

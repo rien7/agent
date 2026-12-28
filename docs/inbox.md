@@ -9,7 +9,7 @@ There is no separate inbox table and no separate outbox table. There are four ki
 | Something was said or happened somewhere | `Stream`, `Entry` | Entries are append-only |
 | A reader saw up to some point | `Cursor { seen, told, done }` | Only positions |
 | A consumer handled up to some point | a consumer's `rev` | Only positions |
-| An entry is some message in an outside channel | `ExternalRef`, `Delivery` | Sync progress |
+| An entry is some message in an outside chat | `ExternalRef`, `Delivery` | Sync progress |
 
 The inbox is the list derived from positions. The outbox is the pending deliveries.
 
@@ -40,25 +40,25 @@ The inbox is the list derived from positions. The outbox is the pending deliveri
    - `basis: null` speaks regardless.
    - This is the same mechanism as a memory write's `base`.
 7. **Idempotent both ways.**
-   - Inbound, `(channel, chat, externalId)` is taken once.
+   - Inbound, `(bridge, chat, externalId)` is taken once.
    - Outbound, an append's `key` is unique per stream: the same content returns the entry, other content is `conflict`.
    - Entries carry ids, and the tools tell the model that an id already handled needs nothing more.
 8. **Sync is one table in two directions.**
-   - Inbound: an adapter calls `ingest`. An unbound chat goes to `route`, which may create its stream. The author becomes a member. Replies and edits are resolved through `ExternalRef`.
+   - Inbound: a bridge calls `ingest` (through its port, below). An unbound chat goes to `route`, which may create its stream. The author becomes a member. Replies and edits are resolved through `ExternalRef`.
    - Outbound: an entry is said when appended. `sync` then sends it to every binding but the one it came from:
      - split into parts at paragraph, line, sentence or space;
      - kept in order per chat;
      - resumed after the parts already sent;
      - backoff of 5 s, 30 s, 2 min, then 10 min, up to 8 attempts;
-     - a `ChannelError` with `retryable: false` fails it at once.
-   - Edits and retractions use the channel's ids. A channel without `edit` or `retract` fails them `unsupported`.
+     - a `BridgeError` with `retryable: false` fails it at once.
+   - Edits and retractions use the bridge's ids. A bridge without `edit` or `retract` fails them `unsupported`.
 9. **Membership is permission.** Only members read a stream or write to it.
 10. **No scheduling here.** When to wake the agent (debounce, hourly caps, quiet hours, loop guards) belongs to the run loop. The inbox gives facts: `list`, and `appended` events with the readers now behind.
 
 11. **The inbox has no approvals.** An approval or a question for a person is an ordinary entry by a system member, and the answer an ordinary reply (`@rien7/agent/kit` asks). Three general rules make that work:
     - a reply to a system member's entry is for that member and whoever the entry mentions (see `awaits`), so answering a card does not wake the other agents in the stream;
     - an edit replaces the target's `data` as well as its text, so a card can show it is closed;
-    - `createInbox({ actions })` turns an entry into quick replies (`OutPart.actions`), shown as buttons where the channel has them. Pressing one sends its label as a reply. The text must read without them, and an edit sends `[]` to take them away.
+    - `createInbox({ actions })` turns an entry into quick replies (`OutPart.actions`), shown as buttons where the bridge has them. Pressing one sends its label as a reply. The text must read without them, and an edit sends `[]` to take them away.
 
 12. **The record is its own change log.**
     - Every entry has a `rev`: its place in the whole inbox, in commit order. A writer takes the next rev inside its transaction and holds it until commit (one counter row, locked), so a reader of the log never sees rev n + 1 while rev n can still appear. The price is that writers to different streams commit one at a time; an entry is a small row, so this is not where an agent's time goes.
@@ -77,7 +77,7 @@ The inbox is the list derived from positions. The outbox is the pending deliveri
     - Several processes on one record (one SQLite file, one Postgres database) each write safely already (the stream lock, the rev row). With `pollMs` each process hears what the others wrote, with the readers then behind computed when it reads.
     - **Not here: who runs which agent.** Two processes consuming one name both get every entry, and two runs of one agent both answer. Deciding that only one process runs an agent (a lease) depends on how agents are placed on machines, so it is designed with that placement, not guessed here.
 
-Notifying people (push, mutes, quiet hours, collapse) is not a channel. A channel keeps a conversation faithfully; a notifier interrupts as little as it can. People are readers with cursors too, so whether they have already seen an entry is a fact of the record.
+Notifying people (push, mutes, quiet hours, collapse) is not a bridge. A bridge keeps a conversation faithfully; a notifier interrupts as little as it can. People are readers with cursors too, so whether they have already seen an entry is a fact of the record.
 
 ## API
 
@@ -85,15 +85,17 @@ Notifying people (push, mutes, quiet hours, collapse) is not a channel. A channe
 const inbox = createInbox({ store, awaits?, route?, actions?, now?, id?, backoff?, maxAttempts?, pollMs? })
 
 inbox.saveStream(stream) / stream(id)
-inbox.ingest({ channel, chat, thread?, externalId, author, kind?, body, at?, mentions?, replyTo?, target? })
+inbox.ingest({ bridge, chat, thread?, externalId, author, kind?, body, at?, mentions?, replyTo?, target? })
 inbox.append(stream, { author, kind?, body, mentions?, replyTo?, target?, key? }, { basis? })
 inbox.get(id) / history(stream, { after?, before?, limit })   // the stream view, edits folded
 inbox.list(reader)                                            // the inbox view
 inbox.read(reader, stream, { limit?, maxChars?, peek? })      // a page after `seen`
 inbox.earlier(reader, stream, { before?, limit?, maxChars? }) // a page back from `seen`; moves nothing
 inbox.seen / tell / done(reader, stream, …) / cursor(reader, stream)
-inbox.sync(channels, { limit? })
-inbox.on(listener)   // appended { entry, stream, behind } | synced | sync_failed
+inbox.sync(bridges, { limit? })
+inbox.port(bridge, { kv })    // what a bridge's `connect` gets: { ingest, read, status, kv }
+inbox.bound({ bridge, chat, thread? })                        // the stream of an outside chat, or null
+inbox.on(listener)   // appended { entry, stream, behind } | seen { reader, stream, seen } | status | synced | sync_failed
 inbox.changes({ after?, limit? }) / head()                    // the change log: { entries, through }
 inbox.consume(name, handler, { from?, everyMs?, maxFailures?, onError? })  // { ready, close }
 ```
@@ -111,9 +113,14 @@ inbox.consume(name, handler, { from?, everyMs?, maxFailures?, onError? })  // { 
   - `inline` streams carry their unread entries in the turn's own text (a chat, `inboxText().chat(entries)`): no unread block for them.
   - Farther back: `inbox_read({ before })` for one stream, recall (`context_search` / `context_read` over `inboxArchive`) across streams.
 - **Recall:** `inboxArchive(inbox, { reader, streams })` is a `ConversationArchive` over the record, with refs `inbox:entry/<id>`.
-- **Channels** (`/channels`):
-  - `Channel { id, limits, send, edit?, retract?, typing? }`, `OutPart { text, attachments?, actions?, replyTo? }`, `ChannelError` and `splitText`;
-  - `channelContract` in `/testkit`;
-  - `scriptedChannel` in `/testing`.
+- **Bridges** (`/bridges`; the design is in `bridges.md`):
+  - `Bridge { id, limits, send, edit?, retract?, typing?, open?, connect? }`, `OutPart { text, attachments?, actions?, replyTo? }`, `BridgeError` and `splitText`. Every optional member is a capability: absent, the bridge does not have it.
+  - `connect(port, signal)` runs the inbound side until `signal` aborts. The host runs it and gives it `inbox.port(bridge.id, { kv })`:
+    - `ingest` is `inbox.ingest` with the bridge's id filled in. A bridge catches up from its own place (`kv`) after a restart, and reading back too far adds nothing.
+    - `read(target, externalId, by)` moves that member's `seen` to the message's entry; any part of a longer entry counts for the entry. Someone who is not a member moves nothing. A receipt that comes before the send has stored the message's id is kept in memory until it has.
+    - `status(target, "working" | "idle" | "gone")` is a `status` event with the bound stream. It is never recorded.
+  - `bridgeContract` in `/testkit`: a fixture drives the other side (`other.say`, `read?`, `status?`), and a bridge with `connect` must bring each message in once across a dropped connection.
+  - `scriptedBridge` in `/testing`, with `open` and `connect` as options, and `say`, `read`, `status` to play the other side.
+  - A database from before the rename (a `channel` column) is migrated in place when it is opened (SQLite and Postgres). Versions before it cannot open it afterwards.
 
-  Concrete adapters (Telegram, Feishu…) are a separate package.
+  Adapters for particular platforms are their own packages.
