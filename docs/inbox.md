@@ -139,7 +139,7 @@ inbox.consume(name, handler, { from?, everyMs?, maxFailures?, onError? })  // { 
     - `identify` and `route` are asked before the inbox's own, for what comes through these bridges only; `null` leaves it to those.
     - It sends nothing: that is `inbox.sync`, when the host wants it.
   - `bridgeContract` in `/testkit`: a fixture drives the other side (`other.say`, `read?`, `wasRead?`, `status?`), and a bridge with `connect` must bring each message in once across a dropped connection.
-  - `scriptedBridge` in `/testing`, with `open`, `connect` and `read` as options, and `say`, `receipt`, `status` to play the other side.
+  - `scriptedBridge` in `/testing`, with `open`, `connect` and `read` as options, and `say`, `receipt`, `status` to play the other side. `receipt` is the other side reading what we sent; the bridge's own `read` is us telling it what we read (`receipts` lists those).
   - A database from before (a `channel` column, or no `via`) is migrated in place when it is opened (SQLite and Postgres). What readers had read by then is marked done, so that old messages do not all come back as waiting. Versions before it cannot open it afterwards.
 
   Adapters for particular platforms are their own packages.

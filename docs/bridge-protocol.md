@@ -51,7 +51,7 @@ Every request has `Authorization: Bearer <token>`. Paths are under a base URL (`
 
 ## The handler
 
-- **A bearer is a member.** `peer(token)` says which. What a peer writes is written as that member, whatever it says of itself, and the inbox's `identify` is not asked. For a kit agent, that member's id is the contact's name. The token is asked about again while an event stream is open, so one taken back ends it.
+- **A bearer is a member.** `peer(token)` says which. What a peer writes is written as that member, whatever it says of itself, and the inbox's `identify` is not asked: that hook is for identities a platform reports, and here the token has settled who it is already. For a kit agent, that member's id is the contact's name. The token is asked about again while an event stream is open, so one taken back ends it.
 - **Membership is permission.** A peer reads and writes only streams it is a member of, through its own bindings (`Binding.bridge` is the peer's `bridge`, by default its member id). It changes only its own messages. A chat not bound goes to the inbox's `route`; without a stream for it, 404.
 - **The record is the only state.** Events are read from the record in its order, after the cursor. What goes to a peer gets its id there through `inbox.sync`, over a bridge that only says yes. So nothing is kept per connection, and several connections of one peer each get everything.
 - A peer gets what the inbox sends to its chat (`createInbox({ deliver })`). By default that leaves out events of the record; one that is sent arrives as a message. Entries from before the peer's chat was bound are not sent.
