@@ -1,6 +1,6 @@
 # Bridges
 
-Status: design draft. Nothing here is built yet.
+Status: design agreed (2026-12-28). Nothing here is built yet; adapters for particular platforms wait until the interface has settled.
 
 ## Problem
 
@@ -49,7 +49,7 @@ The inbox already keeps the conversation as one record and syncs it with outside
      read(target: BridgeTarget, externalId: string, by: string): Promise<void>;
      /** The other side is working on a reply, idle, or gone. Not recorded. */
      status(target: BridgeTarget, state: "working" | "idle" | "gone"): void;
-     /** The bridge's own place in the outside platform. */
+     /** The bridge's own place in the outside platform: a namespace of the kit's one store, `kv/<agent>/bridge/<id>`. */
      kv: { get(key: string): Promise<unknown>; set(key: string, value: unknown): Promise<void> };
    }
    ```
@@ -103,5 +103,4 @@ Two agents on these packages talk by each being the other's bridge: A's record s
 
 ## Open
 
-1. Where a bridge's `kv` lives: a namespace of the kit's one store (`kv/<agent>/bridge/<id>`), or its own port.
-2. Groups with several agents, later. References: cumora's floor that scales with the agents taking part (an agent-only run is parked once it laps: more messages since a person's attention than agents in it), and bub's group triggers (a message is for the agent when it names or mentions it or replies to it; for a short window after that, the group's other messages join the same batch).
+1. Groups with several agents, later. References: cumora's floor that scales with the agents taking part (an agent-only run is parked once it laps: more messages since a person's attention than agents in it), and bub's group triggers (a message is for the agent when it names or mentions it or replies to it; for a short window after that, the group's other messages join the same batch).
