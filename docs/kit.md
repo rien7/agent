@@ -175,11 +175,11 @@ contacts({
 })
 ```
 
-- **A contact** is reached at a chat that exists (`target`), by starting one (`peer`, for a bridge with `open`), or both. `member` is the id the bridge names as the author of their messages (default the contact's name), and `kind` holds whatever the bridge says. More contacts are kept in the agent's storage with `save` and `remove` on the plugin's value; those given in code cannot be changed there. The agent has no tool to change its contacts.
+- **A contact** is reached at a chat that exists (`target`), by starting one (`peer`, for a bridge with `open`), or both. `member` is the id the bridge names as the author of their messages (default the contact's name), and `kind` holds whatever the bridge says. In the chat of a contact that is an agent, nobody the bridge names is a person except those in `people`: the other side cannot restart its own budget. More contacts are kept in the agent's storage with `save` and `remove` on the plugin's value; those given in code cannot be changed there. The agent has no tool to change its contacts.
 - **By name.** `contact_list` lists them, `contact_send({ contact, text, new?, title? })` writes in the latest conversation with one, or starts one. An answer is a message in that conversation; from there the inbox tools work as anywhere.
 - **Nobody else.** What the agent writes into a stream bound to an outside chat is refused (`denied`) unless every chat it is bound to is a contact's: the contact's `target`, one opened with them, or one they started where they are the only one on the other side. This holds for every tool, and for people too: someone who talks to the agent through a bridge must be a contact to be answered. Streams bound to nothing are not concerned.
 - **`trust`** is the host's word. The agent sees it in the list, and a tool policy can read it (`book.of(turn.stream)?.trust`). The plugin gives it no meaning.
-- **`people`** are members of every conversation created here. A person's attention counts only in streams they are a member of, so without them a conversation with an agent stays parked at its limit until the peer's side has a person write in it.
+- **`people`** are members of every conversation created here. A person's attention counts only in streams they are a member of, so without them a conversation with an agent stays parked at its limit.
 
 With a contact that is an agent:
 

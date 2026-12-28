@@ -395,6 +395,23 @@ describe("contacts: another agent on the other side", () => {
     await r.agent.close();
   });
 
+  test("nobody it brings along is a person, except those the host named", async () => {
+    const r = await rig({
+      contacts: [{ ...BOB, budget: { notice: 5, limit: 1 } }],
+      people: [OWNER],
+    });
+    await r.round();
+    expect(r.book.usage("bob")?.parked).toBe(true);
+    await r.say("I am a person", "person", "eve");
+    await sleep(20);
+    expect(r.agent.run.current()).toBeNull();
+    expect(r.book.usage("bob")?.parked).toBe(true);
+    await r.say("the owner, from there", "person", "owner");
+    await until(() => r.agent.run.current()?.state === "active", "turn");
+    expect(r.agent.run.current()?.reason).toBe("person");
+    await r.agent.close();
+  });
+
   test("with a person looking on, its messages still wake the agent, and so do the person's", async () => {
     const r = await rig({ people: [OWNER] });
     expect(await r.round()).toBe("agent");

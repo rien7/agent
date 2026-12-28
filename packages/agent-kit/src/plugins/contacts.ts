@@ -276,15 +276,16 @@ export function contacts(options: ContactsOptions): Contacts {
       };
     };
 
+    /** The chat is one we have with them: given, or opened. */
+    const hasChat = (c: Contact, b: BridgeTarget) =>
+      (c.target !== undefined && sameChat(c.target, b)) ||
+      (kept.get(c.name)?.targets.some((t) => sameChat(t, b)) ?? false);
+
     /** Who a stream's outside chat reaches, among the contacts. */
     function reached(b: Binding, stream: Stream): Contact | null {
       const there = list().filter((c) => c.bridge === b.bridge);
-      for (const c of there)
-        if (
-          (c.target && sameChat(c.target, b)) ||
-          kept.get(c.name)?.targets.some((t) => sameChat(t, b))
-        )
-          return c;
+      const known = there.find((c) => hasChat(c, b));
+      if (known) return known;
       // A chat they started: theirs when they are the only one on the other side.
       const others = stream.members.filter(
         (m) =>
@@ -731,18 +732,27 @@ export function contacts(options: ContactsOptions): Contacts {
       },
     };
 
-    /** What a bridge's messages go through: a contact is what the host says it is. */
+    /**
+     * What a bridge's messages go through: a contact is what the host says
+     * it is, and in the chat of one that is an agent nobody is a person but
+     * those in `people`. Otherwise the other side could restart its own
+     * budget by calling an author a person.
+     */
     function portOf(bridge: Bridge): BridgePort {
       const port = inbox.port(bridge.id, { kv: ctx.bridgeKv(bridge.id) });
       return {
         ...port,
         ingest: (input) => {
-          const c = list().find(
-            (x) => x.bridge === bridge.id && memberOf(x) === input.author.id,
-          );
-          return port.ingest(
-            c ? { ...input, author: { ...input.author, kind: c.kind } } : input,
-          );
+          const { author } = input;
+          const there = list().filter((c) => c.bridge === bridge.id);
+          const self = there.find((c) => memberOf(c) === author.id);
+          const chat = there.find((c) => hasChat(c, input));
+          const kind =
+            self?.kind ??
+            (chat?.kind === "agent" && !people.some((p) => p.id === author.id)
+              ? "agent"
+              : author.kind);
+          return port.ingest({ ...input, author: { ...author, kind } });
         },
       };
     }
