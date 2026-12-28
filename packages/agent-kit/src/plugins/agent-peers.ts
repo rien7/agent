@@ -3,6 +3,11 @@
  * from going on by themselves. Replying to an agent is optional on both
  * sides, and that is only text; this holds when the text is ignored.
  *
+ * An agent with `bridges` has it by default. Who lets a parked
+ * conversation go on is the host's: it hears the event (`data.budget` is
+ * `parked`, `data.peer` the member), asks a person, and calls `attention`
+ * or lets them into the stream.
+ *
  * It is about streams bound to an outside chat where another member is an
  * agent. It goes by members, so it needs no contacts: where a contact's
  * identities are one member, counting per member is counting per contact.
@@ -130,6 +135,10 @@ interface Talk {
   /** People write there through a bridge too: a group, where who is meant is the inbox's to say. */
   group: boolean;
 }
+
+/** Whether a plugin is this one, however it was made. */
+export const isAgentPeers = (p: AgentPlugin): p is AgentPeers =>
+  p.name === "agent-peers" && "attention" in p && "usage" in p;
 
 const levelsOk = (l: PeerLevels) =>
   [l.notice, l.limit].every((n) => n === undefined || n >= 1);

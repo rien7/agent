@@ -70,6 +70,11 @@ import {
   toolCatalog,
 } from "@rien7/agent-tools";
 import { kitDefaults } from "./defaults.ts";
+import {
+  type AgentPeers,
+  agentPeers,
+  isAgentPeers,
+} from "./plugins/agent-peers.ts";
 import { createReceipts, hasReceipts, type Receipts } from "./receipts.ts";
 import {
   combineSkills,
@@ -739,6 +744,12 @@ export interface AgentOptions extends KitOptions, Capabilities {
   bridges?: readonly Bridge[];
   /** How they are run. */
   bridging?: Pick<RunBridgesOptions, "reconnectMs" | "closeMs" | "onError">;
+  /**
+   * With `bridges`, what keeps its conversations with other agents in
+   * bounds (`agentPeers()`) is installed by itself. One of your own among
+   * `plugins` takes its place; `false`: none, so they have no budget.
+   */
+  agentPeers?: false;
   /** Whom it may write to in outside chats. Default: `contacts` when it has bridges or a plugin that knows some, else `anyone`. */
   writesTo?: WritesTo;
   /** Files the agent sends and opens; `open` also brings images to the runtime unless `run.image` is given. */
@@ -781,6 +792,8 @@ export interface Agent {
   inbox: Inbox;
   run: Run;
   engine: ContextEngine;
+  /** Its rules for other agents, the default's or yours: `attention(member)` lets a parked conversation go on. Null: none installed. */
+  peers: AgentPeers | null;
   /** The tools its sessions carry now. */
   tools(): readonly BoundTool[];
   /** Call any of its tools as the current turn (tests, or another binding): the same path as the runtime's. */
@@ -800,6 +813,14 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
   const bridges = options.bridges ?? [];
   if (new Set(bridges.map((b) => b.id)).size < bridges.length)
     throw new Error("two bridges have one id");
+  const plugins = [...(options.plugins ?? [])];
+  let peers = plugins.find(isAgentPeers) ?? null;
+  if (options.agentPeers === false) {
+    if (peers) throw new Error("`agentPeers: false`, and one among `plugins`");
+  } else if (options.bridges && !peers) {
+    peers = agentPeers();
+    plugins.push(peers);
+  }
   const given = options.approve;
   // "Deny and stop" stops this agent's turn, unless whoever routes the request stops something else.
   const o: AgentOptions = given
@@ -835,7 +856,7 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
   const a = await assemble(o, {
     agent: o.id,
     conversation,
-    plugins: o.plugins ?? [],
+    plugins,
     own: capabilitiesOf(o),
     turn,
     background: (name, task) => {
@@ -982,6 +1003,7 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
     inbox: o.inbox,
     run: theRun,
     engine: a.engine,
+    peers,
     tools: a.tools,
     call: a.call,
     async start() {

@@ -186,7 +186,7 @@ createAgent({
 - `agent.sync({ limit? })` sends what is due through them, and tells the other sides what the agent read (`Bridge.read`). When is the host's choice: after a turn, or on a timer.
 - What comes in is asked of the plugins' `identify` and `route` first, then of the inbox's own. A stranger's new chat therefore goes to the host's `route`, and is passed over without one.
 - **`writesTo`: whom the agent may write to in outside chats.**
-  - `"contacts"` (the default with `bridges` or `contacts`): only where every chat an entry goes to is known to a plugin (`knows`). Anything else is refused (`denied`), whatever tool wrote it. Streams bound to nothing are not concerned. An agent with bridges and no contacts writes to nobody outside until the host says otherwise.
+  - `"contacts"` (the default with `bridges` or `contacts`): only where every chat an entry goes to is known to a plugin (`knows`). Anything else is refused (`denied`), whatever tool wrote it. Streams bound to nothing are not concerned. An agent with `bridges` and no `contacts` therefore writes to nobody outside: it hears what comes in, and its posts there are refused until the host sets `writesTo` or installs `contacts`.
   - `"anyone"`: no rule.
   - `({ stream, to, known }) => boolean`: the host's own.
   - It is a rule for the agent and its plugins, whose tools cannot name chats. A plugin that names them on `ctx.inbox` (`append({ deliver })`) is held to it too. The host's code is trusted and is not: what it appends to its own inbox (`agent.inbox`), and where `createInbox({ deliver })` sends an entry, are its word.
@@ -201,10 +201,23 @@ createAgent({
 - More contacts are kept in the agent's storage with `save` and `remove` on the plugin's value; those given in code cannot be changed there. The agent has no tool to change its contacts. `of(stream)` says whose conversation it is.
 - A host that runs its bridges itself passes the value's `identify` and `route` on.
 
-**`agentPeers({ … })`** (`/agent-peers`): what keeps conversations with other agents in bounds. It is not installed by itself. It looks at streams with an outside chat where another member is an agent, so it needs no contacts.
+**`agentPeers({ … })`** (`/agent-peers`): what keeps conversations with other agents in bounds. An agent with `bridges` has it by default. Your own among `plugins`, with other options, takes its place; `createAgent({ agentPeers: false })` leaves it out, and then nothing but the run's loop guard stops two agents from answering each other. `agent.peers` is the one installed, or null. It looks at streams with an outside chat where another member is an agent, so it needs no contacts.
 
 - **Budget.** The agent's turns for a peer's streams are counted per member since a person last showed attention in one of them: wrote there, or read on (`seen` moved). At `notice` (30) an event by the `agent-peers` system member says so in the stream. At `limit` (60) the peer's streams are parked: they wake no turn, and are not told during one, until a person shows attention; an event says that too. `levels: { <member>: { notice?, limit? } }` sets others for some. A follow-up turn counts, a resend does not.
-- **Attention** counts from people who are members of the stream. The host makes them members, or calls `attention(member)` when a person looked somewhere the record does not show. Without either, a parked conversation stays parked. It is heard live, and looked for in the record at start, after each turn, and every `checkMs` while something is parked (what other processes did).
+- **Letting a parked conversation go on is the host's to arrange.** Nobody is added to look on, so a conversation between agents stays parked until this happens:
+  1. At the limit, the plugin writes an event into the stream: `data: { budget: "parked", peer, turns, limit }`. The host hears it (`inbox.on`, `appended`) and pushes it to the owner. The other side is not sent it, as no event is by default.
+  2. The owner looks, and says to go on.
+  3. The host calls `agent.peers.attention(peer)`. Or it makes the owner a member of the stream (`saveStream`), and their reading (`inbox.seen`) or writing there is attention; being let in is not yet.
+  4. The count starts again from 0, and what waited wakes the agent.
+
+  ```ts
+  inbox.on(async (e) => {
+    if (e.kind !== "appended" || e.entry.kind !== "event") return
+    const { budget, peer } = e.entry.body.data ?? {}
+    if (budget === "parked" && (await askOwner(e.entry.body.text))) await agent.peers?.attention(String(peer))
+  })
+  ```
+- **Attention** counts from people who are members of the stream. It is heard live, and looked for in the record at start, after each turn, and every `checkMs` while something is parked (what other processes did).
 - Without `contacts`, a person is whoever the bridge says is one. An agent on the other side that names people of its own can restart its budget; the host's `identify` can prevent that.
 - **Rate.** At most `agentPerMinute` (30) turns a minute driven by agents. The host's own `wake.agentPerMinute` goes first.
 - **The note.** The first message the agent opens a conversation with starts with `inboxDefaults.agents.note` (`note` replaces it, `null` leaves it out). It is part of that message in the record too.
