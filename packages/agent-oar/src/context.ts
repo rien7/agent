@@ -266,6 +266,9 @@ export function connect(
   };
 }
 
+/** How many input ids a session keeps, to tell which message a dropped one was. */
+const INPUTS = 64;
+
 export interface OarHostOptions {
   runtime: Runtime;
   installation: AvailableInstallation;
@@ -288,10 +291,20 @@ export function oarHost(input: OarHostOptions): ContextHost & {
     ...(input.prefer ? { prefer: input.prefer } : {}),
     ...(input.window === undefined ? {} : { window: input.window }),
   });
-  const live = new Map<
-    string,
-    { session: Session; off: () => void; ttl: "5m" | "1h" | null }
-  >();
+  interface Live {
+    session: Session;
+    off: () => void;
+    ttl: "5m" | "1h" | null;
+    /** The message being prompted, then which message each of its ids is (the newest `INPUTS`). */
+    prompting: string | null;
+    inputs: Map<string, string>;
+  }
+  const live = new Map<string, Live>();
+  const remember = (entry: Live, id: string, messageId: string) => {
+    entry.inputs.set(id, messageId);
+    for (const old of [...entry.inputs.keys()].slice(0, -INPUTS))
+      entry.inputs.delete(old);
+  };
 
   async function start(request: OpenRequest, resume?: string) {
     const base = input.options(request.conversation);
@@ -312,10 +325,31 @@ export function oarHost(input: OarHostOptions): ContextHost & {
       ...(resume === undefined ? {} : { resume }),
     };
     const session = await input.runtime.session(input.installation, options);
-    const entry = { session, off: () => {}, ttl: null as "5m" | "1h" | null };
-    entry.off = connect(session, request.sink, (ttl) => {
+    const entry: Live = {
+      session,
+      off: () => {},
+      ttl: null,
+      prompting: null,
+      inputs: new Map(),
+    };
+    const offSink = connect(session, request.sink, (ttl) => {
       entry.ttl = ttl;
     });
+    // An accepted input the runtime dropped after all never got to the model.
+    const offInputs = session.events((e) => {
+      if (!ofRoot(e, session.id)) return;
+      if (e.kind === "turn_started" && entry.prompting !== null)
+        remember(entry, e.requestId, entry.prompting);
+      if (e.kind !== "input_dropped") return;
+      const messageId =
+        (e.inputId === undefined ? undefined : entry.inputs.get(e.inputId)) ??
+        (e.requestId === undefined ? undefined : entry.inputs.get(e.requestId));
+      if (messageId !== undefined) request.sink.withdrawn(messageId);
+    });
+    entry.off = () => {
+      offSink();
+      offInputs();
+    };
     live.set(session.id, entry);
     return session.id;
   }
@@ -342,10 +376,17 @@ export function oarHost(input: OarHostOptions): ContextHost & {
     send: async (request) => {
       const entry = live.get(request.session);
       if (!entry) throw new Error(`no live session ${request.session}`);
-      const r = await entry.session.prompt(
-        request.text,
-        request.images?.length ? { images: request.images } : undefined,
-      );
+      const inputId = crypto.randomUUID();
+      remember(entry, inputId, request.messageId);
+      entry.prompting = request.messageId;
+      const r = await entry.session
+        .prompt(request.text, {
+          inputId,
+          ...(request.images?.length ? { images: request.images } : {}),
+        })
+        .finally(() => {
+          entry.prompting = null;
+        });
       if (r.kind === "rejected")
         throw new Error(`prompt rejected (${r.code}): ${r.reason}`);
     },

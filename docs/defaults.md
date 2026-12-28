@@ -30,6 +30,7 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `separator` | `"\n\n"` | Between the context and the user's text. |
 | `keepTurns` | `20` | Turn records kept per conversation (to replay a resend); at least 1. |
+| `openingBlocks` | `"opening"` | How `opening` blocks reach a new session: with the stable ones, or in front of its first message. |
 
 ### `budget`: `deriveContextBudget` / `windowOf`.
 

@@ -72,6 +72,10 @@ describe("journal", () => {
       tokens: { input: 120, output: 8 },
     });
     await r.end();
+    await until(
+      async () => (await r.j.list())[0]?.outcome !== undefined,
+      "the turn's end in the journal",
+    );
     const [j] = await r.j.list();
     expect(j).toMatchObject({
       reason: "person",

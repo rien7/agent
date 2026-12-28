@@ -37,8 +37,12 @@ export interface LifecyclePolicy {
   coldIdleShortCacheMs: number;
   /** "Large": context tokens at least this share of the window. */
   coldShare: number;
+  /** "Large" in tokens, in place of `coldShare`. */
+  coldTokens?: number;
   /** Ask for a compaction at an idle point past this share of the window. */
   compactShare: number;
+  /** The same in tokens, in place of `compactShare`. */
+  compactTokens?: number;
   /** After a recycle failed, hold further recycles back this long. */
   retryMs: number;
 }
@@ -108,14 +112,14 @@ export function decide(input: DecideInput): Decision {
       if (
         idle >= limit &&
         tokens !== null &&
-        tokens >= p.coldShare * budget.window
+        tokens >= (p.coldTokens ?? p.coldShare * budget.window)
       )
         return "cold";
     }
     if (
       input.surface.manualCompaction &&
       tokens !== null &&
-      tokens >= p.compactShare * budget.window &&
+      tokens >= (p.compactTokens ?? p.compactShare * budget.window) &&
       ledger.compactAsked !== ledger.epoch
     )
       return "compact";

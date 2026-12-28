@@ -335,6 +335,7 @@ export function watchAgent(
             session: e.session,
             message: e.messageId,
             replayed: e.replayed,
+            ...(e.pending ? { pending: true } : {}),
             images: e.images,
             opening: e.opening,
             chars: e.text.length,
@@ -374,6 +375,15 @@ export function watchAgent(
                 ? { error: maskTokens(e.failed) }
                 : failedAttr(e.failed)),
           },
+          e.at,
+          inSpan,
+        );
+        return;
+      case "committed":
+      case "withdrawn":
+        point(
+          `context.${e.kind}`,
+          { session: e.session, message: e.messageId },
           e.at,
           inSpan,
         );

@@ -69,7 +69,8 @@ An `error` or `aborted` span has status code 2 and `error.type` (the tool's outc
 | --- | --- | --- |
 | the turn | `turn` span | `conversation`, `turn`, `reason`, `attempt`, `focus`, `parent`, `native`, `read` (the entries it was given: stream, from, to); at the end `outcome`, `failure`, `why`, `ms`, `posted`, `unanswered`, `next`, `tokens.*`; `note` from `masked` |
 | a session opened or resumed for it | `context.opened`, `context.resumed` | `session`, `reason`, `warm`, `previous`, `trigger`, `plan`, `chars`, the packing (below), `failed` sources; the opening's text at `full` |
-| what was sent | `context.sent` | `session`, `message`, `replayed`, `images`, `opening` (the opening went with it), `chars`, `drift.*`, `budget.turn`, `budget.used`, the packing, `failed` sources; the text at `full` |
+| what was sent | `context.sent` | `session`, `message`, `replayed`, `pending` (its turn has not started), `images`, `opening` (the opening went with it), `chars`, `drift.*`, `budget.turn`, `budget.used`, the packing, `failed` sources; the text at `full` |
+| a waiting message's turn started; a message the model never got | `context.committed`, `context.withdrawn` | `session`, `message` |
 | the decision after it | `context.decided` | `event`, `action`, `reason`, `warm`, `due`, `outcome`, `session`, `next` |
 | a model call | `model` span, from when the runtime says it began | `provider`, `stop`, `ms`, `tokens.*`, `chars`; output at `full` (only from adapters that report calls one by one: pi does, oar reports running totals only) |
 | a kit tool call | `tool` span, `origin: "kit"` | `call`, `parentCall`, `effect`, `from` (who gave it), `exposure`, `title`, `inputHash`; at the end `outcome`, `retry`, `issues` (paths), `policy` (that denied or held it), `asked` (what the ask answered), `chars`, `maxChars`, `ms`, `facts.*` (the tool's own); `input`, `detail`, `summary` from `masked`; `output` at `full` |
@@ -117,7 +118,7 @@ An `error` or `aborted` span has status code 2 and `error.type` (the tool's outc
 | Package | Gives |
 | --- | --- |
 | `@rien7/agent/tools` | `Tool.observe`, and `ToolEvent.ended` with `retry`, `issues`, `policy`, `asked`, `maxChars`, `facts` |
-| `@rien7/agent/context` | `ContextOptions.observe` and `ContextEvent`: `opened`, `open_failed`, `resumed`, `sent`, `decided`, `compacted`, `synced`, `sync_failed`, `recorded` (the runtime's events as the trace records them) |
+| `@rien7/agent/context` | `ContextOptions.observe` and `ContextEvent`: `opened`, `open_failed`, `resumed`, `sent`, `committed`, `withdrawn`, `decided`, `compacted`, `synced`, `sync_failed`, `recorded` (the runtime's events as the trace records them) |
 | `@rien7/agent/run` | the driver's optional `model` event: one model call's `model`, `provider`, `tokens`, `startedAt`, `ms`, `stop`, `error`, `output`; its optional `subagent` event (`SubagentEvent`: `started`, `ended`, `tool_started`, `tool_ended`, `text`, `model`, `turn_ended`); `usage`'s `own`, and the run's `usage` with `session` and `unattributed` |
 | `@rien7/agent/oar` | `subagent` events from oar's records (`subagentEvents`): a task names its sub-agent (`childSessionId`, `childAgentPath`), its own records follow; `usage`'s `own` from oar's `tokens` beside its `total` |
 | `@rien7/agent/pi` | `model` events, one per answer of the model (`modelCall`) |
