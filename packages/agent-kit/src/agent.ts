@@ -43,6 +43,7 @@ import {
 import { createMemoryIndex, type SearchIndex } from "@rien7/agent-index";
 import {
   answerReminder,
+  type CancelOutcome,
   createRun,
   defaultClassify,
   kvRunStore,
@@ -72,7 +73,13 @@ import {
   type ToolPolicy,
   toolCatalog,
 } from "@rien7/agent-tools";
-import { type Activity, type AgentEvent, watchParts } from "./activity.ts";
+import {
+  type Activity,
+  type AgentCancelOptions,
+  type AgentEvent,
+  type AnyWork,
+  watchParts,
+} from "./activity.ts";
 import { routeApprove } from "./approvals.ts";
 import { kitDefaults } from "./defaults.ts";
 import {
@@ -358,7 +365,7 @@ export async function assemble(
       toolsChanged: () => refresh(),
       signal: closing.signal,
       telemetry: watch.plugin(p.name),
-      work: (id, facts) => live.work(p.name, id, facts),
+      work: (id, facts, cancel) => live.work(p.name, id, facts, cancel),
       ...(kit.approve ? { approve: kit.approve } : {}),
       spawn: async (s) =>
         live.spawned(await createAgent({ ...kitOf(kit), ...s })),
@@ -746,6 +753,8 @@ export async function assemble(
     ...(answerQuestion ? { answerQuestion } : {}),
     ...(screens[0] ? { screen: screens[0] } : {}),
     activity: live.activity,
+    cancel: live.cancel,
+    cancelIn: live.cancelIn,
     on: live.on,
     mayWrite: (stream, to) => mayWrite(spec, parts, stream, to),
     observeRun: (e) => {
@@ -926,9 +935,19 @@ export interface Agent {
   /** Send what is due through its bridges, and tell them what it read (`inbox.sync`, with itself as `reader`): the host's to call, after a turn or as often as it likes. */
   sync(options?: { limit?: number }): Promise<SyncResult>;
   start(): Promise<void>;
-  close(): Promise<void>;
+  /** `forget`: what it was at is over, so no turn of it comes again at the next start (`Run.close`). */
+  close(options?: { forget?: boolean }): Promise<void>;
   /** What it is doing now, the agents it spawned included. Closed: nothing. */
   activity(): Activity;
+  /**
+   * Cancel work `activity()` lists: an item of `work` or `background`, as it
+   * is listed. One of `tasks` is the runtime's and cannot be. `by`: who does
+   * (a person, or the host itself). It is their act, not the agent's: no tool
+   * policy sees it. Resolves once the cancel is recorded; the item is listed
+   * as `stopping` until the work has stopped. Rejects when it could not be
+   * done or recorded.
+   */
+  cancel(work: AnyWork, options?: AgentCancelOptions): Promise<CancelOutcome>;
   /**
    * Every change to `activity()`, and its run's other events. What an agent
    * it spawned does comes as `worker` events, so what is not one is its own.
@@ -1160,14 +1179,14 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
     },
     sync: (options) => o.inbox.sync(bridges, { ...options, reader: o.id }),
     answer,
-    async close() {
+    async close(options) {
       closed = true;
       untype();
       await bridging?.close();
       unobserve();
       offDriver();
       for (const id of [...open.keys()]) settle(id);
-      await theRun.close();
+      await theRun.close(options);
       await a.close();
     },
     activity: () => ({
@@ -1176,6 +1195,14 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
       ...theRun.activity(),
       ...a.activity(),
     }),
+    cancel: async (work, { agent, ...how } = {}) =>
+      closed
+        ? "not_found"
+        : agent !== undefined && agent !== o.id
+          ? a.cancelIn(agent, work, how)
+          : "plugin" in work
+            ? a.cancel(work, how)
+            : theRun.cancel(work, how),
     on: (listener) => {
       const tell = (e: AgentEvent) => quiet(() => listener(e));
       const offs = [theRun.on(tell), a.on(tell)];

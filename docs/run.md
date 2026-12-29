@@ -42,7 +42,7 @@
      - A new run takes it up as it was (`recovered`, `restored`): overdue, it goes at once; else at its time, and what comes in waits behind it. It is the same attempt: a restart before it was sent uses none up.
      - It leaves the record in a save just before it is handed to the runtime. A run closed or cut off earlier, while the session opens say, still has it to come.
      - **Never twice.** Once it is handed over, the rules above hold: confirmed, it is a committed turn; unconfirmed, it is dropped, because the runtime may have it. That is the one gap: cut off within the send itself, a resend or a follow-up the runtime did not get is lost.
-9. **Background work.** `background(name, task)` runs while idle, such as memory upkeep. A due turn aborts it, gives it 3 s, then replaces the session.
+9. **Background work.** `background(name, task)` runs while idle, such as memory upkeep. A due turn aborts it, gives it 3 s, then replaces the session. `cancel({ name, startedAt? }, { by?, reason? })` aborts it for someone. The event is then `cancelled`, not `preempted`: no turn took its place, and somebody did it, who is named. Both are followed by `ended` once it has stopped. The next idle work waits for that, and a turn that comes due meanwhile gives it the same 3 s, without a `preempted`.
 10. **The runtime's own work.** A runtime can work beside a turn: a command or sub-agent in the background that outlives the turn that started it.
     - **A turn is whatever the runtime runs.** A turn the runtime begins itself, without a send (`runtime_turn` from the driver; oar's `turn_active` while no turn is open), is the run's turn like any other: `reason: "runtime"`, `native: true`, with the tools' scope, the watchdog, the policies and the journal. It is never resent, because there is no text of ours to send again.
     - **Ending work owes a turn.** The run tracks the background tasks it saw start (`task_started`; foreground and ambient ones are left out, since they end inside their turn). When one ends (`task_ended`), a turn is owed for it. **Any turn that begins after that pays it.** If the runtime brings the work back itself, its own turn pays it. If it does not, after `quietMs` the run begins a `runtime` turn that says what ended (`runtimeText`). A turn begun for something else also says it. The results themselves come from the runtime's own tools.
@@ -61,7 +61,7 @@ The numbers are defaults; each is an option.
 - **`held`:** why unread entries wake nobody now. One `{ stream, by, until? }` per stream, by stream id, as last decided: `burst`, `quiet_hours`, `agent_rate`, `auto_rate`, `screen_window`, `screen_later`, `screening`, `parked` (by `classify`), `loop_guard`. `until` is when time alone lets go of it. These are the rules of `decide` and nothing else: `weigh(items, state, now, policy)` is the same decision with what it held. A stream whose class is `never` is not held, it wakes nobody by design. It is decided again when something comes in, when time lets go, and when the reader's `seen` moves on a stream that is held (it was read elsewhere in this process; another process's reading shows at the next decision). During a turn the list is empty, since nothing is decided then: the turn is why.
 - **`next`:** a resend, a follow-up, a recovery or an owed turn, and when it is due, also one a restart brought back. What comes in before a resend or a follow-up waits behind it.
 - **`approvals`:** the runtime's requests, until `approval_ended`: answered, withdrawn, or over with the turn they were asked in (`turn`). One asked between turns has no `turn`, and a turn's end does not end it: it is over when it is answered or withdrawn, or when the idle runtime reports an end or its process is gone.
-- **`tasks`, `background`:** the runtime's background work (decision 10) and the idle work running (decision 9).
+- **`tasks`, `background`:** the runtime's background work (decision 10) and the idle work running (decision 9). The idle work is `cancellable`, or `stopping` once it was aborted. The runtime's is neither: the driver port has no way to stop one, so `cancel({ taskId })` says `not_cancellable`.
 
 **`close` ends the stream of events, and the snapshot is empty from then on.** Nothing is said to end because of it: a turn that was running or starting gets no `turn_ended`, so whoever follows the events alone takes everything as over when it closes the run. What was under way at that moment can still be heard, such as the `turn_started` of a send the runtime took while the run closed.
 
@@ -92,7 +92,7 @@ Entries not addressed to the agent (outside events, a group's other talk) can be
 `@rien7/agent/run/crew`: a lead agent hands work to workers that run on their own, so it keeps talking while they work. It is built from the inbox and runs; it stores nothing else.
 
 - **A task is a stream** (`kind: "task"`): the lead, its worker, and the crew (a `system` member). Nobody else is in it, so a worker reaches people only through the lead. The lead's messages there are the worker's instructions.
-- **A worker is another agent** with its own run, in chat mode on the task stream: the brief and later instructions are its turns' text, steered in while it works. The host starts it: `start({ task, conversation, policy, observe }) → { stop, close }`, resolved once it runs. The crew says when, and gives the worker its report reminder (`policy`, first among its turn policies) and what it watches (`observe`, every event of the worker's run); it never runs the worker itself. The kit builds a full agent (`createAgent`); without the kit, `startWorkerRun(request, { inbox, engine, driver, source?, store?, run? })` runs a bare one. Its context conversation is `task:<id>`. `workerSource()` tells it its task and how to report (stable).
+- **A worker is another agent** with its own run, in chat mode on the task stream: the brief and later instructions are its turns' text, steered in while it works. The host starts it: `start({ task, conversation, policy, observe }) → { stop, close(options?) }`, resolved once it runs. The crew says when, and gives the worker its report reminder (`policy`, first among its turn policies) and what it watches (`observe`, every event of the worker's run); it never runs the worker itself. The kit builds a full agent (`createAgent`); without the kit, `startWorkerRun(request, { inbox, engine, driver, source?, store?, run? })` runs a bare one. Its context conversation is `task:<id>`. `workerSource()` tells it its task and how to report (stable).
 - **Its lead is an agent, and not optional to answer.** What waits on a worker wakes it as a person's message would (`workerClassify`), and it is not told that a reply is optional (`workerText`).
 - **One level.** Workers do not start workers: only the lead has the task tools.
 - **Origin.** `task_start` records the stream the lead started the task from (`Task.origin`, in the brief's data). People are asked there on the worker's behalf.
@@ -105,7 +105,9 @@ Entries not addressed to the agent (outside events, a group's other talk) can be
   | `done` (the complete result) | event | yes |
   | `failed` | event | yes |
 
-  Reports are events, so they never wait on anyone and any inbox `awaits` works; `taskClassify` wakes the lead for the last three. A report other than progress is held when the lead wrote since the worker last read. Whether to tell the person, and what, is the lead's call. An open question stays in the lead's task list (`leadSource()`, `[question, …] · asks: …`) until the lead answers it with `task_send`.
+  A stop by anyone but the lead is written by the crew as `cancelled`, an event too, and wakes the lead the same way.
+
+  Reports are events, so they never wait on anyone and any inbox `awaits` works; `taskClassify` wakes the lead for the last three and for `cancelled`. A report other than progress is held when the lead wrote since the worker last read. Whether to tell the person, and what, is the lead's call. An open question stays in the lead's task list (`leadSource()`, `[question, …] · asks: …`) until the lead answers it with `task_send`.
 - **The lead's tools:** `task_start({ title, brief, from? })`, `task_send({ task, text, from? })`, `task_stop({ task, reason? })` and `task_list({ all? })`. A task's whole exchange reads with `inbox_read` on its ref.
 - **People's words go as written.** The worker is not in the origin, so a brief that retells what people asked loses their words and their files. `task_start` and `task_send` add the entries they come from after the lead's text, as written (`text.quoted`), with their attachments:
   - by default, what people said in the turn's stream in this turn (the run's `read`), less what the task was already given from there, so a `task_send` in the same turn does not repeat the brief's;
@@ -114,15 +116,15 @@ Entries not addressed to the agent (outside events, a group's other talk) can be
   - the entry keeps `data.quoted: { stream, seqs }`. `crew.create({ …, quote })` and `crew.send(task, text, quote)` do the same for a host, which names the entries itself.
 - **Lifecycle:**
   - At most `max` workers (default 3) run at once; the rest queue.
-  - Done, failed and stopped tasks release their worker.
+  - Done, failed and stopped tasks release their worker, for good (`close({ forget: true })`): the turn it was in and what it still had to come (a resend, a follow-up, one a restart brought back) leave its run's record, so none of it is sent when the task is reopened. A worker of a host's own passes the option on to its run's `close`. Closing the crew does not forget: its workers go on at the next start.
   - A worker whose turn ends without a report is reminded once; if it still has not reported, or its turn failed for good, the crew fails the task (an event by `crew`).
   - Not while it waits on a person: an entry with `taskWaiting(id)` as its data in the task stream makes the task `waiting` (no reminder, no failure, `[waiting, …]` in the lead's list) until one with `taskResumed(id)` arrives there. Whoever asks for the worker writes them (the kit's approvals do); the crew only reads them.
-  - Stopped from elsewhere: an entry with `taskStopped(by?)` as its data (`task: "cancelled"`) stops the task, whoever writes it except the lead. Its worker is stopped and the timeline shows `stopped` by `by`. A person's "deny and stop" on a worker's approval writes one, and so can a UI.
+  - Stopped from elsewhere: an entry with `taskStopped(by?)` as its data (`task: "cancelled"`) stops the task, whoever writes it except the lead. Its worker is stopped and the timeline shows `stopped` by `by`. A person's "deny and stop" on a worker's approval writes one, and so can a UI. It wakes the lead, as every stop that is not its own does.
   - `start()` picks up unfinished tasks after a restart. A worker with nothing to wake it is told the task was interrupted.
 
 **Reopening.** A message to a finished task (done, failed or stopped) reopens it. `task_send` to it, or `crew.send`, writes the message with `data.task: "reopened"`. The task queues again, and its worker comes back on the same conversation, so it picks up where it left off and reports as before.
 
-**Watching a task.** The task stream is its record, so a UI reads it without being a member (`history` asks for no reader; who may see a task is the host's rule, such as whoever sees its `origin`). `crew.timeline(task, { before?, limit? })` reads it as items `{ seq, at, kind, text, by, quoted? }` (`quoted`: the entries a brief or instruction quotes): `brief`, `instruction` (the lead's later messages), `progress`, `question`, `done`, `failed`, `waiting` / `resumed`, `stopped`, `restarted`, `reopened`. Metadata and text only, no tool calls. A person stops a task with `crew.stop(task, reason, { by })`, which the timeline shows. There is no way for people to talk to a worker: what they want goes to the lead, in the origin, and the lead says it with `task_send`.
+**Watching a task.** The task stream is its record, so a UI reads it without being a member (`history` asks for no reader; who may see a task is the host's rule, such as whoever sees its `origin`). `crew.timeline(task, { before?, limit? })` reads it as items `{ seq, at, kind, text, by, quoted? }` (`quoted`: the entries a brief or instruction quotes): `brief`, `instruction` (the lead's later messages), `progress`, `question`, `done`, `failed`, `waiting` / `resumed`, `stopped`, `restarted`, `reopened`. Metadata and text only, no tool calls. A person stops a task with `crew.stop(task, reason, { by })`, which the timeline shows, and which wakes the lead: it may have told someone the work is under way. The crew writes that entry. Without `by` it has no `data.by`, and the timeline shows `crew`: the host did it, and no member is named. The lead's own `task_stop` is written by the lead and wakes nobody. There is no way for people to talk to a worker: what they want goes to the lead, in the origin, and the lead says it with `task_send`.
 
 Options:
 - `profiles` (name → description): the lead picks one at `task_start({ profile })`, and it is kept in the brief's data;
@@ -130,7 +132,9 @@ Options:
 - `prefix`: the tool names;
 - `text`: the reminder, resume, worker and quoted texts;
 - `quote`: `{ max?, maxChars? }`, how much of what people said goes with a brief or an instruction;
-- `taskClassify(base, on)`: which reports wake the lead.
+- `taskClassify(base, on)`: which reports wake the lead (default `question`, `done`, `failed`, and `cancelled`: someone else stopped it).
+
+**A report and a stop at the same moment** can both be written: a worker's `done` that lands after `task_stop` or a cancel looked at the task, and before its `cancelled` is written, is followed by it, and the task counts as cancelled. The report stays in the record and the lead reads both. The inbox's held posts cannot prevent it: `basis` holds a message for newer messages, and both of these are events, which are neither held nor counted.
 
 Wiring: give the lead's run `wake: { classify: taskClassify() }`, its tools `crew.leadTools()`, its context `crew.leadSource()`, and each worker, in `start`, `crew.workerTools()` with `crew.workerSource()`, `chat: task.id` and the request's `policy` and `observe`.
 
@@ -142,10 +146,11 @@ const run = createRun({
   wake?, policies?, store?, text?, words?, chat?, image?, onApproval?,
   watchdogMs?, noticeMs?, graceMs?, tickMs?, recoverAttempts?, now?, id?,
 })
-run.start() / stop() / close() / poke()
+run.start() / stop() / close({ forget? }) / poke()   // forget: no turn of it comes again at the next start
 run.scope()        // for toHostTools(tools, { scope: () => run.scope() })
 run.focus()        // for inboxSource({ focus: () => run.focus() })
 run.background(name, task) / current() / activity() / on(listener)
+run.cancel(work, { by?, reason? })   // idle work: "cancelled" | "already_over" | "not_found"; the runtime's: "not_cancellable"
 ```
 
 - **Driver port:** `{ bind, events, steer(text, images?), abort, close }`. It reports `activity`, `turn_ended`, `approval`, `approval_answered`, `exited`, `usage`, `runtime_turn`, `task_started` and `task_ended` for the root agent. Optionally it also reports `model`, one model call: `model`, `provider`, that call's own `tokens`, `startedAt`, `ms`, `stop`, `error`, `output`. The run treats it as activity, and the kit records it (`telemetry.md`). pi's driver reports it; oar reports only running totals, so it sends none. `usage` is a running total since the session was opened here, tagged with the `session`. oar's `total` is used where the runtime has one, because it covers sub-agents; otherwise the root's `tokens`. With both, the root's own part goes as `own`, and the run's `usage` event says what grew outside it (`unattributed`). Optionally a driver also reports `subagent`: what a sub-agent did (its task's start and end, its tool calls, words, model, turns), for observers; the run takes it as activity.

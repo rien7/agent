@@ -37,6 +37,7 @@ import type {
 } from "@rien7/agent-inbox";
 import type { Bridge } from "@rien7/agent-inbox/bridges";
 import type {
+  CancelOptions,
   Driver,
   Run,
   RunEvent,
@@ -60,7 +61,7 @@ import type {
   ToolEvent,
   ToolPolicy,
 } from "@rien7/agent-tools";
-import type { PartsActivity, PartsEvent } from "./activity.ts";
+import type { PartsActivity, PartsEvent, PartsWatch } from "./activity.ts";
 import type { Agent, AgentOptions, KitOptions } from "./agent.ts";
 import type { SkillInput, SkillSource } from "./skills.ts";
 
@@ -374,6 +375,14 @@ export interface WorkFacts {
   startedAt?: number;
 }
 
+/**
+ * How a plugin cancels work it told of: stop it, and have its end recorded
+ * the way its other ends are, with `by`. False: it was over already, and
+ * nothing was done. It is called once, and again only after it threw: then
+ * it was not done, or not recorded.
+ */
+export type CancelWork = (options: CancelOptions) => boolean | Promise<boolean>;
+
 /** What a plugin gets: the agent it is installed in, and ways to build more. */
 export interface PluginContext {
   agent: string;
@@ -401,8 +410,13 @@ export interface PluginContext {
   signal: AbortSignal;
   /** Facts about the plugin's own work, for the kit's telemetry. */
   telemetry: PluginTelemetry;
-  /** Work of its own that goes on beside turns, for whoever watches the agent (`Agent.activity`): what is the case now, said again when it changes; null: it is over. */
-  work(id: string, facts: WorkFacts | null): void;
+  /**
+   * Work of its own that goes on beside turns, for whoever watches the agent
+   * (`Agent.activity`): what is the case now, said again when it changes;
+   * null: it is over. With `cancel` the host can cancel it (`Agent.cancel`);
+   * said again without, it no longer can.
+   */
+  work(id: string, facts: WorkFacts | null, cancel?: CancelWork): void;
   /** The kit's approve, if any (to route a spawned agent's). */
   approve?: Approve;
   /** Another agent on the same kit (stores, runtime, policies, approve): a crew's worker, say. Not started. */
@@ -588,6 +602,10 @@ export interface Assembled {
   answerQuestion?(requestId: string, answer: QuestionAnswer): Promise<void>;
   /** What goes on beside the run now: tool calls, plugins' work, spawned agents. */
   activity(): PartsActivity;
+  /** Cancel a plugin's work. */
+  cancel: PartsWatch["cancel"];
+  /** Cancel work of an agent it spawned. */
+  cancelIn: PartsWatch["cancelIn"];
   /** Every change to that. */
   on(listener: (event: PartsEvent) => void): () => void;
   /** Whether `writesTo` lets it write in a stream to these chats. */

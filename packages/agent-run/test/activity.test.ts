@@ -606,6 +606,132 @@ describe("activity", () => {
     await r.run.close();
   });
 
+  test("idle work cancelled: said so, listed until it stops, and the next one begins", async () => {
+    const r = await setup();
+    const told = () =>
+      r.events.flatMap((e) => (e.kind === "background" ? [e] : []));
+    let release = () => {};
+    let aborted = false;
+    await r.run.start();
+    r.run.background("index", (signal) => {
+      signal.addEventListener("abort", () => {
+        aborted = true;
+      });
+      return new Promise<void>((x) => {
+        release = x;
+      });
+    });
+    let next = false;
+    r.run.background("tidy", async () => {
+      next = true;
+    });
+    await until(() => r.run.activity().background !== null, "running");
+    const at = r.run.activity().background;
+    if (!at) throw new Error("none");
+    expect(at.cancellable).toBe(true);
+    // Queued is not running; another of its name is not this one.
+    expect(r.run.cancel({ name: "tidy" })).toBe("not_found");
+    expect(r.run.cancel({ name: "index", startedAt: at.startedAt - 1 })).toBe(
+      "not_found",
+    );
+    expect(r.run.cancel(at, { by: "p", reason: "no need" })).toBe("cancelled");
+    expect(aborted).toBe(true);
+    expect(r.run.activity().background).toEqual({
+      name: "index",
+      startedAt: at.startedAt,
+      stopping: true,
+    });
+    expect(r.run.cancel(at, { by: "q" })).toBe("already_over");
+    expect(next).toBe(false);
+    release();
+    await until(() => next, "the next");
+    await until(() => r.run.activity().background === null, "over");
+    expect(r.run.cancel(at)).toBe("already_over");
+    expect(told()).toEqual([
+      { kind: "background", name: "index", state: "started" },
+      {
+        kind: "background",
+        name: "index",
+        state: "cancelled",
+        by: "p",
+        reason: "no need",
+      },
+      { kind: "background", name: "index", state: "ended" },
+      { kind: "background", name: "tidy", state: "started" },
+      { kind: "background", name: "tidy", state: "ended" },
+    ]);
+    await r.run.close();
+    expect(r.run.cancel(at)).toBe("not_found");
+  });
+
+  test("a turn due while cancelled idle work stops: it was not preempted, and is given its time", async () => {
+    const r = await setup();
+    let release = () => {};
+    await r.run.start();
+    r.run.background(
+      "index",
+      () =>
+        new Promise<void>((x) => {
+          release = x;
+        }),
+    );
+    await until(() => r.run.activity().background !== null, "running");
+    expect(r.run.cancel({ name: "index" })).toBe("cancelled");
+    await r.say();
+    await new Promise((done) => setTimeout(done, 30));
+    expect(r.run.current()).toBeNull();
+    release();
+    await r.active();
+    expect(
+      r.events.flatMap((e) => (e.kind === "background" ? [e.state] : [])),
+    ).toEqual(["started", "cancelled", "ended"]);
+    await r.run.close();
+  });
+
+  test("idle work cancelled as it is told of never begins; preempted, it is over", async () => {
+    const r = await setup();
+    let began = 0;
+    const got: string[] = [];
+    r.run.on((e) => {
+      if (e.kind === "background" && e.name === "one" && e.state === "started")
+        got.push(r.run.cancel({ name: "one" }));
+      if (e.kind === "background" && e.state === "preempted")
+        got.push(r.run.cancel({ name: "two" }));
+    });
+    await r.run.start();
+    r.run.background("one", async () => {
+      began++;
+    });
+    r.run.background(
+      "two",
+      (signal) =>
+        new Promise<void>((x) => {
+          signal.addEventListener("abort", () => x());
+        }),
+    );
+    await until(
+      () => r.run.activity().background?.name === "two",
+      "the second",
+    );
+    await r.say();
+    await r.active();
+    expect([began, got]).toEqual([0, ["cancelled", "already_over"]]);
+    await r.run.close();
+  });
+
+  test("the runtime's own work cannot be cancelled: the driver has no way to", async () => {
+    const r = await setup();
+    await r.run.start();
+    const task = { taskId: "t1" };
+    expect(r.run.cancel(task)).toBe("not_found");
+    r.driver.emit({ kind: "task_started", ...task, type: "shell" });
+    expect(r.run.cancel(task, { by: "p" })).toBe("not_cancellable");
+    expect(r.run.activity().tasks).toMatchObject([task]);
+    r.driver.emit({ kind: "task_ended", ...task, status: "completed" });
+    expect(r.run.cancel(task)).toBe("already_over");
+    await r.run.close();
+  });
+
   const nothing = {
     turn: null,
     next: null,

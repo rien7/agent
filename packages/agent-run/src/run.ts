@@ -254,10 +254,22 @@ export type RunEvent =
   | { kind: "approval"; turn: Turn | null; requestId: string; type: string }
   /** The runtime no longer waits for it: answered, withdrawn, or the turn it was asked in, or its process, ended. */
   | { kind: "approval_ended"; turn: Turn | null; requestId: string }
+  /**
+   * Idle work. `preempted`: a turn takes its place; `cancelled`: someone
+   * cancelled it (`Run.cancel`, `by` whom and why). Either way it was told to
+   * stop, and `ended` follows once it has.
+   */
   | {
       kind: "background";
       name: string;
       state: "started" | "ended" | "preempted";
+    }
+  | {
+      kind: "background";
+      name: string;
+      state: "cancelled";
+      by?: string;
+      reason?: string;
     }
   | {
       kind: "screened";
@@ -296,11 +308,39 @@ export interface RunActivity {
     /** The turn it was asked in; absent: between turns. */
     turn?: string;
   }[];
-  /** The runtime's background work. */
+  /** The runtime's background work. The driver port cannot stop one, so none is `cancellable`. */
   tasks: { taskId: string; startedAt: number; type?: string; title?: string }[];
   /** Idle work (`Run.background`) running now. */
-  background: { name: string; startedAt: number } | null;
+  background: ({ name: string; startedAt: number } & Cancellable) | null;
 }
+
+/** Whether work that is listed can be cancelled. Neither: it cannot. */
+export interface Cancellable {
+  /** `cancel` stops it. */
+  cancellable?: true;
+  /** It was told to stop, and has not yet. */
+  stopping?: true;
+}
+
+/** Work of the run's to cancel, as `RunActivity` lists it, or only what names it: idle work (with `startedAt`, that one and no later one of its name), or the runtime's. */
+export type RunWork = { name: string; startedAt?: number } | { taskId: string };
+
+export interface CancelOptions {
+  /** Who cancels it, a member's id: kept where the work's end is recorded. */
+  by?: string;
+  reason?: string;
+}
+
+/**
+ * What a cancel came to. `cancelled`: by this one. `already_over`: it had
+ * ended, or was told to stop before this; nothing changed. `not_found`: no
+ * such work is listed, nor ended lately.
+ */
+export type CancelOutcome =
+  | "cancelled"
+  | "already_over"
+  | "not_cancellable"
+  | "not_found";
 
 export interface RunOptions {
   /** The inbox reader the agent is. */
@@ -394,8 +434,11 @@ export interface Run {
   start(): Promise<void>;
   /** Stop the running turn. */
   stop(): Promise<void>;
-  /** Stop everything and detach. */
-  close(): Promise<void>;
+  /**
+   * Stop everything and detach. The record keeps the turn in flight and what
+   * comes next, for the next start; `forget`: neither, what it did is over.
+   */
+  close(options?: { forget?: boolean }): Promise<void>;
   /** The tools' scope while a turn runs; null between turns. `read`: the entries the turn was given (`Turn.read`). */
   scope(): RunScope | null;
   /** The streams the current turn is about (for the inbox source's `focus`). */
@@ -405,6 +448,8 @@ export interface Run {
   activity(): RunActivity;
   /** Run `task` while idle; it is aborted (and given `graceMs`) when a turn is due. */
   background(name: string, task: (signal: AbortSignal) => Promise<void>): void;
+  /** Cancel work `activity()` lists: idle work is aborted; the runtime's own cannot be. */
+  cancel(work: RunWork, options?: CancelOptions): CancelOutcome;
   /** Decide again now (the host saw something the inbox did not report). */
   poke(): void;
   on(listener: (event: RunEvent) => void): () => void;
@@ -513,6 +558,13 @@ export function createRun(options: RunOptions): Run {
     ctrl: AbortController;
     done: Promise<void>;
   } | null = null;
+  /** Work that ended lately, so a cancel that comes late is told so. */
+  const over = new Set<string>();
+  const ended = (key: string) => {
+    over.delete(key);
+    over.add(key);
+    if (over.size > 64) over.delete(over.keys().next().value as string);
+  };
   const timers: Record<
     "wake" | "watchdog" | "notice" | "grace" | "tick",
     Timer | null
@@ -573,10 +625,12 @@ export function createRun(options: RunOptions): Run {
   // The runtime's background work, and what ended since the last turn began.
   const tasks: NonNullable<RunRecord["tasks"]> = {};
   let owed: RunRecord["owed"];
+  /** Closed for good: whatever is still being settled, no turn comes again. */
+  let forgotten = false;
   const record = (): RunRecord => ({
     // One the runtime began meanwhile is dropped by a restart anyway.
-    turn: unsettled ?? turn,
-    ...(kept ? { next: kept } : {}),
+    turn: forgotten ? null : (unsettled ?? turn),
+    ...(kept && !forgotten ? { next: kept } : {}),
     wake,
     ...(Object.keys(tasks).length > 0 ? { tasks } : {}),
     ...(owed ? { owed } : {}),
@@ -1016,10 +1070,7 @@ export function createRun(options: RunOptions): Run {
     owed = undefined;
     clear("wake");
     // Idle work gives way; the session is the runtime's, so it is not replaced.
-    if (bg) {
-      bg.ctrl.abort();
-      emit({ kind: "background", name: bg.name, state: "preempted" });
-    }
+    if (bg) giveWay(bg);
     void save().catch(report);
     emit({ kind: "turn_started", turn: { ...turn } });
     watch("turn_started");
@@ -1246,20 +1297,30 @@ export function createRun(options: RunOptions): Run {
     };
     bg = job;
     emit({ kind: "background", name: next.name, state: "started" });
-    job.done = (async () => next.task(ctrl.signal))()
+    // One cancelled as it was told of never begins.
+    job.done = (async () => {
+      if (!ctrl.signal.aborted) await next.task(ctrl.signal);
+    })()
       .catch(report)
       .finally(() => {
         if (bg === job) bg = null;
+        ended(`idle:${next.name}`);
         emit({ kind: "background", name: next.name, state: "ended" });
         pump();
       });
   }
 
+  /** Idle work stops for a turn. Told to stop before (cancelled, say), it is not told again. */
+  function giveWay(job: NonNullable<typeof bg>) {
+    if (job.ctrl.signal.aborted) return;
+    job.ctrl.abort();
+    emit({ kind: "background", name: job.name, state: "preempted" });
+  }
+
   async function preempt() {
     const job = bg;
     if (!job) return;
-    job.ctrl.abort();
-    emit({ kind: "background", name: job.name, state: "preempted" });
+    giveWay(job);
     let timer: Timer | undefined;
     const late = await Promise.race([
       job.done.then(() => false),
@@ -1273,6 +1334,7 @@ export function createRun(options: RunOptions): Run {
       unasked(null, asked.keys());
     }
     if (bg === job) bg = null;
+    ended(`idle:${job.name}`);
   }
 
   function onDriver(e: DriverEvent) {
@@ -1300,6 +1362,7 @@ export function createRun(options: RunOptions): Run {
         // Only background work this run saw start (a foreground task ends inside its turn).
         if (!tasks[e.taskId]) return;
         delete tasks[e.taskId];
+        ended(`task:${e.taskId}`);
         const end: TaskEnd = {
           taskId: e.taskId,
           status: e.status,
@@ -1463,13 +1526,15 @@ export function createRun(options: RunOptions): Run {
       if (turn) await halt();
     },
 
-    async close() {
+    async close({ forget = false } = {}) {
       closed = true;
+      forgotten ||= forget;
       for (const k of Object.keys(timers) as (keyof typeof timers)[]) clear(k);
       for (const off of offs.splice(0)) off();
       bg?.ctrl.abort();
       screening?.abort();
       if (turn) await driver.abort().catch(report);
+      if (forget && started) await save().catch(report);
     },
 
     scope() {
@@ -1517,13 +1582,48 @@ export function createRun(options: RunOptions): Run {
         held,
         approvals: [...asked].map(([requestId, a]) => ({ requestId, ...a })),
         tasks: Object.entries(tasks).map(([taskId, t]) => ({ taskId, ...t })),
-        background: bg ? { name: bg.name, startedAt: bg.startedAt } : null,
+        background: bg
+          ? {
+              name: bg.name,
+              startedAt: bg.startedAt,
+              ...(bg.ctrl.signal.aborted
+                ? { stopping: true as const }
+                : { cancellable: true as const }),
+            }
+          : null,
       });
     },
 
     background(name, task) {
       queue.push({ name, task });
       pump();
+    },
+
+    cancel(work, { by, reason } = {}) {
+      if (closed) return "not_found";
+      const late = (key: string) =>
+        over.has(key) ? "already_over" : "not_found";
+      if ("taskId" in work)
+        return Object.hasOwn(tasks, work.taskId)
+          ? "not_cancellable"
+          : late(`task:${work.taskId}`);
+      const job = bg;
+      if (
+        !job ||
+        job.name !== work.name ||
+        (work.startedAt !== undefined && job.startedAt !== work.startedAt)
+      )
+        return late(`idle:${work.name}`);
+      if (job.ctrl.signal.aborted) return "already_over";
+      job.ctrl.abort();
+      emit({
+        kind: "background",
+        name: job.name,
+        state: "cancelled",
+        ...(by === undefined ? {} : { by }),
+        ...(reason === undefined ? {} : { reason }),
+      });
+      return "cancelled";
     },
 
     poke: pump,

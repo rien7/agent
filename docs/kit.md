@@ -29,7 +29,7 @@ A `BoundTool` is `{ tool, call(input, { signal?, callId? }) }` with all of that 
 | --- | --- |
 | Many tools | a set with `exposure: "discover"` is behind the catalog (`tools_search`, `tool_describe`, `tool_call`; options in `tools.catalog`); inner calls meet the policies |
 | Tools that change | a set's `tools` may be a function; the plugin calls `ctx.toolsChanged()`. Discoverable ones change at once; carried ones go to `setTools` (a runtime may only see them in its next session) |
-| Work longer than a call | `asyncTool(ctx, spec)`: a receipt at once; the result is written into the turn's stream by a `system` member and wakes the agent. Aborted at close or past `jobTimeoutMs` (30 min). The work does not survive a restart; the record of it does, and the next start writes that it was interrupted |
+| Work longer than a call | `asyncTool(ctx, spec)`: a receipt at once; the result is written into the turn's stream by a `system` member and wakes the agent. Aborted at close, past `jobTimeoutMs` (30 min), or when someone cancels it (`agent.cancel`, see "Activity"). The work does not survive a restart; the record of it does, and the next start writes that it was interrupted |
 | Images in a result | `ok(value, text, [{ kind: "image", data, mediaType }])` |
 | Two plugins with the same names | `withPrefix(plugin, "gh_")`; a plugin's own `prefix` option is better when it has one (its texts name its tools) |
 | Names | unique across the agent; a clash throws at assembly |
@@ -98,6 +98,7 @@ holdWhen({ match: (t) => t.name === "publish", reason: "publishing is confirmed"
 - **Refused or closed**, all is as without `apply`: the retry is refused.
 - Made again before the outcome is told, the call answers `text.applying(tool)` and is not run a second time. With `waitMs`, an answer inside the window lets the call itself through.
 - **It expires.** A call is run within `applyMs` of being held (default 24 h), or not at all, also when it was allowed in time and no process ran since. Then it is dropped from the store, its ask is closed (`done: "closed"`), and the agent is told once: expired, call again if it is still wanted (`data: { expired, tool }`). That happens at the moment itself while a process runs, else at the next start. A later answer runs and grants nothing. One that began before is settled by its receipt instead. The window is not `onceMs`, which counts from the answer to the retry: this one has to hold the time a person takes to answer.
+- **It ends with the work it was for.** A crew's task that is stopped, by anyone and in any way, ends the calls its worker has kept: each is dropped, its ask is closed, and a message in the task's stream says that it was not run and will not be (`text.withdrawn`, `data: { withdrawn, tool }`). One that was being run then says that it may have taken effect (`began: true`), and its ask stays answered. The lead reads it beside the stop, which wakes it. A later answer runs nothing, and neither does the task when it is reopened: the worker makes the call again if it still wants it. The approver reads the stop off the record, as the request's stop mark (`waitMarks.stopped`) in the requester's own stream after the call was held, so one it missed is acted on at the next start. A worker that is only closed (a restart) keeps its calls.
 - **No secret is stored.** A tool whose input has a `secret()` field has ordinary holds, whatever `apply` says: the agent calls again, and reads the ordinary text. So does a call with a token-shaped string in its input (what events mask at every level). Anything else is kept as given until the call is run, refused or expired. If what was kept is lost, the agent is told to call again.
 - The agent takes part through `Approve.applies(agent, run)`, from its start until its close. An approve without it (a host's own function) leaves such holds ordinary, silently: the agent calls again, and that is what the text it reads tells it. To change requests on their way, wrap with `routeApprove(approve, (request) => request)`, which keeps it; a plain closure loses it. A crew's workers have it.
 - A tool called inside another tool is not one to run by itself, so its hold is an ordinary one; those called through the catalog are run.
@@ -143,7 +144,7 @@ interface AgentPlugin { name: string; requires?: string[]; setup(ctx: PluginCont
 | `poke()` | decide again whether to wake: something `classify` reads changed |
 | `signal` | aborts at close |
 | `telemetry` | facts about its own work for the kit's telemetry: `point(type, attrs)`, `span(type, name, attrs)` (`point`, `end`), `blob(text)`, `content`. Types get the plugin's name as a prefix. A record goes into the running turn, else the running idle work, else stands alone. Without `KitOptions.telemetry` it does nothing |
-| `work(id, facts)` | work of its own under way beside turns, for whoever watches the agent (see "Activity"): what is the case now (`{ title?, status?, tool?, stream?, agent?, startedAt? }`), said again when it changes, `null` once it is over. `asyncTool` and `crew` do it for theirs |
+| `work(id, facts, cancel?)` | work of its own under way beside turns, for whoever watches the agent (see "Activity"): what is the case now (`{ title?, status?, tool?, stream?, agent?, startedAt? }`), said again when it changes, `null` once it is over. With `cancel({ by?, reason? })` the host can cancel it: stop the work, record its end with `by` the way its other ends are, and return true; false when it was over already; throw when it could not be done or recorded, and it may be tried again. Said again without `cancel`, it can no longer be. `asyncTool` and `crew` do it for theirs |
 | `spawn(options)` | another agent on the same kit (stores, runtime, kv, tool policies, `approve`), not started; `runtime` may be its own. A crew's workers are spawned agents |
 
 `PluginParts`, every part optional: the capabilities above, and
@@ -181,7 +182,7 @@ Ours, each its own entry point (`@rien7/agent/kit/<name>`), so a host pulls in o
   | `worker: { plugins?, tools?, mcp?, …, recall?, toolPolicies?, approvals?, member? }` | what every worker gets; its member in the task |
   | `approvals: "owner" \| "deny"` (worker or profile) | `owner` (default): the worker's holds and runtime requests go to the kit's `approve`, with the task's origin as `where`, `<lead>/crew/<profile>` as `principal` and the task as `context`. People decide in the stream the task came from. The worker waits (its task is `waiting`, by `taskWaiting` / `taskResumed` in its stream), and the lead sees the ask there without being woken by it. `deny`: refused without asking. There is no "lead" mode: an agent's approval is no approval. |
   | `max` | workers at once (default 3); the rest queue |
-  | `wakeOn` | reports that wake the lead (default question, done, failed) |
+  | `wakeOn` | reports that wake the lead (default question, done, failed, and cancelled: someone else stopped the task). A list of your own without `cancelled` leaves such a stop unread until the next turn |
   | `prefix`, `text` | tool names; the reminder, resume, worker and quoted texts |
   | `quote` | how much of what people said goes with a brief or an instruction as written (`run.md`, "People's words go as written") |
   | `run` | worker run options (`wake`, watchdog…); their `policies` come after the crew's report reminder (default transient retries; no answer reminder: a worker answers by reporting) |
@@ -335,6 +336,7 @@ What the agent is doing now, for a host that shows it: a snapshot, and one liste
 ```ts
 agent.activity()          // now, as plain data
 agent.on((e) => { … })    // each change
+agent.cancel(item, { by, reason })   // stop something it lists
 ```
 
 ```ts
@@ -354,9 +356,9 @@ Facts only: what is the case, and since when (epoch milliseconds). Nothing is sc
 | `next` | a turn due by itself, and when: a resend, a follow-up, one owed to background work | `turn_ended`, `recovered`, `task` |
 | `held` | streams with something unread that wake nobody now, the rule that holds each (`by`), and until when | `held` |
 | `approvals` | the runtime's requests nobody answered yet (`requestId`, `type`, `since`, and the `turn` it was asked in, if in one) | `approval`, `approval_ended` |
-| `tasks`, `background` | the runtime's background work; the idle work running | `task`, `background` |
+| `tasks`, `background` | the runtime's background work; the idle work running, with `cancellable` or `stopping` | `task`, `background` |
 | `calls` | tool calls in flight: `id`, `tool`, `title?`, `origin` (`kit`, or `runtime` for the runtime's own), `startedAt`, `parent?`, and `askedAt` while `approve` is being asked about it | `tool`: `started`, `asked`, `answered`, `ended` with its `outcome` |
-| `work` | what plugins have under way beside turns: an async tool's job, a crew's task with its `status` and the `agent` that does it | `work`: `started`, `changed`, `ended` |
+| `work` | what plugins have under way beside turns: an async tool's job, a crew's task with its `status` and the `agent` that does it; `cancellable`, or `stopping` once it was cancelled | `work`: `started`, `changed`, `ended` |
 | `workers` | the agents it spawned and did not close, each as its own `activity()` | `worker`: `{ agent, event }`, where `event` is `opened`, `closed`, or any event of that agent's |
 
 The part of the run is `Run.activity()` (`run.md`, "What it is doing now").
@@ -366,8 +368,39 @@ The part of the run is `Run.activity()` (`run.md`, "What it is doing now").
 - **A call of the runtime's still open when its turn ends** ends with it, with no `outcome`.
 - **An ask that outlives its call is in the record, not here.** A held call that fails `held`, or an `ask_person`, waits for nothing in this process: `asksIn(inbox, stream)` reads those that are open.
 - **Closed**, an agent does nothing: the snapshot is empty, and the stream of events is over, the agents it spawned included. A turn that was running or starting is not told to end (`run.md`). What it goes on with at the next start is in the store.
-- It keeps nothing. What happened in past turns is the journal's and telemetry's, fed from the same events.
+- It keeps nothing, but for the names of work that ended lately (for `already_over`, below). What happened in past turns is the journal's and telemetry's, fed from the same events.
 - Not in it: what a runtime's own sub-agents call (telemetry has it), inputs and results (`calls.onEvent` gives them, masked), whether a runtime can be reached (nothing knows until a turn fails, and then `turn_ended` and `next` say so).
+
+### Cancelling
+
+`agent.cancel(item, { by?, reason?, agent? })` stops one thing the snapshot lists. `item` is the item as it is listed, or only what names it: `{ plugin, id }` for `work`, `{ name, startedAt? }` for `background`. For what a worker has under way, `agent` is that worker's id. What is `cancellable: true` can be; what does not say so cannot.
+
+```ts
+for (const w of agent.activity().work)
+  if (w.cancellable) await agent.cancel(w, { by: person, reason })   // "cancelled"
+```
+
+| It returns | |
+| --- | --- |
+| `cancelled` | this call cancelled it, and that is recorded |
+| `already_over` | it had ended, or was told to stop before this; nothing was done or written |
+| `not_cancellable` | it is listed, and nothing can stop it |
+| `not_found` | no such work is listed, nor ended lately (the last 256 of `work`, 64 of the run's); or the agent is closed |
+
+| Work | What a cancel does | Where it can be read |
+| --- | --- | --- |
+| an `asyncTool` job | its `signal` aborts, and its outcome is written at once, as a finished job's is: an entry in the stream that wakes the agent, with `data: { job, tool, ok: false, error: "cancelled", by }` | the stream |
+| a crew's task, queued or running | `crew.stop(task, reason, { by })`: the crew writes `cancelled` in the task's stream, which wakes the lead as a failure does, and its worker is released | the task's stream; `crew.timeline`: `stopped`, by whom |
+| idle work | its `signal` aborts; the next idle work begins once it has stopped (`run.md`, decision 9) | the `background` event `cancelled` with `by` and `reason`; telemetry keeps `by` |
+| the runtime's `tasks` | nothing: `not_cancellable`. The driver port has no way to stop one | |
+
+- **It is `cancel`, not `stop`.** `run.stop()` is the turn, which goes on to policies and follow-ups; a cancel ends one piece of work for good. The outcome was already called `cancelled`, as a tool's error and as a task's status.
+- **Stopping is listed.** From the call on, the item says `stopping` instead of `cancellable`, and it leaves the snapshot when the work has in fact stopped: work that ignores its signal stays there. The agent is told of a cancelled job at once all the same, and what the job still returns is dropped. As with a timeout, what it had done by then is done.
+- **Two at once:** one gets `cancelled`, the other `already_over`. The record has one end, by the first. A crew's worker that reports `done` in the moment between the look and the stop is the exception: both are in the record (`run.md`, "Crew").
+- **A held call is not work yet.** An `asyncTool` call that waits for an answer has no job, so there is nothing to cancel (`not_found`): refuse it instead. Once it is allowed, its job is listed like any other. A cancelled task takes its worker's held calls with it, and says so ("Run on the answer").
+- **A cancelled task sends nothing more.** A resend or a follow-up its worker still had to come is dropped, one a restart brought back too, and does not go when the task is reopened.
+- **It rejects** when the cancel could not be done or recorded. The item is then `cancellable` again.
+- **It is a person's or the host's act, not the agent's.** Tool policies (`holdWidening` among them) and `approve` do not see it: they decide what the agent may do in a turn (`agent.call` is a call as the current turn, and fails between turns). Like `run.stop`, `crew.stop` and `agent.answer`, who may do it is the host's to check. `by` is recorded as given. Without one the entry has no `by`: the host did it, and no member is named (a task's timeline shows `crew`, which wrote it).
 
 ## Telemetry
 
@@ -395,8 +428,9 @@ const agent = await createAgent({
 })
 agent.start() / close() / call(name, input) / tools() / answer(id, decision) / run / engine
 agent.activity() / on(listener)   // what it is doing now, and every change ("Activity")
+agent.cancel(item, { by?, reason?, agent? })   // stop work it lists: "cancelled" | "already_over" | "not_cancellable" | "not_found"
 
-assemble(kit, spec)   // the parts without a run: { engine, driver, source, tools(), classify, turnPolicies, call, answer?, activity, on, mayWrite, observeRun, bindRun, start, close }
+assemble(kit, spec)   // the parts without a run: { engine, driver, source, tools(), classify, turnPolicies, call, answer?, activity, cancel, cancelIn, on, mayWrite, observeRun, bindRun, start, close }
 ```
 
 `answered(post, answers)` is what follows when a post answers entries of other streams (`message_post({ answers })`). The default marks those streams done up to them, so they get no reminder and no longer wait; a host may replace it.

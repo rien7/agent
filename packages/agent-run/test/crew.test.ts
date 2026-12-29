@@ -92,8 +92,8 @@ function rig(
       run = h.run;
       return {
         stop: h.stop,
-        close: async () => {
-          await h.close();
+        close: async (o) => {
+          await h.close(o);
           w.closed = true;
         },
       };
@@ -327,6 +327,59 @@ describe("crew", () => {
     await r.crew.close();
   });
 
+  test("stopped by someone else, the lead is told as of a failure; its own stop is no news to it", async () => {
+    const r = rig();
+    await r.crew.start();
+    await r.lead.start();
+    const entry = async (id: string) =>
+      (await r.inbox.history(id, { limit: 50 })).at(-1);
+    const stopped = async (id: string) =>
+      (await r.crew.timeline(id)).filter((x) => x.kind === "stopped");
+    const settled = () => r.lead.current() === null;
+
+    // By a person: written by the crew, and it wakes the lead.
+    const a = await r.crew.create({ title: "a", brief: "do a" });
+    await r.crew.stop(a.id, "not needed", { by: "p" });
+    expect(r.workers.get(a.id)?.closed).toBe(true);
+    await until(() => r.sends.length === 1, "the lead is told");
+    expect(r.sends[0]?.shown).toContain("stopped by p: not needed");
+    expect(await entry(a.id)).toMatchObject({
+      author: { id: CREW.id },
+      kind: "event",
+      data: { task: "cancelled", by: "p" },
+    });
+    expect(await stopped(a.id)).toMatchObject([{ by: "p" }]);
+    await until(() => r.lead.current()?.state === "active", "its turn");
+
+    // By the lead, with its tool: written by the lead.
+    const b = await r.crew.create({ title: "b", brief: "do b" });
+    const out = await r.leadCall(r.tools.stop, { task: b.ref, reason: "moot" });
+    expect(out.result.ok).toBe(true);
+    const own = await entry(b.id);
+    expect(own).toMatchObject({
+      author: { id: "lead" },
+      text: "stopped: moot",
+    });
+    expect(own?.data).toEqual({ task: "cancelled" });
+    expect(await stopped(b.id)).toMatchObject([{ by: "lead" }]);
+    await r.inbox.seen("lead", a.id, (await entry(a.id))?.seq ?? 0);
+    r.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(settled, "its end");
+    await sleep(60);
+    expect(r.sends).toHaveLength(1);
+
+    // By nobody named: the host did, not the lead.
+    const c = await r.crew.create({ title: "c", brief: "do c" });
+    await r.crew.stop(c.id);
+    await until(() => r.sends.length === 2, "told again");
+    const last = await entry(c.id);
+    expect(last).toMatchObject({ author: { id: CREW.id }, text: "stopped" });
+    expect(last?.data).toEqual({ task: "cancelled" });
+    expect(await stopped(c.id)).toMatchObject([{ by: CREW.id }]);
+    await r.crew.close();
+    await r.lead.close();
+  });
+
   test("after a restart unfinished tasks get a worker again", async () => {
     const inbox = createInbox({
       store: createMemoryStore(),
@@ -382,6 +435,64 @@ describe("crew", () => {
     ]);
     expect(store.record?.next?.turn).toMatchObject({ attempt: 2 });
     await second.crew.close();
+  });
+
+  test("cancelled with a resend a restart brought back: it never goes, not when the task is reopened either", async () => {
+    const inbox = createInbox({ store: createMemoryStore() });
+    const store = memoryRunStore();
+    const first = rig({ inbox, store });
+    await first.crew.start();
+    const t = await first.crew.create({ title: "x", brief: "do x" });
+    const w = first.workers.get(t.id) as Worker;
+    await until(
+      async () => (await inbox.cursor(t.worker, t.id)).seen > 0,
+      "x runs",
+    );
+    w.driver.emit({
+      kind: "turn_ended",
+      outcome: "failed",
+      failure: "overloaded",
+    });
+    await until(() => store.record?.turn === null, "its end kept");
+    await first.crew.close();
+    // A restart keeps it. Due soon.
+    const next = store.record?.next;
+    if (!next) throw new Error("nothing to come");
+    next.at = Date.now() + 60;
+
+    const second = rig({ inbox, store });
+    await second.crew.start();
+    await second.crew.stop(t.id, "moot", { by: "p" });
+    await sleep(120);
+    expect(second.workers.get(t.id)?.sends).toEqual([]);
+    expect(store.record).toMatchObject({ turn: null });
+    expect(store.record).not.toHaveProperty("next");
+    // Reopened, it works on what it is told now.
+    await second.crew.send(t.id, "do y");
+    const again = second.workers.get(t.id) as Worker;
+    await until(() => again.sends.length > 0, "the new turn");
+    expect(again.sends[0]).toContain("do y");
+    await sleep(60);
+    expect(again.sends).toHaveLength(1);
+    await second.crew.close();
+  });
+
+  test("cancelled in the middle of a turn, that turn is not sent again when the task is reopened", async () => {
+    const store = memoryRunStore();
+    const r = rig({ store });
+    await r.crew.start();
+    const t = await r.crew.create({ title: "x", brief: "do x" });
+    await until(
+      async () => (await r.inbox.cursor(t.worker, t.id)).seen > 0,
+      "x runs",
+    );
+    await r.crew.stop(t.id, "moot", { by: "p" });
+    await r.crew.send(t.id, "do y");
+    const again = r.workers.get(t.id) as Worker;
+    await until(() => again.sends.length > 0, "the new turn");
+    expect(again.sends[0]).toContain("do y");
+    expect(store.record?.turn?.attempt).toBe(1);
+    await r.crew.close();
   });
 
   test("after a restart a task still waiting stays waiting until every ask it waits on is over", async () => {

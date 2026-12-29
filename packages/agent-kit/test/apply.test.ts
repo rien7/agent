@@ -767,6 +767,163 @@ describe("a held call run on its answer", () => {
   });
 });
 
+describe("a worker's held call, and its task cancelled", () => {
+  async function team(w = work()) {
+    const inbox = createInbox({ store: createMemoryStore() });
+    await inbox.saveStream(chat("lead"));
+    const kept = new Map<string, unknown>();
+    const kv: KeyValue = {
+      get: async (k) => structuredClone(kept.get(k)),
+      put: async (k, v) => void kept.set(k, structuredClone(v)),
+    };
+    const approvals = inboxApprove({ inbox, store: kv });
+    const runtime = scriptedAdapter();
+    const plugin = crew({
+      run: { wake: { quietMs: 5, maxWaitMs: 20 }, noticeMs: 5, tickMs: 0 },
+      worker: { tools: [w.save], toolPolicies: [hold()] },
+    });
+    const lead = await createAgent({
+      id: "lead",
+      inbox,
+      runtime,
+      chat: "chat",
+      store: memoryKv(),
+      plugins: [plugin],
+      approve: approvals.approve,
+      ...fast,
+      // What comes just after the stop comes before the lead wakes for it.
+      wake: { quietMs: 60, maxWaitMs: 60 },
+    });
+    await lead.start();
+    const t = await plugin
+      .crew()
+      .create({ title: "t", brief: "do", origin: "chat" });
+    const worker = () => runtime.conversations.get(`task:${t.id}`);
+    await until(() => (worker()?.sent().length ?? 0) === 1, "worker turn");
+    await worker()?.call("save", { text: "x" });
+    const ask = async () => (await asksIn(inbox, "chat"))[0];
+    const about = async () =>
+      (await inbox.history(t.id, { limit: 50 })).filter(
+        (e) => e.data?.withdrawn !== undefined,
+      );
+    return {
+      w,
+      inbox,
+      kv,
+      approvals,
+      kept,
+      lead,
+      plugin,
+      t,
+      ask,
+      about,
+      worker,
+      leadTurns: () => runtime.conversations.get("agent:lead")?.sent() ?? [],
+      cancel: () =>
+        lead.cancel({ plugin: "crew", id: t.id }, { by: "p", reason: "moot" }),
+      async stop() {
+        await lead.close();
+        approvals.close();
+      },
+    };
+  }
+  const nothingKept = (kept: Map<string, unknown>) =>
+    [...kept].filter(([k, v]) => v != null && /^(held|apply|applied)\|/.test(k))
+      .length === 0;
+
+  test("not answered: the ask closes, the call is never run, and the lead is told both", async () => {
+    const r = await team();
+    expect((await r.ask())?.decision.state).toBe("open");
+    expect(await r.cancel()).toBe("cancelled");
+    await until(async () => (await r.about()).length === 1, "told");
+    const [note] = await r.about();
+    expect(note?.text).toContain("save");
+    expect(note?.text).toContain("was not run");
+    const asked = await r.ask();
+    expect(asked?.ask.done).toBe("closed");
+    expect(note?.data).toMatchObject({
+      withdrawn: asked?.ask.id,
+      tool: "save",
+    });
+    await until(() => nothingKept(r.kept), "dropped");
+    // The note came last; the lead wakes for the stop all the same.
+    await until(() => r.leadTurns().length === 1, "the lead is woken");
+
+    // A late answer runs nothing, nor does the task reopened.
+    await reply(r.inbox, "allow", "q", asked?.seq);
+    await r.plugin.crew().send(r.t.id, "do it otherwise");
+    await until(() => (r.worker()?.sent().length ?? 0) === 1, "reopened");
+    expect(r.worker()?.sent()[0]).toContain("do it otherwise");
+    await sleep(60);
+    expect(r.w.ran).toEqual([]);
+    expect(await r.about()).toHaveLength(1);
+    await r.stop();
+  });
+
+  test("allowed, and being run: it may have taken effect, and that is told", async () => {
+    const w = work();
+    let release = () => {};
+    w.set({
+      gate: new Promise<void>((x) => {
+        release = x;
+      }),
+    });
+    const r = await team(w);
+    await reply(r.inbox, "allow");
+    await until(() => w.ran.length === 1, "it runs");
+    expect(await r.cancel()).toBe("cancelled");
+    await until(async () => (await r.about()).length === 1, "told");
+    expect((await r.about())[0]?.text).toContain("may have taken effect");
+    await until(() => nothingKept(r.kept), "dropped");
+    release();
+    await r.plugin.crew().send(r.t.id, "again");
+    await sleep(60);
+    expect(w.ran).toHaveLength(1);
+    expect(await r.about()).toHaveLength(1);
+    await r.stop();
+  });
+
+  test("stopped by a refusal of another call: this one ends too; the refused one is not told twice", async () => {
+    const r = await team();
+    await r.worker()?.call("save", { text: "y" });
+    await reply(r.inbox, "stop");
+    await until(async () => (await r.about()).length === 1, "told");
+    expect((await r.about())[0]?.data?.withdrawn).toBe((await r.ask())?.ask.id);
+    await sleep(30);
+    expect(await r.about()).toHaveLength(1);
+    expect(await open(r.inbox)).toEqual([]);
+    expect(r.w.ran).toEqual([]);
+    await r.stop();
+  });
+
+  test("stopped while no approver ran: the next one closes the ask and says so", async () => {
+    const r = await team();
+    r.approvals.close();
+    expect(await r.cancel()).toBe("cancelled");
+    await sleep(30);
+    expect(await r.about()).toEqual([]);
+    const next = inboxApprove({ inbox: r.inbox, store: r.kv });
+    await next.ready;
+    expect(await r.about()).toHaveLength(1);
+    expect((await r.ask())?.ask.done).toBe("closed");
+    expect(nothingKept(r.kept)).toBe(true);
+    next.close();
+    await r.stop();
+  });
+
+  test("a close is no cancel: the call stays, and is run once its worker is back", async () => {
+    const r = await team();
+    await r.plugin.crew().close();
+    await sleep(30);
+    expect((await r.ask())?.decision.state).toBe("open");
+    expect(await r.about()).toEqual([]);
+    await r.plugin.crew().start();
+    await reply(r.inbox, "allow");
+    await until(() => r.w.ran.length === 1, "run");
+    await r.stop();
+  });
+});
+
 describe("calls that widen what the agent may do", () => {
   const mode = () => {
     const seen: string[] = [];
