@@ -38,6 +38,7 @@ import type {
   SubagentEvent,
   Tokens,
 } from "@rien7/agent-run";
+import { inputOf } from "./context.ts";
 import { oarDefaults } from "./defaults.ts";
 
 export interface OarDriverOptions {
@@ -56,6 +57,8 @@ export interface OarDriverOptions {
   conversation: string;
   /** How long the runtime has to take up a steer its turn ended without. Default: oarDefaults.driver.steerGraceMs. */
   steerGraceMs?: number;
+  /** A steer's images as files, for a session that takes none. Default: oarDefaults.host.imagesText. */
+  imagesText?: (paths: readonly string[]) => string;
 }
 
 /**
@@ -570,9 +573,15 @@ export function oarDriver(options: OarDriverOptions): Driver {
       };
       steers.set(inputId, sent);
       try {
-        const r = await s.steer(text, {
+        const input = inputOf(
+          text,
+          images,
+          s.capabilities?.images !== false,
+          options.imagesText,
+        );
+        const r = await s.steer(input.text, {
           inputId,
-          ...(images?.length ? { images } : {}),
+          ...(input.images ? { images: input.images } : {}),
         });
         if (r.kind !== "accepted") {
           steers.delete(inputId);

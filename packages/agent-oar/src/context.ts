@@ -16,6 +16,7 @@ import type {
   AvailableInstallation,
   ContextUsage,
   Event,
+  InputImage,
   RawEvent,
   Runtime,
   Session,
@@ -266,6 +267,64 @@ export function connect(
   };
 }
 
+/**
+ * Whether a failed resume means that the session cannot be used any more, so
+ * a new one takes its place (`ContextHost.gone`). Not when oar says the
+ * runtime keeps it but will not open it now (`SessionUnavailableError`:
+ * archived, or held by another controller), nor when it could not list the
+ * sessions to check the working directory (`ResumeCwdError`,
+ * `listing_unavailable`): the call fails and the next one tries again, and
+ * the native conversation is kept. Every other failure means it, as a
+ * session that cannot be resumed would otherwise stop the agent for good.
+ * Errors are read by `name`, not class, so another copy of oar's are too.
+ */
+export function resumeGone(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return true;
+  const e = error as { name?: unknown; option?: unknown; reason?: unknown };
+  if (e.name === "SessionUnavailableError") return false;
+  if (
+    e.name === "UnsupportedOptionError" &&
+    e.option === "cwd" &&
+    e.reason === "listing_unavailable"
+  )
+    return false;
+  return true;
+}
+
+/** A message's text and images as a session takes them: images it takes none of go as their paths, after the text. */
+export function inputOf(
+  text: string,
+  images: readonly InputImage[] | undefined,
+  takes: boolean,
+  say: (paths: readonly string[]) => string = oarDefaults.host.imagesText,
+): { text: string; images?: readonly InputImage[] } {
+  if (!images?.length) return { text };
+  if (takes) return { text, images };
+  const line = say(images.map((i) => i.path));
+  return { text: text === "" ? line : `${text}\n\n${line}` };
+}
+
+type OpeningOption = "systemPrompt" | "appendSystemPrompt";
+const OTHER: Record<OpeningOption, OpeningOption> = {
+  systemPrompt: "appendSystemPrompt",
+  appendSystemPrompt: "systemPrompt",
+};
+
+/** The opening option an open was refused for, when it was one (`UnsupportedOptionError`). */
+const refusedOpening = (
+  error: unknown,
+  options: SessionOptions,
+): OpeningOption | null => {
+  if (typeof error !== "object" || error === null) return null;
+  const e = error as { name?: unknown; option?: unknown };
+  if (e.name !== "UnsupportedOptionError") return null;
+  return e.option === "systemPrompt" || e.option === "appendSystemPrompt"
+    ? options[e.option] === undefined
+      ? null
+      : e.option
+    : null;
+};
+
 /** How many input ids a session keeps, to tell which message a dropped one was. */
 const INPUTS = 64;
 
@@ -278,9 +337,21 @@ export interface OarHostOptions {
   /** See `surfaceFromOar`. Default: oarDefaults.surface.prefer. */
   prefer?: "replace" | "append";
   window?: number;
+  /** Whether a failed resume means the session is gone (`ContextHost.gone`). Default: `resumeGone`. */
+  gone?: (error: unknown) => boolean;
+  /** Images as files, for a session that takes none. Default: oarDefaults.host.imagesText. */
+  imagesText?: (paths: readonly string[]) => string;
 }
 
-/** The engine's `ContextHost` over an oar runtime. Sessions live in this process. */
+/**
+ * The engine's `ContextHost` over an oar runtime. Sessions live in this process.
+ *
+ * An open the runtime refuses for the opening's option (undeclared, as by a
+ * version oar does not know) is tried once more with the other option
+ * (`systemPrompt` for `appendSystemPrompt`, or back), when that one is not
+ * refused, and every later open uses it: the opening still reaches the
+ * model. Otherwise the open fails with the runtime's error.
+ */
 export function oarHost(input: OarHostOptions): ContextHost & {
   /** The live oar session, for the host's own use (tools, approvals, views). */
   live(session: string): Session | undefined;
@@ -306,12 +377,43 @@ export function oarHost(input: OarHostOptions): ContextHost & {
       entry.inputs.delete(old);
   };
 
+  // Opening options the runtime refused at an open, though not declared refused.
+  const refusedAtOpen = new Set<OpeningOption>();
+  const declared = input.declaration.refusedSessionOptions ?? {};
+  const opening = (plan: OpeningPlan): Pick<SessionOptions, OpeningOption> => {
+    const o = openingOptions(plan);
+    const key = (Object.keys(o) as OpeningOption[])[0];
+    if (!key || !refusedAtOpen.has(key)) return o;
+    return { [OTHER[key]]: o[key] } as Pick<SessionOptions, OpeningOption>;
+  };
+  const open = async (options: SessionOptions) => {
+    try {
+      return await input.runtime.session(input.installation, options);
+    } catch (e) {
+      const key = refusedOpening(e, options);
+      const other = key ? OTHER[key] : null;
+      if (
+        !key ||
+        !other ||
+        refusedAtOpen.has(other) ||
+        declared[other] !== undefined
+      )
+        throw e;
+      refusedAtOpen.add(key);
+      const { [key]: text, ...rest } = options;
+      return await input.runtime.session(input.installation, {
+        ...rest,
+        [other]: text,
+      } as SessionOptions);
+    }
+  };
+
   async function start(request: OpenRequest, resume?: string) {
     const base = input.options(request.conversation);
     const owned = ownedOptions(input.runtime, input.declaration, request.owns);
     const options: SessionOptions = {
       ...base,
-      ...openingOptions(request.opening),
+      ...opening(request.opening),
       ...owned,
       ...(owned.env ? { env: { ...base.env, ...owned.env } } : {}),
       ...(owned.disallowedTools
@@ -324,7 +426,7 @@ export function oarHost(input: OarHostOptions): ContextHost & {
         : {}),
       ...(resume === undefined ? {} : { resume }),
     };
-    const session = await input.runtime.session(input.installation, options);
+    const session = await open(options);
     const entry: Live = {
       session,
       off: () => {},
@@ -366,6 +468,7 @@ export function oarHost(input: OarHostOptions): ContextHost & {
     surface,
     live: (id) => live.get(id)?.session,
     holds: (id) => live.has(id),
+    gone: (_, error) => (input.gone ?? resumeGone)(error),
     open: (request) => start(request),
     resume: async (request) => {
       await stop(request.session);
@@ -379,11 +482,14 @@ export function oarHost(input: OarHostOptions): ContextHost & {
       const inputId = crypto.randomUUID();
       remember(entry, inputId, request.messageId);
       entry.prompting = request.messageId;
+      const { text, images } = inputOf(
+        request.text,
+        request.images,
+        entry.session.capabilities?.images !== false,
+        input.imagesText,
+      );
       const r = await entry.session
-        .prompt(request.text, {
-          inputId,
-          ...(request.images?.length ? { images: request.images } : {}),
-        })
+        .prompt(text, { inputId, ...(images ? { images } : {}) })
         .finally(() => {
           entry.prompting = null;
         });

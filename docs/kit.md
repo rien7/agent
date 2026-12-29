@@ -561,5 +561,10 @@ Every adapter passes `runtimeAdapterContract` (`/testkit`). Its fixture gives th
   - `meta.session` is laid over the session options, for example a profile's model. `adapter.host` gives the live pi sessions.
 
 - `oarAdapter` (`@rien7/agent/oar`) passes `meta` to `sessionOptions(conversation, meta)` and lays `meta.session` over the result (a shallow merge). It shares one `oarHost`, serves each conversation's tools over MCP (`serve: serveMcpTools`), adds the plugins' servers to `mcpServers` and their denials to `disallowedTools`, writes skills under `skills.root` when given (see "Instructions and skills"), answers approvals through `Session.answerApproval`, and closes the session and server on `close`.
+  - It `carries` `mcp` and `deny` unless the runtime refuses `mcpServers` or `disallowedTools`, so such a plugin fails at assembly rather than at the first open.
+  - A set of tools that shows the runtime nothing new (the same names, descriptions, schemas and annotations) is not sent again; a served call always runs the newest binding.
+  - A resume that fails because the runtime keeps the session but will not open it now (archived, or held by another controller: oar's `SessionUnavailableError`), or because it could not list sessions to check the cwd, fails the call and keeps the session, so the native conversation is not lost; the next call tries again (`resumeGone`; `gone` replaces it). Any other failure replaces the session.
+  - An open refused for the opening's option, which the runtime had not declared, is tried once with the other one (`systemPrompt` for `appendSystemPrompt`, or back), and later opens use it; when both are refused the open fails with the runtime's error.
+  - A message's images, for a session that takes none (`capabilities.images` false), go as their paths after the text (`imagesText`), in a prompt or a steer.
 
 See `examples/personal-agent`, about 200 lines on the kit: a chat, memory, reminders, a crew, asks, the journal and screening.

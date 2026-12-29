@@ -62,6 +62,10 @@ export interface OarAdapterOptions {
   /** See `surfaceFromOar`. Default: oarDefaults.surface.prefer. */
   prefer?: "replace" | "append";
   window?: number;
+  /** Whether a failed resume means the session is gone. Default: `resumeGone` (see it). */
+  gone?: (error: unknown) => boolean;
+  /** Images as files, for a session that takes none. Default: oarDefaults.host.imagesText. */
+  imagesText?: (paths: readonly string[]) => string;
   /**
    * Where this runtime finds skills itself, relative to a session's cwd
    * (`.claude/skills`, `.agents/skills`…: the host knows its runtime).
@@ -82,6 +86,7 @@ export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
   const metas = new Map<string, AttachMeta | undefined>();
   const wanted = new Map<string, RuntimeWants>();
   const place = o.skills ? skillPlacer(o.skills) : null;
+  const refused = o.declaration.refusedSessionOptions ?? {};
   const dirOf = (conversation: string) => {
     if (!o.skills) return null;
     const meta = metas.get(conversation);
@@ -100,6 +105,8 @@ export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
     declaration: o.declaration,
     ...(o.prefer ? { prefer: o.prefer } : {}),
     ...(o.window === undefined ? {} : { window: o.window }),
+    ...(o.gone ? { gone: o.gone } : {}),
+    ...(o.imagesText ? { imagesText: o.imagesText } : {}),
     options: (conversation) => {
       const meta = metas.get(conversation);
       const over = meta?.session;
@@ -116,7 +123,6 @@ export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
       ];
       const deny = [...(base.disallowedTools ?? []), ...(w?.deny ?? [])];
       // The host answers, where the runtime lets it and the host did not choose otherwise.
-      const refused = o.declaration.refusedSessionOptions ?? {};
       const approvals =
         w?.host && base.approvals === undefined && !refused.approvals;
       const questions =
@@ -150,12 +156,26 @@ export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
       return inner.send(r);
     },
   };
-  const hostTools = (tools: readonly BoundTool[]): HostTool[] =>
-    tools.map((b) =>
-      hostTool(b.tool, (input, { signal }) => b.call(input, { signal })),
+  // Each conversation's tools by name: a served handler calls the newest binding.
+  const bindings = new Map<string, Map<string, BoundTool>>();
+  const signs = new Map<string, string>();
+  const hostTools = (conversation: string, tools: readonly BoundTool[]) => {
+    const now = new Map(tools.map((b) => [b.tool.name, b]));
+    bindings.set(conversation, now);
+    return tools.map((b) =>
+      hostTool(b.tool, (input, { signal }) => {
+        const current = bindings.get(conversation)?.get(b.tool.name) ?? b;
+        return current.call(input, { signal });
+      }),
     );
+  };
   return {
-    carries: { mcp: true, deny: true, ...(o.skills ? { skills: true } : {}) },
+    // What the runtime refuses it cannot carry: the kit says so when it assembles.
+    carries: {
+      ...(refused.mcpServers ? {} : { mcp: true as const }),
+      ...(refused.disallowedTools ? {} : { deny: true as const }),
+      ...(o.skills ? { skills: true as const } : {}),
+    },
     attach(conversation, meta, wants): Attached {
       metas.set(conversation, meta);
       if (wants) wanted.set(conversation, wants);
@@ -168,20 +188,31 @@ export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
         host,
         driver(e) {
           engine = e;
-          return oarDriver({ engine: e, live: host.live, conversation });
+          return oarDriver({
+            engine: e,
+            live: host.live,
+            conversation,
+            ...(o.imagesText ? { imagesText: o.imagesText } : {}),
+          });
         },
         async setTools(tools) {
           if (!o.serve) return;
           const s = served.get(conversation);
-          if (s) s.setTools(hostTools(tools));
+          const host = hostTools(conversation, tools);
+          // The same set again changes nothing the runtime sees: it is not told.
+          const sign = toolsSign(host);
+          if (s && signs.get(conversation) === sign) return;
+          if (s) s.setTools(host);
           else if (tools.length)
             served.set(
               conversation,
               await o.serve({
                 name: o.serverName ?? oarDefaults.adapter.serverName,
-                tools: hostTools(tools),
+                tools: host,
               }),
             );
+          else return;
+          signs.set(conversation, sign);
         },
         async describe(requestId) {
           const session = await live();
@@ -252,6 +283,8 @@ export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
           if (session) await host.close(session).catch(() => undefined);
           await served.get(conversation)?.close();
           served.delete(conversation);
+          bindings.delete(conversation);
+          signs.delete(conversation);
           const dir = dirOf(conversation);
           metas.delete(conversation);
           wanted.delete(conversation);
@@ -261,6 +294,12 @@ export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
     },
   };
 }
+
+/** What the runtime is shown of a set of tools: names, descriptions, schemas, annotations. */
+const toolsSign = (tools: readonly HostTool[]): string =>
+  JSON.stringify(
+    tools.map((t) => [t.name, t.description, t.inputSchema, t.annotations]),
+  );
 
 const toMcp = (m: McpServerSpec): McpServer =>
   "url" in m
