@@ -131,9 +131,10 @@ export interface LinkActivity {
 /** All an agent's listener hears: its run's events, and what goes on beside it. */
 export type AgentEvent = RunEvent | PartsEvent | LinkActivity;
 
-export interface PartsWatch {
-  activity(): PartsActivity;
-  on(listener: (e: PartsEvent) => void): () => void;
+/** The tool calls of one conversation. */
+export interface CallsWatch {
+  activity(): ToolCall[];
+  has(call: string): boolean;
   /** A call on the kit's path. */
   tool(e: ToolEvent, stream?: string): void;
   /** `approve` is being asked about a call; returns what to say its answer to. */
@@ -142,6 +143,15 @@ export interface PartsWatch {
   recorded(e: TraceEvent): void;
   /** The turn ended: the runtime's calls with it. */
   turnEnded(): void;
+  close(): void;
+}
+
+/** What an agent has once, however many conversations it is in. */
+export interface PartsWatch {
+  activity(): Omit<PartsActivity, "calls">;
+  on(listener: (e: PartsEvent) => void): () => void;
+  /** Tell the listeners. */
+  tell(e: PartsEvent): void;
   work(
     plugin: string,
     id: string,
@@ -184,60 +194,11 @@ export interface PartsWatch {
   close(): void;
 }
 
-const workKey = (plugin: string, id: string) => JSON.stringify([plugin, id]);
-
-/** Work the kit lists, and what it needs to cancel it. */
-interface Listed {
-  work: Work;
-  facts: WorkFacts;
-  cancel?: CancelWork | undefined;
-  stopping?: boolean;
-}
-
-export function watchParts(now: () => number): PartsWatch {
-  const listeners = new Set<(e: PartsEvent) => void>();
+export function watchCalls(
+  now: () => number,
+  emit: (e: ToolActivity) => void,
+): CallsWatch {
   const calls = new Map<string, ToolCall>();
-  const works = new Map<string, Listed>();
-  /** Work that ended lately, so a cancel that comes late is told so. */
-  const over = new Set<string>();
-  /** Each with how to stop listening to it. */
-  const workers = new Map<Agent, () => void>();
-
-  /** What the first of them that has it says. */
-  const found = async <A>(
-    f: (w: Agent) => Promise<A>,
-    Problem:
-      | typeof LoginError
-      | typeof TrustError
-      | typeof ServerFetchError = LoginError,
-  ): Promise<A> => {
-    for (const w of [...workers.keys()])
-      try {
-        return await f(w);
-      } catch (e) {
-        if (!(e instanceof Problem) || e.reason !== "not_found") throw e;
-      }
-    throw new Problem("not_found", "no agent has it");
-  };
-  const hostOnly =
-    (
-      Problem: typeof LoginError | typeof TrustError | typeof ServerFetchError,
-    ) =>
-    async (): Promise<never> => {
-      throw new Problem(
-        "host_only",
-        "this is a person's, through the host: use the agent that spawned this one",
-      );
-    };
-
-  const emit = (e: PartsEvent) => {
-    for (const l of [...listeners])
-      try {
-        l(e);
-      } catch {
-        // A listener does not change what happens.
-      }
-  };
 
   /** The one open call of the runtime's that a kit call can be, by name. */
   function servedFor(tool: string): string | undefined {
@@ -247,34 +208,6 @@ export function watchParts(now: () => number): PartsWatch {
         c.origin === "runtime" && !taken.has(c.id) && hostsName(c.tool, tool),
     );
     return could.length === 1 ? could[0]?.id : undefined;
-  }
-
-  /** Say an item as it is now, if that is news. */
-  function tellWork(
-    plugin: string,
-    id: string,
-    item: Omit<Listed, "work"> & { work?: Work },
-  ) {
-    const key = workKey(plugin, id);
-    const had = item.work;
-    const work: Work = {
-      ...item.facts,
-      id,
-      plugin,
-      startedAt: item.facts.startedAt ?? had?.startedAt ?? now(),
-      ...(item.stopping
-        ? { stopping: true as const }
-        : item.cancel
-          ? { cancellable: true as const }
-          : {}),
-    };
-    if (had && JSON.stringify(had) === JSON.stringify(work)) return;
-    works.set(key, Object.assign(item, { work }));
-    emit({
-      kind: "work",
-      state: had ? "changed" : "started",
-      work: { ...work },
-    });
   }
 
   function begin(call: ToolCall) {
@@ -302,23 +235,13 @@ export function watchParts(now: () => number): PartsWatch {
     });
   }
 
-  const plugins = watchPlugins(now, emit);
-
   const endRuntime = (at: number) => {
     for (const c of [...calls.values()]) if (c.origin === "runtime") end(c, at);
   };
 
   return {
-    activity: () => ({
-      calls: [...calls.values()].map((c) => ({ ...c })),
-      work: [...works.values()].map((w) => ({ ...w.work })),
-      workers: [...workers.keys()].map((w) => w.activity()),
-    }),
-
-    on(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
+    activity: () => [...calls.values()].map((c) => ({ ...c })),
+    has: (id) => calls.has(id),
 
     tool(e, stream) {
       const had = calls.get(e.id);
@@ -375,6 +298,107 @@ export function watchParts(now: () => number): PartsWatch {
     },
 
     turnEnded: () => endRuntime(now()),
+
+    close: () => calls.clear(),
+  };
+}
+
+const workKey = (plugin: string, id: string) => JSON.stringify([plugin, id]);
+
+/** Work the kit lists, and what it needs to cancel it. */
+interface Listed {
+  work: Work;
+  facts: WorkFacts;
+  cancel?: CancelWork | undefined;
+  stopping?: boolean;
+}
+
+export function watchParts(now: () => number): PartsWatch {
+  const listeners = new Set<(e: PartsEvent) => void>();
+  const works = new Map<string, Listed>();
+  /** Work that ended lately, so a cancel that comes late is told so. */
+  const over = new Set<string>();
+  /** Each with how to stop listening to it. */
+  const workers = new Map<Agent, () => void>();
+
+  /** What the first of them that has it says. */
+  const found = async <A>(
+    f: (w: Agent) => Promise<A>,
+    Problem:
+      | typeof LoginError
+      | typeof TrustError
+      | typeof ServerFetchError = LoginError,
+  ): Promise<A> => {
+    for (const w of [...workers.keys()])
+      try {
+        return await f(w);
+      } catch (e) {
+        if (!(e instanceof Problem) || e.reason !== "not_found") throw e;
+      }
+    throw new Problem("not_found", "no agent has it");
+  };
+  const hostOnly =
+    (
+      Problem: typeof LoginError | typeof TrustError | typeof ServerFetchError,
+    ) =>
+    async (): Promise<never> => {
+      throw new Problem(
+        "host_only",
+        "this is a person's, through the host: use the agent that spawned this one",
+      );
+    };
+
+  const emit = (e: PartsEvent) => {
+    for (const l of [...listeners])
+      try {
+        l(e);
+      } catch {
+        // A listener does not change what happens.
+      }
+  };
+
+  /** Say an item as it is now, if that is news. */
+  function tellWork(
+    plugin: string,
+    id: string,
+    item: Omit<Listed, "work"> & { work?: Work },
+  ) {
+    const key = workKey(plugin, id);
+    const had = item.work;
+    const work: Work = {
+      ...item.facts,
+      id,
+      plugin,
+      startedAt: item.facts.startedAt ?? had?.startedAt ?? now(),
+      ...(item.stopping
+        ? { stopping: true as const }
+        : item.cancel
+          ? { cancellable: true as const }
+          : {}),
+    };
+    if (had && JSON.stringify(had) === JSON.stringify(work)) return;
+    works.set(key, Object.assign(item, { work }));
+    emit({
+      kind: "work",
+      state: had ? "changed" : "started",
+      work: { ...work },
+    });
+  }
+
+  const plugins = watchPlugins(now, emit);
+
+  return {
+    activity: () => ({
+      work: [...works.values()].map((w) => ({ ...w.work })),
+      workers: [...workers.keys()].map((w) => w.activity()),
+    }),
+
+    on(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+
+    tell: emit,
 
     plugins,
 
@@ -475,7 +499,6 @@ export function watchParts(now: () => number): PartsWatch {
     },
 
     close() {
-      calls.clear();
       works.clear();
       over.clear();
       for (const off of workers.values()) off();

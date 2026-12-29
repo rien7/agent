@@ -49,6 +49,7 @@ import {
   defaultClassify,
   kvRunStore,
   type Run,
+  type RunEvent,
   type RunImage,
   type RunOptions,
   type RunStore,
@@ -82,6 +83,9 @@ import {
   type AgentCancelOptions,
   type AgentEvent,
   type AnyWork,
+  type CallsWatch,
+  type PartsWatch,
+  watchCalls,
   watchParts,
 } from "./activity.ts";
 import { routeApprove } from "./approvals.ts";
@@ -89,6 +93,7 @@ import { kitDefaults } from "./defaults.ts";
 import { keySegment } from "./keys.ts";
 import {
   hasField,
+  type MountState,
   mountedTool,
   mountName,
   mountPolicy,
@@ -122,7 +127,12 @@ import {
 } from "./skills.ts";
 import { skillReadTool, skillsCatalogSource } from "./skills-context.ts";
 import { checkKv, memoryKv as memoryStore, prefixKv } from "./stores.ts";
-import { type SurfaceTool, surfaceOf, watchAgent } from "./telemetry.ts";
+import {
+  type AgentWatch,
+  type SurfaceTool,
+  surfaceOf,
+  watchAgent,
+} from "./telemetry.ts";
 import { TrustError, type TrustSubject } from "./trust.ts";
 import type {
   AgentPlugin,
@@ -438,13 +448,69 @@ const kitOf = (k: KitOptions): KitOptions => ({
   ...(k.now ? { now: k.now } : {}),
 });
 
-/** Build one participant's parts on the kit's runtime. */
-export async function assemble(
+/** A part, and who gave it: `host`, or the plugin's name. */
+interface Given {
+  by: string;
+  about?: string | undefined;
+  part: PluginParts;
+}
+
+/** A conversation as the agent's parts need it: to find its trace and its calls, and to have it take new tools. */
+interface Opened {
+  id: string;
+  calls: CallsWatch;
+  /** Null until it has one. */
+  engine: ContextEngine | null;
+  /** Build its tools as they are now, and give them to its sessions. */
+  refresh(): Promise<void>;
+  /** Build them for the mount points as last read. */
+  mounted(): void;
+}
+
+/**
+ * What is once for an agent, however many conversations it has: the plugins'
+ * parts, with their work and the agents they spawned, and its mount points.
+ */
+interface AgentParts {
+  given: readonly Given[];
+  live: PartsWatch;
+  mounts: MountState | null;
+  /** Counts the changes to the mount points. */
+  mountsAt(): number;
+  /** Read them. Throws when they cannot be. */
+  readMounts(): void;
+  /** Have the plugins follow the last change, once. */
+  followMounts(): void;
+  mountsChanged(): Promise<void>;
+  /** The conversations that are open. */
+  conversations: Set<Opened>;
+  /** Whether calls a person allows later can be run (from its start). */
+  applying(): boolean;
+  inbox: Inbox;
+  hooks: Assembled["hooks"];
+  classify: Assembled["classify"];
+  agentPerMinute?: number;
+  mayWrite: Assembled["mayWrite"];
+  /** Let the plugins' observers hear the inbox. */
+  listen(): void;
+  start(apply: ApplyHeld): Promise<void>;
+  /** Nothing new begins: calls a person allows are not run, and what the plugins do in the background is told to stop. */
+  stop(): void;
+  closeParts(): Promise<void>;
+}
+
+/** What of a spec is about its conversation. */
+type ConversationSpec = Omit<
+  AssembleSpec,
+  "plugins" | "own" | "mounts" | "background" | "bridges" | "writesTo" | "poke"
+>;
+
+/** Set the plugins up. `watch`: of the agent's own conversation, whose telemetry the plugins' facts are in. */
+async function openParts(
   kit: KitOptions,
   spec: AssembleSpec,
-): Promise<Assembled> {
-  if (kit.store) checkKv(kit.store);
-  await refuseOldKeys(kit, spec);
+  watch: AgentWatch,
+): Promise<AgentParts> {
   const parts: PluginParts[] = spec.own ? [spec.own] : [];
   const inbox = asAgent(kit.inbox, spec, parts);
   const now = kit.now ?? (() => new Date());
@@ -461,18 +527,15 @@ export async function assemble(
   const mounts = spec.mounts ? mountState(spec.mounts, installed) : null;
   // Until they can be read there are none, and the turns and calls that read them say why.
   quiet(() => mounts?.read());
-  /** Set at the end; a plugin may ask for its trace before. */
-  let engine: ContextEngine | null = null;
+  let mountsAt = 0;
+  /** The change the plugins followed last. */
+  let followed = 0;
+  const conversations = new Set<Opened>();
   /** Plugins with something to do when the mount points change. */
   const following = new Set<() => void | Promise<void>>();
 
   const closing = new AbortController();
-  const watch = watchAgent(kit.telemetry, {
-    agent: spec.agent,
-    conversation: spec.conversation,
-  });
   const live = watchParts(() => now().getTime());
-  let refresh: () => Promise<void> = async () => undefined;
   const background =
     spec.background ??
     ((_name: string, task: (signal: AbortSignal) => Promise<void>) => {
@@ -483,15 +546,17 @@ export async function assemble(
     kit.approve &&
     routeApprove(kit.approve, (r) => {
       if (r.kind === "question" && r.form?.call) {
-        const over = live.asking(r.form.call.id);
-        r.signal.addEventListener("abort", () => over(), { once: true });
+        const { id } = r.form.call;
+        for (const c of conversations)
+          if (c.calls.has(id)) {
+            const over = c.calls.asking(id);
+            r.signal.addEventListener("abort", () => over(), { once: true });
+          }
       }
       return r;
     });
-  /** Who gave each part: `host`, or the plugin's name. */
-  const givers: string[] = spec.own ? ["host"] : [];
+  const given: Given[] = spec.own ? [{ by: "host", part: spec.own }] : [];
   for (const p of plugins) {
-    givers.push(p.name);
     live.plugins.installed(p.name, p.about);
     const ctx: PluginContext = {
       agent: spec.agent,
@@ -509,12 +574,15 @@ export async function assemble(
       bridges: spec.bridges ?? [],
       poke: () => spec.poke?.(),
       trace: async (c) => {
-        if (engine && c === spec.conversation) return engine.trace(c);
+        for (const o of conversations)
+          if (o.engine && o.id === c) return o.engine.trace(c);
         const store = contextStoreOf(kit, c);
         return store ? readTrace(store, c) : null;
       },
       background: (name, task) => background(`${p.name}:${name}`, task),
-      toolsChanged: () => refresh(),
+      toolsChanged: async () => {
+        await Promise.all([...conversations].map((c) => c.refresh()));
+      },
       signal: closing.signal,
       telemetry: watch.plugin(p.name),
       work: (id, facts, cancel) => live.work(p.name, id, facts, cancel),
@@ -539,7 +607,9 @@ export async function assemble(
         live.spawned(await createAgent({ ...kitOf(kit), ...s })),
     };
     try {
-      parts.push(await p.setup(ctx));
+      const part = await p.setup(ctx);
+      parts.push(part);
+      given.push({ by: p.name, about: p.about?.description, part });
     } catch (e) {
       throw new Error(
         `plugin ${p.name}: ${e instanceof Error ? e.message : e}`,
@@ -547,14 +617,119 @@ export async function assemble(
     }
   }
 
+  const inboxObservers = parts.flatMap((p) =>
+    p.observe?.inbox ? [p.observe.inbox] : [],
+  );
+  let unwatch: (() => void) | undefined;
+  /** Set while its allowed calls can be run. */
+  let unapply: (() => void) | undefined;
+  const rates = parts.flatMap((p) =>
+    p.agentPerMinute === undefined ? [] : [p.agentPerMinute],
+  );
+  const classifiers = parts.flatMap((p) => (p.classify ? [p.classify] : []));
+  return {
+    given,
+    live,
+    mounts,
+    mountsAt: () => mountsAt,
+    readMounts() {
+      if (mounts?.read()) mountsAt++;
+    },
+    followMounts() {
+      if (followed === mountsAt) return;
+      followed = mountsAt;
+      for (const fn of following)
+        void Promise.resolve()
+          .then(fn)
+          .catch(() => undefined);
+    },
+    async mountsChanged() {
+      if (!mounts) return;
+      // One that fails is made up for by the next turn or call.
+      mountsAt++;
+      mounts.read();
+      for (const c of conversations) c.mounted();
+      followed = mountsAt;
+      await Promise.allSettled([...following].map(async (fn) => fn()));
+    },
+    conversations,
+    applying: () => unapply !== undefined,
+    inbox,
+    hooks: {
+      identify: async (who) => {
+        for (const p of parts) {
+          const m = await p.identify?.(who);
+          if (m) return m;
+        }
+        return null;
+      },
+      route: async (input) => {
+        for (const p of parts) {
+          const st = await p.route?.(input);
+          if (st) return st;
+        }
+        return null;
+      },
+    },
+    ...(rates.length ? { agentPerMinute: Math.min(...rates) } : {}),
+    classify: (item) => {
+      for (const c of classifiers) {
+        const r = c(item);
+        if (r !== undefined) return r;
+      }
+      return undefined;
+    },
+    mayWrite: (stream, to) => mayWrite(spec, parts, stream, to),
+    listen() {
+      if (inboxObservers.length)
+        unwatch ??= inbox.on((e) => {
+          for (const o of inboxObservers) quiet(() => o(e));
+        });
+    },
+    async start(apply) {
+      for (const p of parts) await p.start?.();
+      unapply ??= kit.approve?.applies?.(spec.agent, apply);
+    },
+    stop() {
+      unapply?.();
+      unapply = undefined;
+      closing.abort();
+      unwatch?.();
+    },
+    async closeParts() {
+      for (const p of [...parts].reverse())
+        await p.close?.().catch(() => undefined);
+    },
+  };
+}
+
+/** One conversation on an agent's parts: its context, its session, its tools and the path of their calls. */
+async function openConversation(
+  kit: KitOptions,
+  spec: ConversationSpec,
+  agent: AgentParts,
+  watch: AgentWatch,
+) {
+  const { given, live, mounts, inbox } = agent;
+  const now = kit.now ?? (() => new Date());
+  const parts = given.map((g) => g.part);
+  const closing = new AbortController();
+  const calls = watchCalls(() => now().getTime(), live.tell);
+  const opened: Opened = {
+    id: spec.conversation,
+    calls,
+    engine: null,
+    refresh: async () => undefined,
+    mounted: () => undefined,
+  };
+  agent.conversations.add(opened);
+
   // What the runtime itself must do.
   const runtime = spec.runtime ?? kit.runtime;
   const sourcesOf = (live: boolean) =>
-    parts.flatMap((p, i) => {
-      const own = (p.skills ?? []).filter((e) => isLive(e) === live);
-      return own.length
-        ? [{ source: skillsOf(own), by: givers[i] ?? "plugin" }]
-        : [];
+    given.flatMap(({ by, part }) => {
+      const own = (part.skills ?? []).filter((e) => isLive(e) === live);
+      return own.length ? [{ source: skillsOf(own), by }] : [];
     });
   const skillSources = sourcesOf(false);
   const skills = skillSources.length ? combineSkills(skillSources) : null;
@@ -628,10 +803,8 @@ export async function assemble(
         now,
         ...(mounts ? { mountName: mounts.name } : {}),
       });
-  const said = parts.flatMap((p, i) =>
-    p.instructions === undefined
-      ? []
-      : [{ by: givers[i] ?? "plugin", text: p.instructions }],
+  const said = given.flatMap(({ by, part }) =>
+    part.instructions === undefined ? [] : [{ by, text: part.instructions }],
   );
   const sources: ContextSource[] = [
     ...(said.length ? [instructionsSource(said, () => sync())] : []),
@@ -639,7 +812,7 @@ export async function assemble(
     ...(skills && !nativeSkills
       ? [
           skillsCatalogSource(skills, {
-            paths: async (c) => (await engine?.trace(c))?.paths ?? [],
+            paths: async (c) => (await opened.engine?.trace(c))?.paths ?? [],
           }),
         ]
       : []),
@@ -661,7 +834,7 @@ export async function assemble(
   if (spec.trace ?? kitDefaults.agent.trace)
     sources.push(
       traceSource({
-        read: (c) => (engine ? engine.trace(c) : Promise.resolve(null)),
+        read: (c) => opened.engine?.trace(c) ?? Promise.resolve(null),
       }),
     );
   const theEngine = createContext({
@@ -678,9 +851,9 @@ export async function assemble(
       ? { recall: { index: kit.index?.() ?? createMemoryIndex(), archive } }
       : {}),
     ...(watch.on ? { observe: (e) => watch.context(e) } : {}),
-    onRecord: (e) => live.recorded(e),
+    onRecord: (e) => calls.recorded(e),
   });
-  engine = theEngine;
+  opened.engine = theEngine;
 
   // Every tool set, each with its scope from the turn, and who gave it.
   const sets: ToolSet[] = [];
@@ -710,10 +883,8 @@ export async function assemble(
       "inbox",
     );
   }
-  parts.forEach((p, i) => {
-    for (const set of (p.tools ?? []).map(setOf))
-      addSet(set, givers[i] ?? "plugin");
-  });
+  for (const { by, part } of given)
+    for (const set of (part.tools ?? []).map(setOf)) addSet(set, by);
   if (skills && !nativeSkills)
     addSet(
       {
@@ -741,7 +912,7 @@ export async function assemble(
   // The one call path: scope, policies, approval, events.
   /** Reading what the turn was given and answering it: no skill takes these away. */
   const always = (name: string) => {
-    const set = given.get(name)?.set;
+    const set = builtOf.get(name)?.set;
     return (
       !set ||
       set.scope === inboxScope ||
@@ -775,7 +946,7 @@ export async function assemble(
   const approve = kit.approve;
   /** Tools it carries by name: a call held in another tool's own is not one to run by itself. */
   const carried = new WeakSet<Tool<TurnScope>>();
-  let given = new Map<
+  let builtOf = new Map<
     string,
     {
       tool: Tool<unknown>;
@@ -786,11 +957,9 @@ export async function assemble(
   >();
   /** Tools each call of which is for one mount point. */
   let forOne = new Set<string>();
-  /** Set while its allowed calls can be run (from its start). */
-  let unapply: (() => void) | undefined;
   const ask: Ask<TurnScope> | undefined = approve
     ? async (r) => {
-        const answered = live.asking(r.call.id);
+        const answered = calls.asking(r.call.id);
         let answer: AskAnswer | undefined;
         try {
           answer = await approve({
@@ -799,14 +968,17 @@ export async function assemble(
             turn: r.scope,
             tool: r.tool as Tool<unknown>,
             call: r.call,
-            ...(mounts && carried.has(r.tool) && given.get(r.tool.name)?.at
+            ...(mounts && carried.has(r.tool) && builtOf.get(r.tool.name)?.at
               ? { mountParam: mounts.param }
               : {}),
             reason: r.reason,
             ...(r.details === undefined ? {} : { details: r.details }),
             ...(r.everyTime ? { everyTime: true as const } : {}),
             ...(r.further ? { further: true as const } : {}),
-            ...(r.apply && unapply && carried.has(r.tool) && keepable(r)
+            ...(r.apply &&
+            agent.applying() &&
+            carried.has(r.tool) &&
+            keepable(r)
               ? {
                   apply: {
                     id: r.call.id,
@@ -825,7 +997,7 @@ export async function assemble(
       }
     : undefined;
   const onEvent = (e: ToolEvent, t = spec.turn()) => {
-    live.tool(e, t?.stream);
+    calls.tool(e, t?.stream);
     quiet(() => watch.tool(e, t));
     quiet(() => kit.calls?.onEvent?.(e, t));
     for (const o of toolObservers) quiet(() => o(e, t));
@@ -911,7 +1083,7 @@ export async function assemble(
     });
     // The tools and the mount points' names are as they are now. When they cannot be read, the call says so.
     quiet(sync);
-    const t = given.get(held.tool);
+    const t = builtOf.get(held.tool);
     const { mount } = held.turn;
     // The mount point it was held for, by its name now: whether it was named then, or is open now, is all the same.
     let input = held.input;
@@ -955,9 +1127,7 @@ export async function assemble(
   const domainIn = (domains: Map<string, Domain>, set: ToolSet): Domain => {
     const by = setFrom.get(set) ?? "host";
     const name = set.domain?.name ?? by;
-    const about =
-      set.domain?.about ??
-      plugins.find((p) => p.name === by)?.about?.description;
+    const about = set.domain?.about ?? given.find((g) => g.by === by)?.about;
     const d = domains.get(name) ?? { name, tools: [] };
     // Of several sets, the first that says what it is about.
     if (about && !d.about) d.about = about;
@@ -970,7 +1140,7 @@ export async function assemble(
     const always: Tool<TurnScope>[] = [];
     const domains = new Map<string, Domain>();
     const all = new Map<string, Tool<TurnScope>>();
-    const from: typeof given = new Map();
+    const from: typeof builtOf = new Map();
     const one = new Set<string>();
     /** A session needs the catalog for tools that no open mount point has, too. */
     let found = false;
@@ -1064,7 +1234,7 @@ export async function assemble(
     }
     if (watch.on) quiet(() => watch.surface(surface));
     every = all;
-    given = from;
+    builtOf = from;
     for (const [key, [plugin, id]] of leftOut)
       if (!out.has(key)) live.plugins.set(plugin, id, null);
     leftOut = out;
@@ -1079,22 +1249,23 @@ export async function assemble(
       call: (input, o) => run(tool, input, o),
     }));
   };
-  /** The tools, and who follows, are not of the mount points as last read: until a build is done. */
-  let stale = false;
+  /** The change to the mount points the tools were built after. */
+  let mountedAt = agent.mountsAt();
   /**
    * Take the mount points as they are now. The tools a session carries stay:
    * they are checked at the call.
    */
   const sync = () => {
     if (!mounts) return;
-    if (mounts.read()) stale = true;
-    if (!stale) return;
+    agent.readMounts();
+    if (mountedAt === agent.mountsAt()) return;
+    opened.mounted();
+    agent.followMounts();
+  };
+  opened.mounted = () => {
+    const at = agent.mountsAt();
     build();
-    stale = false;
-    for (const fn of following)
-      void Promise.resolve()
-        .then(fn)
-        .catch(() => undefined);
+    mountedAt = at;
   };
   const domainsNow = (): DomainInfo[] => {
     // When they cannot be read, the calls say so.
@@ -1106,27 +1277,14 @@ export async function assemble(
   };
   build();
   await attached.setTools(bound);
-  refresh = async () => {
+  opened.refresh = async () => {
     build();
     await attached.setTools(bound);
   };
 
-  const inboxObservers = parts.flatMap((p) =>
-    p.observe?.inbox ? [p.observe.inbox] : [],
-  );
   const runObservers = parts.flatMap((p) =>
     p.observe?.run ? [p.observe.run] : [],
   );
-  const unwatch = inboxObservers.length
-    ? inbox.on((e) => {
-        for (const o of inboxObservers) quiet(() => o(e));
-      })
-    : () => undefined;
-
-  const rates = parts.flatMap((p) =>
-    p.agentPerMinute === undefined ? [] : [p.agentPerMinute],
-  );
-  const classifiers = parts.flatMap((p) => (p.classify ? [p.classify] : []));
   const screens = parts.flatMap((p) => (p.screen ? [p.screen] : []));
   if (screens.length > 1) throw new Error("two plugins give a screen");
   const answer = attached.answer?.bind(attached);
@@ -1142,41 +1300,8 @@ export async function assemble(
     source: inboxCtx,
     tools: () => bound,
     domains: domainsNow,
-    async mountsChanged() {
-      if (!mounts) return;
-      // One that fails is made up for by the next turn or call.
-      stale = true;
-      mounts.read();
-      build();
-      stale = false;
-      await Promise.allSettled([...following].map(async (fn) => fn()));
-    },
-    hooks: {
-      identify: async (who) => {
-        for (const p of parts) {
-          const m = await p.identify?.(who);
-          if (m) return m;
-        }
-        return null;
-      },
-      route: async (input) => {
-        for (const p of parts) {
-          const st = await p.route?.(input);
-          if (st) return st;
-        }
-        return null;
-      },
-    },
-    ...(rates.length ? { agentPerMinute: Math.min(...rates) } : {}),
-    classify: (item) => {
-      for (const c of classifiers) {
-        const r = c(item);
-        if (r !== undefined) return r;
-      }
-      return undefined;
-    },
     turnPolicies: parts.flatMap((p) => p.turnPolicies ?? []),
-    async call(name, input): Promise<CallOutcome> {
+    async call(name: string, input: unknown): Promise<CallOutcome> {
       const t = every.get(name);
       if (!t) throw new Error(`no tool ${name}`);
       return run(t, input);
@@ -1185,7 +1310,73 @@ export async function assemble(
     ...(describe ? { describe } : {}),
     ...(answerQuestion ? { answerQuestion } : {}),
     ...(screens[0] ? { screen: screens[0] } : {}),
-    activity: live.activity,
+    calls,
+    applyHeld,
+    async skills() {
+      const out = new Map<string, SkillListing>();
+      // A live one whose name is taken is not to be had by it.
+      for (const { source, by } of [...skillSources, ...liveSources])
+        for (const m of await source.list())
+          if (!out.has(m.name))
+            out.set(m.name, {
+              ...m,
+              invocation: m.invocation ?? "both",
+              source: by,
+            });
+      return [...out.values()];
+    },
+    ...(use ? { carry: use.carry } : {}),
+    observeRun: (e: RunEvent) => {
+      // Its calls end after everyone heard that the turn does.
+      if (e.kind === "turn_ending") queueMicrotask(() => calls.turnEnded());
+      quiet(() => watch.run(e));
+      for (const o of runObservers) quiet(() => o(e));
+    },
+    bindRun: (r: Run) => watch.bind(r),
+    /** Its calls that go on by themselves are told to end. */
+    stop() {
+      closing.abort();
+      unmodel();
+    },
+    async close() {
+      await attached.close();
+      await theEngine.flush().catch(() => undefined);
+      agent.conversations.delete(opened);
+      calls.close();
+      quiet(() => watch.close());
+    },
+  };
+}
+
+/** Build one participant's parts on the kit's runtime: an agent's, and one conversation on them. */
+export async function assemble(
+  kit: KitOptions,
+  spec: AssembleSpec,
+): Promise<Assembled> {
+  if (kit.store) checkKv(kit.store);
+  await refuseOldKeys(kit, spec);
+  const watch = watchAgent(kit.telemetry, {
+    agent: spec.agent,
+    conversation: spec.conversation,
+  });
+  const agent = await openParts(kit, spec, watch);
+  const { live } = agent;
+  const { calls, applyHeld, stop, close, ...own } = await openConversation(
+    kit,
+    spec,
+    agent,
+    watch,
+  );
+  agent.listen();
+  return {
+    ...own,
+    mountsChanged: agent.mountsChanged,
+    hooks: agent.hooks,
+    ...(agent.agentPerMinute === undefined
+      ? {}
+      : { agentPerMinute: agent.agentPerMinute }),
+    classify: agent.classify,
+    activity: () => ({ calls: calls.activity(), ...live.activity() }),
     cancel: live.cancel,
     cancelIn: live.cancelIn,
     reconnect: live.plugins.reconnect,
@@ -1206,45 +1397,15 @@ export async function assemble(
     untrustIn: live.untrustIn,
     on: live.on,
     plugins: () => live.plugins.list(),
-    async skills() {
-      const out = new Map<string, SkillListing>();
-      // A live one whose name is taken is not to be had by it.
-      for (const { source, by } of [...skillSources, ...liveSources])
-        for (const m of await source.list())
-          if (!out.has(m.name))
-            out.set(m.name, {
-              ...m,
-              invocation: m.invocation ?? "both",
-              source: by,
-            });
-      return [...out.values()];
-    },
-    ...(use ? { carry: use.carry } : {}),
-    mayWrite: (stream, to) => mayWrite(spec, parts, stream, to),
-    observeRun: (e) => {
-      // Its calls end after everyone heard that the turn does.
-      if (e.kind === "turn_ending") queueMicrotask(() => live.turnEnded());
-      quiet(() => watch.run(e));
-      for (const o of runObservers) quiet(() => o(e));
-    },
+    mayWrite: agent.mayWrite,
     observeLink: (l) => watch.link(l),
-    bindRun: (r) => watch.bind(r),
-    async start() {
-      for (const p of parts) await p.start?.();
-      unapply ??= approve?.applies?.(spec.agent, applyHeld);
-    },
+    start: () => agent.start(applyHeld),
     async close() {
-      unapply?.();
-      unapply = undefined;
-      closing.abort();
-      unwatch();
-      unmodel();
-      for (const p of [...parts].reverse())
-        await p.close?.().catch(() => undefined);
-      await attached.close();
-      await theEngine.flush().catch(() => undefined);
+      agent.stop();
+      stop();
+      await agent.closeParts();
+      await close();
       live.close();
-      quiet(() => watch.close());
       // What it recorded is stored or sent, within a bound: a slow sink does not hold the close.
       if (kit.telemetry) await flushed(kit.telemetry);
     },
