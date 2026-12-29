@@ -29,6 +29,11 @@ import {
 import { scriptedBridge } from "../src/testing.ts";
 import { bridgeContract } from "../src/testkit.ts";
 
+// One PGlite for the file, each case under its own prefix. Starting one takes
+// seconds and holds the JS thread, so it is awaited here: started inside a
+// test, or behind one, that time counts against the test's timeout.
+const pglite = await PGlite.create();
+
 const P = { id: "p", kind: "person" as const };
 const S: Stream = {
   id: "s",
@@ -405,7 +410,7 @@ describe("what was read here is told there", () => {
   test("what was told is kept over a restart, in each store", async () => {
     const stores: InboxStore[] = [
       createSqliteStore({ db: new Database(":memory:") }),
-      await createPgStore({ client: new PGlite() }),
+      await createPgStore({ client: pglite, prefix: "told_" }),
     ];
     for (const store of stores) {
       const inbox = createInbox({ store });
@@ -865,7 +870,6 @@ const old = (p: string) => [
 ];
 
 describe("a database from before the rename", () => {
-  const pglite = new PGlite();
   let n = 0;
   const dialects: Record<string, () => Promise<() => Promise<InboxStore>>> = {
     sqlite: async () => {
@@ -946,7 +950,6 @@ const before = (p: string, pg: boolean) => [
 ];
 
 describe("a database from before entries could be wiped", () => {
-  const pglite = new PGlite();
   let n = 0;
   type Open = (firstRev?: number) => Promise<InboxStore>;
   const dialects: Record<
