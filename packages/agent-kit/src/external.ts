@@ -57,6 +57,7 @@ import {
   type McpDelivery,
   type McpLease,
   type McpListing,
+  type McpPool,
   ownLink,
 } from "./mcp-connection.ts";
 import {
@@ -77,7 +78,11 @@ import type {
   TurnScope,
 } from "./types.ts";
 
-export type { McpDelivery } from "./mcp-connection.ts";
+export {
+  type McpDelivery,
+  type McpPool,
+  mcpPool,
+} from "./mcp-connection.ts";
 
 /** How a server's connection is kept. */
 export interface McpConnectionOptions
@@ -89,6 +94,12 @@ export interface McpConnectionOptions
    * serve several agents.
    */
   cache?: KeyValue;
+  /**
+   * Share connections with whoever else has this pool (`mcpPool`), where the
+   * server is started the same way. The pool's own `idleMs` and `failFastMs`
+   * hold then, not those here. Default: a connection of its own.
+   */
+  pool?: McpPool;
 }
 
 export interface McpToolsOptions extends McpConnectionOptions {
@@ -441,12 +452,14 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions): McpServer {
         }
       : {}),
   };
-  const lease: McpLease = ownLink(launch, user, {
-    piped: user.stderr !== undefined,
-    ...(o.failFastMs === undefined ? {} : { failFastMs: o.failFastMs }),
-    ...(o.idleMs === undefined ? {} : { idleMs: o.idleMs }),
-    ...(o.now ? { now: o.now } : {}),
-  });
+  const lease: McpLease =
+    o.pool?.join(launch, user) ??
+    ownLink(launch, user, {
+      piped: user.stderr !== undefined,
+      ...(o.failFastMs === undefined ? {} : { failFastMs: o.failFastMs }),
+      ...(o.idleMs === undefined ? {} : { idleMs: o.idleMs }),
+      ...(o.now ? { now: o.now } : {}),
+    });
   const names = () => tools.map((t) => t.name);
 
   /** The call as it was judged may not be the call it is now: the list was read again since. */
@@ -615,10 +628,11 @@ export type KnownPart = PartFacts & { id: string };
 
 /**
  * A plugin serving MCP servers' tools through the kit, each named
- * `<server>-<tool>`. Each agent it is installed on connects on its own, to a
- * server whose tools it knows (`cache`; default: the plugin's own storage) at
- * its first call. A server that cannot connect is listed as `failed`
- * (`Agent.plugins`); the others serve their tools.
+ * `<server>-<tool>`. Each agent it is installed on connects on its own, or
+ * shares connections with others (`pool`); to a server whose tools it knows
+ * (`cache`; default: the plugin's own storage) at its first call. A server
+ * that cannot connect is listed as `failed` (`Agent.plugins`); the others
+ * serve their tools.
  */
 export function mcpPlugin(
   name: string,
@@ -851,6 +865,7 @@ async function served(
           ? { onStderr: (text: string) => onStderr(spec.name, text) }
           : {}),
         ...(cache ? { cache } : {}),
+        ...(o.pool ? { pool: o.pool } : {}),
         ...(o.failFastMs === undefined ? {} : { failFastMs: o.failFastMs }),
         ...(o.idleMs === undefined ? {} : { idleMs: o.idleMs }),
         ...(now ? { now: () => now().getTime() } : {}),

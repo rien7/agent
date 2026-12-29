@@ -22,6 +22,7 @@ import {
   type McpTools,
   type McpToolsOptions,
   mcpPlugin,
+  mcpPool,
 } from "../src/external.ts";
 import {
   type Agent,
@@ -270,6 +271,33 @@ describe("a server that cannot be reached", () => {
     expect(await agent.reconnect({ ...ref, id: "server:none" })).toBe(
       "not_found",
     );
+  });
+
+  test("the host reaches a worker's through the agent that spawned it", async () => {
+    const f = fixture();
+    await f.fail();
+    let worker: Agent | undefined;
+    const lead = await agentWith([], undefined, {
+      plugins: [
+        {
+          name: "boss",
+          async setup(ctx) {
+            worker = await ctx.spawn({
+              id: "w",
+              plugins: [mcpPlugin("m", [f.spec])],
+            });
+            return {};
+          },
+        },
+      ],
+    });
+    opened.push(() => worker?.close());
+    const ref = { plugin: "m", id: "server:fx" };
+    expect(await lead.reconnect(ref)).toBe("not_found");
+    expect(await lead.reconnect(ref, { agent: "w" })).toBe("failed");
+    await f.mend();
+    expect(await lead.reconnect(ref, { agent: "w" })).toBe("ready");
+    expect(part(worker as Agent)).toMatchObject({ state: "ready", tools: 5 });
   });
 
   test("it is tried again once the time is over", async () => {
@@ -618,5 +646,76 @@ describe("whether a failed call may have run", () => {
     const again = await agent.call("fx-crash", {});
     expect(again.text).toContain("Check with a read before doing it again");
     expect(f.starts()).toBe(1);
+  });
+});
+
+describe("a pool", () => {
+  test("agents share one connection of the same launch; it closes after the last", async () => {
+    const f = fixture();
+    await f.extras([]);
+    const pool = mcpPool();
+    // Another name is the same launch; another directory is not.
+    const one = await connect(f.spec, { pool, prefix: "one" });
+    const two = await connect({ ...f.spec, name: "other" }, { pool });
+    expect(f.starts()).toBe(1);
+    const apart = await connect(f.spec, { pool, cwd: tmpdir() });
+    expect(f.starts()).toBe(2);
+    await apart.mcp.close();
+    // A change is everyone's.
+    await one.call("one-retool", { tools: [{ name: "note" }] });
+    await until(() => two.mcp.tools.some((t) => t.name === "note"), "note");
+    expect(one.mcp.tools.some((t) => t.name === "one-note")).toBe(true);
+    // One leaves, the other goes on; the last one's leaving closes it.
+    await one.mcp.close();
+    expect((await two.call("note")).text).toBe("ran note");
+    expect(f.starts()).toBe(2);
+    await two.mcp.close();
+    await connect(f.spec, { pool });
+    expect(f.starts()).toBe(3);
+  });
+
+  test("each agent's policies and status are its own", async () => {
+    const f = fixture();
+    const pool = mcpPool();
+    const free = await agentWith([f.spec], { pool });
+    const bound = await agentWith([f.spec], {
+      pool,
+      policy: { allServers: { ask: "writes", tools: { deny: ["echo"] } } },
+    });
+    expect(f.starts()).toBe(1);
+    expect(part(free)).toMatchObject({ state: "ready", tools: 5 });
+    expect(part(bound)).toMatchObject({ state: "ready", tools: 4 });
+    expect((await free.call("fx-drop_all", {})).text).toBe("dropped");
+    expect(errorOf(await bound.call("fx-drop_all", {}))?.code).toBe("held");
+    // It goes away for both, and comes back for both.
+    await free.call("fx-crash", {});
+    await until(() => part(bound)?.state === "disconnected", "gone");
+    expect(part(free)?.state).toBe("disconnected");
+    await free.call("fx-echo", { text: "x" });
+    expect(part(bound)?.state).toBe("ready");
+    expect(f.starts()).toBe(2);
+    await free.close();
+    expect(errorOf(await bound.call("fx-broken", { n: 1 }))?.code).toBe("held");
+    expect(part(bound)?.state).toBe("ready");
+  });
+
+  test("it is idle when nobody calls it, not when one of them does not", async () => {
+    let now = 0;
+    const f = fixture();
+    await f.extras([{ name: "hang" }]);
+    const pool = mcpPool({ idleMs: 10, now: () => now });
+    const one = await connect(f.spec, { pool, timeoutMs: 150 });
+    const two = await connect(f.spec, { pool });
+    const running = one.call("hang");
+    await pause(20);
+    now += 1_000;
+    await pause(50);
+    expect(two.kinds()).not.toContain("idle");
+    await running;
+    now += 1_000;
+    await until(() => two.kinds().includes("idle"), "idle");
+    expect(one.kinds()).toContain("idle");
+    expect((await two.call("echo", { text: "x" })).text).toBe("x");
+    expect(f.starts()).toBe(2);
   });
 });

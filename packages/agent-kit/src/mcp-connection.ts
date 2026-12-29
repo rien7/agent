@@ -521,3 +521,39 @@ export const ownLink = (
   user: LinkUser,
   o: LinkOptions & { piped: boolean },
 ): McpLease => new Link(launch, () => undefined, o.piped, o).join(user);
+
+/**
+ * Connections several agents share: those whose servers are started the same
+ * way (command, arguments, environment and working directory, or URL and
+ * headers) have one between them. It is closed when the last of them closes,
+ * or while no agent calls it. A host makes one and gives it to `loadPlugin(s)`
+ * and `mcpPlugin`; what each agent may do with the tools stays its own.
+ */
+export interface McpPool {
+  /** For the kit: a user's hold on the connection of this launch. */
+  join(launch: McpLaunch, user: LinkUser): McpLease;
+}
+
+export function mcpPool(o: LinkOptions = {}): McpPool {
+  const links = new Map<string, Link>();
+  return {
+    join(launch, user) {
+      const key = launchHash(launch);
+      let link = links.get(key);
+      if (!link) {
+        const made: Link = new Link(
+          launch,
+          () => {
+            if (links.get(key) === made) links.delete(key);
+          },
+          // Who joins later may want it.
+          true,
+          o,
+        );
+        link = made;
+        links.set(key, link);
+      }
+      return link.join(user);
+    },
+  };
+}
