@@ -100,6 +100,7 @@ import type {
   PartFacts,
   PartReason,
 } from "./plugin-status.ts";
+import { argWords } from "./skill-args.ts";
 import { combineSkills, type SkillMeta, type SkillSource } from "./skills.ts";
 import { dirSkills } from "./skills-fs.ts";
 import { TrustError, type TrustStore, type TrustSubject } from "./trust.ts";
@@ -1559,8 +1560,12 @@ async function served(
     });
     if (kind === "stderr" || kind === "form_asked" || kind === "form_answered")
       return;
-    if (kind === "resources_changed" || kind === "prompts_changed")
-      return ready ? tellPart(s) : undefined;
+    if (kind === "resources_changed") return ready ? tellPart(s) : undefined;
+    if (kind === "prompts_changed") {
+      // Which of them can be used hangs on all its servers.
+      if (ready) for (const x of of(s.group)) tellPart(x);
+      return;
+    }
     if (kind === "tools_changed") return changed();
     if (kind === "needs_approval" || kind === "revoked") {
       s.part = NEEDS_APPROVAL;
@@ -1906,20 +1911,37 @@ async function served(
   const promptsAt = (g: ServerGroup, m: PluginMounts): PromptServer[] => {
     const all = new Map<
       string,
-      { prompt: McpPrompt; at: Map<string, { id: string; s: Served }> }
+      Map<string, { id: string; s: Served; prompt: McpPrompt }>
     >();
     for (const p of openNow()) {
       const s = serving(g, p.id);
       if (!s) continue;
       for (const prompt of promptsOf(s)) {
-        const x = all.get(prompt.name) ?? { prompt, at: new Map() };
-        x.at.set(m.name(p.id), { id: p.id, s });
-        all.set(prompt.name, x);
+        const at = all.get(prompt.name) ?? new Map();
+        at.set(m.name(p.id), { id: p.id, s, prompt });
+        all.set(prompt.name, at);
       }
     }
-    return [...all.values()].map(({ prompt, at }) => {
+    return [...all.values()].map((at) => {
       const names = [...at.keys()];
+      const own = [...at.values()].map((x) => x.prompt);
+      const [prompt] = own as [McpPrompt];
       const { param } = m;
+      const point = {
+        name: param,
+        description: `${m.about} One of ${names.join(", ")}.`,
+        required: true,
+      };
+      const args = new Map(
+        own.flatMap((p) => p.arguments ?? []).map((a) => [a.name, a]),
+      );
+      /** What any of its servers takes; required is what all of them need. */
+      const listed = [...args.values()].map((a) => ({
+        ...a,
+        required: own.every((p) =>
+          p.arguments?.some((x) => x.name === a.name && x.required),
+        ),
+      }));
       /** The mount point it is asked of, by the name the person gave. */
       const which = (given: Record<string, string>) =>
         at.get((names.length < 2 ? names[0] : given[param]) ?? "");
@@ -1936,18 +1958,19 @@ async function served(
         prompts: [
           names.length < 2
             ? prompt
-            : {
-                ...prompt,
-                arguments: [
-                  {
-                    name: param,
-                    description: `${m.about} One of ${names.join(", ")}.`,
-                    required: true,
-                  },
-                  ...(prompt.arguments ?? []),
-                ],
-              },
+            : { ...prompt, arguments: [point, ...listed] },
         ],
+        // As the server it is asked of has it.
+        taking: (p, given) => {
+          if (names.length < 2) return p;
+          const name =
+            typeof given === "string" ? argWords(given)[0] : given?.[param];
+          const one = at.get(name ?? "");
+          return {
+            ...p,
+            arguments: [point, ...(one?.prompt.arguments ?? [])],
+          };
+        },
         get: async (name, given) => {
           const { [param]: _, ...rest } = given;
           const one = which(given);

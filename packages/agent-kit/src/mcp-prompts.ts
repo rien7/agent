@@ -16,6 +16,8 @@ export interface PromptServer {
   /** Before each prompt's name, as before its tools'. */
   prefix: string;
   prompts: readonly McpPrompt[];
+  /** A prompt as it takes what a person gave, where that is not as it is listed. */
+  taking?(p: McpPrompt, given: SkillArgs | undefined): McpPrompt;
   get(
     name: string,
     args: Record<string, string>,
@@ -86,7 +88,7 @@ export function promptSkills(
       const hit = all().get(name);
       if (!hit) return null;
       const { server, prompt } = hit;
-      const given = promptArgs(prompt, args);
+      const given = promptArgs(server.taking?.(prompt, args) ?? prompt, args);
       const messages = await server.get(prompt.name, given);
       return {
         ...metaOf(name, prompt),

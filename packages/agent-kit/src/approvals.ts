@@ -406,12 +406,13 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
   /** What a call is of: for a mount point, by its id and not by the name the input has. */
   const inputOf = (r: ToolRequest) => {
     const { mount } = r.turn;
-    if (mount === undefined) return stable(r.call.input);
-    const { [r.mountParam ?? ""]: _, ...rest } = r.call.input as Record<
-      string,
-      unknown
-    >;
-    return stable([mount, r.mountParam === undefined ? r.call.input : rest]);
+    const { input } = r.call;
+    if (mount === undefined) return stable(input);
+    // A call made in one for a mount point is for it too, and names none.
+    if (r.mountParam === undefined || !isObject(input))
+      return stable([mount, input]);
+    const { [r.mountParam]: _, ...rest } = input;
+    return stable([mount, rest]);
   };
   /** `held|<principal>|<tool>|<input>`; one run on the answer is that agent's alone: `apply|<agent>|<principal>|<tool>|<input>`. */
   const heldKey = (r: ToolRequest) => {

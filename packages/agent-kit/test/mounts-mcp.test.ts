@@ -303,6 +303,104 @@ describe("MCP servers by mount point", () => {
     await r.agent.close();
   });
 
+  test("when a server's prompts change, the parts of the others say what that does to theirs", async () => {
+    const dir = await temp();
+    const shelf = async (name: string) => {
+      const f = join(dir, name);
+      await writeFile(f, JSON.stringify({ prompts: [{ name: "plan" }] }));
+      return { SHELF: f };
+    };
+    const r = await rig(
+      served(join(dir, "log"), {
+        "1": await shelf("1"),
+        "2": await shelf("2"),
+      }),
+      [point("1"), point("2")],
+    );
+    const parts = () =>
+      (r.agent.plugins().find((p) => p.plugin === "fx")?.parts ?? []).map(
+        (p) => [p.reason, p.prompts],
+      );
+    const change = async (field: string, to: unknown) => {
+      await r.call("s-reshelve", {
+        mount: "2",
+        shelf: { prompts: [{ name: "plan", arguments: [{ name: field }] }] },
+      });
+      const end = Date.now() + 2_000;
+      while (JSON.stringify(parts()) !== JSON.stringify(to)) {
+        if (Date.now() > end) throw new Error(JSON.stringify(parts()));
+        await new Promise((x) => setTimeout(x, 5));
+      }
+    };
+    expect(parts()).toEqual([
+      [undefined, 1],
+      [undefined, 1],
+    ]);
+    await change("mount", [
+      ["field_clash", undefined],
+      ["field_clash", undefined],
+    ]);
+    await change("of", [
+      [undefined, 1],
+      [undefined, 1],
+    ]);
+    await r.agent.close();
+  });
+
+  test("a prompt takes the arguments that the server it is asked of declares", async () => {
+    const dir = await temp();
+    const shelf = async (name: string, args: object[]) => {
+      const f = join(dir, name);
+      await writeFile(
+        f,
+        JSON.stringify({ prompts: [{ name: "plan", arguments: args }] }),
+      );
+      return { SHELF: f };
+    };
+    const values = {
+      "1": await shelf("1", [{ name: "a", required: true }, { name: "c" }]),
+      "2": await shelf("2", [
+        { name: "b", required: true },
+        { name: "c", required: true },
+      ]),
+    };
+    const asked = async (args: string | Record<string, string>) => {
+      const r = await rig(
+        served(join(dir, "log"), values),
+        [point("1"), point("2", { name: "second" })],
+        {},
+        { skill: { name: "s-plan", args } },
+      );
+      const [plan] = (await r.agent.skills()).filter(
+        (x) => x.name === "s-plan",
+      );
+      // What any of them takes; required is what all of them need.
+      expect(
+        plan?.arguments?.map((a) => [a.name, a.required ?? false]),
+      ).toEqual([
+        ["mount", true],
+        ["a", false],
+        ["c", false],
+        ["b", false],
+      ]);
+      const text = r.sent();
+      await r.agent.close();
+      return text;
+    };
+    const [object, line, first, missing, nowhere] = await Promise.all([
+      asked({ mount: "second", b: "x", c: "y" }),
+      asked("second x y z"),
+      asked({ mount: "1", a: "x" }),
+      asked({ mount: "second", a: "x", b: "y" }),
+      asked("attic x"),
+    ]);
+    expect(object).toContain('plan: {"b":"x","c":"y"}');
+    expect(line).toContain('plan: {"b":"x","c":"y z"}');
+    expect(first).toContain('plan: {"a":"x"}');
+    expect(missing).toContain("it needs the argument c");
+    expect(nowhere).toContain("mount is one of 1, second");
+  });
+
   test("an input that only one of the servers knows gets to that one, checked as it has it", async () => {
     const dir = await temp();
     const put = async (name: string, field: string) => {
