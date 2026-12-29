@@ -542,6 +542,47 @@ describe("activity: workers", () => {
     });
   });
 
+  test("the lead's events while a worker's turn is taken and not told yet: the worker reads as it was last told", async () => {
+    const kv = memoryKv();
+    const g = gate();
+    let held = false;
+    const r = await rig({
+      store: {
+        ...kv,
+        // The record that the runtime has the worker's turn, before it is told.
+        put: async (key, value) => {
+          const turn = (value as { turn?: { state?: string } } | null)?.turn;
+          if (key.startsWith("run/worker:") && turn?.state === "active") {
+            held = true;
+            await g.opened;
+          }
+          await kv.put(key, value);
+        },
+      },
+      plugins: [team()],
+    });
+    await r.turn();
+    await r.agent.call("task_start", { title: "look", brief: "do it" });
+    await until(() => held, "the worker's record");
+    // Heard of between the two.
+    await r.agent.call("message_post", { text: "on it" });
+    expect(r.agent.activity().workers[0]?.turn?.state).toBe("starting");
+    g.open();
+    await until(
+      () => r.agent.activity().workers[0]?.turn?.state === "active",
+      "the worker's turn",
+    );
+    expect(
+      r.events.flatMap((e) =>
+        e.kind === "worker" && e.event.kind.startsWith("turn_")
+          ? [e.event.kind]
+          : [],
+      ),
+    ).toEqual(["turn_starting", "turn_started"]);
+    expect(r.apart).toEqual([]);
+    await r.agent.close();
+  });
+
   test("after a restart, tasks that still queue are there", async () => {
     const store = memoryKv();
     const inbox = createInbox({ store: createMemoryStore() });
