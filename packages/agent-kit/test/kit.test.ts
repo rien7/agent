@@ -6,8 +6,13 @@ import {
   type Inbox,
   type Stream,
 } from "@rien7/agent-inbox";
+import type { RunEvent } from "@rien7/agent-run";
 import { defineTool, ok, s } from "@rien7/agent-tools";
-import { type AgentPlugin, createAgent } from "../src/index.ts";
+import {
+  type AgentOptions,
+  type AgentPlugin,
+  createAgent,
+} from "../src/index.ts";
 import { crew } from "../src/plugins/crew.ts";
 import { memory } from "../src/plugins/memory.ts";
 import { kvReminderStore, reminders } from "../src/plugins/reminders.ts";
@@ -68,6 +73,72 @@ describe("kit", () => {
     );
     await agent.close();
     expect(c?.closed).toBe(true);
+  });
+
+  test("a host's own limits and framing for the context; a source it needs", async () => {
+    const page = Array.from({ length: 1_200 }, (_, i) => `第${i}行`).join("\n");
+    const open = async (options: Partial<AgentOptions>) => {
+      const inbox = createInbox({ store: createMemoryStore() });
+      await inbox.saveStream(chat());
+      const runtime = scriptedAdapter();
+      const agent = await createAgent({
+        id: "a",
+        inbox,
+        runtime,
+        chat: "chat",
+        sources: [
+          {
+            id: "page",
+            blocks: async () => [
+              { id: "page.all", source: "page", delivery: "turn", text: page },
+            ],
+          },
+        ],
+        ...fast,
+        ...options,
+      });
+      const events: RunEvent[] = [];
+      agent.on((e) => events.push(e));
+      await agent.start();
+      await say(inbox, "chat", "在吗");
+      return { agent, runtime, events };
+    };
+    const sent = async (options: Partial<AgentOptions>) => {
+      const { agent, runtime } = await open(options);
+      await until(() => agent.run.current()?.state === "active", "turn");
+      const text = runtime.conversations.get("agent:a")?.sent()[0] ?? "";
+      await agent.close();
+      return text;
+    };
+    // More than a turn's share: only counted, unless the host lifts the limit.
+    expect(await sent({})).not.toContain("第1199行");
+    const plain = await sent({
+      context: {
+        limits: { stable: Infinity, turnCap: Infinity, turnTotal: Infinity },
+        renderer: {
+          full: (b) => `[${b.id}] ${b.text}`,
+          summary: (b) => b.id,
+          group: () => "",
+          separator: "\n",
+        },
+      },
+    });
+    expect(plain).toContain("[page.all] 第0行");
+    expect(plain).toContain("第1199行");
+
+    // Without a source it needs, no session is opened.
+    const { agent, runtime, events } = await open({
+      context: { required: ["rules"] },
+      sources: [
+        { id: "rules", blocks: () => Promise.reject(new Error("not here")) },
+      ],
+    });
+    await until(
+      () => events.some((e) => JSON.stringify(e).includes("not here")),
+      "refused",
+    );
+    expect(runtime.conversations.get("agent:a")?.sent()).toEqual([]);
+    await agent.close();
   });
 
   test("team form: no chat; a mention in a group wakes it, it answers there", async () => {

@@ -93,6 +93,7 @@ import type {
   AttachMeta,
   BoundTool,
   Capabilities,
+  ContextTuning,
   Instructions,
   KeyValue,
   PluginContext,
@@ -412,6 +413,7 @@ export async function assemble(
       }),
     );
   const theEngine = createContext({
+    ...spec.context,
     host: attached.host,
     store:
       spec.contextStore ??
@@ -758,6 +760,12 @@ export interface AgentOptions extends KitOptions, Capabilities {
   recall?: boolean;
   /** The runtime trace as opening context. Default: kitDefaults.agent.trace. */
   trace?: boolean;
+  /**
+   * How its context is packed and when its session is replaced, over the
+   * engine's defaults: limits, shares, policy, renderer, required sources.
+   * Its own: agents it spawns take theirs from their own options.
+   */
+  context?: ContextTuning;
   /** Receipts for writes within a turn. Default: kitDefaults.agent.receipts. */
   receipts?: boolean;
   runStore?: RunStore;
@@ -876,6 +884,7 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
     ...(o.files ? { files: o.files } : {}),
     ...(o.recall === undefined ? {} : { recall: o.recall }),
     ...(o.trace === undefined ? {} : { trace: o.trace }),
+    ...(o.context ? { context: o.context } : {}),
     ...(o.receipts === undefined ? {} : { receipts: o.receipts }),
   });
   const words = wordsOf(o);

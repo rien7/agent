@@ -16,6 +16,7 @@
 import type {
   ContextEngine,
   ContextHost,
+  ContextOptions,
   ContextStore,
   Ownership,
 } from "@rien7/agent-context";
@@ -444,6 +445,22 @@ export interface AgentPlugin {
   setup(ctx: PluginContext): PluginParts | Promise<PluginParts>;
 }
 
+/**
+ * How a participant's context engine packs and goes on (`ContextOptions`):
+ * for a host that knows its own limits (long instructions, a small window) or
+ * its own framing. Everything else of the engine is the kit's.
+ */
+export type ContextTuning = Pick<
+  ContextOptions,
+  | "limits"
+  | "shares"
+  | "policy"
+  | "rates"
+  | "renderer"
+  | "required"
+  | "openingBlocks"
+>;
+
 /** One participant's parts without its run (`createAgent` adds the run; a crew runs workers itself). */
 export interface AssembleSpec {
   agent: string;
@@ -486,6 +503,8 @@ export interface AssembleSpec {
   /** Where `ctx.background` goes; absent: run at once. */
   background?(name: string, task: (signal: AbortSignal) => Promise<void>): void;
   contextStore?: ContextStore;
+  /** Its context engine's limits, policy and rendering. */
+  context?: ContextTuning;
 }
 
 export interface Assembled {
