@@ -110,6 +110,13 @@ export interface ToolSet<S = unknown> {
    * `about.description` (`host` for the host's own).
    */
   domain?: { name: string; about?: string };
+  /**
+   * Of a `discover` set: how to use its tools, given when its domain is
+   * opened and not before (`ToolDomain.instructions`; those of several sets
+   * one after the other). Read when the tools are (`ctx.toolsChanged()`). An
+   * `always` set's are not given: they belong in `PluginParts.instructions`.
+   */
+  instructions?: string | (() => string | undefined);
 }
 
 /** A tool set, or one tool on the turn's own scope. */

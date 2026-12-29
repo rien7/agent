@@ -155,7 +155,8 @@ export interface MemoryPlugin extends AgentPlugin {
   /**
    * A note of one of `spaces`, for a tool of the host's own that gives it to
    * the session: as with the memory's read tool, the session is told from
-   * then on what others change in it. Null: no such space or note.
+   * then on what others change in it, and of notes they make in the space
+   * (also when there is no such note now). Null: no such space or note.
    */
   read(
     space: string,

@@ -1553,6 +1553,16 @@ async function served(
           }),
         ]),
   ]);
+  const exposureOf = (s: (typeof list)[number]) =>
+    s.terms.exposure ??
+    (s.mine.length > kitDefaults.mcp.discoverAbove ? "discover" : "always");
+  const howTo = (s: (typeof list)[number]) =>
+    s.mcp.instructions
+      ? cut(s.mcp.instructions, kitDefaults.mcp.instructionsChars)
+      : undefined;
+  /** They come with its domain, which a server without tools has none of. */
+  const onOpening = (s: (typeof list)[number]) =>
+    exposureOf(s) === "discover" && s.mine.length > 0;
   return {
     tools: list.map((s) => ({
       tools: () => s.mine,
@@ -1561,13 +1571,9 @@ async function served(
       ...(list.length > 1 && ctx.plugin
         ? { domain: { name: `${ctx.plugin}/${s.name}` } }
         : {}),
+      instructions: () => howTo(s),
       get exposure() {
-        return (
-          s.terms.exposure ??
-          (s.mine.length > kitDefaults.mcp.discoverAbove
-            ? "discover"
-            : "always")
-        );
+        return exposureOf(s);
       },
     })),
     ...(policies.length ? { toolPolicies: policies } : {}),
@@ -1614,9 +1620,7 @@ async function served(
           instructions: () =>
             list
               .flatMap((s) => [
-                ...(s.mcp.instructions
-                  ? [cut(s.mcp.instructions, kitDefaults.mcp.instructionsChars)]
-                  : []),
+                (onOpening(s) ? undefined : howTo(s)) ?? [],
                 ...(readable && resourcesOf(s)
                   ? [
                       `Resources of ${oneLine(s.name)}: the reference ${resourceRef(kind, s.name)} lists them, each with a reference of its own.`,

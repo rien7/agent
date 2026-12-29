@@ -10,7 +10,8 @@
  *
  * With `domains` (tools that belong together: a server's, a plugin's) there
  * is a fourth, `domain_open({ name })`: all of a domain's tools at once, with
- * their schemas as far as they fit. Which domains there are is for the host
+ * their schemas as far as they fit, and how to use them (`instructions`).
+ * Which domains there are is for the host
  * to say where the model always sees it (`domains()`). A domain groups what
  * is shown and nothing else: every tool is called, allowed and held by itself.
  *
@@ -28,13 +29,19 @@ export interface ToolDomain<S> {
   name: string;
   /** What it is for. */
   about?: string;
+  /**
+   * How to use its tools: given when it is opened, and not before. Cut where
+   * it is more than half of `domainBudget`. Without `about`, its first
+   * sentence is on the list.
+   */
+  instructions?: string;
   tools: readonly Tool<S>[];
 }
 
 /** A domain as it is listed. */
 export interface ToolDomainInfo {
   name: string;
-  /** The first sentence of `ToolDomain.about`. */
+  /** The first sentence of `ToolDomain.about`, else of its `instructions`. */
   about?: string;
   /** How many tools it has. */
   tools: number;
@@ -74,6 +81,7 @@ export interface Catalog<S> {
 interface OpenedDomain {
   domain: string;
   about?: string;
+  instructions?: string;
   tools: {
     name: string;
     title?: string;
@@ -99,6 +107,25 @@ const firstSentence = (text: string) => {
   const t = text.trim().split("\n")[0] ?? "";
   const m = /^(.+?[.。!?！？])(\s|$)/u.exec(t);
   return (m?.[1] ?? t).slice(0, 200);
+};
+
+const sizeOf = (x: unknown) => JSON.stringify(x).length + 1;
+
+/** `text`, cut so that it takes at most `max` characters of a result. */
+const within = (text: string, max: number) => {
+  if (sizeOf(text) <= max) return text;
+  let chars = [...text].slice(0, max);
+  // What JSON escapes takes more than its own length.
+  while (chars.length > 0) {
+    const cut = `${chars.join("")}…`;
+    const size = sizeOf(cut);
+    if (size <= max) return cut;
+    chars = chars.slice(
+      0,
+      Math.min(chars.length - 1, Math.floor((chars.length * max) / size)),
+    );
+  }
+  return "";
 };
 
 const CJK = /[\u3400-\u9fff\uf900-\ufaff]/u;
@@ -220,7 +247,7 @@ export function toolCatalog<S>(options: CatalogOptions<S>): Catalog<S> {
     options.domainBudget ?? toolDefaults.catalog.domainBudget;
   const open = defineTool({
     name: `${prefix}domain_open`,
-    description: `All the tools of one domain, with their input schemas; run one with ${prefix}tool_call. A tool without inputSchema did not fit: ${prefix}tool_describe gives it.`,
+    description: `All the tools of one domain, with their input schemas and how to use them; run one with ${prefix}tool_call. A tool without inputSchema did not fit: ${prefix}tool_describe gives it.`,
     input: s.object({ name: s.string({ min: 1 }) }),
     effect: "read",
     idempotent: true,
@@ -253,17 +280,20 @@ export function toolCatalog<S>(options: CatalogOptions<S>): Catalog<S> {
   });
 
   /**
-   * What fits of a domain: every tool's name and first sentence before any
-   * schema, then the schemas in order. Of one too large for that, names
+   * What fits of a domain: its instructions, in at most half the room, then
+   * every tool's name and first sentence before any schema, then the schemas
+   * in order. Of one too large for that, names
    * alone, and then how many more there are.
    */
   function opened(d: ToolDomain<S>): OpenedDomain {
+    const how = within(d.instructions?.trim() ?? "", domainBudget / 2);
     const out: OpenedDomain = {
       domain: d.name,
       ...(d.about ? { about: firstSentence(d.about) } : {}),
+      ...(how ? { instructions: how } : {}),
       tools: [],
     };
-    const size = (x: unknown) => JSON.stringify(x).length + 1;
+    const size = sizeOf;
     // `more` and the commas are in the room left.
     let room = domainBudget - size(out) - 32;
     const names = d.tools.map((t) => ({ name: t.name }));
@@ -341,11 +371,14 @@ export function toolCatalog<S>(options: CatalogOptions<S>): Catalog<S> {
     domains: () =>
       domains
         .filter((d) => d.tools.length > 0)
-        .map((d) => ({
-          name: d.name,
-          ...(d.about ? { about: firstSentence(d.about) } : {}),
-          tools: d.tools.length,
-        })),
+        .map((d) => {
+          const about = firstSentence(d.about || d.instructions || "");
+          return {
+            name: d.name,
+            ...(about ? { about } : {}),
+            tools: d.tools.length,
+          };
+        }),
     find,
   };
 }

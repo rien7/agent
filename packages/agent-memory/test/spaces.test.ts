@@ -57,7 +57,14 @@ describe("what a session was given", () => {
       ),
     ).toEqual([
       { key: "notes/a.md", kind: "changed", now: ["three"], was: ["two"] },
-      { key: "notes/c.md", kind: "added", title: "C", now: [], was: [] },
+      {
+        key: "notes/c.md",
+        kind: "added",
+        title: "C",
+        excerpt: "x",
+        now: [],
+        was: [],
+      },
     ]);
     expect(changesSince(read, snap({ "notes/a.md": "one\ntwo" }))).toEqual([
       { key: "notes/b.md", kind: "removed", now: [], was: [] },
@@ -95,6 +102,23 @@ describe("what a session was given", () => {
     expect(changesSince(gone, snap({ "notes/b.md": "b" }))).toEqual([]);
     const seen = listed(read, ["notes/a.md", "notes/b.md", "notes/c.md"]);
     expect(changesSince(seen, snap({ ...at, "notes/c.md": "c" }))).toEqual([]);
+  });
+
+  test("a new note is its title and first sentence; the title alone where that does not fit", () => {
+    const changes = changesSince(
+      read,
+      snap({
+        ...at,
+        "notes/c.md": "# Plan\n\n- Leave on **Friday**. Then the rest.\n- More",
+        "notes/d.md": "# Bare",
+      }),
+    );
+    expect(changesText(changes, 1_000)).toBe(
+      "notes/c.md is new: Plan — Leave on Friday.\nnotes/d.md is new: Bare",
+    );
+    expect(changesText(changes, 14)).toBe(
+      "notes/c.md is new: Plan\nnotes/d.md is new: Bare",
+    );
   });
 
   test("the text says which note each line is of, and never cuts one", () => {
@@ -155,6 +179,7 @@ async function rig() {
   };
   return { own, shared, list, host, boot };
 }
+type Boot = ReturnType<Awaited<ReturnType<typeof rig>>["boot"]>;
 const openingOf = (r: Awaited<ReturnType<typeof rig>>, i = 0) =>
   JSON.stringify(r.host.opens[i]?.opening);
 
@@ -254,7 +279,60 @@ describe("more spaces", () => {
     // Once is enough, until it changes again.
     expect(await say()).toBe("hi");
     await r.shared.write("notes/new.md", "# New\nx", by("x"));
-    expect(await say()).toContain("notes/new.md is new: New");
+    expect(await say()).toContain("notes/new.md is new: New — x");
+  });
+
+  test("a note made in a space the session has touched is told, whatever it did there", async () => {
+    const at = { key: "notes/plan.md", space: "trip" };
+    const none = { key: "MEMORY.md", space: "trip" };
+    const ways: Record<string, (b: Boot) => Promise<unknown>> = {
+      "a list": (b) => b.call("list", { space: "trip" }),
+      "a search": (b) => b.call("search", { q: "nothing", space: "trip" }),
+      "a note that is not there": (b) => b.call("read", at),
+      "the host's own read of one": (b) => b.spaces.read("trip", at.key),
+      "an edit of a note it did not read": (b) =>
+        b.call("edit", { ...none, old: "ann", new: "bob" }),
+      "an edit that fails": (b) =>
+        b.call("edit", { ...none, old: "zed", new: "bob" }),
+      "a write that fails": (b) =>
+        b.call("write", { ...none, content: "x", version: 9 }),
+    };
+    for (const [how, touch] of Object.entries(ways)) {
+      const r = await rig();
+      const b = r.boot();
+      await b.say();
+      await touch(b);
+      expect([how, await b.say()]).toEqual([how, "hi"]);
+      await r.shared.write(
+        at.key,
+        "# Plan\nLeave on Friday. Pack light.\n- the third line",
+        by("x"),
+      );
+      const told = await b.say();
+      expect([how, told]).toEqual([
+        how,
+        expect.stringContaining(
+          "notes/plan.md is new: Plan — Leave on Friday.",
+        ),
+      ]);
+      expect(told).not.toContain("Pack light");
+      expect(told).not.toContain("third line");
+      // Once; and read, it is a note as any other.
+      expect(await b.say()).toBe("hi");
+      await b.call("read", at);
+      await r.shared.write(at.key, "# Plan\nLeave on Monday.", by("x"));
+      expect(await b.say()).toContain("notes/plan.md now: Leave on Monday.");
+    }
+  });
+
+  test("a session that has touched no space is told of none, nor of its own new note", async () => {
+    const r = await rig();
+    const { call, say } = r.boot();
+    await say();
+    await r.shared.write("notes/a.md", "# A", by("x"));
+    expect(await say()).toBe("hi");
+    await call("write", { key: "notes/b.md", content: "# B", space: "trip" });
+    expect(await say()).toBe("hi");
   });
 
   test("it is told again after a compaction and after a restart, and not in a new session", async () => {

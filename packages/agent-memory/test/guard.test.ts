@@ -39,6 +39,31 @@ describe("guard", () => {
     if (!r.ok) expect(r.violations[0]).toMatchObject({ kind: "mass_delete" });
   });
 
+  test("a person's own write may remove as much as they like; what is not theirs may not", () => {
+    const at = {
+      before: snap({ "notes/a.md": facts(10), "notes/b.md": facts(10, "b") }),
+      after: snap({ "notes/a.md": "- 只剩一条" }),
+      meta: new Map(),
+      policy,
+    };
+    expect(guard({ ...at, mode: "turn", by: "owner" })).toEqual({ ok: true });
+    for (const kind of ["turn", "job", "system"] as const)
+      expect(guard({ ...at, mode: "turn", by: kind })).toMatchObject({
+        violations: [{ kind: "mass_delete" }],
+      });
+    // An upkeep job is one, whoever it is said to be for.
+    expect(guard({ ...at, mode: "job", by: "owner" }).ok).toBe(false);
+    // The rest of the guard is there for them too.
+    expect(
+      guard({
+        ...at,
+        after: snap({ "notes/a.txt": "x" }),
+        mode: "turn",
+        by: "owner",
+      }),
+    ).toMatchObject({ violations: [{ kind: "extension" }] });
+  });
+
   test("exactly the threshold passes, and moving content between notes is not deletion", () => {
     const lines = facts(10).split("\n");
     const before = snap({ "notes/a.md": lines.join("\n") });

@@ -11,6 +11,8 @@
  *   Notes the policy names (`massDeleteExempt`) are left out of it on both
  *   sides: they may be written over whole, they make no room for deletions in
  *   the others, and a line moved into one has left the notes that count.
+ *   A person's own write (`by: "owner"`) is not measured: the limit is there
+ *   for what goes wrong when nobody looks.
  * - `owner_lines`: a write that is not a person's own (`by`: a turn's, a job's
  *   or the system's) changed a line a person wrote, or took it out of the note
  *   they wrote it in. Only their own may,
@@ -29,7 +31,7 @@ import { type Attribution, type LineMeta, ownersLine } from "./lineage.ts";
 import { occurrences, type Snapshot, similarity } from "./lines.ts";
 
 export interface GuardPolicy {
-  /** Share of content characters one write may remove (0.3 = 30%). */
+  /** Share of content characters one write may remove (0.3 = 30%). A person's own write (`by: "owner"`) may remove any. */
   massDeleteRatio: number;
   /** Below this many content characters the ratio is not applied (a near-empty memory). */
   massDeleteMinChars: number;
@@ -82,7 +84,7 @@ export interface GuardInput {
   before: Snapshot;
   after: Snapshot;
   mode: "turn" | "job";
-  /** What performs the write (`Attribution.kind`): a person's own (`owner`) may change their lines. Default: `mode`. */
+  /** What performs the write (`Attribution.kind`): a person's own (`owner`) may change their lines, and remove as much as they like. Default: `mode`. */
   by?: Attribution["kind"];
   /** Metadata describing `before`; only consulted for authorship. */
   meta: ReadonlyMap<string, LineMeta>;
@@ -100,6 +102,7 @@ export function guard({
   policy = defaultGuardPolicy,
 }: GuardInput): GuardResult {
   const violations: Violation[] = [];
+  const persons = mode !== "job" && by === "owner";
 
   const badExt = [...after.keys()]
     .filter((p) => !before.has(p) || before.get(p) !== after.get(p))
@@ -146,6 +149,7 @@ export function guard({
       removed += chars;
   }
   if (
+    !persons &&
     total >= policy.massDeleteMinChars &&
     removed / total > policy.massDeleteRatio
   ) {
@@ -156,7 +160,7 @@ export function guard({
       ratio: removed / total,
     });
   }
-  if (mode === "job" || by !== "owner") {
+  if (!persons) {
     const lines = ownersChanged(
       beforeOcc,
       afterOcc,

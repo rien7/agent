@@ -244,6 +244,82 @@ describe("domains", () => {
     await silent.agent.close();
   });
 
+  test("a set's instructions are given with its domain, and are not in the opening", async () => {
+    let how: string | undefined = "Ask for one page.";
+    let refresh = async () => {};
+    const r = await rig([
+      {
+        name: "mail",
+        setup: (ctx) => {
+          refresh = async () => ctx.toolsChanged();
+          return {
+            tools: [
+              set([tool("mail_list")], { instructions: "List first. Always." }),
+              set([tool("mail_send")], { instructions: () => how }),
+              // Without tools: no domain comes of it.
+              set([], { domain: { name: "none" }, instructions: "NONE" }),
+              set([tool("carried")], {
+                exposure: "always",
+                instructions: "CARRIED",
+              }),
+            ],
+          };
+        },
+      },
+    ]);
+    await r.turn();
+    expect(r.opening()).toContain("- mail (2 tools): List first.");
+    for (const no of ["Always.", "one page", "NONE", "CARRIED"])
+      expect(r.opening()).not.toContain(no);
+    const opened = async () =>
+      (await r.conv().call("domain_open", { name: "mail" })).result;
+    expect(await opened()).toMatchObject({
+      value: { instructions: "List first. Always.\n\nAsk for one page." },
+    });
+    how = undefined;
+    await refresh();
+    expect(await opened()).toMatchObject({
+      value: { instructions: "List first. Always." },
+    });
+    await r.agent.close();
+  });
+
+  test("an MCP server's instructions: in the opening when its tools are, else with its domain", async () => {
+    const server = (name: string, instructions: string) => ({
+      name,
+      command: process.execPath,
+      args: [join(import.meta.dir, "fixtures", "mcp-server.ts")],
+      env: { INSTRUCTIONS: instructions },
+    });
+    const long = `Found first. ${"z".repeat(3_000)}`;
+    const r = await rig([
+      mcpPlugin(
+        "two",
+        [server("near", "NEAR HOW. MORE"), server("far", long)],
+        { policy: { servers: { far: { exposure: "discover" } } } },
+      ),
+      // Its tools are all left out: there is no domain to say it with.
+      mcpPlugin("bare", [server("b", "BARE HOW. MORE")], {
+        policy: {
+          allServers: { exposure: "discover", tools: { only: ["no-such"] } },
+        },
+      }),
+    ]);
+    await r.turn();
+    expect(r.opening()).toContain("NEAR HOW. MORE");
+    expect(r.opening()).toContain("BARE HOW. MORE");
+    expect(r.opening()).not.toContain("zzz");
+    expect(r.agent.domains()).toEqual([
+      { name: "two/far", about: "Found first.", tools: 4 },
+    ]);
+    const { result } = await r.conv().call("domain_open", { name: "two/far" });
+    const { instructions } = (result as { value: { instructions: string } })
+      .value;
+    expect(instructions).toStartWith("Found first. zzz");
+    expect(instructions).toHaveLength(2_000);
+    await r.agent.close();
+  });
+
   test("a plugin's one MCP server is its domain; of several, each is one", async () => {
     const server = (name: string) => ({
       name,
