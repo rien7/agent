@@ -13,8 +13,9 @@
  *   The ask mentions the requester, so the reply to it wakes it where it was
  *   asked in its own stream; asked elsewhere, it is told in its own stream.
  *   It calls again: the decision is read from the record then, once. "Always"
- *   grants the tool to the principal (not for `everyTime` holds), as it is
- *   answered: a record of who gave it, when and on which ask (`grants`),
+ *   grants the tool to the principal, as it is answered (not for `everyTime`
+ *   holds; for what an `onlyFor` hold names, with that alone): a record of who
+ *   gave it, when and on which ask (`grants`),
  *   which can be taken back (`revoke`).
  * - A hold with `apply: "on_answer"` needs no second call: the held call is
  *   kept with its ask, and an allowing answer has the agent run it (`applies`)
@@ -149,6 +150,8 @@ export interface ApprovalText {
   /** In the requester's stream: what it asked for was refused and its work there stopped. */
   stopped(title: string): string;
   options: ApprovalOptionText;
+  /** `options.always` where a lasting grant is limited (`request.onlyFor`), by the name of what it is limited to, else its id. */
+  alwaysFor(name: string): string;
 }
 
 /** The ids of what a form's asks offer beside a field's own options (which are numbered). */
@@ -220,6 +223,7 @@ export const defaultApprovalText: ApprovalText = {
     deny: "Deny",
     stop: "Deny and stop",
   },
+  alwaysFor: (name) => `Always allow for ${name}`,
 };
 
 export interface InboxApproveOptions {
@@ -248,8 +252,10 @@ export interface InboxApproveOptions {
 export interface LastingGrant {
   /** Whom it is given to: the request's `principal`, else the agent. */
   principal: string;
-  /** `tool:<name>`, or `runtime:<tool, else kind of request>` for a runtime's own requests. */
+  /** `tool:<name>`, `tool:<name>@<onlyFor>` where it is limited, or `runtime:<tool, else kind of request>` for a runtime's own requests. */
   what: string;
+  /** What it is limited to (a mount point's id, say). Absent: the tool, whatever a call is for. */
+  onlyFor?: string;
   /** Who gave it. This and what follows are absent for one stored before they were kept. */
   by?: string;
   /** When it was answered (epoch milliseconds). */
@@ -289,7 +295,7 @@ interface Posted {
 }
 
 /** What a lasting grant is for. */
-type Granted = Pick<LastingGrant, "principal" | "what">;
+type Granted = Pick<LastingGrant, "principal" | "what" | "onlyFor">;
 
 type ToApply = NonNullable<HeldAsk["apply"]>;
 
@@ -356,7 +362,10 @@ function hashBefore(s: string): string {
 const single = (...names: string[]) => names.every((n) => !/[%|]/.test(n));
 
 const isGranted = (v: unknown): v is Granted =>
-  isObject(v) && isString(v.principal) && isString(v.what);
+  isObject(v) &&
+  isString(v.principal) &&
+  isString(v.what) &&
+  (v.onlyFor === undefined || isString(v.onlyFor));
 
 const isApply = (v: unknown): v is ToApply =>
   isObject(v) &&
@@ -403,7 +412,10 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
   // Each name is a segment, so a key says one thing: what is granted to one
   // principal for one tool is nobody else's and nothing else's.
   const keyOf = (...names: string[]) => names.map(keySegment).join("|");
-  /** What a call is of: for a mount point, by its id and not by the name the input has. */
+  /** What a call is of. One that is held for something alone is another call than the same for something else. */
+  const callOf = (r: ToolRequest) =>
+    r.onlyFor ? stable([r.onlyFor.id, null, inputOf(r)]) : inputOf(r);
+  /** Its input: for a mount point, by its id and not by the name the input has. */
   const inputOf = (r: ToolRequest) => {
     const { mount } = r.turn;
     const { input } = r.call;
@@ -416,14 +428,14 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
   };
   /** `held|<principal>|<tool>|<input>`; one run on the answer is that agent's alone: `apply|<agent>|<principal>|<tool>|<input>`. */
   const heldKey = (r: ToolRequest) => {
-    const of = [r.principal ?? r.agent, r.tool.name, digest(inputOf(r))];
+    const of = [r.principal ?? r.agent, r.tool.name, digest(callOf(r))];
     return r.apply ? keyOf("apply", r.agent, ...of) : keyOf("held", ...of);
   };
   /** The same as an earlier version wrote it, names as they are; null: it may be another's as well. */
   const heldKeyBefore = (r: ToolRequest) => {
     const names = [r.principal ?? r.agent, r.tool.name, r.agent];
-    // It had none for a mount point.
-    return r.turn.mount === undefined && single(...names)
+    // It had none for a mount point, nor one that is limited.
+    return r.turn.mount === undefined && !r.onlyFor && single(...names)
       ? `held|${names[0]}|${names[1]}|${hashBefore(stable(r.call.input))}${r.apply ? `|${r.agent}` : ""}`
       : null;
   };
@@ -458,7 +470,9 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
   const revokedKeyBefore = (g: Granted) => `revoked|${g.principal}|${g.what}`;
   const toolGrant = (r: ToolRequest): Granted => ({
     principal: r.principal ?? r.agent,
-    what: `tool:${r.tool.name}`,
+    // No tool's name has an `@`, so this is no other tool's.
+    what: `tool:${r.tool.name}${r.onlyFor ? `@${r.onlyFor.id}` : ""}`,
+    ...(r.onlyFor ? { onlyFor: r.onlyFor.id } : {}),
   });
   /**
    * The grant that stands, and under which key. It says itself whose it is;
@@ -511,6 +525,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
       const grant: LastingGrant = {
         principal: g.principal,
         what: g.what,
+        ...(g.onlyFor === undefined ? {} : { onlyFor: g.onlyFor }),
         by: d.by,
         at: Date.parse(d.at),
         ask: { id: ask.id, stream: ask.stream, seq: ask.seq },
@@ -664,7 +679,14 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     input?: string,
   ): Pick<AskData, "title" | "options"> => {
     const own = text.ask?.(r, input);
-    const names = { ...text.options };
+    const general = { ...text.options };
+    const limit = r.kind === "tool" ? r.onlyFor : undefined;
+    if (limit) {
+      general.always = text.alwaysFor(limit.name ?? limit.id).trim();
+      if (!general.always || ambiguous(choices(general, true, true)))
+        general.always = defaultApprovalText.alwaysFor(limit.id);
+    }
+    const names = { ...general };
     for (const k of ["once", "always", "deny", "stop"] as const) {
       const name = own?.options?.[k]?.trim();
       if (name) names[k] = name;
@@ -676,7 +698,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
       // An answer is read by name or id: one that says two things could allow
       // what was refused. Also of an option this ask does not have.
       options: choices(
-        ambiguous(choices(names, true, true)) ? text.options : names,
+        ambiguous(choices(names, true, true)) ? general : names,
         lasting,
         stoppable(r),
       ),

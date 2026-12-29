@@ -40,6 +40,8 @@ export type Ask<S> = (request: {
   details?: unknown;
   /** No lasting grant answers it. */
   everyTime?: true;
+  /** A lasting grant is for the tool with this alone (`Verdict`), and only one for it answers this. */
+  onlyFor?: string;
   /** The hold wants the call run on an allowing answer. */
   apply?: ApplyHold;
   /** Another policy's hold on this very call was asked just before, and allowed. */
@@ -247,7 +249,7 @@ export async function invoke<S>(
           scope,
           reason: hold.reason,
           ...(hold.details === undefined ? {} : { details: hold.details }),
-          ...(hold.everyTime ? { everyTime: true as const } : {}),
+          ...lasting(hold),
           ...(hold.apply ? { apply: hold.apply } : {}),
           ...(i > 0 ? { further: true as const } : {}),
           signal,
@@ -315,5 +317,13 @@ export async function invoke<S>(
     }
   }
 }
+
+/** What a lasting grant may do for a hold. One that is limited, and does not say to what, has none. */
+const lasting = (hold: Hold): { everyTime?: true; onlyFor?: string } =>
+  hold.everyTime || ("onlyFor" in hold && !hold.onlyFor)
+    ? { everyTime: true }
+    : hold.onlyFor
+      ? { onlyFor: hold.onlyFor }
+      : {};
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));

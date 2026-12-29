@@ -35,6 +35,13 @@ export type Verdict =
         details?: unknown;
         /** Ask every time: no lasting grant answers it. */
         everyTime?: boolean;
+        /**
+         * A lasting grant is for this tool with this alone: an id of what the
+         * policy knows the call to be for (from its scope, say). One for
+         * another, or for the tool everywhere, does not answer it. Null (the
+         * call is for none): ask every time.
+         */
+        onlyFor?: string | null;
         apply?: ApplyHold;
       };
     };
@@ -91,6 +98,8 @@ export function holdWhen<S>(options: {
   reason: string;
   /** Ask every time: no lasting grant answers it. */
   everyTime?: boolean;
+  /** What a lasting grant is limited to, by the call's scope. Nothing: ask every time. */
+  onlyFor?: (scope: S, call: CallInfo) => string | null | undefined;
   /** Run the call once it is allowed, instead of having the agent call again. */
   apply?: ApplyHold;
 }): ToolPolicy<S> {
@@ -102,6 +111,9 @@ export function holdWhen<S>(options: {
             hold: {
               reason: options.reason,
               ...(options.everyTime ? { everyTime: true } : {}),
+              ...(options.onlyFor
+                ? { onlyFor: options.onlyFor(scope, call) ?? null }
+                : {}),
               ...(options.apply ? { apply: options.apply } : {}),
             },
           }

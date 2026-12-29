@@ -556,6 +556,7 @@ describe("policies and approvals by mount point", () => {
       point("1", ["notes"], { name: "kitchen" }),
       point("2", ["notes"], { name: "garden" }),
     ],
+    onlyThere = false,
   ) => {
     const { plugin, data } = notes();
     const inbox = createInbox({ store: createMemoryStore() });
@@ -584,6 +585,7 @@ describe("policies and approvals by mount point", () => {
             match: (t) => t.effect === "write",
             reason: "it writes",
             ...(apply ? { apply: "on_answer" as const } : {}),
+            ...(onlyThere ? { onlyFor: (t: TurnScope) => t.mount } : {}),
           }),
         ],
         onEvent: (e) => {
@@ -633,6 +635,38 @@ describe("policies and approvals by mount point", () => {
     ).toMatchObject({ error: { code: "held" } });
     r.points[1] = point("2", ["notes"], { name: "garden" });
     expect(await r.call("note_add", input)).toMatchObject({ ok: true });
+    await r.close();
+  });
+
+  test("a lasting grant can be for one mount point, under any name it gets", async () => {
+    const r = await ask(
+      false,
+      [
+        point("2", ["notes"], { name: "garden" }),
+        point("3", ["notes"], { name: "attic" }),
+      ],
+      true,
+    );
+    const held = { error: { code: "held" } };
+    expect(
+      await r.call("note_add", { mount: "garden", text: "x" }),
+    ).toMatchObject(held);
+    expect((await r.answer("always")).options).toContainEqual({
+      id: "always",
+      label: "Always allow for garden",
+      lasting: true,
+    });
+    await r.end();
+    await until(() => r.agent.run.current()?.state === "active", "woken");
+    // The two change names: it goes by the id.
+    r.points[0] = point("2", ["notes"], { name: "attic" });
+    r.points[1] = point("3", ["notes"], { name: "garden" });
+    expect(
+      await r.call("note_add", { mount: "attic", text: "y" }),
+    ).toMatchObject({ ok: true });
+    expect(
+      await r.call("note_add", { mount: "garden", text: "y" }),
+    ).toMatchObject(held);
     await r.close();
   });
 

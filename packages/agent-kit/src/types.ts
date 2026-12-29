@@ -388,6 +388,12 @@ export type ApprovalRequest = ApprovalRouting &
         details?: unknown;
         /** No lasting grant answers it. */
         everyTime?: true;
+        /**
+         * What a lasting grant is limited to (a policy's `hold.onlyFor`): one
+         * given now is for this tool with this alone, and only such a one
+         * answers it. `name`: what a mount point is called now.
+         */
+        onlyFor?: { id: string; name?: string };
         /** To be run on an allowing answer (`Approve.applies`): keep it with the ask. */
         apply?: HeldCall;
         /** Another policy's hold on this very call was asked just before, and allowed. */

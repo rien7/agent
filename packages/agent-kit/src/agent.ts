@@ -805,6 +805,16 @@ export async function assemble(
             reason: r.reason,
             ...(r.details === undefined ? {} : { details: r.details }),
             ...(r.everyTime ? { everyTime: true as const } : {}),
+            ...(r.onlyFor === undefined
+              ? {}
+              : {
+                  onlyFor: {
+                    id: r.onlyFor,
+                    ...(mounts && r.onlyFor === r.scope.mount
+                      ? { name: mounts.name(r.onlyFor) }
+                      : {}),
+                  },
+                }),
             ...(r.further ? { further: true as const } : {}),
             ...(r.apply && unapply && carried.has(r.tool) && keepable(r)
               ? {
