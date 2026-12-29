@@ -1,21 +1,24 @@
 import { Database } from "bun:sqlite";
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import {
   mkdir,
   mkdtemp,
+  open as openFile,
   readdir,
   readFile,
   rm,
+  stat,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import type { Attribution } from "../src/core/index.ts";
 import {
   createFsStore,
   type ExternalChange,
   type FsStoreOptions,
+  type HistoryProblem,
 } from "../src/store/fs-store.ts";
 import { createMemoryStore } from "../src/store/memory-store.ts";
 import { createPgStore } from "../src/store/pg-store.ts";
@@ -298,6 +301,147 @@ describe("fs store", () => {
     expect(h[2]?.at).toBe("2020-01-01T00:00:00.000Z");
     expect(h[2]?.attribution.at).toBe("2020-01-01T00:00:00.000Z");
     expect(seen.map((c) => c.content)).toEqual(["1", "2", "3", null]);
+  });
+
+  /** The history file of `a.md`, changed as a crash or a disk might. */
+  const damage = async (
+    o: Awaited<ReturnType<typeof open>>,
+    change: (lines: string[]) => string,
+  ) => {
+    const path = join(o.stateDir, "history", "a.md.jsonl");
+    const lines = (await readFile(path, "utf8")).trimEnd().split("\n");
+    await writeFile(path, change(lines));
+    return path;
+  };
+
+  test("a torn last line is skipped and told once; the next revision is a line of its own", async () => {
+    const problems: HistoryProblem[] = [];
+    const o = await open({
+      onProblem: (p) => {
+        problems.push(p);
+        throw new Error("a reporter that fails changes nothing");
+      },
+    });
+    for (const text of ["1", "2", "3"]) await o.put("a.md", text);
+    const path = await damage(o, (l) => l.join("\n").slice(0, -20));
+    expect(await o.versions("a.md")).toEqual([2, 1]);
+    expect(await o.versions("a.md")).toEqual([2, 1]);
+    const problem = { key: "a.md", path, line: 3, reason: "unparsable" };
+    expect(problems).toEqual([problem as HistoryProblem]);
+    // Nothing else of the document is touched.
+    expect(await o.s.read("a.md")).toMatchObject({ version: 3, content: "3" });
+    await o.put("a.md", "4");
+    expect(await o.versions("a.md")).toEqual([4, 2, 1]);
+    expect(problems.length).toBe(1);
+    // A store opened later says so again, and one without a listener reads on.
+    expect(await o.versions("a.md", o.reopen())).toEqual([4, 2, 1]);
+    expect(problems.length).toBe(2);
+    const quiet = createFsStore({ root: o.root, stateDir: o.stateDir });
+    expect(await o.versions("a.md", quiet)).toEqual([4, 2, 1]);
+  });
+
+  test("a line is a revision only with everything one has", async () => {
+    const problems: HistoryProblem[] = [];
+    const o = await open({ onProblem: (p) => problems.push(p) });
+    await o.put("a.md", "1");
+    const lines = (l: string) => {
+      const whole = JSON.parse(l);
+      return Object.keys(whole).map((k) =>
+        JSON.stringify({ ...whole, version: 2, [k]: undefined }),
+      );
+    };
+    await damage(o, (l) => `${[...l, ...lines(l[0] as string)].join("\n")}\n`);
+    expect(await o.versions("a.md")).toEqual([1]);
+    expect(problems.map((p) => p.reason)).toEqual(
+      Array(5).fill("not_a_revision"),
+    );
+  });
+
+  test("a whole last line without its end is still a revision", async () => {
+    const problems: HistoryProblem[] = [];
+    const o = await open({ onProblem: (p) => problems.push(p) });
+    for (const text of ["1", "2"]) await o.put("a.md", text);
+    await damage(o, (l) => l.join("\n"));
+    await o.put("a.md", "3");
+    expect(await o.versions("a.md")).toEqual([3, 2, 1]);
+    expect(problems).toEqual([]);
+  });
+
+  test("bad lines in the middle are skipped; a history with limits drops them when it is written", async () => {
+    const problems: HistoryProblem[] = [];
+    const o = await open({ onProblem: (p) => problems.push(p) });
+    for (const text of ["1", "2", "3", "4"]) await o.put("a.md", text);
+    const path = await damage(
+      o,
+      (l) =>
+        `${l[0]}\n${"\0".repeat(30)}\n${l[2]}\nnull\n{"key":"a.md","version":9}\n${l[3]}\n`,
+    );
+    expect(await o.versions("a.md")).toEqual([4, 3, 1]);
+    expect(problems.map((p) => [p.line, p.reason])).toEqual([
+      [2, "unparsable"],
+      [4, "not_a_revision"],
+      [5, "not_a_revision"],
+    ]);
+    const limited = o.reopen({ history: { versions: 3 } });
+    // The daily look and a write both read past them.
+    await limited.list();
+    const r = await limited.write({
+      key: "a.md",
+      content: "5",
+      base: 4,
+      attribution: by("w5"),
+    });
+    expect(r.ok).toBe(true);
+    expect(await o.versions("a.md", limited)).toEqual([5, 4, 3]);
+    expect((await readFile(path, "utf8")).split("\n").length).toBe(4);
+  });
+
+  test("content is synced before it takes its name, and the directory after", async () => {
+    const o = await open();
+    await o.put("a.md", "1");
+    const ino = async (path: string) =>
+      (await stat(path).catch(() => null))?.ino;
+    const probe = await openFile(o.d, "r");
+    const proto = Object.getPrototypeOf(probe) as typeof probe;
+    await probe.close();
+    const real = proto.sync;
+    const note = join(o.root, "notes", "b.md");
+    const synced: number[] = [];
+    /** What the note's name pointed to when its content was synced. */
+    const named: unknown[] = [];
+    let fail = false;
+    const spy = spyOn(proto, "sync").mockImplementation(async function (
+      this: typeof probe,
+    ) {
+      const s = await this.stat();
+      if (s.isDirectory() && fail) throw new Error("cannot sync a directory");
+      if (s.isFile()) named.push((await ino(note)) === s.ino);
+      synced.push(s.ino);
+      await real.call(this);
+    });
+    try {
+      await o.put("notes/b.md", "new");
+      expect(named.every((x) => x === false)).toBe(true);
+      const at = synced.indexOf((await ino(note)) as number);
+      expect(at).toBeGreaterThanOrEqual(0);
+      // Its directory, and the one that directory was made in.
+      expect(synced.slice(at + 1, at + 3)).toEqual([
+        (await ino(dirname(note))) as number,
+        (await ino(o.root)) as number,
+      ]);
+      // Every file of the store: history and index too.
+      for (const file of ["index.json", "history/notes%2Fb.md.jsonl"])
+        expect(synced).toContain((await ino(join(o.stateDir, file))) as number);
+      synced.length = 0;
+      await o.put("notes/b.md", null);
+      expect(synced[0]).toBe((await ino(dirname(note))) as number);
+      // Where a directory cannot be synced, writes go on.
+      fail = true;
+      await o.put("notes/b.md", "again");
+      expect((await o.s.read("notes/b.md"))?.content).toBe("again");
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   test("keys cannot escape the root", async () => {

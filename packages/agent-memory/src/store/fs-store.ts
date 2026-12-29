@@ -8,18 +8,15 @@
  * what `external` says (else `externalAuthor`). One process per directory: there is no cross-process
  * lock, and no `commit` (callers fall back to ordered writes).
  *
+ * A write is on disk, whole, before it is answered, as far as the file system
+ * lets a program ask for that. A line of history that cannot be read is
+ * skipped and told (`onProblem`); the rest stays readable.
+ *
  * Node / Bun only (node:fs).
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import {
-  mkdir,
-  readdir,
-  readFile,
-  rename,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
 import { validKey } from "../core/keys.ts";
 import type { Attribution, Author, LineMeta } from "../core/lineage.ts";
@@ -49,6 +46,18 @@ export interface ExternalChange {
 /** Who made an external change, and when if that is known (default: now, when the store finds it). */
 export type ExternalSource = Omit<Attribution, "at"> & { at?: string };
 
+/** A line of a document's history that could not be read, and was skipped. */
+export interface HistoryProblem {
+  /** The document's. */
+  key: string;
+  /** The history file. */
+  path: string;
+  /** From 1. */
+  line: number;
+  /** `unparsable`: not JSON (a torn write, say); `not_a_revision`: JSON of something else. */
+  reason: "unparsable" | "not_a_revision";
+}
+
 export interface FsStoreOptions {
   root: string;
   stateDir: string;
@@ -69,6 +78,12 @@ export interface FsStoreOptions {
    * memoryDefaults.fsStore.history (everything).
    */
   history?: HistoryLimits;
+  /**
+   * Hears of each unreadable line of history once, when it is come across.
+   * It stays in the file unless `history` has limits: then the next write
+   * that trims the file leaves it out. It must not call the store.
+   */
+  onProblem?: (problem: HistoryProblem) => void;
   /** Which files under root are documents. Default: every file. */
   include?: (key: string) => boolean;
   clock?: () => Date;
@@ -115,18 +130,62 @@ async function readText(path: string): Promise<string | null> {
   }
 }
 
-async function atomicWrite(path: string, text: string): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
-  // A name of its own: one made from the file's could be too long.
-  const tmp = join(dirname(path), `.${randomUUID()}.tmp`);
+/** Puts a directory's entries on disk. Best effort: not every system can. */
+async function syncDir(dir: string): Promise<void> {
   try {
-    await writeFile(tmp, text, "utf8");
+    const d = await open(dir, "r");
+    try {
+      await d.sync();
+    } finally {
+      await d.close();
+    }
+  } catch {
+    // The entry is there; only a crash of the whole system could undo it.
+  }
+}
+
+/**
+ * Replaces a file whole. Its content is on disk before its name points to it:
+ * otherwise a crash could leave the name with a part of the content.
+ */
+async function atomicWrite(path: string, text: string): Promise<void> {
+  const dir = dirname(path);
+  const made = await mkdir(dir, { recursive: true });
+  // A name of its own: one made from the file's could be too long.
+  const tmp = join(dir, `.${randomUUID()}.tmp`);
+  try {
+    const file = await open(tmp, "w");
+    try {
+      await file.writeFile(text, "utf8");
+      await file.sync();
+    } finally {
+      await file.close();
+    }
     await rename(tmp, path);
   } catch (err) {
     await rm(tmp, { force: true });
     throw err;
   }
+  await syncDir(dir);
+  // Directories made for it are entries of the ones above.
+  if (made)
+    for (let d = dir; d.length >= made.length; d = dirname(d))
+      await syncDir(dirname(d));
 }
+
+const isRevision = (v: unknown): v is StoredRevision => {
+  const r = v as Partial<StoredRevision> | null;
+  return (
+    typeof r === "object" &&
+    r !== null &&
+    typeof r.key === "string" &&
+    typeof r.version === "number" &&
+    typeof r.at === "string" &&
+    typeof r.attribution === "object" &&
+    r.attribution !== null &&
+    (r.content === null || typeof r.content === "string")
+  );
+};
 
 async function walk(root: string, dir = root): Promise<string[]> {
   let entries: import("node:fs").Dirent[];
@@ -177,11 +236,37 @@ export function createFsStore(options: FsStoreOptions): MemoryStore {
   const saveIndex = (index: Index) =>
     atomicWrite(indexPath, JSON.stringify(index));
 
-  const parse = (text: string) =>
-    text
-      .split("\n")
-      .filter((l) => l !== "")
-      .map((l) => JSON.parse(l) as StoredRevision);
+  const told = new Set<string>();
+  const tell = (problem: HistoryProblem, text: string) => {
+    const digest = createHash("sha256").update(text).digest("hex");
+    const id = `${problem.path}:${problem.line}:${digest}`;
+    if (told.has(id)) return;
+    told.add(id);
+    try {
+      options.onProblem?.(problem);
+    } catch {
+      // Reporting does not change what is read.
+    }
+  };
+  /** The revisions in a key's history file; a line that is none is told and skipped. */
+  const parse = (key: string, text: string) => {
+    const out: StoredRevision[] = [];
+    for (const [n, l] of text.split("\n").entries()) {
+      if (l === "") continue;
+      const bad = (reason: HistoryProblem["reason"]) =>
+        tell({ key, path: historyPath(key), line: n + 1, reason }, l);
+      let v: unknown;
+      try {
+        v = JSON.parse(l);
+      } catch {
+        bad("unparsable");
+        continue;
+      }
+      if (isRevision(v)) out.push(v);
+      else bad("not_a_revision");
+    }
+    return out;
+  };
   const keep = (all: readonly StoredRevision[]) =>
     retained(all, limits, clock(), (r) => r.savedAt ?? r.at);
   const render = (all: readonly StoredRevision[]) =>
@@ -193,8 +278,9 @@ export function createFsStore(options: FsStoreOptions): MemoryStore {
     await atomicWrite(
       path,
       limited
-        ? render(keep([...parse(prev), rev]))
-        : `${prev}${JSON.stringify(rev)}\n`,
+        ? render(keep([...parse(rev.key, prev), rev]))
+        : // A torn last line has no end: what follows it is a line of its own.
+          `${prev}${prev === "" || prev.endsWith("\n") ? "" : "\n"}${JSON.stringify(rev)}\n`,
     );
   };
 
@@ -204,7 +290,7 @@ export function createFsStore(options: FsStoreOptions): MemoryStore {
     const now = clock().getTime();
     if (!limited || (swept !== null && now - swept < SWEEP_MS)) return;
     for (const key of Object.keys(index.docs)) {
-      const all = parse((await readText(historyPath(key))) ?? "");
+      const all = parse(key, (await readText(historyPath(key))) ?? "");
       const kept = keep(all);
       if (kept.length < all.length)
         await atomicWrite(historyPath(key), render(kept));
@@ -344,8 +430,10 @@ export function createFsStore(options: FsStoreOptions): MemoryStore {
             detail: `nothing to delete at ${op.key}`,
           };
         }
-        if (op.content === null) await rm(join(root, op.key), { force: true });
-        else
+        if (op.content === null) {
+          await rm(join(root, op.key), { force: true });
+          await syncDir(dirname(join(root, op.key)));
+        } else
           try {
             await atomicWrite(join(root, op.key), op.content);
           } catch (err) {
@@ -370,7 +458,7 @@ export function createFsStore(options: FsStoreOptions): MemoryStore {
     history: (key, { limit }) =>
       serial(async () => {
         await reconcile();
-        return parse((await readText(historyPath(key))) ?? "")
+        return parse(key, (await readText(historyPath(key))) ?? "")
           .reverse()
           .slice(0, limit)
           .map(({ savedAt: _, ...revision }): Revision => revision);
