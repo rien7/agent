@@ -97,6 +97,8 @@ export const memoryDefaults = {
   apply: {
     /** Who is present: `turn` (the owner may ask for anything) or `job` (unattended). */
     mode: "turn",
+    /** Times a write is worked out again because another process wrote in between, before it is refused. */
+    attempts: 20,
   },
   /** `FileView.capture`. */
   capture: {

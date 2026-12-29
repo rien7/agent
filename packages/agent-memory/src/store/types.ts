@@ -62,8 +62,15 @@ export type WriteResult =
 
 export type CommitResult =
   | { ok: true; docs: DocInfo[] }
+  /** Something was written since `CommitOptions.revision`; nothing was applied. */
+  | { ok: false; reason: "stale" }
   | { ok: false; reason: "conflict"; key: string; current: DocInfo | null }
   | { ok: false; reason: "rejected"; detail: string };
+
+export interface CommitOptions {
+  /** Apply only if the store is still at this `revision()`; else `stale`, checked before any op. */
+  revision?: string;
+}
 
 export interface SearchHit {
   key: string;
@@ -93,11 +100,23 @@ export interface MemoryStore {
   read(key: string, signal?: AbortSignal): Promise<Doc | null>;
   write(op: WriteOp): Promise<WriteResult>;
 
-  /** Atomic: every op applies, or none does; line metadata, when given, is saved in the same unit. */
+  /**
+   * Atomic: every op applies, or none does; line metadata, when given, is
+   * saved in the same unit. No ops: the metadata alone.
+   */
   commit?(
     ops: readonly WriteOp[],
     meta?: readonly LineMeta[],
+    options?: CommitOptions,
   ): Promise<CommitResult>;
+  /**
+   * Where the store is: another value after every write of a document or of
+   * line metadata, by any process. A store that has it takes
+   * `CommitOptions.revision`. Line metadata is saved as a whole, worked out
+   * from what was read, so without this two processes that write at once can
+   * lose each other's.
+   */
+  revision?(signal?: AbortSignal): Promise<string>;
   /** Revisions of one key, newest first; a store may be told to let old ones go. */
   history?(
     key: string,

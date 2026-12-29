@@ -12,7 +12,7 @@ An LLM agent's context is finite and gets lost (sessions end, compact, switch mo
 2. **Metadata is kept by the system**, per line, beside the text (`LineMeta`): origin (which turn or job wrote it, on whose behalf), author, `derivedFrom`, event-time anchors (when the source message was sent, not when the note was saved), `confirmedAt`, verdict. It comes from the attribution every write carries, diffed by line identity.
 3. **Line identity** is the hash of normalised text (list markers, heading marks, emphasis, punctuation and whitespace removed). Whole-file rewrites and moves keep identities; a new line similar to a removed one records `derivedFrom`.
 4. **The agent edits freely**, through either access mode: a **file view** (the memory materialised as a directory, edited with the runtime's own file tools, captured at turn end) or a **tool view** (`memory_list/read/write/edit/delete/search`, `edit` being exact string replacement). Both go through one `apply`. Code guards the failure modes instead of prompt rules:
-   - one write removing more than **30%** of content characters (moves and edits excluded) is held;
+   - one write removing more than **30%** of content characters (moves and edits excluded) is held, except in notes the host names (`GuardPolicy.massDeleteExempt: ["notes/x.md"]`), which may be written over or deleted whole. The rest is measured as if those were not there: a large one makes no room for deletions in the others, and moving a line into one is deleting it. Nothing else is lifted for them (a person's lines stay);
    - **a line a person wrote stays as they wrote it**: a turn's or a job's write that rewords it, strikes it out, removes it, or takes it out of the note they wrote it in is refused, with the lines named (`owner_lines`; the tools fail `denied`). Only a write that is itself a person's (`Attribution.kind: "owner"`) may, so an agent that wants one changed asks, and the host makes the change in the person's name. It goes by who wrote the line, not where it is; order, list markers and indentation may change. `LineMeta.notes` has the notes a person wrote it in: a copy an agent made elsewhere is the agent's to remove. A person's line they took out themselves and an agent puts back is the agent's;
    - only keys of the layout (entry note, `notes/**.md`), file count and size quotas.
    Upkeep jobs run on a staged copy: verify + guard, then one commit, else nothing lands.
@@ -35,9 +35,9 @@ An LLM agent's context is finite and gets lost (sessions end, compact, switch mo
 
 ## Storage
 
-`MemoryStore` is a provider-independent contract in the spirit of oar: documents with versions, compare-and-swap writes that carry an attribution, soft deletion. Capabilities are expressed by presence (`commit`, `history`, `changes`, `search`, `meta`, `state`); callers read the member, never the backend's name. Revisions are the record stream; blame, line metadata and the catalog are projections over it. Every backend passes `@rien7/agent/memory/testkit`.
+`MemoryStore` is a provider-independent contract in the spirit of oar: documents with versions, compare-and-swap writes that carry an attribution, soft deletion. Capabilities are expressed by presence (`commit`, `revision`, `history`, `changes`, `search`, `meta`, `state`); callers read the member, never the backend's name. Revisions are the record stream; blame, line metadata and the catalog are projections over it. Every backend passes `@rien7/agent/memory/testkit`.
 
-| Backend | commit (atomic) | history | changes | search | meta | state |
+| Backend | commit (atomic) and revision | history | changes | search | meta | state |
 | --- | --- | --- | --- | --- | --- | --- |
 | `createMemoryStore` | yes | yes | yes | yes | yes | yes |
 | `createSqliteStore` (bun:sqlite or node:sqlite, injected) | yes (transaction) | yes | yes (seq cursor) | yes | yes | yes |
@@ -54,6 +54,13 @@ What `createFsStore` keeps beside the files:
 - **External edits** are attributed by `external({ key, content })` (the turn at work, an import's author and time), else to `externalAuthor`. It is asked when the store finds the change, so a host lists the store before a turn is over. A throw costs the attribution, not the revision.
 
 `openMemory({ store })` returns a `MemorySpace`: `apply` (guard → lineage → commit), `blame`, `catalog`, `findings`, and upkeep (`plan`, `stage` → `finish`, `fail`, `recover`, checkpoint kept in `state`). `memoryTools(space)` / `stageTools(stage)` are the tool view; `createFileView(space, dir)` (`/fs`) is the file view, where the store wins a conflict and the discarded local text is returned to the host.
+
+**Writers at once.** A write is based on the versions its caller read (`bases`; default: those there are when it is asked for). A note that has moved on since is a `conflict`, checked before the guard, and nothing of the write lands; different notes do not conflict. Line metadata is one set for the whole space, so no two writes may work it out from the same start:
+
+- In one process, writes to one store object take turns, through any number of `MemorySpace`s, tools, file views and jobs.
+- Across processes, a store with `revision()` refuses a commit worked out from what another has since changed (`stale`), and `apply` works it out again from what is there now, guard included: the caller sees only success, a conflict, or, after `memoryDefaults.apply.attempts` times, `rejected`. A store of a host's own with `commit` should have `revision` too (the testkit checks it); without it only the first point holds.
+- `createFsStore` has neither: one process, and one store object, per directory.
+- An upkeep job adds what it found of lines (`confirmedAt`, `verdict`) to the metadata of the moment it lands, so what others wrote in other notes while it ran keeps its own.
 
 ## More spaces
 

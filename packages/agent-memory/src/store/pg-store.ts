@@ -175,7 +175,16 @@ export async function createPgStore({
     };
   };
 
-  const saveMeta = async (tx: PgQueryable, all: readonly LineMeta[]) => {
+  /** `seq`: the sequence it moves to, for metadata alone moves the revision too. */
+  const saveMeta = async (
+    tx: PgQueryable,
+    all: readonly LineMeta[],
+    seq: number,
+  ) => {
+    await tx.query(`UPDATE ${t.seq} SET seq = $2 WHERE space = $1`, [
+      space,
+      seq,
+    ]);
     await tx.query(`DELETE FROM ${t.meta} WHERE space = $1`, [space]);
     if (all.length === 0) return;
     await tx.query(
@@ -212,12 +221,22 @@ export async function createPgStore({
         return bad ?? { ok: true, doc: await apply(tx, op, cur, seq + 1) };
       });
     },
-    async commit(ops, meta): Promise<CommitResult> {
+    async revision() {
+      const r = await rows<{ seq: number }>(
+        client,
+        `SELECT seq FROM ${t.seq} WHERE space = $1`,
+        [space],
+      );
+      return String(Number(r[0]?.seq ?? 0));
+    },
+    async commit(ops, meta, options): Promise<CommitResult> {
       const keys = new Set(ops.map((o) => o.key));
       if (keys.size !== ops.length)
         return { ok: false, reason: "rejected", detail: "duplicate key" };
       return client.transaction(async (tx): Promise<CommitResult> => {
         let seq = await lock(tx);
+        if (options?.revision !== undefined && options.revision !== String(seq))
+          return { ok: false, reason: "stale" };
         const curs: (DocRow | null)[] = [];
         for (const op of ops) {
           const { bad, cur } = await check(tx, op);
@@ -236,7 +255,7 @@ export async function createPgStore({
         const docs: DocInfo[] = [];
         for (const [i, op] of ops.entries())
           docs.push(await apply(tx, op, curs[i] ?? null, ++seq));
-        if (meta) await saveMeta(tx, meta);
+        if (meta) await saveMeta(tx, meta, ++seq);
         return { ok: true, docs };
       });
     },
@@ -307,7 +326,9 @@ export async function createPgStore({
         ).map((r) => JSON.parse(r.meta) as LineMeta);
       },
       async save(all) {
-        await client.transaction((tx) => saveMeta(tx, all));
+        await client.transaction(async (tx) =>
+          saveMeta(tx, all, (await lock(tx)) + 1),
+        );
       },
     },
     state: {

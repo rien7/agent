@@ -68,6 +68,81 @@ describe("guard", () => {
     ).toBe(true);
   });
 
+  describe("notes left out of the deletion limit", () => {
+    const exempt = { ...policy, massDeleteExempt: ["notes/status.md"] };
+    const check = (
+      before: Record<string, string>,
+      after: Record<string, string>,
+      meta: Parameters<typeof guard>[0]["meta"] = new Map(),
+    ) => {
+      const r = guard({
+        before: snap(before),
+        after: snap(after),
+        mode: "turn",
+        meta,
+        policy: exempt,
+      });
+      return r.ok ? [] : r.violations.map((v) => v.kind);
+    };
+    const others = facts(10);
+    const status = facts(10, "（现状）");
+    const half = others.split("\n").slice(0, 5).join("\n");
+
+    test("one of them may be written over or deleted whole; no other may", () => {
+      const before = { "notes/status.md": status, "notes/a.md": others };
+      expect(
+        check(before, { ...before, "notes/status.md": "- all of it is new" }),
+      ).toEqual([]);
+      expect(check(before, { "notes/a.md": others })).toEqual([]);
+      expect(check(before, { ...before, "notes/a.md": half })).toEqual([
+        "mass_delete",
+      ]);
+      // Both in one write: the other's deletion still counts.
+      expect(
+        check(before, { "notes/status.md": "x", "notes/a.md": half }),
+      ).toEqual(["mass_delete"]);
+    });
+
+    test("a large one makes no room for deletions in the others", () => {
+      const before = {
+        "notes/status.md": facts(200, "（现状）"),
+        "notes/a.md": others,
+      };
+      expect(check(before, { ...before, "notes/a.md": half })).toEqual([
+        "mass_delete",
+      ]);
+    });
+
+    test("moving the others' lines into one is deleting them", () => {
+      expect(
+        check(
+          { "notes/status.md": status, "notes/a.md": others },
+          { "notes/status.md": others, "notes/a.md": "" },
+        ),
+      ).toEqual(["mass_delete"]);
+    });
+
+    test("a person's lines stay in them too", () => {
+      const before = { "notes/status.md": "- 主人定的截止日期\n- 旧的进展" };
+      const { meta } = lineage(
+        new Map(),
+        snap({}),
+        snap({ "notes/status.md": "- 主人定的截止日期" }),
+        by("owner"),
+      );
+      expect(check(before, { "notes/status.md": "- 新的进展" }, meta)).toEqual([
+        "owner_lines",
+      ]);
+      expect(
+        check(
+          before,
+          { "notes/status.md": "- 主人定的截止日期\n- 新的进展" },
+          meta,
+        ),
+      ).toEqual([]);
+    });
+  });
+
   test("a near-empty memory is not ratio-checked", () => {
     expect(
       guard({

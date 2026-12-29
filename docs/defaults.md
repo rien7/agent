@@ -586,6 +586,7 @@ Every value a package uses when an option is not given, by package. Each package
 | Key | Default | What |
 | --- | --- | --- |
 | `mode` | `"turn"` | Who is present: `turn` (the owner may ask for anything) or `job` (unattended). |
+| `attempts` | `20` | Times a write is worked out again because another process wrote in between, before it is refused. |
 
 ### `capture`: `FileView.capture`.
 

@@ -260,6 +260,58 @@ export function storeContract(
       );
   });
 
+  register("a commit at a revision the store has left is stale", async () => {
+    const s = await make();
+    if (!s.revision || !s.commit) return;
+    const meta: LineMeta[] = [
+      { lineId: "x", origin: attr("j"), author: "agent", anchors: [] },
+    ];
+    const op = (key: string) => ({
+      key,
+      content: key,
+      base: 0,
+      attribution: attr("j"),
+    });
+    const seen = new Set([await s.revision()]);
+    const moved = async (what: string) => {
+      const now = (await s.revision?.()) as string;
+      ok(!seen.has(now), `${what} moves the revision`);
+      seen.add(now);
+      return now;
+    };
+    const start = [...seen][0] as string;
+    eq(await s.revision(), start, "reading does not move it");
+    await s.write(op("a.md"));
+    const afterWrite = await moved("a write");
+    eq(
+      await s.commit([op("b.md")], meta, { revision: start }),
+      { ok: false, reason: "stale" },
+      "a commit from before the write",
+    );
+    // Stale comes first: what the ops were worked out from is gone.
+    eq(
+      await s.commit([op("a.md")], meta, { revision: start }),
+      { ok: false, reason: "stale" },
+      "also when it would conflict",
+    );
+    eq(await s.read("b.md"), null, "no document of it applied");
+    if (s.meta) eq(await s.meta.load(), [], "nor its metadata");
+    ok(
+      (await s.commit([op("b.md")], meta, { revision: afterWrite })).ok,
+      "at the current revision it applies",
+    );
+    const afterCommit = await moved("a commit");
+    ok(
+      (await s.commit([], [], { revision: afterCommit })).ok,
+      "metadata alone can be committed",
+    );
+    await moved("a commit of metadata alone");
+    if (!s.meta) return;
+    eq(await s.meta.load(), [], "which replaces what was there");
+    await s.meta.save(meta);
+    await moved("saving metadata");
+  });
+
   register("changes since a cursor", async () => {
     const s = await make();
     if (!s.changes) return;

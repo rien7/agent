@@ -8,6 +8,9 @@
  * - `mass_delete`: one write removes too large a share of the notes' content.
  *   Measured on content lines: moving text between notes does not count, and
  *   neither does a line replaced by a similar one (an edit, not a deletion).
+ *   Notes the policy names (`massDeleteExempt`) are left out of it on both
+ *   sides: they may be written over whole, they make no room for deletions in
+ *   the others, and a line moved into one has left the notes that count.
  * - `owner_lines`: a turn or a job changed a line a person wrote, or took it
  *   out of the note they wrote it in. Only a person's own write may (`by`),
  *   so an agent that wants one changed has to ask. What counts is who wrote
@@ -27,6 +30,12 @@ export interface GuardPolicy {
   massDeleteRatio: number;
   /** Below this many content characters the ratio is not applied (a near-empty memory). */
   massDeleteMinChars: number;
+  /**
+   * Keys of notes a write may replace or delete whole (a status page, say).
+   * Only `mass_delete` leaves them out: a person's lines stay in them too.
+   * Default: none.
+   */
+  massDeleteExempt?: readonly string[];
   /** File extensions the notes space holds, with the dot. */
   extensions: readonly string[];
   maxFiles: number;
@@ -108,15 +117,22 @@ export function guard({
 
   const beforeOcc = occurrences(before);
   const afterOcc = occurrences(after);
+  const exempt = policy.massDeleteExempt ?? [];
+  const counted = (all: Snapshot, occ: Occurrences) =>
+    exempt.some((k) => all.has(k))
+      ? occurrences(new Map([...all].filter(([k]) => !exempt.includes(k))))
+      : occ;
+  const had = counted(before, beforeOcc);
+  const has = counted(after, afterOcc);
   const addedNorms: string[] = [];
-  for (const [id, occ] of afterOcc)
-    if (!beforeOcc.has(id) && occ[0]) addedNorms.push(occ[0].line.norm);
+  for (const [id, occ] of has)
+    if (!had.has(id) && occ[0]) addedNorms.push(occ[0].line.norm);
   let total = 0;
   let removed = 0;
-  for (const [id, occ] of beforeOcc) {
+  for (const [id, occ] of had) {
     const chars = occ.reduce((n, o) => n + [...o.line.raw.trim()].length, 0);
     total += chars;
-    if (afterOcc.has(id)) continue;
+    if (has.has(id)) continue;
     const norm = occ[0]?.line.norm ?? "";
     if (!addedNorms.some((a) => similarity(norm, a) >= policy.editedThreshold))
       removed += chars;

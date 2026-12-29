@@ -37,6 +37,7 @@ export function createMemoryStore(
   const log: { seq: number; key: string }[] = [];
   let seq = 0;
   let meta: LineMeta[] = [];
+  let moves = 0;
   const state = new Map<string, unknown>();
 
   const check = (op: WriteOp): WriteResult | null => {
@@ -87,7 +88,13 @@ export function createMemoryStore(
       revisions: [...(cur?.revisions ?? []), revision],
     });
     log.push({ seq: ++seq, key: op.key });
+    moves++;
     return { ...info };
+  };
+
+  const saveMeta = (all: readonly LineMeta[]) => {
+    meta = structuredClone([...all]);
+    moves++;
   };
 
   return {
@@ -104,7 +111,12 @@ export function createMemoryStore(
     async write(op) {
       return check(op) ?? { ok: true, doc: apply(op) };
     },
-    async commit(ops, nextMeta): Promise<CommitResult> {
+    async revision() {
+      return String(moves);
+    },
+    async commit(ops, nextMeta, options): Promise<CommitResult> {
+      if (options?.revision !== undefined && options.revision !== String(moves))
+        return { ok: false, reason: "stale" };
       const seen = new Set<string>();
       for (const op of ops) {
         if (seen.has(op.key))
@@ -127,7 +139,7 @@ export function createMemoryStore(
         }
       }
       const out = ops.map(apply);
-      if (nextMeta) meta = structuredClone([...nextMeta]);
+      if (nextMeta) saveMeta(nextMeta);
       return { ok: true, docs: out };
     },
     async history(key, { limit }) {
@@ -161,7 +173,7 @@ export function createMemoryStore(
         return structuredClone(meta);
       },
       async save(all) {
-        meta = structuredClone([...all]);
+        saveMeta(all);
       },
     },
     state: {

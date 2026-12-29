@@ -184,6 +184,8 @@ export function createSqliteStore({
   const queued = <T>(fn: () => T): Promise<T> => sqlQueue(db, fn);
 
   const saveMeta = (all: readonly LineMeta[]) => {
+    // Metadata alone moves the revision too.
+    q.seqSet.run(space, seqNow() + 1);
     q.metaClear.run(space);
     for (const m of all) q.metaPut.run(space, m.lineId, JSON.stringify(m));
   };
@@ -202,11 +204,19 @@ export function createSqliteStore({
     async write(op) {
       return tx(() => check(op) ?? { ok: true as const, doc: apply(op) });
     },
-    async commit(ops, meta): Promise<CommitResult> {
+    async revision() {
+      return String(await queued(seqNow));
+    },
+    async commit(ops, meta, options): Promise<CommitResult> {
       const keys = new Set(ops.map((o) => o.key));
       if (keys.size !== ops.length)
         return { ok: false, reason: "rejected", detail: "duplicate key" };
       return tx((): CommitResult => {
+        if (
+          options?.revision !== undefined &&
+          options.revision !== String(seqNow())
+        )
+          return { ok: false, reason: "stale" };
         for (const op of ops) {
           const bad = check(op);
           if (bad && !bad.ok) {
