@@ -76,6 +76,12 @@ export interface BridgePort {
   /** The other side is working on a reply, idle, or gone. Live only: never recorded. */
   status(target: BridgeTarget, state: BridgeState): void;
   kv: BridgeKv;
+  /**
+   * Where what lets someone write or sign in is kept (a token), by the host's
+   * own means. Absent: the host gave none. A bridge then has such a thing in
+   * memory only, and never puts it in `kv`.
+   */
+  secrets?: BridgeKv;
 }
 
 export interface Bridge {

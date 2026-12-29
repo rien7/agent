@@ -126,7 +126,21 @@ const TOGETHER = "together";
 /** Telegram lets a bot take back a message for this long. */
 const TOGETHER_MS = 48 * 3_600_000;
 
-type Together = Record<string, { ids: string[]; at: number }>;
+type Together = Map<string, { ids: string[]; at: number }>;
+
+/** What of it was stored and is what it should be. */
+function togetherOf(stored: unknown): Together {
+  const all: Together = new Map();
+  if (typeof stored !== "object" || stored === null) return all;
+  for (const [key, v] of Object.entries(stored))
+    if (
+      Array.isArray(v?.ids) &&
+      v.ids.every((id: unknown) => typeof id === "string") &&
+      typeof v.at === "number"
+    )
+      all.set(key, v);
+  return all;
+}
 
 /** What a message can hold that nothing is made of. */
 const NOT_TAKEN = [
@@ -328,23 +342,22 @@ export function telegramBridge(options: TelegramBridgeOptions): TelegramBridge {
   async function sentTogether(): Promise<Together> {
     const kv = live.kv();
     if (together && (kvRead || !kv)) return together;
-    const kept = ((await kv?.get(TOGETHER)) as Together | undefined) ?? {};
+    const kept = togetherOf(await kv?.get(TOGETHER));
     kvRead = kv !== null;
-    together = { ...kept, ...together };
+    together = new Map([...kept, ...(together ?? [])]);
     return together;
   }
   async function rememberTogether(chat: string, ids: string[]) {
     const all = await sentTogether();
     const now = Date.now();
-    all[`${chat}:${ids[0]}`] = { ids, at: now };
-    for (const [k, v] of Object.entries(all))
-      if (now - v.at > TOGETHER_MS) delete all[k];
-    await live.kv()?.set(TOGETHER, all);
+    all.set(`${chat}:${ids[0]}`, { ids, at: now });
+    for (const [k, v] of all) if (now - v.at > TOGETHER_MS) all.delete(k);
+    await live.kv()?.set(TOGETHER, Object.fromEntries(all));
   }
 
   /** The id the record knows a message of ours by. */
   async function firstOf(chat: string, message: string): Promise<string> {
-    for (const [k, v] of Object.entries(await sentTogether()))
+    for (const [k, v] of await sentTogether())
       if (k.startsWith(`${chat}:`) && v.ids.includes(message))
         return v.ids[0] ?? message;
     return message;
@@ -505,7 +518,9 @@ export function telegramBridge(options: TelegramBridgeOptions): TelegramBridge {
     async retract(target, ids) {
       const all = await sentTogether();
       for (const first of ids)
-        for (const message of all[`${target.chat}:${first}`]?.ids ?? [first])
+        for (const message of all.get(`${target.chat}:${first}`)?.ids ?? [
+          first,
+        ])
           await remove(target, message);
     },
     typingMs: bridgesDefaults.telegram.typingMs,

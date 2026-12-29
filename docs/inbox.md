@@ -131,7 +131,7 @@ inbox.seen / tell(reader, stream, upTo) / cursor(reader, stream)
 inbox.unseen(reader, stream, from)                            // take a `seen` back: that content never got there
 inbox.done(reader, stream, { through?, reason?, answer? })
 inbox.sync(bridges, { limit?, reader? })
-inbox.port(bridge, { kv, identify?, route? })                 // what a bridge's `connect` gets: { ingest, read, status, kv }
+inbox.port(bridge, { kv, secrets?, identify?, route? })       // what a bridge's `connect` gets: { ingest, read, status, kv, secrets? }
 inbox.bound({ bridge, chat, thread? })                        // the stream of an outside chat, or null
 inbox.find({ bridge, chat, externalId }) / refs(stream, seq)  // an entry by its outside id; an entry's outside ids
 inbox.on(listener)   // appended { entry, stream, behind } | seen { reader, stream, seen } | status | synced | sync_failed
@@ -171,12 +171,12 @@ inbox.unattached(uris, use)                                   // use(free): no k
 - **Recall:** `inboxArchive(inbox, { reader, streams })` is a `ConversationArchive` over the record, with refs `inbox:entry/<id>`.
 - **Bridges** (`/bridges`; the design is in `bridges.md`):
   - `Bridge { id, limits, send, edit?, retract?, read?, typing?, typingMs?, open?, connect? }`, `OutPart { text, attachments?, actions?, replyTo? }`, `BridgeError` and `splitText`. Every optional member is a capability: absent, the bridge does not have it. `typing` shows for a while and goes away by itself (`typingMs`: how long, if the bridge says); whoever says it says it again. The kit does, during turns.
-  - `connect(port, signal)` runs the inbound side until `signal` aborts, on the port it is given (`inbox.port(bridge.id, { kv })`):
+  - `connect(port, signal)` runs the inbound side until `signal` aborts, on the port it is given (`inbox.port(bridge.id, { kv, secrets? })`):
     - `ingest` is `inbox.ingest` with the bridge's id filled in. A bridge catches up from its own place (`kv`) after a restart, and reading back too far adds nothing.
     - `read(target, externalId, by)` moves the `seen` of the member `by` is (`identify`) to the message's entry; any part of a longer entry counts for the entry. Someone who is not a member moves nothing. A receipt that comes before the send has stored the message's id is kept in memory until it has.
     - `status(target, "working" | "idle" | "gone")` is a `status` event with the bound stream. It is never recorded.
-  - `runBridges({ inbox, bridges, kv, identify?, route?, reconnectMs?, closeMs?, onError? })` gives `{ close }`. It keeps each bridge with `connect` connected, for anything that has an inbox: an agent (the kit does it), a relay, a host with only a record.
-    - `kv(bridge)` is each bridge's own place, the caller's to keep.
+  - `runBridges({ inbox, bridges, kv, secrets?, identify?, route?, reconnectMs?, closeMs?, onError? })` gives `{ close }`. It keeps each bridge with `connect` connected, for anything that has an inbox: an agent (the kit does it), a relay, a host with only a record.
+    - `kv(bridge)` is each bridge's own place, the caller's to keep. `secrets(bridge)` is where its tokens go, by the host's means for secrets; without it a bridge has them in memory only, and never in `kv`.
     - A bridge whose `connect` ended is connected again after 1 s, 5 s, 30 s, then every minute. A `status` it had reported is `idle` from then.
     - `identify` and `route` are asked before the inbox's own, for what comes through these bridges only; `null` leaves it to those.
     - It sends nothing: that is `inbox.sync`, when the host wants it.

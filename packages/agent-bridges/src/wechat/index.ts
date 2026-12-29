@@ -5,13 +5,14 @@
  * - It talks with one person: who scanned the QR code (`wechatLogin`). The
  *   chat is their user id there, and as an author they are `wechat:<user id>`.
  * - The bot can only answer: it needs what came with their last message, for
- *   a while (`windowMs`). There is no `open`.
+ *   a while (`windowMs`). There is no `open`. That is a token: it is kept
+ *   over a restart only in `BridgePort.secrets`, where the host has it.
  * - Nothing sent can be changed or taken back: no `edit`, no `retract`.
  */
 
 import { createHash } from "node:crypto";
 import type { Attachment } from "@rien7/agent-inbox";
-import type { Bridge, BridgePort } from "@rien7/agent-inbox/bridges";
+import type { Bridge, BridgeKv, BridgePort } from "@rien7/agent-inbox/bridges";
 import { bridgesDefaults } from "../defaults.ts";
 import { isRefusal, MessengerError } from "../messenger/error.ts";
 import {
@@ -93,7 +94,7 @@ export interface WechatBridge extends Bridge {
 
 /** The cursor of the last answer. */
 const PLACE = "place";
-/** What answers need of their last message. */
+/** What answers need of their last message: a token, so it goes to `secrets` and nowhere else. */
 const CONTEXT = "context";
 
 /** Whose something is: neither goes over to another account, or another person on the same one. */
@@ -104,6 +105,14 @@ interface Context {
   token: string;
   at: number;
 }
+const isContext = (v: unknown): v is Context => {
+  const c = v as Partial<Context> | null | undefined;
+  return (
+    typeof c?.of === "string" &&
+    typeof c.token === "string" &&
+    typeof c.at === "number"
+  );
+};
 
 export function wechatBridge(options: WechatBridgeOptions): WechatBridge {
   const id = options.id ?? "wechat";
@@ -135,6 +144,41 @@ export function wechatBridge(options: WechatBridgeOptions): WechatBridge {
 
   let context: Context | null = null;
 
+  /** A place for secrets that fails is told of. It costs no message: the context is in memory. */
+  async function keepContext(secrets: BridgeKv | undefined) {
+    try {
+      await secrets?.set(CONTEXT, context);
+    } catch (e) {
+      onError(e);
+    }
+  }
+  async function keptContext(): Promise<Context | null> {
+    try {
+      const kept = await live.secrets()?.get(CONTEXT);
+      return isContext(kept) ? kept : null;
+    } catch (e) {
+      onError(e);
+      return null;
+    }
+  }
+  /** An earlier version kept it in `kv`, readable there: it moves, or is used from memory, and goes. */
+  async function takeOver(port: BridgePort) {
+    const old = await port.kv.get(CONTEXT);
+    if (old === undefined) return;
+    if (isContext(old)) {
+      context ??= old;
+      try {
+        if ((await port.secrets?.get(CONTEXT)) === undefined)
+          await port.secrets?.set(CONTEXT, old);
+      } catch (e) {
+        // It stays for the next time.
+        onError(e);
+        return;
+      }
+    }
+    await port.kv.set(CONTEXT, undefined);
+  }
+
   async function poll(
     account: WechatAccount,
     port: BridgePort,
@@ -144,7 +188,8 @@ export function wechatBridge(options: WechatBridgeOptions): WechatBridge {
     const place = (await port.kv.get(PLACE)) as
       | { of: string; cursor: string }
       | undefined;
-    const cursor = place?.of === of ? place.cursor : "";
+    const cursor =
+      place?.of === of && typeof place.cursor === "string" ? place.cursor : "";
     const got = await api.updates(
       account,
       cursor,
@@ -174,7 +219,7 @@ export function wechatBridge(options: WechatBridgeOptions): WechatBridge {
     const at = Math.min(msg.create_time_ms || Date.now(), Date.now());
     if (msg.context_token) {
       context = { of: ownerOf(account), token: msg.context_token, at };
-      await port.kv.set(CONTEXT, context);
+      await keepContext(port.secrets);
     }
     const externalId = String(
       msg.message_id ??
@@ -250,10 +295,9 @@ export function wechatBridge(options: WechatBridgeOptions): WechatBridge {
       );
     const of = ownerOf(account);
     if (context?.of !== of) {
-      const kv = live.kv();
-      if (!kv)
+      if (!live.kv())
         throw new MessengerError("unavailable", "the bridge is not connected");
-      const kept = (await kv.get(CONTEXT)) as Context | undefined;
+      const kept = await keptContext();
       if (kept?.of === of) context = kept;
     }
     if (context?.of !== of || Date.now() - context.at > windowMs)
@@ -333,6 +377,7 @@ export function wechatBridge(options: WechatBridgeOptions): WechatBridge {
     use: live.use,
     async connect(port, signal) {
       try {
+        await takeOver(port);
         await live.connect(port, signal);
       } finally {
         still();

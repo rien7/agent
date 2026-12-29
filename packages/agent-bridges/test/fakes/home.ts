@@ -49,21 +49,28 @@ export async function home(
     members: [{ id: "me", kind: "agent" }],
     bindings: [{ bridge: bridge.id, ...target }],
   });
-  const place = new Map<string, unknown>();
-  const kv: BridgeKv = {
-    get: async (k) => structuredClone(place.get(k)),
+  const over = (map: Map<string, unknown>): BridgeKv => ({
+    get: async (k) => structuredClone(map.get(k)),
     set: async (k, v) => {
-      if (v === undefined) place.delete(k);
-      else place.set(k, JSON.parse(JSON.stringify(v)));
+      if (v === undefined) map.delete(k);
+      else map.set(k, JSON.parse(JSON.stringify(v)));
     },
-  };
+  });
+  const place = new Map<string, unknown>();
+  const kv = over(place);
+  const secret = new Map<string, unknown>();
   const errors: unknown[] = [];
   /** `other`: the same place, taken up by another bridge (a restart). */
-  const run = (other: Bridge = bridge) =>
+  const run = (
+    other: Bridge = bridge,
+    /** Null: a host that gives no place for secrets. */
+    secrets: BridgeKv | null = over(secret),
+  ) =>
     runBridges({
       inbox,
       bridges: [other],
       kv: () => kv,
+      ...(secrets ? { secrets: () => secrets } : {}),
       reconnectMs: [5],
       onError: (_, e) => errors.push(e),
     });
@@ -106,5 +113,16 @@ export async function home(
   /** How sending an entry went. */
   const delivery = async (seq: number) =>
     (await inbox.kept()).find((k) => k.entry.seq === seq)?.deliveries[0];
-  return { inbox, place, errors, run, view, texts, say, change, delivery };
+  return {
+    inbox,
+    place,
+    secret,
+    errors,
+    run,
+    view,
+    texts,
+    say,
+    change,
+    delivery,
+  };
 }

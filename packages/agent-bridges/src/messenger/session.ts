@@ -42,6 +42,8 @@ export interface Session<A> {
   failed(account: A, e: unknown): void;
   /** The bridge's own storage, once it was connected. */
   kv(): BridgeKv | null;
+  /** Where its secrets go; null as well when the host gave no place for them. */
+  secrets(): BridgeKv | null;
   connect(port: BridgePort, signal: AbortSignal): Promise<void>;
 }
 
@@ -50,6 +52,7 @@ export function session<A>(options: SessionOptions<A>): Session<A> {
   let state: SessionState = account === null ? "none" : "trying";
   let heldUntil = 0;
   let kv: BridgeKv | null = null;
+  let secrets: BridgeKv | null = null;
   const onSession = told(options.onSession);
   /** Aborted when the account changes. */
   let turn = new AbortController();
@@ -79,8 +82,10 @@ export function session<A>(options: SessionOptions<A>): Session<A> {
     },
     failed,
     kv: () => kv,
+    secrets: () => secrets,
     async connect(port, signal) {
       kv = port.kv;
+      secrets = port.secrets ?? null;
       while (!signal.aborted) {
         const changed = turn.signal;
         const either = AbortSignal.any([signal, changed]);
