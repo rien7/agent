@@ -7,14 +7,14 @@
  */
 
 import { estimateTokens, lineDiff } from "@rien7/agent-context/core";
-import { noteTitle } from "./catalog.ts";
+import { noteExcerpt, noteTitle } from "./catalog.ts";
 import type { Snapshot } from "./lines.ts";
 
 /** One space, as far as the session knows it. */
 export interface GivenNotes {
   /** Notes it read or wrote whole: the text as it knows it, and the version that was. */
   docs: Record<string, { version: number; text: string }>;
-  /** The notes there were when it first read one, or last listed them. */
+  /** The notes there were when it first named the space, or last listed them. */
   keys: string[];
 }
 
@@ -73,6 +73,8 @@ export interface NoteChange {
   kind: "changed" | "added" | "removed";
   /** `added`: its title. */
   title?: string;
+  /** `added`: its first sentence under the title (`noteExcerpt`), if it has one. */
+  excerpt?: string;
   /** `changed`: lines it has now and had not, and the other way round. */
   now: string[];
   was: string[];
@@ -85,15 +87,18 @@ export function changesSince(
 ): NoteChange[] {
   const out: NoteChange[] = [];
   const known = new Set(given.keys);
-  for (const [key, text] of snapshot)
-    if (!known.has(key))
-      out.push({
-        key,
-        kind: "added",
-        title: noteTitle(key, text),
-        now: [],
-        was: [],
-      });
+  for (const [key, text] of snapshot) {
+    if (known.has(key)) continue;
+    const excerpt = noteExcerpt(text);
+    out.push({
+      key,
+      kind: "added",
+      title: noteTitle(key, text),
+      ...(excerpt ? { excerpt } : {}),
+      now: [],
+      was: [],
+    });
+  }
   for (const key of known) {
     const text = snapshot.get(key);
     if (text === undefined) {
@@ -111,8 +116,9 @@ export function changesSince(
 
 /**
  * The changes as text within `budget` tokens, each line saying which note it
- * is of. A note whose lines do not fit is only named, never cut; where the
- * names do not fit either, the rest is counted.
+ * is of; a new note is its title and first sentence. One whose lines do not
+ * fit is only named, never cut; where the names do not fit either, the rest
+ * is counted.
  */
 export function changesText(
   changes: readonly NoteChange[],
@@ -130,7 +136,7 @@ export function changesText(
           ...c.was.map((l) => `${c.key} was: ${l.trim()}`),
           ...c.now.map((l) => `${c.key} now: ${l.trim()}`),
         ].join("\n")
-      : named(c);
+      : `${named(c)}${c.excerpt ? ` — ${c.excerpt}` : ""}`;
   const size = (lines: readonly string[]) => estimateTokens(lines.join("\n"));
   const rest = (n: number) => `(${n} more notes changed)`;
   const lines = changes.map(named);

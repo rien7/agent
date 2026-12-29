@@ -120,6 +120,7 @@ function build(
       run: async (input) => {
         const access = pick(input.space);
         if (!isAccess(access)) return access;
+        await thereIn(access);
         const keys = await access.keys();
         await access.given?.log.listed(access.given.space, keys);
         return ok(keys);
@@ -197,6 +198,7 @@ function build(
       run: async (args, ctx: { scope: MemoryScope }) => {
         const access = pick(args.space);
         if (!isAccess(access)) return access;
+        await thereIn(access);
         const doc = await access.get(args.key);
         if (!doc) return fail("not_found", `no document ${args.key}`);
         const count = doc.content.split(args.old).length - 1;
@@ -289,6 +291,7 @@ function build(
         run: async (input) => {
           const access = pick(input.space);
           if (!isAccess(access)) return access;
+          await thereIn(access);
           const limit = input.limit ?? memoryDefaults.tools.searchLimit;
           return access.search
             ? ok(await access.search(input.q, limit))
@@ -300,7 +303,10 @@ function build(
   return tools;
 }
 
-/** The notes there are before a call reads or writes one, where the session does not know the space yet. */
+/**
+ * The notes there are before a call does anything, where the session does not
+ * know the space yet. It does from here on, also when the call fails.
+ */
 const thereIn = async ({ given }: Access) =>
   given ? given.log.there(given.space) : null;
 

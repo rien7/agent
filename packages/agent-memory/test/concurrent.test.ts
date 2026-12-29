@@ -541,6 +541,28 @@ test("metadata given for some lines leaves the others theirs", async () => {
   expect(await origins(space)).toEqual({ one: "t0", two: "given" });
 });
 
+test("the owner clears a note whole; a turn, also one on their behalf, does not", async () => {
+  const space = openMemory({ store: createMemoryStore() });
+  const text = Array.from(
+    { length: 20 },
+    (_, i) => `- fact ${i}: ${String.fromCharCode(97 + i).repeat(30)}`,
+  ).join("\n");
+  await space.write("notes/a.md", text, by("t0"));
+  await space.write("notes/b.md", "- kept", by("t0"));
+  for (const who of [by("t1"), { ...by("t2", "owner"), kind: "turn" as const }])
+    expect(await space.write("notes/a.md", null, who)).toMatchObject({
+      ok: false,
+      violations: [{ kind: "mass_delete" }],
+    });
+  expect(
+    (await space.write("notes/a.md", "- one line", by("o", "owner"))).ok,
+  ).toBe(true);
+  expect((await space.write("notes/a.md", null, by("o2", "owner"))).ok).toBe(
+    true,
+  );
+  expect([...(await space.load()).snapshot.keys()]).toEqual(["notes/b.md"]);
+});
+
 test("a space whose policy names a note lets that one be written over whole", async () => {
   const space = openMemory({
     store: createMemoryStore(),

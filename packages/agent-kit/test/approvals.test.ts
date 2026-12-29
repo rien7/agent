@@ -10,6 +10,7 @@ import type { RunEvent } from "@rien7/agent-run";
 import { defineTool, holdWhen, ok, s } from "@rien7/agent-tools";
 import {
   type AgentPlugin,
+  type ApprovalText,
   answerAsk,
   askActions,
   asksIn,
@@ -605,6 +606,147 @@ describe("inboxApprove: deny and stop", () => {
       ok: false,
       error: { code: "denied" },
     });
+    await r.agent.close();
+    r.approvals.close();
+  });
+});
+
+describe("inboxApprove: words of one ask's own", () => {
+  const labels = (a: { ask: { options: readonly object[] } } | undefined) =>
+    a?.ask.options;
+  /** Ask about one call with these words, and give the ask. */
+  const asked = async (
+    ask: ApprovalText["ask"],
+    more: Partial<ApprovalText> = {},
+  ) => {
+    const r = await rig({
+      approve: { text: { ...more, ...(ask ? { ask } : {}) } },
+    });
+    await r.agent.call("save", { text: "x" });
+    const [a] = await openAsks(r.inbox);
+    const done = async () => {
+      await r.agent.close();
+      r.approvals.close();
+    };
+    return { ...r, a, done };
+  };
+
+  test("a tool's ask has its own question and names; each option does what it did", async () => {
+    for (const [said, allowed] of [
+      ["change it", true],
+      ["ALLOW", true],
+      ["leave it", false],
+    ] as const) {
+      const r = await asked((q, input) =>
+        q.kind === "tool" && q.tool.name === "save"
+          ? {
+              title: `Change this? ${input}`,
+              options: { once: "Change it", deny: "Leave it" },
+            }
+          : undefined,
+      );
+      expect(r.a?.ask.title).toStartWith("Change this? ");
+      expect(r.a?.ask.title).toContain("x");
+      expect(labels(r.a)).toEqual([
+        { id: "allow", label: "Change it" },
+        { id: "always", label: "Always allow", lasting: true },
+        { id: "deny", label: "Leave it" },
+        { id: "stop", label: "Deny and stop" },
+      ]);
+      await r.inbox.append(
+        "chat",
+        { author: "p", body: { text: said }, replyTo: r.a?.seq as number },
+        { basis: null },
+      );
+      await until(
+        async () => (await openAsks(r.inbox)).length === 0,
+        "answered",
+      );
+      const { result } = await r.agent.call("save", { text: "x" });
+      expect([said, result.ok]).toEqual([said, allowed]);
+      // Nothing was given for good.
+      expect(await r.approvals.grants()).toEqual([]);
+      await r.done();
+    }
+  });
+
+  test("the lasting option is lasting under any name", async () => {
+    const r = await asked(() => ({ options: { always: "From now on" } }));
+    await answerAsk(r.inbox, "chat", {
+      ask: r.a?.ask as never,
+      seq: r.a?.seq as number,
+      by: "p",
+      choice: "always",
+    });
+    await until(async () => (await openAsks(r.inbox)).length === 0, "answered");
+    expect((await r.agent.call("save", { text: "x" })).text).toBe("saved x");
+    expect((await r.agent.call("save", { text: "y" })).text).toBe("saved y");
+    expect(await r.approvals.grants()).toMatchObject([{ what: "tool:save" }]);
+    await r.done();
+  });
+
+  test("what is left out, or empty, is as in the general text", async () => {
+    const general = {
+      tool: () => "General question",
+      options: { once: "Y", always: "YY", deny: "N", stop: "NN" },
+    };
+    for (const own of [undefined, {}, { title: " ", options: { once: "" } }]) {
+      const r = await asked(() => own, general);
+      expect(r.a?.ask.title).toBe("General question");
+      expect(labels(r.a)).toMatchObject([
+        { label: "Y" },
+        { label: "YY" },
+        { label: "N" },
+        { label: "NN" },
+      ]);
+      await r.done();
+    }
+  });
+
+  test("names that could be taken for another option are not used", async () => {
+    for (const options of [
+      { once: "Deny" },
+      { once: "Same", deny: " same" },
+      { deny: "Always" },
+      { once: "Always allow" },
+      { once: "stop" },
+    ]) {
+      const r = await asked(() => ({ title: "Own question", options }));
+      expect(r.a?.ask.title).toBe("Own question");
+      expect(labels(r.a)).toMatchObject([
+        { id: "allow", label: "Allow" },
+        { id: "always", label: "Always allow" },
+        { id: "deny", label: "Deny" },
+        { id: "stop", label: "Deny and stop" },
+      ]);
+      await r.done();
+    }
+  });
+
+  test("a runtime's request has its own words too", async () => {
+    const r = await rig({
+      approve: {
+        text: {
+          ask: (q) =>
+            q.kind === "runtime" && q.ask.tool === "Bash"
+              ? { title: `Run it? ${q.ask.text}`, options: { once: "Run" } }
+              : undefined,
+        },
+      },
+    });
+    const c = r.c();
+    c?.requests.set("q1", { kind: "approval", tool: "Bash", text: "ls" });
+    c?.driver.emit({ kind: "approval", requestId: "q1", type: "permission" });
+    await until(async () => (await openAsks(r.inbox)).length === 1, "asked");
+    const [a] = await openAsks(r.inbox);
+    expect(a?.ask.title).toBe("Run it? ls");
+    await r.inbox.append(
+      "chat",
+      { author: "p", body: { text: "run" }, replyTo: a?.seq as number },
+      { basis: null },
+    );
+    await until(() => c?.answers.length === 1, "answered");
+    expect(c?.answers[0]).toEqual({ requestId: "q1", decision: "allow" });
     await r.agent.close();
     r.approvals.close();
   });

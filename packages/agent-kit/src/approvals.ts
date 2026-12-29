@@ -87,13 +87,35 @@ import type {
 } from "./types.ts";
 
 type ToolRequest = Extract<ApprovalRequest, { kind: "tool" }>;
+type RuntimeRequest = Extract<ApprovalRequest, { kind: "runtime" }>;
 type QuestionRequest = Extract<ApprovalRequest, { kind: "question" }>;
 type Answered = Extract<Decision, { state: "answered" }>;
 
+/** What an ask's options are called. What each does is its id's, whatever it is called. */
+export interface ApprovalOptionText {
+  once: string;
+  always: string;
+  deny: string;
+  stop: string;
+}
+
 /** What asks say; every text can be replaced. */
 export interface ApprovalText {
+  /**
+   * The words of one ask, by its tool, its input or who asks: its question
+   * and what its options are called. What is left out (or all of it, with
+   * undefined) is as in `tool`, `runtime` and `options`. Only words: which
+   * options there are and what each does stay as they are. Names that could
+   * be taken for another option (the same as its name or id, any case) are
+   * not used: that ask has the names of `options`. `input`: a tool's, with
+   * what is secret masked, as for `tool`.
+   */
+  ask?(
+    r: ToolRequest | RuntimeRequest,
+    input?: string,
+  ): { title?: string; options?: Partial<ApprovalOptionText> } | undefined;
   tool(r: ToolRequest, input: string): string;
-  runtime(r: Extract<ApprovalRequest, { kind: "runtime" }>): string;
+  runtime(r: RuntimeRequest): string;
   question(r: Extract<ApprovalRequest, { kind: "question" }>): string;
   /** One field of a form an MCP server asks for (none: it only wants a yes). `first`: nothing was asked of it yet. `wrong`: why the last answer did not fit. */
   form(
@@ -126,7 +148,7 @@ export interface ApprovalText {
   replied(label: string): string;
   /** In the requester's stream: what it asked for was refused and its work there stopped. */
   stopped(title: string): string;
-  options: { once: string; always: string; deny: string; stop: string };
+  options: ApprovalOptionText;
 }
 
 /** The ids of what a form's asks offer beside a field's own options (which are numbered). */
@@ -135,6 +157,18 @@ const FORM = {
   skip: "form-skip",
   decline: "form-decline",
 } as const;
+
+/** Whether one option's name is another's name or id, as an answer is read (`readChoice`). */
+const ambiguous = (options: readonly AskOption[]) =>
+  options.some((o) =>
+    options.some(
+      (other) =>
+        other !== o &&
+        [other.id, other.label.trim()].some(
+          (x) => x.toLowerCase() === o.label.trim().toLowerCase(),
+        ),
+    ),
+  );
 
 const where = (r: ApprovalRequest) =>
   r.context ? `${r.context} · ${r.agent}` : r.agent;
@@ -605,14 +639,41 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     await store.put("grants|", undefined);
   }
 
-  const choices = (lasting: boolean, stoppable: boolean): AskOption[] => [
-    { id: "allow", label: text.options.once },
-    ...(lasting
-      ? [{ id: LASTING, label: text.options.always, lasting: true }]
-      : []),
-    { id: "deny", label: text.options.deny },
-    ...(stoppable ? [{ id: "stop", label: text.options.stop }] : []),
+  const choices = (
+    names: ApprovalOptionText,
+    lasting: boolean,
+    stoppable: boolean,
+  ): AskOption[] => [
+    { id: "allow", label: names.once },
+    ...(lasting ? [{ id: LASTING, label: names.always, lasting: true }] : []),
+    { id: "deny", label: names.deny },
+    ...(stoppable ? [{ id: "stop", label: names.stop }] : []),
   ];
+  /** An ask's title and options, in words of its own where the host has some for it. */
+  const worded = (
+    r: ToolRequest | RuntimeRequest,
+    lasting: boolean,
+    input?: string,
+  ): Pick<AskData, "title" | "options"> => {
+    const own = text.ask?.(r, input);
+    const names = { ...text.options };
+    for (const k of ["once", "always", "deny", "stop"] as const) {
+      const name = own?.options?.[k]?.trim();
+      if (name) names[k] = name;
+    }
+    return {
+      title:
+        own?.title?.trim() ||
+        (r.kind === "tool" ? text.tool(r, input ?? "") : text.runtime(r)),
+      // An answer is read by name or id: one that says two things could allow
+      // what was refused. Also of an option this ask does not have.
+      options: choices(
+        ambiguous(choices(names, true, true)) ? text.options : names,
+        lasting,
+        stoppable(r),
+      ),
+    };
+  };
   const stoppable = (r: ApprovalRequest) =>
     r.stop !== undefined || r.waitMarks?.stopped !== undefined;
   const refused = (d: Answered) => d.choice === "deny" || d.choice === "stop";
@@ -1043,8 +1104,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
         {
           kind: "tool",
           tool: r.tool.name,
-          title: text.tool(r, input),
-          options: choices(!r.everyTime, stoppable(r)),
+          ...worded(r, !r.everyTime, input),
           ...(r.apply ? { apply: true as const } : {}),
         },
         id,
@@ -1126,8 +1186,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
       r,
       {
         kind: "approval",
-        title: text.runtime(r),
-        options: choices(true, stoppable(r)),
+        ...worded(r, true),
       },
       id,
     );

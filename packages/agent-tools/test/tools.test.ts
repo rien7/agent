@@ -517,6 +517,58 @@ describe("catalog", () => {
       });
     });
 
+    test("a domain's instructions are given when it is opened; the list has a sentence", async () => {
+      const mail = {
+        name: "mail",
+        instructions: " Search before you list. Then open one.\nMore. ",
+        tools: [tool("mail_list")] as never,
+      };
+      const { cat, call } = make({
+        domains: [mail, { ...mail, name: "post", about: "Post. All of it." }],
+      });
+      expect(cat.domains()).toEqual([
+        { name: "mail", about: "Search before you list.", tools: 1 },
+        { name: "post", about: "Post.", tools: 1 },
+      ]);
+      const r = await call("domain_open", { name: "mail" });
+      expect((r.result as { value: unknown }).value).toMatchObject({
+        domain: "mail",
+        instructions: "Search before you list. Then open one.\nMore.",
+        tools: [{ name: "mail_list", inputSchema: { type: "object" } }],
+      });
+      cat.setDomains([{ ...mail, instructions: "Other." }]);
+      expect(
+        (await call("domain_open", { name: "mail" })).result,
+      ).toMatchObject({ value: { instructions: "Other." } });
+    });
+
+    test("instructions take at most half the budget, and leave the tools' names", async () => {
+      for (const instructions of ["w ".repeat(5_000), '"\n'.repeat(5_000)]) {
+        const { call } = make({
+          domains: [
+            {
+              name: "big",
+              instructions,
+              tools: Array.from({ length: 8 }, (_, i) =>
+                tool(`t${i}`, 400),
+              ) as never,
+            },
+          ],
+          domainBudget: 2_000,
+        });
+        const r = await call("domain_open", { name: "big" });
+        expect(r.text.length).toBeLessThanOrEqual(2_000);
+        const v = (r.result as { value: Opened & { instructions: string } })
+          .value;
+        expect(v.instructions).toEndWith("…");
+        const size = JSON.stringify(v.instructions).length;
+        expect(size).toBeLessThanOrEqual(1_000);
+        expect(size).toBeGreaterThan(800);
+        expect(v.tools).toHaveLength(8);
+        expect(v.tools[0]?.summary).toBeDefined();
+      }
+    });
+
     test("over the budget schemas are left out, never cut, and tool_describe has them", async () => {
       const tools = [tool("a", 300), tool("b", 3_000), tool("c", 300)] as never;
       const { call } = make({

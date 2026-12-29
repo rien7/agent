@@ -5,10 +5,11 @@
  * one line per space.
  *
  * Others write in them while a session runs. What the session read of a
- * space is kept here (`given`), so that the source can say what others
- * changed in it since: stable context that the opening did not have, which
+ * space, and the notes there were when it first named it, are kept here
+ * (`given`), so that the source can say what others changed and added in it
+ * since: stable context that the opening did not have, which
  * the engine tells as its delta, again after a compaction, and takes back
- * when it no longer holds. A new session has read nothing, so it is told
+ * when it no longer holds. A new session has named none, so it is told
  * nothing.
  *
  * One of these for each conversation.
@@ -41,9 +42,10 @@ export interface NamedSpace {
 /** What the tools tell of a session's reading and writing in the named spaces. */
 export interface GivenNotesLog {
   /**
-   * The notes there are, for `gave`; null: the session knows the space
-   * already. Ask before the note is read or written: one that somebody makes
-   * after that is then told to the session as new.
+   * A call names the space. The notes there are, for `gave`; null: the
+   * session knows the space already. Ask before the call does anything: from
+   * here on the session knows the space, whatever comes of the call, and a
+   * note that somebody makes after that is told to it as new.
    */
   there(space: string): Promise<readonly string[] | null>;
   listed(space: string, keys: readonly string[]): Promise<void>;
@@ -90,7 +92,8 @@ export interface MemorySpaces {
   /**
    * A note for the session to be given by other means than the memory tools
    * (a tool of the host's own that returns it): from here on the session is
-   * told of others' changes to it. Null: no such space or note.
+   * told of others' changes to it, and of notes they make in the space.
+   * Null: no such space or note; one made there later is told all the same.
    */
   read(
     space: string,
@@ -177,13 +180,19 @@ export function memorySpaces(options: MemorySpacesOptions): MemorySpaces {
     queue = settled;
     return settled;
   };
+  /** It knows of the space, and of these notes in it, unless it did before. */
+  const met = (space: string, keys: readonly string[]) =>
+    change(space, async (was) => (was ? undefined : listed(was, keys)));
   const given: GivenNotesLog = {
     async there(space) {
       try {
         await queue;
         if ((await load()).spaces[space]) return null;
         const docs = await all().get(space)?.space.store.list();
-        return (docs ?? []).filter((d) => !d.deleted).map((d) => d.key);
+        if (!docs) return null;
+        const keys = docs.filter((d) => !d.deleted).map((d) => d.key);
+        await met(space, keys);
+        return keys;
       } catch {
         // The call itself says what is wrong with the space.
         return null;
@@ -268,8 +277,12 @@ export function memorySpaces(options: MemorySpacesOptions): MemorySpaces {
     given,
     async read(name, key) {
       const now = await all().get(name)?.space.load();
-      const content = now?.snapshot.get(key);
-      if (!now || content === undefined) return null;
+      if (!now) return null;
+      const content = now.snapshot.get(key);
+      if (content === undefined) {
+        await met(name, [...now.snapshot.keys()]);
+        return null;
+      }
       const version = now.docs.get(key)?.version ?? 0;
       const doc = { version, text: content };
       await given.gave(name, key, doc, [...now.snapshot.keys()]);

@@ -854,7 +854,12 @@ export async function assemble(
 
   let every = new Map<string, Tool<TurnScope>>();
   let bound: BoundTool[] = [];
-  type Domain = { name: string; about?: string; tools: Tool<TurnScope>[] };
+  type Domain = {
+    name: string;
+    about?: string;
+    instructions?: string;
+    tools: Tool<TurnScope>[];
+  };
   /** The domain a discoverable set is of: its own, else its giver's. */
   const domainIn = (domains: Map<string, Domain>, set: ToolSet): Domain => {
     const by = setFrom.get(set) ?? "host";
@@ -874,7 +879,8 @@ export async function assemble(
     const all = new Map<string, Tool<TurnScope>>();
     const from = new Map<string, { tool: Tool<unknown>; set: ToolSet }>();
     const surface: SurfaceTool[] = [];
-    for (const set of sets)
+    for (const set of sets) {
+      const before = all.size;
       for (const tool of typeof set.tools === "function"
         ? set.tools()
         : set.tools) {
@@ -890,6 +896,22 @@ export async function assemble(
         if (watch.on)
           surface.push(surfaceOf(tool, setFrom.get(set) ?? "host", exposure));
       }
+      // A set without tools makes no domain.
+      if (
+        all.size === before ||
+        (set.exposure ?? kitDefaults.toolSet.exposure) !== "discover"
+      )
+        continue;
+      const how =
+        typeof set.instructions === "function"
+          ? set.instructions()
+          : set.instructions;
+      if (!how?.trim()) continue;
+      const d = domainIn(domains, set);
+      d.instructions = [d.instructions, how.trim()]
+        .filter(Boolean)
+        .join("\n\n");
+    }
     if (domains.size && !catalog)
       catalog = toolCatalog({
         ...catalogOptions,
