@@ -164,9 +164,7 @@ const told = async (inbox: Inbox, stream = "chat") =>
   );
 /** What is still kept for held calls. */
 const kept = (kv: ReturnType<typeof memoryKv>) =>
-  [...kv.data].filter(
-    ([k, v]) => v !== "null" && /^(held|apply|applied)\|/.test(k),
-  );
+  [...kv.data.keys()].filter((k) => /^(held|apply|applied)\|/.test(k));
 
 const setup = (o: Partial<Boot> = {}) => {
   const w = work();
@@ -774,7 +772,10 @@ describe("a worker's held call, and its task cancelled", () => {
     const kept = new Map<string, unknown>();
     const kv: KeyValue = {
       get: async (k) => structuredClone(kept.get(k)),
-      put: async (k, v) => void kept.set(k, structuredClone(v)),
+      put: async (k, v) =>
+        void (v === undefined
+          ? kept.delete(k)
+          : kept.set(k, structuredClone(v))),
     };
     const approvals = inboxApprove({ inbox, store: kv });
     const runtime = scriptedAdapter();
@@ -828,8 +829,7 @@ describe("a worker's held call, and its task cancelled", () => {
     };
   }
   const nothingKept = (kept: Map<string, unknown>) =>
-    [...kept].filter(([k, v]) => v != null && /^(held|apply|applied)\|/.test(k))
-      .length === 0;
+    [...kept.keys()].every((k) => !/^(held|apply|applied)\|/.test(k));
 
   test("not answered: the ask closes, the call is never run, and the lead is told both", async () => {
     const r = await team();

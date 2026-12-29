@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import {
   createInbox,
@@ -15,6 +16,7 @@ import {
   createAgent,
   type InboxApproveOptions,
   inboxApprove,
+  sqliteKv,
 } from "../src/index.ts";
 import { crew } from "../src/plugins/crew.ts";
 import { scriptedAdapter } from "../src/testing.ts";
@@ -225,6 +227,62 @@ describe("inboxApprove: held tool calls", () => {
     expect(await openAsks(r.inbox)).toHaveLength(2);
     again.close();
     await r.agent.close();
+  });
+
+  test("what a held call kept is deleted once it is settled: the table has no row of it left", async () => {
+    const db = new Database(":memory:");
+    const store = sqliteKv({ db });
+    const rows = () =>
+      (
+        db.query("SELECT key FROM kit_kv ORDER BY key").all() as {
+          key: string;
+        }[]
+      ).map((x) => x.key);
+    const settle = async (inbox: Inbox, choice: string) => {
+      const [a] = await openAsks(inbox);
+      await answerAsk(inbox, "chat", {
+        ask: a?.ask as never,
+        seq: a?.seq as number,
+        by: "p",
+        choice,
+      });
+    };
+    // Called again after the answer, allowed and refused.
+    const r = await rig({ approve: { store } });
+    for (const choice of ["allow", "deny"]) {
+      await r.agent.call("save", { text: choice });
+      // Its ask, and what "always" would grant.
+      expect(rows()).toHaveLength(2);
+      await settle(r.inbox, choice);
+      await r.agent.call("save", { text: choice });
+      await until(() => rows().length === 0, "nothing kept");
+    }
+    await r.agent.close();
+    r.approvals.close();
+    // Run on the answer: the call, the list of them, the offer and the receipt.
+    const applied = await rig({
+      approve: { store },
+      policies: [
+        holdWhen({
+          match: (t) => t.name === "save",
+          reason: "writes are confirmed",
+          apply: "on_answer",
+        }),
+      ],
+    });
+    await applied.agent.call("save", { text: "x" });
+    expect(rows()).toHaveLength(3);
+    await settle(applied.inbox, "allow");
+    await until(() => rows().length === 0, "nothing kept");
+    // A row an earlier version emptied instead of deleting reads as absent.
+    await applied.agent.call("save", { text: "y" });
+    db.run("UPDATE kit_kv SET value = 'null'");
+    expect(
+      (await applied.agent.call("save", { text: "y" })).result,
+    ).toMatchObject({ error: { code: "held" } });
+    expect(await openAsks(applied.inbox)).toHaveLength(2);
+    await applied.agent.close();
+    applied.approvals.close();
   });
 
   test("everyTime: no lasting option, nothing granted; the model is told not to work around it", async () => {

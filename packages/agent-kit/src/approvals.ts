@@ -65,7 +65,7 @@ import {
 import { kitDefaults } from "./defaults.ts";
 import { postAs } from "./post.ts";
 import { createReceipts } from "./receipts.ts";
-import { prefixKv } from "./stores.ts";
+import { memoryKv, prefixKv } from "./stores.ts";
 import type {
   ApplyHeld,
   ApprovalRequest,
@@ -284,11 +284,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
   const onceMs = options.onceMs ?? kitDefaults.approvals.onceMs;
   const applyMs = options.applyMs ?? kitDefaults.approvals.applyMs;
   const waitMs = options.waitMs ?? kitDefaults.approvals.waitMs;
-  const mem = new Map<string, unknown>();
-  const store: KeyValue = options.store ?? {
-    get: async (k) => mem.get(k),
-    put: async (k, v) => void mem.set(k, v),
-  };
+  const store: KeyValue = options.store ?? memoryKv();
   let n = 0;
   const newId =
     options.id ?? (() => `ask-${Date.now().toString(36)}${(++n).toString(36)}`);
@@ -414,7 +410,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
       // Not before the answer that gave it, whatever the clocks say. Written first: cut short, the grant stands and can be taken back again.
       const given = had === true ? 0 : (had.at ?? 0);
       await store.put(revokedKey(g), { by, at: Math.max(now(), given) });
-      await store.put(grantKey(g), null);
+      await store.put(grantKey(g), undefined);
       return true;
     });
   /** What "always" on a held call's ask grants, until it is answered. Not in the ask: an entry can be edited. */
@@ -422,6 +418,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
 
   /** The keys of the calls an agent has to run on their answer: a store lists nothing. */
   const toApply = (agent: string) => `apply|${agent}`;
+  // What is done with is deleted. An earlier version wrote null in its place: read as absent.
   const keysOf = async (agent: string) =>
     ((await store.get(toApply(agent))) as string[] | null | undefined) ?? [];
   const heldAt = async (key: string) =>
@@ -563,7 +560,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
 
   /** Its ask is spent, or stands for it no more. */
   const forget = (r: ToolRequest) =>
-    inOrder(r.agent, () => store.put(heldKey(r), null));
+    inOrder(r.agent, () => store.put(heldKey(r), undefined));
 
   async function settleTool(
     r: ToolRequest,
@@ -635,7 +632,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     began: boolean,
   ) {
     stoppers.delete(ask.id);
-    await store.put(offerKey(stream, seq), null);
+    await store.put(offerKey(stream, seq), undefined);
     if (!began)
       await mark(
         { ask, stream, seq },
@@ -658,7 +655,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     call: HeldCall,
   ) {
     stoppers.delete(ask.id);
-    await store.put(offerKey(stream, seq), null);
+    await store.put(offerKey(stream, seq), undefined);
     await mark({ ask, stream, seq }, "closed", text.closed, `closed:${ask.id}`);
     await tellCall(ask, stream, text.expired(call.tool), {
       expired: ask.id,
@@ -721,7 +718,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
         const began = (await createReceipts(receiptsOf(id)).read()) !== null;
         if (s && (await stoppedSince(s.ask, h.apply.home))) {
           await withdraw(s.ask, h.stream, h.seq, h.apply.call, began);
-          await store.put(key, null);
+          await store.put(key, undefined);
           if (began) await createReceipts(receiptsOf(id)).clear();
           continue;
         }
@@ -730,11 +727,11 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
           (grant && d?.state === "answered" && (await takenBack(grant, d)));
         if (s && over && !began) {
           await expire(s.ask, h.stream, h.seq, h.apply.call);
-          await store.put(key, null);
+          await store.put(key, undefined);
           continue;
         }
         if (!s || d?.state === "closed") {
-          await store.put(key, null);
+          await store.put(key, undefined);
           continue;
         }
         left.push(key);
@@ -746,7 +743,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
         void applyNow(run, agent, key, h.apply, s.ask, h.stream);
       }
       if (left.length < keys.length)
-        await store.put(toApply(agent), left.length ? left : null);
+        await store.put(toApply(agent), left.length ? left : undefined);
       wakeAt(agent, next);
     });
   const sweepSoon = (agent: string) => void sweep(agent).catch(() => undefined);
@@ -771,9 +768,9 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
             ...(result.ok ? {} : { error: result.error.code }),
           });
           await inOrder(agent, async () => {
-            await store.put(key, null);
+            await store.put(key, undefined);
             const left = (await keysOf(agent)).filter((k) => k !== key);
-            await store.put(toApply(agent), left.length ? left : null);
+            await store.put(toApply(agent), left.length ? left : undefined);
           });
         },
       });
@@ -1028,7 +1025,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     const grant = (await store.get(offer)) as Granted | null | undefined;
     if (grant) {
       await grantLasting(grant, d, { id: s.ask.id, stream, seq: s.seq });
-      await store.put(offer, null);
+      await store.put(offer, undefined);
     }
     const p: Posted = { ask: s.ask, stream, seq: s.seq };
     const label = labelOf(s.ask, d);
