@@ -19,6 +19,7 @@
    - Agent items wait for a burst to end too. They honour quiet hours and `agentPerMinute` (a ceiling on cost; none by default, the kit's `agentPeers` sets 30), and neither meet the hourly cap for auto wakes nor use it up. What keeps two agents from answering each other forever is the budget of the kit's `agentPeers`.
    - `parked` is `never`, and not told during a turn either.
    - Auto items honour quiet hours and at most 6 wakes an hour, which guards against event storms.
+   - Several runs can share the two ceilings (`agentPerMinute`, `autoPerHour`): each gets the same `counts: wakeCounts()`. A run sets its wake aside there as it decides, so two that decide at once do not both take the last one; one given back (the screen woke nobody) goes to a run that waits for it. Each keeps its own wakes in its record and says them as it starts; `counts.used(conversation, record.wake)` says those of a run that is not running.
    - Loop guard: a stream woken 3 times while the reader's position there did not move is parked until it grows.
    - Focus: at most 3 streams per turn, person ones first, then agents', which keeps the context budget and the agent's attention.
 4. **A turn commits only what the runtime took.**
@@ -67,6 +68,7 @@ The numbers are defaults; each is an option.
 - **The state and its event are one step.** `turn.state` changes when its event is said, in `current()` too, so what is heard of anything else in between finds the turn as it was last told. A turn the runtime took stays `starting` until what it was given is known and saved (`read` in `turn_started`); an end or a new entry that comes before that is told after `turn_started`. A stop is told at once, so `turn_stopping` can come before it. One that did not stop in time while that was being saved has no `turn_started`. The record is ahead: it has the turn as `active` from the moment the runtime took it, for a restart.
 - **`held`:** why unread entries wake nobody now. One `{ stream, by, until? }` per stream, by stream id, as last decided: `burst`, `quiet_hours`, `agent_rate`, `auto_rate`, `screen_window`, `screen_later`, `screening`, `parked` (by `classify`), `loop_guard`. `until` is when time alone lets go of it. These are the rules of `decide` and nothing else: `weigh(items, state, now, policy)` is the same decision with what it held. A stream whose class is `never` is not held, it wakes nobody by design. It is decided again when something comes in, when time lets go, and when the reader's `seen` moves on a stream that is held (it was read elsewhere in this process; another process's reading shows at the next decision). During a turn the list is empty, since nothing is decided then: the turn is why.
 - **`next`:** a resend, a follow-up, a recovery or an owed turn, and when it is due, also one a restart brought back. What comes in before a resend or a follow-up waits behind it.
+- **`due`:** when it decides again by itself: `next`, or the first `until` in `held`. A time that is not after now means that it is deciding: an entry came in, say, and what follows is not known yet. Absent: nothing is due, or there is a turn. It has no event of its own. A run without `turn`, `due`, `tasks` and `background` has nothing to do until something comes.
 - **`approvals`:** the runtime's requests, until `approval_ended`: answered, withdrawn, or over with the turn they were asked in (`turn`). One asked between turns has no `turn`, and a turn's end does not end it: it is over when it is answered or withdrawn, or when the idle runtime reports an end or its process is gone.
 - **`tasks`, `background`:** the runtime's background work (decision 10) and the idle work running (decision 9). The idle work is `cancellable`, or `stopping` once it was aborted. The runtime's is too where the driver has `stopTask`: `cancel({ taskId })` asks the runtime, the `task` event `cancelled` says who did, and the task ends when the runtime says so. If it does not agree to, `error` says so and `started` is said again. Without `stopTask` it is neither, and `cancel` says `not_cancellable`.
 
@@ -197,7 +199,7 @@ Wiring: give the lead's run `wake: { classify: taskClassify() }`, its tools `cre
 ```ts
 const run = createRun({
   reader, conversation, inbox, engine, driver, source?,
-  wake?, policies?, store?, text?, words?, chat?, image?, carry?, onApproval?,
+  wake?, counts?, policies?, store?, text?, words?, chat?, image?, carry?, onApproval?,
   watchdogMs?, noticeMs?, graceMs?, tickMs?, recoverAttempts?, now?, id?,
 })
 run.start() / stop() / close({ forget? }) / poke()   // forget: no turn of it comes again at the next start

@@ -31,6 +31,7 @@
  * `forget` drops what the state no longer needs, so it does not grow with
  * every stream there ever was.
  * `weigh` is `decide` with what it held back, and by which of these rules.
+ * `wakeCounts` has several runs share `autoPerHour` and `agentPerMinute`.
  */
 
 import type { InboxItem } from "@rien7/agent-inbox";
@@ -104,6 +105,56 @@ export interface WakeState {
 }
 
 export const emptyWakeState = (): WakeState => ({ autoWakes: [], streams: {} });
+
+/**
+ * The wakes of several runs, counted together: what is a ceiling on cost for
+ * one is one for all of them. Each run's own are in its record still; here is
+ * what the others need to know. In memory: a run says its own as it starts.
+ */
+export interface WakeCounts {
+  /** A run's own wakes, in place of what was known of them. A host says those of a run that is not running, from its record. */
+  used(run: string, wakes: Pick<WakeState, "autoWakes" | "agentWakes">): void;
+  /** `state` as that run has it, with the wakes of all others among its own: for `decide`, not to be kept. */
+  counted(run: string, state: WakeState): WakeState;
+  /** Hear that a run has used fewer than was known: one that waits for that may go. Returns the unsubscribe. */
+  onFreed(listener: (run: string) => void): () => void;
+}
+
+export function wakeCounts(): WakeCounts {
+  const all = new Map<string, { auto: number[]; agent: number[] }>();
+  const listeners = new Set<(run: string) => void>();
+  return {
+    used(run, { autoWakes, agentWakes = [] }) {
+      const had = all.get(run);
+      if (autoWakes.length + agentWakes.length === 0) all.delete(run);
+      else all.set(run, { auto: [...autoWakes], agent: [...agentWakes] });
+      if (
+        had &&
+        (autoWakes.length < had.auto.length ||
+          agentWakes.length < had.agent.length)
+      )
+        for (const l of [...listeners]) l(run);
+    },
+    onFreed(listener) {
+      const l = (run: string) => listener(run);
+      listeners.add(l);
+      return () => void listeners.delete(l);
+    },
+    counted(run, state) {
+      const others = [...all].filter(([id]) => id !== run).map(([, w]) => w);
+      if (others.length === 0) return state;
+      const together = (
+        own: readonly number[],
+        of: (w: { auto: number[]; agent: number[] }) => number[],
+      ) => [...own, ...others.flatMap(of)].sort((a, b) => a - b);
+      return {
+        ...state,
+        autoWakes: together(state.autoWakes, (w) => w.auto),
+        agentWakes: together(state.agentWakes ?? [], (w) => w.agent),
+      };
+    },
+  };
+}
 
 export interface WakeDecision {
   wake?: {

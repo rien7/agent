@@ -206,6 +206,12 @@ export interface AppendOptions {
    * no check (the author decided to speak regardless).
    */
   basis?: number | null;
+  /**
+   * Entries it is held with stay unread: `seen` does not move, and they are
+   * those after the basis. For an author that speaks from a peek
+   * (`read({ peek })`), whose reading is not that of the member.
+   */
+  keep?: boolean;
   /** The outside chats it is sent to, instead of what `InboxOptions.deliver` says; `[]`: it stays in the record. */
   deliver?: readonly Binding[];
 }
@@ -214,7 +220,7 @@ export type AppendResult =
   | { status: "added"; entry: Entry }
   /** The key was used before with the same content. */
   | { status: "duplicate"; entry: Entry }
-  /** Others spoke after the basis: nothing was written; these are now seen. */
+  /** Others spoke after the basis: nothing was written; these are now seen (not with `keep`). */
   | { status: "held"; entries: ViewEntry[] };
 
 export interface InboxItem {
@@ -1628,11 +1634,11 @@ export function createInbox(options: InboxOptions): Inbox {
             ).filter((e) => e.author.id !== input.author && e.kind !== "event");
             if (newer.length > 0) {
               const shown = await tx.entries(stream, {
-                after: Math.min(basis, cursor.seen),
+                after: opts.keep ? basis : Math.min(basis, cursor.seen),
                 limit: 200,
               });
               const through = shown.at(-1)?.seq ?? cursor.seen;
-              if (through > cursor.seen) {
+              if (!opts.keep && through > cursor.seen) {
                 const next = {
                   ...cursor,
                   seen: through,

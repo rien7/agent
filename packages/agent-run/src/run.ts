@@ -56,6 +56,7 @@ import {
   noteWake,
   park,
   tellScreened,
+  type WakeCounts,
   type WakePolicy,
   type WakeState,
   weigh,
@@ -368,6 +369,12 @@ export interface RunActivity {
     attempt: number;
     at: number;
   } | null;
+  /**
+   * When it decides again by itself (epoch ms): `next`, or the first `until`
+   * of `held`. Not after now: it is deciding, something may have come in.
+   * Absent: nothing is due, or there is a turn. It has no event of its own.
+   */
+  due?: number;
   /** Streams with something unread that wake nobody now, and the rule that holds each, as last decided, by stream. Decided again when one of them is read. Empty during a turn: nothing is decided then. */
   held: Held[];
   /** The runtime's requests nobody answered yet. */
@@ -428,6 +435,12 @@ export interface RunOptions {
   /** The inbox context source: what it showed is committed once a turn starts; the spans it returns (an array of `ReadSpan`, as `inboxSource`'s) are the turn's `read`. */
   source?: { commit(conversation: string): Promise<unknown> };
   wake?: Partial<WakePolicy>;
+  /**
+   * Shared with other runs (`wakeCounts()`): `autoPerHour` and
+   * `agentPerMinute` are then for all of them together. It is `conversation`
+   * there.
+   */
+  counts?: WakeCounts;
   /** Default: an answer reminder, then retries of transient failures. */
   policies?: readonly TurnPolicy[];
   store?: RunStore;
@@ -620,6 +633,8 @@ export function createRun(options: RunOptions): Run {
   /** The screen in flight; `close` aborts it. */
   let screening: AbortController | null = null;
   let pumping = false;
+  /** When it decides again; the past while it does. */
+  let due: number | undefined;
   let again = false;
   /** Requests that pause the watchdog in this turn. */
   const approvals = new Set<string>();
@@ -782,6 +797,7 @@ export function createRun(options: RunOptions): Run {
           await step();
         } while (again && !closed);
       } catch (e) {
+        due = undefined;
         report(e);
       } finally {
         pumping = false;
@@ -789,13 +805,25 @@ export function createRun(options: RunOptions): Run {
     })();
   }
 
+  const share = (state: WakeState) => options.counts?.used(conversation, state);
   async function step() {
     // A turn's end is settled first: what follows it goes before what came in.
     if (closed || turn || ending || unsettled) return;
+    try {
+      await wakeOrWait();
+    } finally {
+      // What was set aside for a wake that did not come about is free again.
+      share(wake);
+    }
+  }
+
+  async function wakeOrWait() {
     clear("wake");
     const t = now();
+    due = t;
     if (follow) {
       if (follow.at > t) {
+        due = follow.at;
         arm("wake", follow.at - t, pump);
         return;
       }
@@ -808,7 +836,23 @@ export function createRun(options: RunOptions): Run {
     const items = await inbox.list(reader);
     // Stored with the next save; until then a restart finds and drops it again.
     wake = forget(wake, items);
-    const d = weigh(items, wake, t, policy);
+    const d = weigh(
+      items,
+      options.counts?.counted(conversation, wake) ?? wake,
+      t,
+      policy,
+    );
+    // Set aside before anything is awaited: another run may decide meanwhile.
+    if (d.wake) share(noteWake(wake, d.wake, items, t));
+    else if (d.screen?.length && screen)
+      share(noteWake(wake, { focus: [], reason: "auto" }, items, t));
+    else {
+      const at = owed ? owed.since + policy.quietMs : undefined;
+      due =
+        at === undefined || (d.nextAt !== undefined && d.nextAt < at)
+          ? d.nextAt
+          : at;
+    }
     // The turn it wakes is why the rest waits.
     if (!d.wake) holding(d.held);
     if (d.screening?.length) {
@@ -1894,6 +1938,16 @@ export function createRun(options: RunOptions): Run {
       if (started) return;
       started = true;
       offs.push(driver.events(onDriver));
+      if (options.counts)
+        offs.push(
+          options.counts.onFreed((by) => {
+            if (
+              by !== conversation &&
+              held.some((h) => h.by === "auto_rate" || h.by === "agent_rate")
+            )
+              pump();
+          }),
+        );
       offs.push(
         inbox.on((ev) => {
           if (closed) return;
@@ -1925,6 +1979,7 @@ export function createRun(options: RunOptions): Run {
       const rec = await store.get();
       if (rec) {
         wake = rec.wake;
+        share(wake);
         owed = rec.owed;
         // Background work dies with the runtime process: what was running is lost.
         const lost = Object.keys(rec.tasks ?? {});
@@ -2001,6 +2056,12 @@ export function createRun(options: RunOptions): Run {
     current: () => (turn ? { ...turn } : null),
 
     activity() {
+      const at =
+        !started || turn || ending
+          ? undefined
+          : again || unsettled
+            ? now()
+            : due;
       if (closed)
         return {
           turn: null,
@@ -2028,6 +2089,7 @@ export function createRun(options: RunOptions): Run {
                 at: owed.since + policy.quietMs,
               }
             : null,
+        ...(at === undefined ? {} : { due: at }),
         held,
         approvals: [...asked].map(([requestId, a]) => ({ requestId, ...a })),
         tasks: Object.entries(tasks).map(([taskId, t]) => ({

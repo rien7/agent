@@ -181,6 +181,36 @@ describe("record and attention", () => {
     expect((await inbox.list("p"))[0]).toMatchObject({ unread: 1, waiting: 1 });
   });
 
+  test("spoken from a peek, what holds it stays unread, and what it was held with is what came after", async () => {
+    const { inbox, tg, events } = setup();
+    await inbox.saveStream(S1);
+    await tg("501", "one");
+    await tg("502", "two");
+    const say = (basis: number | undefined, keep = true) =>
+      inbox.append(
+        "s1",
+        { author: "a", body: { text: "x" } },
+        { ...(basis === undefined ? {} : { basis }), keep },
+      );
+    const texts = (r: Awaited<ReturnType<typeof say>>) =>
+      r.status === "held" ? r.entries.map((e) => e.text) : r.status;
+    const { through } = await inbox.read("a", "s1", { peek: true });
+    await tg("503", "three");
+    const before = await inbox.cursor("a", "s1");
+    const n = events.length;
+    expect(texts(await say(through))).toEqual(["three"]);
+    expect(texts(await say(undefined))).toEqual(["one", "two", "three"]);
+    expect(await inbox.cursor("a", "s1")).toEqual(before);
+    expect(events).toHaveLength(n);
+    // Spoken after all that was peeked at, it is written, and they are unread still.
+    expect(await say(3)).toMatchObject({ status: "added", entry: { seq: 4 } });
+    expect((await inbox.list("a"))[0]).toMatchObject({ unread: 3, seen: 0 });
+    await tg("504", "four");
+    // Without it, all of it is given and read.
+    expect(texts(await say(4, false))).toEqual(["one", "two", "three", "four"]);
+    expect((await inbox.cursor("a", "s1")).seen).toBe(5);
+  });
+
   test("events never hold and are not waiting; a job stream is one line", async () => {
     const { inbox } = setup();
     await inbox.saveStream(S2);

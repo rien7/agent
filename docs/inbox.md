@@ -43,6 +43,7 @@ The inbox is the list derived from positions. The outbox is the pending deliveri
    - An append carries the author's `seen` as its basis. When someone else spoke after it, nothing is written. The newer entries are given back, and they are now seen.
    - Events never hold.
    - `basis: null` speaks regardless.
+   - `keep: true` leaves the entries it is held with unread: `seen` stays, and what is given back is what came after the basis. For an author that read the stream with `peek`, and speaks from the position of that page.
    - This is the same mechanism as a memory write's `base`.
 7. **Idempotent both ways.**
    - Inbound, `(bridge, chat, externalId)` is taken once.
@@ -130,7 +131,7 @@ const inbox = createInbox({ store, awaits?, identify?, route?, deliver?, actions
 
 inbox.saveStream(stream) / stream(id)
 inbox.ingest({ bridge, chat, thread?, externalId, author, kind?, body, at?, mentions?, replyTo?, target? })
-inbox.append(stream, { author, kind?, body, mentions?, replyTo?, target?, key? }, { basis?, deliver? })
+inbox.append(stream, { author, kind?, body, mentions?, replyTo?, target?, key? }, { basis?, keep?, deliver? })
 inbox.get(id) / history(stream, { after?, before?, limit })   // the stream view, edits folded
 inbox.about(stream, seq)                                      // { entry, replies } as they read now, wherever they are; or null
 inbox.marked(rule, { stream } | { member })                   // the entries a rule is for, however old (decision 14)
