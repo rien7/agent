@@ -313,7 +313,7 @@ Helpers for a host on one machine:
 const agent = await createAgent({
   id, inbox, runtime, conversation?, plugins?, chat?,
   instructions?, skills?, tools?, mcp?, deny?, sources?, resolvers?,  // capabilities, before the plugins'
-  inboxTools?, inboxText?, answered?, files?, recall?, trace?, store?, contextStore?, index?, kv?, runStore?,
+  inboxTools?, inboxText?, answered?, files?, recall?, trace?, context?, store?, contextStore?, index?, kv?, runStore?,
   calls?: { policies?, onEvent?, catalog? }, toolPolicies?, approve?, telemetry?,
   meta?, wake?, turnPolicies?, run?, now?,
 })
@@ -323,6 +323,8 @@ assemble(kit, spec)   // the parts without a run: { engine, driver, source, tool
 ```
 
 `answered(post, answers)` is what follows when a post answers entries of other streams (`message_post({ answers })`). The default marks those streams done up to them, so they get no reminder and no longer wait; a host may replace it.
+
+`context` tunes the agent's context engine (`limits`, `shares`, `policy`, `rates`, `renderer`, `required`, `openingBlocks` of `ContextOptions`, see `context.md`). The engine's default limits are shares of the window, small per turn: a host whose instructions or notes are longer than that gives its own `limits` (`Infinity`: none), or they are lowered to a line. `required` names sources a session is not opened without. An agent that is spawned takes them from its own options.
 
 `turnPolicies` come after the plugins' (always first); the default is an answer reminder and transient retries.
 
