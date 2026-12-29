@@ -26,6 +26,8 @@ import {
 } from "@rien7/agent-judge";
 import type { Screen, ScreenItem, ScreenVerdict } from "@rien7/agent-run";
 import { kitDefaults } from "./defaults.ts";
+import { isCount, listOf } from "./shape.ts";
+import { checkKv } from "./stores.ts";
 import type { KeyValue } from "./types.ts";
 
 export interface JudgeScreenOptions {
@@ -89,14 +91,30 @@ export function judgeScreen(o: JudgeScreenOptions): Screen {
   const retries = o.retries ?? kitDefaults.judgeScreen.retries;
   const retryMs = o.retryMs ?? kitDefaults.judgeScreen.retryMs;
   const now = o.now ?? Date.now;
-  let calls: number[] | null = null;
-  const loaded = async (): Promise<number[]> => {
-    if (calls) return calls;
-    const kept = o.store ? await o.store.get("calls") : undefined;
-    calls = Array.isArray(kept)
-      ? kept.filter((c): c is number => typeof c === "number")
-      : [];
-    return calls;
+  if (o.store) checkKv(o.store);
+  /** The calls of the last day, as last seen: what counts when there is no store, or it fails. */
+  let calls: number[] = [];
+  /** Count a call at `t` when the budget has room for it; with a store, everyone's who counts there. */
+  const take = async (t: number): Promise<boolean> => {
+    let room = false;
+    const count = (kept: number[]) => {
+      const day = kept.filter((c) => c > t - 24 * HOUR);
+      const hour = day.filter((c) => c > t - HOUR).length;
+      room = hour < perHour && day.length < perDay;
+      return room ? [...day, t] : day;
+    };
+    if (o.store)
+      try {
+        calls = listOf(
+          await o.store.update("calls", (v) => count(listOf(v, isCount))),
+          isCount,
+        );
+        return room;
+      } catch {
+        // Not counted there: by what is known here.
+      }
+    calls = count(calls);
+    return room;
   };
   const failures = new Map<string, number>();
   const tell = (
@@ -114,22 +132,16 @@ export function judgeScreen(o: JudgeScreenOptions): Screen {
     o.concurrency ?? kitDefaults.judgeScreen.concurrency,
   );
   return async (items, signal) => {
-    const calls = await loaded();
     // Not reached before the run cut the screening off: screened again later.
     const out: ScreenVerdict[] = items.map(() => ({ laterMs: retryMs }));
     const one = async (i: number) => {
       const item = items[i] as ScreenItem;
       const stream = item.item.stream;
-      const t = now();
-      while (calls.length && (calls[0] ?? 0) <= t - 24 * HOUR) calls.shift();
-      const lastHour = calls.filter((c) => c > t - HOUR).length;
-      if (lastHour >= perHour || calls.length >= perDay) {
+      if (!(await take(now()))) {
         tell(stream, { limit: true, verdict: "skip" });
         out[i] = "skip";
         return;
       }
-      calls.push(t);
-      await o.store?.put("calls", calls).catch(() => undefined);
       try {
         const judgment = await o.judge.judge(
           {

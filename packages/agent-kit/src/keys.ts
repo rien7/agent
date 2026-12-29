@@ -21,3 +21,12 @@ export const segmentName = (segment: string): string =>
   segment.replace(/%(25|2F|7C)/g, (_, c) =>
     c === "25" ? "%" : c === "2F" ? "/" : "|",
   );
+
+/**
+ * Where a name is all the rest of a key, an earlier version wrote it as it
+ * is. This is that rest when it differs, and can only have been this name's:
+ * no segment has a separator in it. Null: there is none, or (a name with `%`
+ * and no separator) it may be the segment of another name.
+ */
+export const nameBefore = (name: string): string | null =>
+  /[/|]/.test(name) ? name : null;

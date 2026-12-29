@@ -45,6 +45,7 @@
  * asks still open are closed.
  */
 
+import { createHash } from "node:crypto";
 import {
   type Entry,
   type Inbox,
@@ -63,9 +64,11 @@ import {
   LASTING,
 } from "./asks.ts";
 import { kitDefaults } from "./defaults.ts";
+import { keySegment } from "./keys.ts";
 import { postAs } from "./post.ts";
 import { createReceipts } from "./receipts.ts";
-import { memoryKv, prefixKv } from "./stores.ts";
+import { isCount, isObject, isString, listOf } from "./shape.ts";
+import { checkKv, memoryKv, prefixKv } from "./stores.ts";
 import type {
   ApplyHeld,
   ApprovalRequest,
@@ -189,7 +192,7 @@ export interface LastingGrant {
 
 export interface InboxApprover {
   approve: Approve;
-  /** The lasting grants that stand, of one principal or of all. One stored before grants were listed is among them once it was used. */
+  /** The lasting grants that stand, of one principal or of all. */
   grants(principal?: string): Promise<LastingGrant[]>;
   /**
    * Take a lasting grant back (`by`: who does): what it allowed is asked
@@ -219,6 +222,8 @@ interface Posted {
 
 /** What a lasting grant is for. */
 type Granted = Pick<LastingGrant, "principal" | "what">;
+
+type ToApply = NonNullable<HeldAsk["apply"]>;
 
 /** Which ask stands for a held call. */
 interface HeldAsk {
@@ -265,7 +270,12 @@ const stable = (v: unknown): string =>
           )
           .join(",")}}`;
 
-function hash(s: string): string {
+/** A decision on one input must not count for another: no input can be made to have this one's. */
+const digest = (s: string) =>
+  createHash("sha256").update(s).digest("base64url");
+
+/** What an earlier version told inputs apart by. */
+function hashBefore(s: string): string {
   let h = 2166136261;
   for (let i = 0; i < s.length; i++) {
     h ^= s.charCodeAt(i);
@@ -273,6 +283,32 @@ function hash(s: string): string {
   }
   return (h >>> 0).toString(36);
 }
+
+/** Whether a key an earlier version made of these names, joined by `|` as they are, is nobody else's: not with a `|` in one, nor what looks like an escaped one. */
+const single = (...names: string[]) => names.every((n) => !/[%|]/.test(n));
+
+const isGranted = (v: unknown): v is Granted =>
+  isObject(v) && isString(v.principal) && isString(v.what);
+
+const isApply = (v: unknown): v is ToApply =>
+  isObject(v) &&
+  isString(v.ask) &&
+  isCount(v.at) &&
+  isObject(v.call) &&
+  isString(v.call.id) &&
+  isString(v.call.tool) &&
+  isObject(v.call.turn) &&
+  (v.grant === undefined || isString(v.grant) || isGranted(v.grant)) &&
+  (v.home === undefined || isCount(v.home));
+
+/** A stored row, when it is one; one whose call cannot be read is none. */
+const asHeld = (v: unknown): HeldAsk | null =>
+  isObject(v) &&
+  isString(v.stream) &&
+  isCount(v.seq) &&
+  (v.apply === undefined || isApply(v.apply))
+    ? (v as unknown as HeldAsk)
+    : null;
 
 export function inboxApprove(options: InboxApproveOptions): InboxApprover {
   const { inbox } = options;
@@ -284,7 +320,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
   const onceMs = options.onceMs ?? kitDefaults.approvals.onceMs;
   const applyMs = options.applyMs ?? kitDefaults.approvals.applyMs;
   const waitMs = options.waitMs ?? kitDefaults.approvals.waitMs;
-  const store: KeyValue = options.store ?? memoryKv();
+  const store: KeyValue = checkKv(options.store ?? memoryKv());
   let n = 0;
   const newId =
     options.id ?? (() => `ask-${Date.now().toString(36)}${(++n).toString(36)}`);
@@ -296,9 +332,25 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
   /** Who stops the requester of a held call, while this process remembers it. */
   const stoppers = new Map<string, (by: string) => Promise<void>>();
 
-  // One run on the answer is run for the agent that made it, so it is that agent's alone.
-  const heldKey = (r: ToolRequest) =>
-    `held|${r.principal ?? r.agent}|${r.tool.name}|${hash(stable(r.call.input))}${r.apply ? `|${r.agent}` : ""}`;
+  // Each name is a segment, so a key says one thing: what is granted to one
+  // principal for one tool is nobody else's and nothing else's.
+  const keyOf = (...names: string[]) => names.map(keySegment).join("|");
+  /** `held|<principal>|<tool>|<input>`; one run on the answer is that agent's alone: `apply|<agent>|<principal>|<tool>|<input>`. */
+  const heldKey = (r: ToolRequest) => {
+    const of = [
+      r.principal ?? r.agent,
+      r.tool.name,
+      digest(stable(r.call.input)),
+    ];
+    return r.apply ? keyOf("apply", r.agent, ...of) : keyOf("held", ...of);
+  };
+  /** The same as an earlier version wrote it, names as they are; null: it may be another's as well. */
+  const heldKeyBefore = (r: ToolRequest) => {
+    const names = [r.principal ?? r.agent, r.tool.name, r.agent];
+    return single(...names)
+      ? `held|${names[0]}|${names[1]}|${hashBefore(stable(r.call.input))}${r.apply ? `|${r.agent}` : ""}`
+      : null;
+  };
 
   /** How each agent running here runs its allowed calls. */
   const appliers = new Map<string, ApplyHeld>();
@@ -323,39 +375,42 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
   };
   // Apart from every agent's order: a grant is made inside one.
   const GRANTS = Symbol("grants");
-  const grantKey = (g: Granted) => `always|${g.principal}|${g.what}`;
-  const revokedKey = (g: Granted) => `revoked|${g.principal}|${g.what}`;
+  const grantKey = (g: Granted) => keyOf("always", g.principal, g.what);
+  const revokedKey = (g: Granted) => keyOf("revoked", g.principal, g.what);
+  /** The same as an earlier version wrote them, names as they are. */
+  const grantKeyBefore = (g: Granted) => `always|${g.principal}|${g.what}`;
+  const revokedKeyBefore = (g: Granted) => `revoked|${g.principal}|${g.what}`;
   const toolGrant = (r: ToolRequest): Granted => ({
     principal: r.principal ?? r.agent,
     what: `tool:${r.tool.name}`,
   });
-  /** What was ever granted: a store lists nothing. Whether one stands is at its own key. */
-  const GRANT_LIST = "grants|";
-  const grantList = async () =>
-    ((await store.get(GRANT_LIST)) as Granted[] | null | undefined) ?? [];
-  /** Keys this process knows to be on the list. */
-  const listed = new Set<string>();
-  /** In the grants' order. */
-  async function list({ principal, what }: Granted) {
-    const key = grantKey({ principal, what });
-    const all = await grantList();
-    if (!all.some((g) => grantKey(g) === key))
-      await store.put(GRANT_LIST, [...all, { principal, what }]);
-    listed.add(key);
+  /**
+   * The grant that stands, and under which key. It says itself whose it is;
+   * `true`, from before it did, counts only where the old key says one thing.
+   */
+  async function standing(
+    g: Granted,
+  ): Promise<{ key: string; grant: LastingGrant | true } | null> {
+    const at = grantKey(g);
+    const before = grantKeyBefore(g);
+    for (const key of at === before ? [at] : [at, before]) {
+      const v = await store.get(key);
+      if (v === true && key === before && single(g.principal, g.what))
+        return { key, grant: true };
+      if (isGranted(v) && v.principal === g.principal && v.what === g.what)
+        return { key, grant: v };
+    }
+    return null;
   }
-  async function granted(g: Granted): Promise<boolean> {
-    const key = grantKey(g);
-    if (!(await store.get(key))) return false;
-    // Stored before there was a list, or left off it by another process. It stands all the same.
-    if (!listed.has(key))
-      await inOrder(GRANTS, () => list(g)).catch(() => undefined);
-    return true;
-  }
+  const granted = async (g: Granted) => (await standing(g)) !== null;
   /** Whether what this "always" granted was taken back since it was answered. */
   async function takenBack(g: Granted, d: Answered): Promise<boolean> {
     if (d.choice !== LASTING) return false;
-    const r = (await store.get(revokedKey(g))) as { at: number } | null;
-    return !!r && Date.parse(d.at) <= r.at;
+    for (const key of new Set([revokedKey(g), revokedKeyBefore(g)])) {
+      const r = await store.get(key);
+      if (isObject(r) && isCount(r.at) && Date.parse(d.at) <= r.at) return true;
+    }
+    return false;
   }
   /**
    * The lasting grant an "always" gives, when a person gave it. From anyone
@@ -375,10 +430,8 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     });
     if (e?.seq !== d.seq || e.author.kind !== "person") return;
     await inOrder(GRANTS, async () => {
-      const key = grantKey(g);
-      const had = await store.get(key);
-      if ((had && had !== true) || (await takenBack(g, d))) return;
-      await list(g);
+      const had = await standing(g);
+      if ((had && had.grant !== true) || (await takenBack(g, d))) return;
       const grant: LastingGrant = {
         principal: g.principal,
         what: g.what,
@@ -386,43 +439,137 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
         at: Date.parse(d.at),
         ask: { id: ask.id, stream: ask.stream, seq: ask.seq },
       };
-      await store.put(key, grant);
+      const key = grantKey(g);
+      await store.update(key, (v) => (isGranted(v) ? v : grant));
+      // By another process, since it was looked at above.
+      if (await takenBack(g, d))
+        await store.update(key, (v) =>
+          stable(v ?? null) === stable(grant) ? undefined : v,
+        );
     });
   }
   async function grants(principal?: string): Promise<LastingGrant[]> {
-    const out: LastingGrant[] = [];
-    for (const g of await grantList()) {
-      if (principal !== undefined && g.principal !== principal) continue;
-      const v = await store.get(grantKey(g));
-      if (v) out.push(v === true ? { ...g } : { ...(v as LastingGrant) });
+    const out = new Map<string, LastingGrant>();
+    for (const { key, value } of await store.list("always|")) {
+      const [, who, what, more] = key.split("|");
+      const g: LastingGrant | null = isGranted(value)
+        ? { ...value }
+        : value === true &&
+            who &&
+            what &&
+            more === undefined &&
+            single(who, what)
+          ? { principal: who, what }
+          : null;
+      // What does not stand where it is found is not listed either.
+      if (!g || (principal !== undefined && g.principal !== principal))
+        continue;
+      const at = grantKey(g);
+      if (key === at || key === grantKeyBefore(g)) out.set(at, g);
     }
-    return out;
+    return [...out.values()].sort((a, b) => (a.at ?? 0) - (b.at ?? 0));
   }
   const revoke: InboxApprover["revoke"] = (principal, what, { by }) =>
     inOrder(GRANTS, async () => {
       const g = { principal, what };
-      const had = (await store.get(grantKey(g))) as
-        | LastingGrant
-        | true
-        | null
-        | undefined;
+      const had = await standing(g);
       if (!had) return false;
       // Not before the answer that gave it, whatever the clocks say. Written first: cut short, the grant stands and can be taken back again.
-      const given = had === true ? 0 : (had.at ?? 0);
+      const given = had.grant === true ? 0 : (had.grant.at ?? 0);
       await store.put(revokedKey(g), { by, at: Math.max(now(), given) });
-      await store.put(grantKey(g), undefined);
+      await store.put(had.key, undefined);
+      const other = await standing(g);
+      if (other) await store.put(other.key, undefined);
       return true;
     });
-  /** What "always" on a held call's ask grants, until it is answered. Not in the ask: an entry can be edited. */
+  /** What "always" on a held call's ask grants, until it is answered. Not in the ask: an entry can be edited. The number is last, so the key says one thing whatever the stream's name. */
   const offerKey = (stream: string, seq: number) => `offer|${stream}|${seq}`;
 
-  /** The keys of the calls an agent has to run on their answer: a store lists nothing. */
-  const toApply = (agent: string) => `apply|${agent}`;
-  // What is done with is deleted. An earlier version wrote null in its place: read as absent.
-  const keysOf = async (agent: string) =>
-    ((await store.get(toApply(agent))) as string[] | null | undefined) ?? [];
-  const heldAt = async (key: string) =>
-    ((await store.get(key)) as HeldAsk | null | undefined) ?? null;
+  /** What stands for a held call, and under which key; null: nothing does. */
+  async function heldOf(r: ToolRequest) {
+    const key = heldKey(r);
+    const now = asHeld(await store.get(key));
+    if (now) return { key, held: now };
+    const old = heldKeyBefore(r);
+    const before = old === null ? null : asHeld(await store.get(old));
+    if (!old || !before) return null;
+    // That key says little of the input; the call that was kept says all.
+    return !before.apply ||
+      stable(before.apply.call.input) === stable(r.call.input)
+      ? { key: old, held: before }
+      : null;
+  }
+
+  /** The list an earlier version kept of an agent's calls to run; their rows were at `held|…`. */
+  const listBefore = (agent: string) => `apply|${agent}`;
+  const keysBefore = async (agent: string) =>
+    listOf(await store.get(listBefore(agent)), isString);
+  /** The calls an agent has to run on their answer. */
+  async function toApply(agent: string) {
+    const out: { key: string; held: HeldAsk & { apply: ToApply } }[] = [];
+    const take = (key: string, v: unknown) => {
+      const held = asHeld(v);
+      if (held?.apply) out.push({ key, held: { ...held, apply: held.apply } });
+    };
+    for (const key of await keysBefore(agent)) take(key, await store.get(key));
+    for (const { key, value } of await store.list(`${keyOf("apply", agent)}|`))
+      take(key, value);
+    return out;
+  }
+  /** Nothing is kept of it any more. */
+  async function drop(agent: string, key: string) {
+    await store.put(key, undefined);
+    if (key.startsWith("held|")) await unlist(agent, key);
+  }
+  const unlist = (agent: string, key: string) =>
+    store.update(listBefore(agent), (v) => {
+      const left = listOf(v, isString).filter((k) => k !== key);
+      return left.length ? left : undefined;
+    });
+
+  /** When `tidy` last went through the rows. */
+  let tidied = 0;
+  /**
+   * Drop the rows no call will come back to: the ask was closed or is gone,
+   * its answer is older than `onceMs`, or it is a `null` an earlier version
+   * left. A call that does come is asked again, as it would be with the row.
+   * So do offers whose ask is over.
+   */
+  async function tidy() {
+    tidied = now();
+    const rows = [
+      ...(await store.list("held|")),
+      ...(await store.list("apply|")),
+    ];
+    for (const { key, value } of rows) {
+      const held = asHeld(value);
+      // Calls to be run end in `sweep`.
+      if (held?.apply || (!held && value !== null)) continue;
+      const d = held && (await askAt(inbox, held.stream, held.seq))?.decision;
+      if (
+        d?.state === "open" ||
+        (d?.state === "answered" && now() - Date.parse(d.at) <= onceMs)
+      )
+        continue;
+      // Asked again meanwhile, it stands for that.
+      await store.update(key, (v) =>
+        stable(v ?? null) === stable(value) ? undefined : v,
+      );
+    }
+    for (const { key, value } of await store.list("offer|")) {
+      const [, stream, seq] = /^offer\|(.*)\|(\d+)$/s.exec(key) ?? [];
+      if (stream === undefined) continue;
+      const s = await askAt(inbox, stream, Number(seq));
+      // Answered and not yet done, the answer is still being acted on.
+      if (value === null || !s || s.ask.done || s.decision.state === "closed")
+        await store.put(key, undefined);
+    }
+    for (const { key, value } of await store.list("always|"))
+      if (value === null)
+        await store.update(key, (v) => (v === null ? undefined : v));
+    // The list an earlier version kept of the grants: they are found by their keys.
+    await store.put("grants|", undefined);
+  }
 
   const choices = (lasting: boolean, stoppable: boolean): AskOption[] => [
     { id: "allow", label: text.options.once },
@@ -558,16 +705,14 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
         )
       : Promise.resolve(null);
 
-  /** Its ask is spent, or stands for it no more. */
-  const forget = (r: ToolRequest) =>
-    inOrder(r.agent, () => store.put(heldKey(r), undefined));
-
+  /** `key`: the row of its ask, which is spent with this. */
   async function settleTool(
     r: ToolRequest,
     d: Answered,
     ask: NonNullable<LastingGrant["ask"]>,
+    key: string,
   ): Promise<"allow" | "deny"> {
-    await forget(r);
+    await inOrder(r.agent, () => drop(r.agent, key));
     if (refused(d)) return "deny";
     covered.add(r.call);
     if (!r.everyTime) await grantLasting(toolGrant(r), d, ask);
@@ -588,7 +733,6 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
       signal.addEventListener("abort", () => done(null), { once: true });
     });
 
-  type ToApply = NonNullable<HeldAsk["apply"]>;
   const receiptsOf = (id: string) => prefixKv(store, `applied|${id}|`);
   const overdue = (a: ToApply) => now() >= a.at + applyMs;
   /** When the next of an agent's held calls expires. */
@@ -694,31 +838,27 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     inOrder(agent, async () => {
       if (closed) return;
       const run = appliers.get(agent);
-      const keys = await keysOf(agent);
-      const left: string[] = [];
       let next: number | undefined;
-      for (const key of keys) {
-        const h = await heldAt(key);
-        if (!h?.apply) continue;
+      for (const { key, held: h } of await toApply(agent)) {
         const { ask: id } = h.apply;
         const grant =
           typeof h.apply.grant === "object" ? h.apply.grant : undefined;
-        if (busy.has(id)) {
-          left.push(key);
-          continue;
-        }
+        if (busy.has(id)) continue;
         const s = await askAt(inbox, h.stream, h.seq);
         const d = s?.decision;
         if (d?.state === "answered" && refused(d)) {
           // Read when it is called again, as any refusal; its input is not needed.
-          await store.put(key, { stream: h.stream, seq: h.seq });
+          await store.update(key, (v) =>
+            v === undefined ? v : { stream: h.stream, seq: h.seq },
+          );
+          if (key.startsWith("held|")) await unlist(agent, key);
           continue;
         }
         // One that began is not too late: its receipt says what became of it.
         const began = (await createReceipts(receiptsOf(id)).read()) !== null;
         if (s && (await stoppedSince(s.ask, h.apply.home))) {
           await withdraw(s.ask, h.stream, h.seq, h.apply.call, began);
-          await store.put(key, undefined);
+          await drop(agent, key);
           if (began) await createReceipts(receiptsOf(id)).clear();
           continue;
         }
@@ -727,14 +867,13 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
           (grant && d?.state === "answered" && (await takenBack(grant, d)));
         if (s && over && !began) {
           await expire(s.ask, h.stream, h.seq, h.apply.call);
-          await store.put(key, undefined);
+          await drop(agent, key);
           continue;
         }
         if (!s || d?.state === "closed") {
-          await store.put(key, undefined);
+          await drop(agent, key);
           continue;
         }
-        left.push(key);
         if (!began) next = Math.min(next ?? Infinity, h.apply.at + applyMs);
         if (d?.state !== "answered" || !run) continue;
         if (grant)
@@ -742,8 +881,6 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
         busy.add(id);
         void applyNow(run, agent, key, h.apply, s.ask, h.stream);
       }
-      if (left.length < keys.length)
-        await store.put(toApply(agent), left.length ? left : undefined);
       wakeAt(agent, next);
     });
   const sweepSoon = (agent: string) => void sweep(agent).catch(() => undefined);
@@ -767,11 +904,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
             ok: result.ok,
             ...(result.ok ? {} : { error: result.error.code }),
           });
-          await inOrder(agent, async () => {
-            await store.put(key, undefined);
-            const left = (await keysOf(agent)).filter((k) => k !== key);
-            await store.put(toApply(agent), left.length ? left : undefined);
-          });
+          await inOrder(agent, () => drop(agent, key));
         },
       });
     } catch {
@@ -786,11 +919,9 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
   /** Whether an allowed ask's call is still to be run or was: else (its record was lost) the agent has to call again. */
   async function accounted(ask: AskData, stream: string): Promise<boolean> {
     if (busy.has(ask.id)) return true;
-    const kept = await inOrder(ask.for, async () => {
-      for (const key of await keysOf(ask.for))
-        if ((await heldAt(key))?.apply?.ask === ask.id) return true;
-      return false;
-    });
+    const kept = await inOrder(ask.for, async () =>
+      (await toApply(ask.for)).some((x) => x.held.apply.ask === ask.id),
+    );
     if (kept) return true;
     const st = await inbox.stream(ask.home?.stream ?? stream);
     if (!st) return true;
@@ -830,35 +961,42 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
       pending: r.apply ? text.heldToApply(r.reason) : text.held(r.reason),
     };
     const grant = toolGrant(r);
-    let h = await heldAt(heldKey(r));
-    if (h?.apply && overdue(h.apply)) {
+    let was = await heldOf(r);
+    if (was?.held.apply && overdue(was.held.apply)) {
       await sweep(r.agent);
-      h = await heldAt(heldKey(r));
+      was = await heldOf(r);
     }
+    const h = was?.held;
     const s = h && (await askAt(inbox, h.stream, h.seq));
     const d = s?.decision;
-    const settle = (d: Answered, h: HeldAsk) =>
-      settleTool(r, d, { id: s?.ask.id ?? "", stream: h.stream, seq: h.seq });
+    const settle = (d: Answered, { key, held: h }: NonNullable<typeof was>) =>
+      settleTool(
+        r,
+        d,
+        { id: s?.ask.id ?? "", stream: h.stream, seq: h.seq },
+        key,
+      );
     const fresh = (d: Answered) => now() - Date.parse(d.at) <= onceMs;
     // An answer to this very call comes before a grant: it covers its further holds, and may be spent on a run.
-    if (h && d?.state === "answered" && !refused(d)) {
+    if (was && d?.state === "answered" && !refused(d)) {
       const back = await takenBack(grant, d);
-      if (h.apply) {
+      if (was.held.apply) {
         if (back) await sweep(r.agent);
-        if (!back || (await heldAt(heldKey(r)))) {
+        if (!back || (await heldOf(r))) {
           // The answer is spent on the run; this call would be a second one.
           sweepSoon(r.agent);
           return { pending: text.applying(r.tool.name) };
         }
-      } else if (!back && fresh(d)) return settle(d, h);
+      } else if (!back && fresh(d)) return settle(d, was);
     }
     if (!r.everyTime && (await granted(grant))) return "allow";
-    if (h) {
+    if (was) {
+      const { key } = was;
       if (d?.state === "open") return held;
       if (d?.state === "answered" && refused(d) && fresh(d))
-        return settle(d, h);
+        return settle(d, was);
       // Closed, gone, stale or taken back: ask again.
-      await forget(r);
+      await inOrder(r.agent, () => drop(r.agent, key));
     }
     const id = newId();
     // Until this call is over it may go through by itself.
@@ -881,11 +1019,12 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
       if (waitMs > 0) {
         const d = await within(p.ask.id, waitMs, r.signal);
         if (d) {
-          const decided = await settleTool(r, d, {
-            id: p.ask.id,
-            stream: p.stream,
-            seq: p.seq,
-          });
+          const decided = await settleTool(
+            r,
+            d,
+            { id: p.ask.id, stream: p.stream, seq: p.seq },
+            heldKey(r),
+          );
           if (d.choice === "stop") await stopFor(p.ask, d, r.stop);
           return decided;
         }
@@ -906,6 +1045,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     const key = heldKey(r);
     const at = { stream: p.stream, seq: p.seq };
     const { apply } = r;
+    if (now() - tidied > onceMs) void tidy().catch(() => undefined);
     if (!r.everyTime) await store.put(offerKey(p.stream, p.seq), toolGrant(r));
     if (!apply) return store.put(key, at);
     const kept: HeldAsk = {
@@ -918,12 +1058,8 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
         ...(r.everyTime ? {} : { grant: toolGrant(r) }),
       },
     };
-    await inOrder(r.agent, async () => {
-      const keys = await keysOf(r.agent);
-      if (!keys.includes(key))
-        await store.put(toApply(r.agent), [...keys, key]);
-      await store.put(key, kept);
-    });
+    // Not amid a sweep, which may be done with what stood here before.
+    await inOrder(r.agent, () => store.put(key, kept));
   }
 
   const closeOn = (signal: AbortSignal, p: Posted) =>
@@ -1022,8 +1158,8 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
       if ((await askAt(inbox, stream, replyTo))?.ask.done) return;
     }
     const offer = offerKey(stream, s.seq);
-    const grant = (await store.get(offer)) as Granted | null | undefined;
-    if (grant) {
+    const grant = await store.get(offer);
+    if (isGranted(grant)) {
       await grantLasting(grant, d, { id: s.ask.id, stream, seq: s.seq });
       await store.put(offer, undefined);
     }
@@ -1084,6 +1220,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
           await mark(p, "closed", text.closed);
           await tellHome(s.ask, text.closed, false);
         }
+      await tidy();
     })
     .catch(() => undefined);
 

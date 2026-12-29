@@ -13,7 +13,10 @@ import type { Member } from "@rien7/agent-inbox";
 import { defineTool, fail, ok, s } from "@rien7/agent-tools";
 import { kitDefaults } from "../defaults.ts";
 import { postAs } from "../post.ts";
-import type { AgentPlugin } from "../types.ts";
+import { kvRows } from "../rows.ts";
+import { isObject, isString } from "../shape.ts";
+import { checkKv } from "../stores.ts";
+import type { AgentPlugin, KeyValue } from "../types.ts";
 
 export interface Reminder {
   id: string;
@@ -38,26 +41,18 @@ export function memoryReminderStore(): ReminderStore {
   };
 }
 
-/** A reminder store over any JSON key-value store (a `ContextStore`, say). */
-export function kvReminderStore(
-  kv: {
-    get(key: string): Promise<unknown>;
-    put(key: string, value: unknown): Promise<void>;
-  },
-  key: string,
-): ReminderStore {
-  const load = async () =>
-    ((await kv.get(key)) as Reminder[] | undefined) ?? [];
-  return {
-    all: load,
-    put: async (r) =>
-      kv.put(key, [...(await load()).filter((x) => x.id !== r.id), r]),
-    remove: async (id) =>
-      kv.put(
-        key,
-        (await load()).filter((x) => x.id !== id),
-      ),
-  };
+const isReminder = (v: unknown): v is Reminder =>
+  isObject(v) &&
+  [v.id, v.stream, v.at, v.text].every(isString) &&
+  !Number.isNaN(Date.parse(v.at as string));
+
+/**
+ * A reminder store over a key-value store: one key each, `<key>/<id>`, so
+ * any number may be set at once. The array an earlier version kept at `key`
+ * is read too, and goes as its reminders do.
+ */
+export function kvReminderStore(kv: KeyValue, key: string): ReminderStore {
+  return kvRows(checkKv(kv), { key, id: (r) => r.id, is: isReminder });
 }
 
 export interface RemindersOptions {

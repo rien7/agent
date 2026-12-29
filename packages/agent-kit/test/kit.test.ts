@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { memoryContextStore } from "@rien7/agent-context";
 import {
   createInbox,
   createMemoryStore,
@@ -12,6 +11,7 @@ import {
   type AgentOptions,
   type AgentPlugin,
   createAgent,
+  memoryKv,
 } from "../src/index.ts";
 import { crew } from "../src/plugins/crew.ts";
 import { memory } from "../src/plugins/memory.ts";
@@ -413,7 +413,7 @@ describe("kit", () => {
   test("reminders survive a restart and arrive as the clock", async () => {
     const inbox = createInbox({ store: createMemoryStore() });
     await inbox.saveStream(chat());
-    const kv = memoryContextStore();
+    const kv = memoryKv();
     const store = kvReminderStore(kv, "reminders");
     const make = async () => {
       const runtime = scriptedAdapter();

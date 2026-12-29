@@ -78,7 +78,7 @@ The inbox has no approvals (see decision 11 in `inbox.md`). An ask is an ordinar
 - **Lasting grants are on record.** `grants(principal?)` lists those that stand (`LastingGrant { principal, what, by?, at?, ask? }`): whom it is given to, what for (`tool:<name>`, or `runtime:<tool, else kind of request>` for a runtime's own requests), who answered, when, and the ask answered (`{ id, stream, seq }`). Facts only; the words are the host's.
   - A grant is stored when the answer is read, before the ask shows its outcome, and not only when the agent calls again. A host that sees the ask's edit (`done: "answered"`) can list it.
   - One that stands stays as it was first given, whatever is answered later.
-  - One stored by an earlier version (`true`) still allows. A store lists nothing, so it is listed once a call has used it, with its `principal` and `what` alone. It can be revoked before that.
+  - One stored by an earlier version (`true`) still allows, and is listed with its `principal` and `what` alone. Only where a name has a `%` or `|` in it is it asked about again: its key did not say for certain whose it was.
 - **A grant can be taken back.** `revoke(principal, what, { by })` resolves true, or false when there was none (nothing is kept then). Narrowing needs no person, so who may call it is the host's to say; `by` and the time are kept in the store.
   - From the next call on, a person is asked again, and may grant it again.
   - Calls it let through already go on, a held call that is being run on its answer included. Stopping work is the run's to do.
@@ -92,7 +92,7 @@ The inbox has no approvals (see decision 11 in `inbox.md`). An ask is an ordinar
   - A held call refused this way is refused on retry, and its requester is not woken to call again.
 - **Runtime requests wait in the runtime.** The decision goes to it as it arrives. A request the runtime stops waiting on is closed.
 - **Asked elsewhere.** When the ask is not in the requester's own stream, it records `home`. That stream gets a note while it waits and another when it is over: a message mentioning the requester for a held call, which wakes it; an event otherwise. A request's `waitMarks` adds data to both notes (a crew passes `taskWaiting` / `taskResumed`, and `taskStopped` with `taskEndKey` for "deny and stop").
-- **State.** `store` keeps lasting grants (with their list, and when one was taken back), which ask stands for each held call (an index into the record: if it is lost, the call is asked again), and the calls to run on their answer. Pass a durable one, such as the kit's `kv`. The runtime requests being waited on live in memory, as the runtime's wait does. What is settled or taken back is deleted from the store, row and all; a `null` an earlier version left in its place reads as absent.
+- **State.** `store` keeps lasting grants (one key each, and when one was taken back), which ask stands for each held call (an index into the record: if it is lost, the call is asked again), and the calls to run on their answer. Pass a durable one, such as the kit's `kv`. The runtime requests being waited on live in memory, as the runtime's wait does. What is settled or taken back is deleted from the store, row and all; a `null` an earlier version left in its place reads as absent. A held call is told from another by a SHA-256 of its input, so an answer counts for that input only.
 
 **Run on the answer** (`holdWhen({ …, apply: "on_answer" })`). By default an allowed call has to be made again by the agent. With `apply`, the kit runs it:
 
@@ -351,6 +351,18 @@ What must outlive the process is the inbox (its own SQLite or Postgres store) an
 Pass `inboxApprove` a part of it too (`prefixKv(store, "approvals/")`) for lasting grants and for the calls to run on their answer. It reads replies through an inbox consumer (`approvals/<member>`, decision 12 in `inbox.md`), so an answer given while no process ran is acted on at the next start, before the asks still open are closed. Hosts that run several processes on one record create the inbox with `pollMs`, so runs and crews hear entries the other processes wrote. Spawned agents (workers) share the store under their own ids.
 
 Not kept, since it ends with the process: the runtime's session, a runtime's wait for an approval, timers, inbox listeners. A restart recovers from the record: the run resends an interrupted turn (`recover`), the context sends its blocks again to a new session, jobs left running are written as interrupted, and `inboxApprove` closes the runtime asks an earlier process left open (`ready`).
+
+**What is kept, and how it changes.** Each thing that is one of several has a key of its own, so writers of different ones never meet, and what several change is changed with `update`:
+
+| Keys | |
+| --- | --- |
+| `reminders/<id>`, `book/<name>` (contacts), `skill/<name>`, `apply\|<agent>\|…` (calls to run on their answer) | one key each, found with `list`. A skill's `base` is checked as it is written |
+| `opened/<name>` (contacts), `calls` (the screen's budget), `running` (jobs), `turn` (receipts), `state/<peer>` (`agentPeers`) | changed with `update`. A peer's turns count in every process, and a person's attention in one starts the count again in all |
+
+- **Bounds.** Of the chats opened with a contact the newest are kept (kitDefaults.contacts.opened), and none once the contact is removed. A peer's place is kept in the streams it is still in, the last written in first (kitDefaults.agentPeers.marks). An older chat is still the contact's by its stream; attention shown in an older stream while the agent was down is not looked for.
+- **What an earlier version left** is read where it was: the arrays of reminders and contacts go as their items do, held calls and the list of those to run are gone through as before, and a skills `index` is dropped with the next change. A held call's row that nothing will come back to (its ask closed or gone, its answer older than `onceMs`, a `null`) is deleted at the approver's start, and now and then while it runs.
+- **Not carried over:** a lasting grant kept as `true` (before 0.8.2) to a principal, or for a tool, with `%` or `|` in its name. The old key could stand for someone else's as well, so a person is asked again. The same goes for what was kept under a contact's or a peer's name with a `%` and no separator: its opened chats and its count start again.
+- **Read with a look.** What comes back is checked for its least shape, and a part that is none is left out. Dictionaries by an id have no prototype, so no id is special.
 
 One SQLite connection can hold the inbox and the kv: `sqliteKv` waits for the connection's queue, so a write is never part of an inbox transaction that rolls back (see the SQLite connection note in `memory.md`).
 

@@ -145,6 +145,8 @@ export const kitDefaults = {
     prefix: "",
     /** `Stream.kind` of a conversation it creates. */
     kind: "chat",
+    /** Chats opened with one contact that are remembered as theirs, the newest. */
+    opened: 200,
   },
   /** The `agent-peers` plugin (`AgentPeersOptions`). */
   agentPeers: {
@@ -160,6 +162,8 @@ export const kitDefaults = {
     readIsEnough: false,
     /** Whether the agent sees that a peer is working on a reply, or gone. */
     status: false,
+    /** Streams with one peer whose place is kept, the last written in: where attention shown while down is looked for. */
+    marks: 200,
     /** How often to look for a person's attention from other processes while something is parked. */
     checkMs: 30_000,
   },

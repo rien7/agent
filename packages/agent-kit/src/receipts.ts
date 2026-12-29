@@ -34,6 +34,8 @@ import {
   type ToolResult,
 } from "@rien7/agent-tools";
 import { kitDefaults } from "./defaults.ts";
+import { dictOf, isObject, isString } from "./shape.ts";
+import { checkKv } from "./stores.ts";
 import type { KeyValue, TurnScope } from "./types.ts";
 
 export interface Receipt {
@@ -53,6 +55,18 @@ interface TurnReceipts {
   turn: string;
   calls: Record<string, Receipt>;
 }
+
+const isReceipt = (v: unknown): v is Receipt =>
+  isObject(v) &&
+  [v.tool, v.input, v.at, v.by].every(isString) &&
+  ["started", "done", "unknown", "told"].includes(v.state as string) &&
+  (v.result === undefined ||
+    (isObject(v.result) && typeof v.result.ok === "boolean"));
+
+const asReceipts = (v: unknown): TurnReceipts | null =>
+  isObject(v) && isString(v.turn)
+    ? { turn: v.turn, calls: dictOf(v.calls, isReceipt) }
+    : null;
 
 const stable = (v: unknown): string =>
   v === null || typeof v !== "object"
@@ -121,6 +135,7 @@ export function createReceipts(
     agent: "",
   },
 ): Receipts {
+  checkKv(kv);
   const now = options.now ?? (() => new Date());
   const resultChars = options.resultChars ?? kitDefaults.receipts.resultChars;
   /** What is kept of a done call's result: a turn's receipts are one record. */
@@ -140,26 +155,29 @@ export function createReceipts(
     `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
   const KEY = "turn";
   let chain: Promise<unknown> = Promise.resolve();
-  /** One change at a time; a record of another turn counts as empty. */
+  /** One change at a time, other processes' too; a record of another turn counts as empty. `f` may be called again. */
   const update = <T>(
     turn: string,
     f: (calls: Record<string, Receipt>) => T,
   ): Promise<T> => {
     const next = chain.then(async () => {
-      const r = (await kv.get(KEY)) as TurnReceipts | undefined;
-      const calls = r?.turn === turn ? r.calls : {};
-      const out = f(calls);
-      // A single call's may be cleared before a cut-off run comes back.
-      const none = options.once && Object.keys(calls).length === 0;
-      await kv.put(KEY, none ? undefined : { turn, calls });
-      return out;
+      let out: { is: T } | undefined;
+      await kv.update(KEY, (v) => {
+        const r = asReceipts(v);
+        const calls = r?.turn === turn ? r.calls : dictOf(null, isReceipt);
+        out = { is: f(calls) };
+        // A single call's may be cleared before a cut-off run comes back.
+        const none = options.once && Object.keys(calls).length === 0;
+        return none ? undefined : { turn, calls };
+      });
+      return (out as { is: T }).is;
     });
     chain = next.catch(() => undefined);
     return next;
   };
 
   return {
-    read: async () => ((await kv.get(KEY)) as TurnReceipts | undefined) ?? null,
+    read: async () => asReceipts(await kv.get(KEY)),
     clear: () => {
       const next = chain.then(() => kv.put(KEY, undefined));
       chain = next.catch(() => undefined);
@@ -254,7 +272,7 @@ export function createReceipts(
         async blocks(scope): Promise<readonly Block[]> {
           if (!scope.opening) return [];
           const t = turn();
-          const r = ((await kv.get(KEY)) as TurnReceipts | undefined) ?? null;
+          const r = asReceipts(await kv.get(KEY));
           if (!t || !r || r.turn !== t.turn) return [];
           const lines = Object.values(r.calls).map((c) =>
             c.state === "done"

@@ -24,7 +24,9 @@ import {
   type ToolResult,
 } from "@rien7/agent-tools";
 import { kitDefaults } from "./defaults.ts";
+import { keySegment } from "./keys.ts";
 import { postAs } from "./post.ts";
+import { dictOf, isObject, isString } from "./shape.ts";
 import type { CancelWork, PluginContext, ToolSet, TurnScope } from "./types.ts";
 
 export interface AsyncToolSpec<Sh extends Shape> {
@@ -67,28 +69,35 @@ export function asyncTool<Sh extends Shape>(
   const newId =
     spec.id ?? (() => `job-${Date.now().toString(36)}${(++n).toString(36)}`);
   const limit = spec.jobTimeoutMs ?? kitDefaults.asyncTool.jobTimeoutMs;
-  const kv = ctx.kv(`jobs/${spec.name}`);
+  const kv = ctx.kv(`jobs/${keySegment(spec.name)}`);
   type Running = Record<string, { stream: string; at: string }>;
+  const isJob = (v: unknown): v is Running[string] =>
+    isObject(v) && isString(v.stream) && isString(v.at);
   // One update at a time to the record of running jobs; first, the jobs a
   // previous process left: they were interrupted.
   let chain: Promise<unknown> = Promise.resolve();
-  const update = (f: (r: Running) => Running | Promise<Running>) => {
-    const next = chain.then(async () => {
-      const r = ((await kv.get("running")) as Running | undefined) ?? {};
-      await kv.put("running", await f(r));
-    });
+  const inTurn = (f: () => Promise<unknown>) => {
+    const next = chain.then(f);
     chain = next.catch(() => undefined);
     return next;
   };
-  void update(async (left) => {
-    for (const [id, job] of Object.entries(left))
+  const update = (f: (r: Running) => Running) =>
+    inTurn(() => kv.update("running", (v) => f(dictOf(v, isJob))));
+  void inTurn(async () => {
+    const left = Object.entries(dictOf(await kv.get("running"), isJob));
+    for (const [id, job] of left)
       await report(
         id,
         job.stream,
         fail("unavailable", "the job was interrupted by a restart"),
       );
-    return {};
-  });
+    if (left.length > 0)
+      await kv.update("running", (v) => {
+        const r = dictOf(v, isJob);
+        for (const [id] of left) delete r[id];
+        return r;
+      });
+  }).catch(() => undefined);
 
   /** Write a job's outcome; a second outcome for the same job is dropped. */
   const write = (id: string, stream: string, result: ToolResult, by?: string) =>
@@ -191,10 +200,11 @@ export function asyncTool<Sh extends Shape>(
         },
         cancelling(job),
       );
-      void update((r) => ({
-        ...r,
-        [id]: { stream, at: new Date().toISOString() },
-      }))
+      const at = new Date().toISOString();
+      void update((r) => {
+        r[id] = { stream, at };
+        return r;
+      })
         .catch(() => undefined)
         .then(() => work(job, input));
       return ok(
