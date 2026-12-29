@@ -6,6 +6,7 @@ import {
   type Inbox,
   type Stream,
 } from "@rien7/agent-inbox";
+import { scriptedBridge } from "@rien7/agent-inbox/testing";
 import { taskStopped } from "@rien7/agent-run/crew";
 import { invoke, type Tool } from "@rien7/agent-tools";
 import { answerAsk, askActions, asksIn, createAgent } from "../src/index.ts";
@@ -70,10 +71,10 @@ async function team(inbox: Inbox, options: CrewPluginOptions = {}) {
     crew: plugin.crew(),
     worker,
     /** As the lead's `task_send`, whatever turn it is in. */
-    leadSend: (task: string, text: string) =>
+    leadSend: (task: string, text: string, answers?: string[]) =>
       invoke(
         plugin.crew().leadTools()[1] as Tool<{ reader: string }>,
-        { task, text },
+        { task, text, ...(answers ? { answers } : {}) },
         { scope: { reader: "lead" } },
       ),
     leadTurns: () =>
@@ -129,6 +130,9 @@ const reply = (inbox: Inbox, seq: number, text: string) =>
   );
 const status = async (r: Pick<Rig, "crew" | "t">) =>
   (await r.crew.get(r.t.id))?.status;
+/** The ids of the questions people are asked now. */
+const open = async (r: Pick<Rig, "crew" | "t">) =>
+  ((await r.crew.get(r.t.id))?.asked ?? []).map((q) => q.id);
 const answers = async (r: Pick<Rig, "crew" | "t">) =>
   (await r.crew.timeline(r.t.id)).filter((x) => x.kind === "answer");
 
@@ -152,19 +156,20 @@ describe("a worker's question goes to people", () => {
       recommended: "2",
       text: true,
       home: { stream: r.t.id },
+      task: { ref: r.t.ref, title: "t" },
     });
     const [entry] = await r.inbox.history("chat", {
       after: (a?.seq as number) - 1,
       limit: 1,
     });
     expect(entry?.text).toBe(
-      "Which colour?\nIt cannot be changed later.\n[1] Red  [2] Blue",
+      'Task "t" asks:\nWhich colour?\nIt cannot be changed later.\n[1] Red  [2] Blue',
     );
     // A message, so that it goes out to the chats there by default.
     expect(entry?.kind).toBe("message");
     expect(await status(r)).toBe("waiting");
     expect(await r.listed()).toContain(
-      "asked people: Which colour? It cannot be changed later.",
+      `asked people (${(await open(r))[0]}): Which colour? It cannot be changed later.`,
     );
     expect((await r.crew.timeline(r.t.id)).at(-1)).toMatchObject({
       kind: "question",
@@ -283,9 +288,11 @@ describe("a worker's question goes to people", () => {
   test("what the worker, the ask and the lead's list say is the host's to word", async () => {
     const r = await rig({
       text: {
-        answer: (by, said, q) => `${by.id}|${q}|${said}`,
+        answer: (by, said, q) => `${by?.id}|${q}|${said}`,
         answered: (by) => `ok ${by.id}`,
-        listAsked: (q) => `open(${q})`,
+        asking: (t) => (t.title === "t" ? "" : "?"),
+        late: (end) => `late ${end.why}`,
+        listAsked: (q) => `open(${q.text})`,
         listTold: (by, said, q) => `${by.name}:${said}:${q}`,
         instruction: (by, said) => `<${by.id}>${said}`,
       },
@@ -305,6 +312,13 @@ describe("a worker's question goes to people", () => {
         (await r.inbox.history("chat", { limit: 50 }))[0]?.text ===
         "Which?\nok p",
       "closed",
+    );
+    await reply(r.inbox, 1, "red");
+    await until(
+      async () =>
+        (await r.inbox.history("chat", { limit: 50 })).at(-1)?.text ===
+        "late answered",
+      "told",
     );
     await r.lead.close();
   });
@@ -329,8 +343,17 @@ describe("one answer reaches the worker", () => {
     const r = await rig();
     await ask(r, { options: ["Red", "Blue"] });
     const seq = (await askIn(r.inbox))?.seq as number;
-    const sent = await r.leadSend(r.t.ref, "Red");
+    const sent = await r.leadSend(r.t.ref, "Red", await open(r));
     expect(sent.result.ok).toBe(true);
+    // The worker reads what it answers, and the record keeps the words alone.
+    expect((await r.inbox.history(r.t.id, { limit: 50 })).at(-1)).toMatchObject(
+      {
+        author: { id: "lead" },
+        text: 'The answer to your question "Which colour? It cannot be changed later.":\nRed',
+        data: { said: "Red" },
+      },
+    );
+    expect((await answers(r))[0]).toMatchObject({ by: "lead", text: "Red" });
     await until(
       async () => (await askIn(r.inbox))?.ask.done === "answered",
       "closed",
@@ -366,7 +389,7 @@ describe("one answer reaches the worker", () => {
       );
       await ask(r);
       const seq = (await askIn(r.inbox))?.seq as number;
-      const sent = r.leadSend(r.t.ref, "mine");
+      const sent = r.leadSend(r.t.ref, "mine", await open(r));
       await until(() => go.has("lead"), "the lead decided");
       await reply(r.inbox, seq, "theirs");
       await until(() => go.has("crew"), "the person's is taken");
@@ -393,17 +416,192 @@ describe("one answer reaches the worker", () => {
       await r.lead.close();
     });
 
-  test("a person who tells the worker something meanwhile has answered it", async () => {
+  test("what does not say that it answers leaves the question open, the lead's and a person's", async () => {
     const r = await rig();
-    await ask(r);
-    await r.crew.send(r.t.id, "blue", { by: "p" });
-    await until(
-      async () => (await askIn(r.inbox))?.ask.answeredBy === "p",
-      "closed",
-    );
-    expect(await status(r)).toBe("running");
+    await ask(r, { text: "What budget?" });
+    await r.crew.send(r.t.id, "near the river", { by: "p" });
+    await r.leadSend(r.t.ref, "and quiet");
+    // Held once, by what the person said.
+    expect((await r.leadSend(r.t.ref, "and quiet")).result.ok).toBe(true);
+    await until(() => r.w.sent().length > 1, "the worker is told");
+    await sleep(40);
+    expect(await status(r)).toBe("waiting");
+    expect(await open(r)).toHaveLength(1);
+    const a = await askIn(r.inbox);
+    expect(a?.ask.done).toBeUndefined();
+    expect(a?.decision.state).toBe("open");
+    await reply(r.inbox, a?.seq as number, "300");
+    await until(async () => (await status(r)) === "running", "answered");
+    expect((await answers(r)).map((x) => x.text)).toEqual(["300"]);
     await r.lead.close();
   });
+
+  test("a host names what a person answers; of two questions the other stays open", async () => {
+    const r = await rig();
+    await r.w.report({ status: "question", text: "One?" });
+    await ask(r, { text: "Two?" });
+    await until(async () => (await askIn(r.inbox, 1)) !== undefined, "both");
+    const [one, two] = (await open(r)) as [string, string];
+    expect(
+      (await r.crew.send(r.t.id, "b", { by: "p", answers: two })).status,
+    ).toBe("added");
+    await until(
+      async () => (await askIn(r.inbox, 1))?.ask.answeredBy === "p",
+      "the second is closed",
+    );
+    expect((await askIn(r.inbox))?.ask.done).toBeUndefined();
+    expect(await status(r)).toBe("waiting");
+    expect((await answers(r))[0]).toMatchObject({ by: "p", text: "b" });
+    expect((await r.inbox.history(r.t.id, { limit: 50 })).at(-1)?.text).toBe(
+      'P answered your question "Two?":\nb',
+    );
+    // One that is answered is not answered again, whoever says it does.
+    const n = (await r.inbox.history(r.t.id, { limit: 50 })).length;
+    expect(
+      await r.crew.send(r.t.id, "c", { by: "p", answers: [one, two] }),
+    ).toMatchObject({ status: "held", entries: [{ data: { said: "b" } }] });
+    await expect(
+      r.crew.send(r.t.id, "c", { by: "p", answers: "q-none" }),
+    ).rejects.toThrow("no question q-none");
+    expect((await r.leadSend(r.t.ref, "c", ["q-none"])).result).toMatchObject({
+      ok: false,
+      error: { code: "invalid_input" },
+    });
+    expect(await r.inbox.history(r.t.id, { limit: 50 })).toHaveLength(n);
+    await r.lead.close();
+  });
+
+  test("one message can answer several, when it names them", async () => {
+    const r = await rig();
+    await r.w.report({ status: "question", text: "One?" });
+    await ask(r, { text: "Two?" });
+    await until(async () => (await askIn(r.inbox, 1)) !== undefined, "both");
+    await r.leadSend(r.t.ref, "yes to both", await open(r));
+    for (const i of [0, 1])
+      await until(
+        async () => (await askIn(r.inbox, i))?.ask.answeredBy === "lead",
+        `closed ${i}`,
+      );
+    expect(await status(r)).toBe("running");
+    expect(await answers(r)).toHaveLength(1);
+    await r.lead.close();
+  });
+});
+
+/** What the crew said in the chat about a question that is over. */
+const notes = async (inbox: Inbox) =>
+  (await inbox.history("chat", { limit: 50 })).filter(
+    (e) => e.author.id === "crew" && !e.data?.ask,
+  );
+
+describe("a closed question says so", () => {
+  test("to who replies after it was answered; the reply that answered it gets nothing", async () => {
+    const r = await rig();
+    await ask(r, { options: ["Red", "Blue"], freeText: false });
+    const seq = (await askIn(r.inbox))?.seq as number;
+    await reply(r.inbox, seq, "blue");
+    await until(async () => (await status(r)) === "running", "answered");
+    await sleep(40);
+    expect(await notes(r.inbox)).toHaveLength(0);
+    // Also one that would have been no answer.
+    const late = await reply(r.inbox, seq, "hm, green");
+    await until(async () => (await notes(r.inbox)).length === 1, "told");
+    expect((await notes(r.inbox))[0]).toMatchObject({
+      text: "Already answered by P: Blue",
+      kind: "message",
+      replyTo: late.status === "added" ? late.entry.seq : 0,
+      mentions: ["p"],
+    });
+    await sleep(40);
+    // Neither the reply nor what the crew says to it is the lead's to answer.
+    expect(r.leadTurns()).toBe(0);
+    expect(await answers(r)).toHaveLength(1);
+    await r.lead.close();
+  });
+
+  for (const how of ["stopped", "reopened"] as const)
+    test(`to who replies after the task was ${how}`, async () => {
+      const r = await rig();
+      await ask(r);
+      const seq = (await askIn(r.inbox))?.seq as number;
+      await r.crew.stop(r.t.id, undefined, { by: "p" });
+      if (how === "reopened") await r.crew.send(r.t.id, "again", { by: "p" });
+      await reply(r.inbox, seq, "blue");
+      await until(async () => (await notes(r.inbox)).length === 1, "told");
+      expect((await notes(r.inbox))[0]?.text).toBe(
+        "This question is closed: the task was stopped.",
+      );
+      expect(await answers(r)).toHaveLength(0);
+      await r.lead.close();
+    });
+
+  test("to who replied while no process ran, once", async () => {
+    const store = createMemoryStore();
+    const r = await rig({}, { inbox: createInbox({ store }) });
+    await ask(r);
+    const seq = (await askIn(r.inbox))?.seq as number;
+    await r.crew.stop(r.t.id);
+    await r.lead.close();
+    const inbox = createInbox({ store });
+    await reply(inbox, seq, "blue");
+    for (const _ of [1, 2]) {
+      const b = await team(inbox);
+      await until(async () => (await notes(inbox)).length === 1, "told");
+      await b.lead.close();
+    }
+    expect(await notes(inbox)).toHaveLength(1);
+  });
+
+  for (const how of ["stopped", "answered by the lead", "answered there"])
+    test(`in a chat whose bridge cannot edit: ${how}`, async () => {
+      const inbox = createInbox({ store: createMemoryStore() });
+      const r = await rig({}, { inbox });
+      const plain = scriptedBridge({ id: "plain" });
+      const other = scriptedBridge({ id: "other", edit: true });
+      await inbox.saveStream({
+        ...((await inbox.stream("chat")) as Stream),
+        bindings: [
+          { bridge: "plain", chat: "c" },
+          { bridge: "other", chat: "o" },
+        ],
+      });
+      await ask(r);
+      const sync = () => inbox.sync([plain, other]);
+      await sync();
+      const shown = plain.sent.at(-1);
+      expect(shown?.part.text).toContain('Task "t" asks:\nWhich colour?');
+      if (how === "stopped") await r.crew.stop(r.t.id);
+      else if (how === "answered there")
+        await reply(inbox, (await askIn(inbox))?.seq as number, "blue");
+      else await r.leadSend(r.t.ref, "blue", await open(r));
+      await until(
+        async () => (await askIn(inbox))?.ask.done !== undefined,
+        "closed",
+      );
+      await sync();
+      await sleep(40);
+      await sync();
+      const said = plain.sent.slice(1).map((x) => x.part);
+      if (how === "answered there")
+        // The answer itself is there to read.
+        expect(said.map((p) => p.text)).toEqual(["blue"]);
+      else {
+        expect(said).toMatchObject([
+          {
+            text:
+              how === "stopped"
+                ? "No longer asked: the task was stopped."
+                : "→ blue · lead",
+            replyTo: shown?.externalId,
+          },
+        ]);
+        // Where the edit shows, nothing more is said.
+        expect(other.sent).toHaveLength(1);
+      }
+      // A stop that is not its own wakes the lead; what is said of it here does not.
+      expect(r.leadTurns()).toBe(how === "stopped" ? 1 : 0);
+      await r.lead.close();
+    });
 });
 
 describe("where people cannot be asked, the lead is", () => {

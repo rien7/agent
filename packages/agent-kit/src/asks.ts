@@ -47,6 +47,8 @@ export interface AskData {
    * throws, and one read from the record comes without it.
    */
   recommended?: string;
+  /** The task that asks, for `kind: "worker"`. */
+  task?: { ref: string; title: string };
   /** Free text answers it too. */
   text?: boolean;
   /** Member ids who may answer; absent: the stream's people. */
@@ -261,10 +263,11 @@ export function servedAsks(inbox: Inbox) {
     of(entry: Entry, peer: Member, members: readonly Member[]) {
       const ask = askOf(entry.body);
       if (!ask) return undefined;
-      const { kind, title, recommended, text, who, done } = ask;
+      const { kind, title, task, recommended, text, who, done } = ask;
       return {
         kind,
         title,
+        ...(task ? { task: { ref: task.ref, title: task.title } } : {}),
         options: ask.options.map(({ id, label, lasting }) => ({
           id,
           label,

@@ -103,6 +103,8 @@ export interface WireAsk {
   /** What is asked, as that side names it: whether a tool call or a runtime's request may go ahead, a runtime's question, an agent's own, a question of a worker of its. */
   kind: string;
   title: string;
+  /** The task it is asked for, where it is one's: as that side refers to it, and its title. */
+  task?: { ref: string; title: string };
   options: {
     id: string;
     label: string;
@@ -363,6 +365,8 @@ function readAsk(v: unknown): WireAsk {
     ...(flag(x, "lasting") ? { lasting: true as const } : {}),
   }));
   const best = options.find((x) => x.id === o.recommended && !x.lasting);
+  const of = o.task === undefined ? undefined : fields(o.task, "task");
+  const task = of && { ref: text(of, "ref"), title: text(of, "title", true) };
   const who = o.who;
   if (
     who !== undefined &&
@@ -372,6 +376,7 @@ function readAsk(v: unknown): WireAsk {
   return {
     kind: text(o, "kind"),
     title: text(o, "title", true),
+    ...(task ? { task } : {}),
     options,
     ...(best ? { recommended: best.id } : {}),
     ...(flag(o, "text") ? { text: true as const } : {}),

@@ -1297,7 +1297,7 @@ describe("someone else tells a worker something (send with `by`)", () => {
     await r.close();
   });
 
-  test("an idle worker is woken by it, and it answers what it asked the lead", async () => {
+  test("an idle worker is woken by it; what it asked the lead stays the lead's to answer", async () => {
     const r = await working();
     await r.workerCall(r.w, { status: "question", text: "which?" });
     r.w.driver.emit({ kind: "turn_ended", outcome: "completed" });
@@ -1305,7 +1305,8 @@ describe("someone else tells a worker something (send with `by`)", () => {
     await r.crew.send(r.t.id, "go on", { by: "p" });
     await until(() => r.w.sends.length === 2, "woken");
     expect(r.w.sends[1]).toContain("From P:");
-    expect((await r.crew.get(r.t.id))?.status).toBe("running");
+    expect((await r.crew.get(r.t.id))?.status).toBe("question");
+    expect(await r.listed()).toContain("asks: which?");
     await r.close();
   });
 
@@ -1348,8 +1349,6 @@ describe("someone else tells a worker something (send with `by`)", () => {
     expect((await r.crew.send(r.t.id, "two", { by: "p" })).status).toBe(
       "added",
     );
-    // It is what the worker waited for.
-    expect((await r.crew.get(r.t.id))?.status).toBe("running");
     await r.close();
   });
 
@@ -1434,7 +1433,7 @@ describe("someone else tells a worker something (send with `by`)", () => {
     expect(taskClassify(never)(item({ task: "question" }))).toBe("person");
     expect(taskClassify(never, ["asked"])(item(asked))).toBe("person");
     expect(
-      taskClassify(never, ["answered"])(item({ ...told, answer: "q" })),
+      taskClassify(never, ["answered"])(item({ ...told, answers: ["q"] })),
     ).toBe("person");
   });
 });

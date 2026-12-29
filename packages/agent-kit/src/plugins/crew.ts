@@ -478,7 +478,7 @@ Choose a profile when the work fits one.
 
 ${
   questions === "origin"
-    ? `- A worker's question is asked where the task came from, as it wrote it, and people's answer goes to it as they wrote it. ${n.list} shows both. If you know the answer already, ${n.send} gives it, and nobody is asked any more. When someone answers in a message of their own, not in reply to the question, pass that on with ${n.send}.
+    ? `- A worker's question is asked where the task came from, as it wrote it, and people's answer goes to it as they wrote it. ${n.list} shows both. If you know the answer already, or someone gives it in a message of their own and not in reply to the question, give it with ${n.send} and the question's id in \`answers\`: nobody is asked any more then. Without \`answers\` it is one more instruction, and the question stays open.
 - A question report that wakes you is one only you can be asked: answer it with ${n.send}.`
     : `- A question report waits for you: answer it with ${n.send}.`
 }

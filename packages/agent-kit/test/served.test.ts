@@ -565,6 +565,7 @@ describe("an agent's asks, at a peer", () => {
     expect(got?.ask).toEqual({
       kind: "worker",
       title: "Which?",
+      task: { ref: task?.ref as string, title: "look" },
       options: [
         { id: "1", label: "Red" },
         { id: "2", label: "Blue" },

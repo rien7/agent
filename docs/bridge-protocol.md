@@ -126,7 +126,7 @@ serveBridge({ …, asks: servedAsks(inbox) })     // servedAsks: @rien7/agent/ki
            "recommended": "2", "mayAnswer": true } }
 ```
 
-- `ask` has `kind`, `title`, `options` (`lasting` on one that grants for good), `recommended?`, `text?` (free text answers it), `who?`, `mayAnswer` (whether the peer that gets it may) and `done?`. When it ends, the edit of the message has it with `done`. What the kit keeps for itself in `data.ask` (the tool, where the asker waits) stays there.
+- `ask` has `kind`, `title`, `task?` (`{ ref, title }`: the task whose worker asks, for `kind: "worker"`; the `id` of its `work` item is the end of `ref`), `options` (`lasting` on one that grants for good), `recommended?`, `text?` (free text answers it), `who?`, `mayAnswer` (whether the peer that gets it may) and `done?`. When it ends, the edit of the message has it with `done`. What the kit keeps for itself in `data.ask` (the tool, where the asker waits) stays there.
 - **An ask that cannot be read costs no message.** The client takes the message without it (its text says the same) and tells `onError`. When an edit has one, the ask it had is dropped too: a card that may be over is not left open.
 - `POST /messages/<id>/answer` chooses an option by its id. It becomes the peer's message in reply to the ask, with the option's label as text, as `answerAsk` writes it, so the record decides as ever. Refused: 403 when the peer may not answer (`mayAnswer`), 409 `over` when it was answered or closed, 400 for no such option. The same `key` again is the same answer.
 - A plain message in reply to the ask, with the option's label, is the same answer; free text is only that.

@@ -17,6 +17,7 @@ import {
   type Entry,
   type Inbox,
   InboxError,
+  ref,
   type ViewEntry,
 } from "@rien7/agent-inbox";
 import {
@@ -32,7 +33,14 @@ import { postAs } from "./post.ts";
 const PAGE = 100;
 
 export function questionAsks(inbox: Inbox): AskPeople {
-  const keyOf = (id: string) => `question:${id}`;
+  /** Its id names it in its task; here, others' are asked too. */
+  const nameOf = (q: TaskQuestion) => `${q.task}:${q.id}`;
+  const keyOf = (q: TaskQuestion) => `question:${nameOf(q)}`;
+  /** Whose question it is goes above it, and the worker's words are left as they are. */
+  const bodyOf = (q: TaskQuestion, ask: AskData, line?: string) => {
+    const body = askBody(ask, line);
+    return q.heading ? { ...body, text: `${q.heading}\n${body.text}` } : body;
+  };
 
   const askFor = (q: TaskQuestion): AskData => {
     const options = q.options.map((label, i) => ({
@@ -45,6 +53,7 @@ export function questionAsks(inbox: Inbox): AskPeople {
       for: q.worker,
       kind: "worker",
       title: q.text,
+      task: { ref: ref.stream(q.task), title: q.title },
       options,
       ...(best ? { recommended: best.id } : {}),
       ...(q.freeText ? { text: true } : {}),
@@ -56,7 +65,7 @@ export function questionAsks(inbox: Inbox): AskPeople {
   async function find(q: TaskQuestion): Promise<ViewEntry | undefined> {
     for (let after = q.since; ; ) {
       const page = await inbox.history(q.origin, { after, limit: PAGE });
-      const hit = page.find((e) => e.key === keyOf(q.id));
+      const hit = page.find((e) => e.key === keyOf(q));
       const last = page.at(-1);
       if (hit || !last || page.length < PAGE) return hit;
       after = last.seq;
@@ -101,7 +110,7 @@ export function questionAsks(inbox: Inbox): AskPeople {
       const st = await inbox.stream(q.origin);
       if (!st?.members.some((m) => m.kind === "person")) return false;
       try {
-        await postAs(inbox, q.origin, CREW, askBody(askFor(q)), keyOf(q.id), {
+        await postAs(inbox, q.origin, CREW, bodyOf(q, askFor(q)), keyOf(q), {
           mentions: [q.worker],
         });
       } catch (e) {
@@ -144,8 +153,9 @@ export function questionAsks(inbox: Inbox): AskPeople {
       )
         return null;
       const task = data.home?.stream;
+      if (!task) return null;
       const answer = await answerIn(ask, e.stream, reply);
-      return task && answer ? { task, question: data.id, answer } : null;
+      return { task, question: data.id, ...(answer ? { answer } : {}) };
     },
 
     async close(q, { done, line, elsewhere }) {
@@ -161,12 +171,59 @@ export function questionAsks(inbox: Inbox): AskPeople {
           inbox,
           q.origin,
           CREW,
-          askBody(data, line),
-          `closed:${q.id}`,
+          bodyOf(q, data, line),
+          `closed:${nameOf(q)}`,
           { kind: "edit", target: ask.seq },
         );
       } catch (e) {
         // It says how it ended already.
+        if (!(e instanceof InboxError && e.code === "conflict")) throw e;
+      }
+    },
+
+    async unshown(d) {
+      // Never asked in that chat: nothing there is open.
+      if (d.reason === "no_target") return null;
+      const [e] = await inbox.history(d.stream, {
+        after: d.seq - 1,
+        limit: 1,
+      });
+      const ask = e && askOf(e);
+      if (
+        e?.kind !== "edit" ||
+        e.author.id !== CREW.id ||
+        ask?.kind !== "worker" ||
+        !ask.home
+      )
+        return null;
+      // Answered by a reply, it is over by what was said there.
+      if (ask.done !== "closed" && ask.answeredBy === undefined) return null;
+      const st = await inbox.stream(d.stream);
+      const bound = st?.bindings.some(
+        (b) => b.bridge === d.bridge && b.chat === d.chat,
+      );
+      return bound ? { task: ask.home.stream, question: ask.id } : null;
+    },
+
+    async say(q, line, how) {
+      const to = "to" in how ? how.to : undefined;
+      const seq = to?.seq ?? (await find(q))?.seq;
+      if (seq === undefined) return;
+      try {
+        await inbox.append(
+          q.origin,
+          {
+            author: CREW.id,
+            body: { text: line },
+            replyTo: seq,
+            // For that person, or for nobody here: no agent is to answer it.
+            mentions: [to?.author ?? q.worker],
+            key: `${how.key}:${nameOf(q)}`,
+          },
+          { basis: null, ...("only" in how ? { deliver: [how.only] } : {}) },
+        );
+      } catch (e) {
+        // Said before, in other words: said.
         if (!(e instanceof InboxError && e.code === "conflict")) throw e;
       }
     },

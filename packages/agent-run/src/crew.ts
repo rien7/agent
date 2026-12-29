@@ -47,6 +47,8 @@ import type {
 import {
   type AppendResult,
   type Attachment,
+  type Binding,
+  type Delivery,
   type Entry,
   entryText,
   type Inbox,
@@ -138,9 +140,14 @@ export interface Told {
 
 /** A worker's question, for people to answer. */
 export interface TaskQuestion {
+  /** Names it within its task. */
   id: string;
   /** The task's stream id. */
   task: string;
+  /** The task's title. */
+  title: string;
+  /** What goes above the question where it is read as text: whose it is (`CrewText.asking`). */
+  heading: string;
   worker: string;
   /** Where people are asked: the task's origin. */
   origin: string;
@@ -176,10 +183,14 @@ export interface AskPeople {
   ask(q: TaskQuestion): Promise<boolean>;
   /** The answer to `q` that is given there already, if one is. */
   answer(q: TaskQuestion): Promise<TaskAnswer | null>;
-  /** What an entry of any stream answers, if it answers a question asked here. */
+  /**
+   * What an entry of any stream replies to, if that is a question asked here
+   * and a person wrote it. `answer`: absent when it is none (words where
+   * only an option is one).
+   */
   read(
     entry: Entry,
-  ): Promise<{ task: string; question: string; answer: TaskAnswer } | null>;
+  ): Promise<{ task: string; question: string; answer?: TaskAnswer } | null>;
   /**
    * `q` is over: answered, or nobody waits for it any more (`closed`); `line`
    * says how. `elsewhere`: who answered, when not by a reply to the ask.
@@ -189,7 +200,30 @@ export interface AskPeople {
     q: TaskQuestion,
     end: { done: "answered" | "closed"; line: string; elsewhere?: string },
   ): Promise<void>;
+  /**
+   * The question whose end an outside chat could not be shown (a delivery
+   * that failed: a bridge that cannot edit, say), if people there do not see
+   * it otherwise.
+   */
+  unshown(d: Delivery): Promise<{ task: string; question: string } | null>;
+  /**
+   * Say how `q` ended: in reply to `to`, an entry that came too late, or to
+   * the ask, in the one chat `only`. Said once per `key`.
+   */
+  say(
+    q: TaskQuestion,
+    line: string,
+    how: { key: string } & (
+      | { to: { seq: number; author: string } }
+      | { only: Binding }
+    ),
+  ): Promise<void>;
 }
+
+/** How a question people were asked ended. `relayed`: the lead was asked instead. */
+export type QuestionEnd =
+  | { why: "answered"; by: Teller; text: string }
+  | { why: "done" | "failed" | "cancelled" | "relayed" };
 
 /** What the crew says; every text can be replaced. */
 export interface CrewText {
@@ -205,16 +239,20 @@ export interface CrewText {
   quoted(stream: string, entries: readonly ViewEntry[], left: number): string;
   /** What a worker reads when someone other than the lead tells it something. */
   instruction(by: Teller, said: string): string;
-  /** What a worker reads when a person answered its question. */
-  answer(by: Teller, said: string, question: string): string;
+  /** What a worker reads when its question is answered: by the lead (null), or by someone else. */
+  answer(by: Teller | null, said: string, question: string): string;
   /** A question's options, under it, where it is read as text in the task's stream. */
   options(labels: readonly string[], recommended: string | undefined): string;
+  /** Above a question where people are asked it: which task asks. Empty: nothing. */
+  asking(task: { ref: string; title: string }): string;
   /** An ask's last line once its question was answered. */
   answered(by: Teller, said: string): string;
   /** An ask's last line when nobody waits for its answer any more: its task ended so, or the lead was asked instead (`relayed`). */
   unanswered(why: "done" | "failed" | "cancelled" | "relayed"): string;
-  /** In the lead's task list: a question people were asked. */
-  listAsked(question: string): string;
+  /** To a person who replied to a question that was over. */
+  late(end: QuestionEnd): string;
+  /** In the lead's task list: a question people were asked, with the id by which it can answer it. */
+  listAsked(question: { id: string; text: string }): string;
   /** In the lead's task list: what someone told the worker, or answered (`question`). */
   listTold(by: Teller, said: string, question: string | undefined): string;
 }
@@ -258,7 +296,7 @@ export const defaultCrewText: CrewText = {
   reopened:
     "This task had ended and was reopened. The turn that was to answer the message below was dropped before it was finished. Take the message up: check what is already done before doing anything again.",
   worker: (t, n) =>
-    `You work on one task, ${t.ref}: ${t.title}. The task's messages are your instructions. They come from the agent that gave it, or from someone else where they say so; act on those too. You reach nobody but by your reports. Report with ${n.report}: progress as you go, question when you need an answer (then end your turn), done with the complete result, failed when it cannot be done.`,
+    `You work on one task, ${t.ref}: ${t.title}. The task's messages are your instructions. They come from the agent that gave it, or from someone else where they say so; act on those too. An answer to a question of yours says which it answers. You reach nobody but by your reports. Report with ${n.report}: progress as you go, question when you need an answer (then end your turn), done with the complete result, failed when it cannot be done.`,
   quoted: (stream, entries, left) =>
     [
       `As written in ${ref.stream(stream)}${left > 0 ? ` (${left} earlier left out)` : ""}:`,
@@ -271,7 +309,8 @@ export const defaultCrewText: CrewText = {
     ].join("\n"),
   instruction: (by, said) => `From ${called(by)}:\n${said}`,
   answer: (by, said, question) =>
-    `${called(by)} answered your question "${short(question)}":\n${said}`,
+    `${by ? `${called(by)} answered` : "The answer to"} your question "${short(question)}":\n${said}`,
+  asking: (task) => `Task "${oneLine(task.title)}" asks:`,
   options: (labels, recommended) =>
     labels
       .map(
@@ -283,7 +322,13 @@ export const defaultCrewText: CrewText = {
     why === "relayed"
       ? "No longer asked here."
       : `No longer asked: the task ${why === "done" ? "is done" : why === "failed" ? "failed" : "was stopped"}.`,
-  listAsked: (question) => `asked people: ${short(question)}`,
+  late: (end) =>
+    end.why === "answered"
+      ? `Already answered by ${called(end.by)}: ${short(end.text)}`
+      : end.why === "relayed"
+        ? "This is no longer asked here."
+        : `This question is closed: the task ${end.why === "done" ? "is done" : end.why === "failed" ? "failed" : "was stopped"}.`,
+  listAsked: (q) => `asked people (${q.id}): ${short(q.text)}`,
   listTold: (by, said, question) =>
     `${question === undefined ? "told" : "answered"} by ${called(by)}: ${short(said)}`,
 };
@@ -363,6 +408,14 @@ export interface SendOptions {
   /** As at `create`. */
   quote?: Quote;
   /**
+   * The questions people were asked (`Task.asked`, by id) that this answers.
+   * Their asks are closed then. Without it, it answers none of them, and they
+   * stay open. One that was answered or is over already: nothing is written,
+   * and the result is `held`, with the entry that ended it. No such question:
+   * it throws.
+   */
+  answers?: string | readonly string[];
+  /**
    * The last entry (seq) of the task's stream the writer knows of. When the
    * worker asked, finished or failed, or someone told or stopped it, after
    * that, nothing is written: `held`, with what is newer. Default for the
@@ -395,21 +448,15 @@ export interface Crew {
   }): Promise<Task>;
   /**
    * A message to the worker, from the lead or from `by`; to a finished task,
-   * it reopens it. A question people were asked is answered by it. `held`:
-   * nothing was written, and `entries` says what is newer (for the lead, also
-   * the answer someone gave first).
+   * it reopens it. It answers a question people were asked only when it says
+   * so (`answers`). `held`: nothing was written, and `entries` says what is
+   * newer, or what ended the question it answers.
    */
   send(
     task: string,
     text: string,
     options?: SendOptions | Quote,
   ): Promise<AppendResult>;
-  /**
-   * A person's answer to a question people were asked, written to the worker
-   * in their name and words. False: it was answered already, or its task is
-   * over; nothing was written. `questions` leads here by itself.
-   */
-  answer(task: string, question: string, answer: TaskAnswer): Promise<boolean>;
   /**
    * Stop a task; `by`: who stopped it (a person from a UI). By anyone but the
    * lead, the crew writes it, and the lead is told as it is of a failure.
@@ -448,8 +495,8 @@ export interface Crew {
 /**
  * One thing that happened in a task, as a UI shows it. `brief`: what the
  * task was started with; `instruction`: what the lead, or someone else, told
- * the worker later; `answer`: a person's answer to a question people were
- * asked; `progress` … `failed`: the worker's reports (and the crew's failures);
+ * the worker later; `answer`: an answer to a question people were asked,
+ * by one of them or by whoever `send` it as one; `progress` … `failed`: the worker's reports (and the crew's failures);
  * `waiting` / `resumed`: on an answer asked for it elsewhere; `stopped`;
  * `restarted`: picked up after a restart, or by the next worker when the
  * last one was released with the reopening message read.
@@ -470,7 +517,7 @@ export interface TimelineItem {
     | "stopped"
     | "restarted"
     | "reopened";
-  /** Someone else's than the lead's: their words alone, as written. */
+  /** Someone else's than the lead's, and an answer: their words alone, as written. */
   text: string;
   /** Who: the lead, the worker, the crew, or whoever said it or stopped it (the crew when nobody was named). */
   by: string;
@@ -488,6 +535,12 @@ const END = "end:";
 /** Of what others told a worker, how much the lead's task list shows. */
 const LISTED = 3;
 
+/** `answers` naming a question that people were not asked. */
+class QuestionError extends InboxError {
+  constructor(id: string, task: string) {
+    super("invalid", `no question ${id} in ${task}`);
+  }
+}
 /** A quote naming entries that are not there (or not the lead's to quote). */
 class QuoteError extends Error {}
 
@@ -512,18 +565,21 @@ const reportOf = (e: { data?: Record<string, unknown> }) => {
 interface SaidData {
   by: Teller;
   text: string;
-  /** The id of the question it answers. */
-  answer?: string;
+  /** The ids of the questions it answers. */
+  answers: readonly string[];
 }
 function saidOf(e: { data?: Record<string, unknown> }): SaidData | undefined {
-  const { by, name, said, answer } = e.data ?? {};
+  const { by, name, said } = e.data ?? {};
   if (typeof by !== "string" || typeof said !== "string") return undefined;
   return {
     by: { id: by, ...(typeof name === "string" ? { name } : {}) },
     text: said,
-    ...(typeof answer === "string" ? { answer } : {}),
+    answers: answersOf(e),
   };
 }
+/** The ids of the questions a message answers, the lead's own too. */
+const answersOf = (e: { data?: Record<string, unknown> }) =>
+  Array.isArray(e.data?.answers) ? (e.data.answers as string[]) : [];
 
 /** A question's own data, when it has more than its text. */
 type QuestionData = Pick<
@@ -556,7 +612,7 @@ export function taskNews(
   if (r === "cancelled" || (REPORTS as readonly unknown[]).includes(r))
     return r as TaskNews;
   const said = saidOf(e);
-  return said && (said.answer === undefined ? "instruction" : "answered");
+  return said && (said.answers.length > 0 ? "answered" : "instruction");
 }
 
 /** A task's news in `on` wakes the lead now; else as `base`. Default `on`: runDefaults.taskClassify.on. */
@@ -636,8 +692,11 @@ interface Asked extends QuestionData {
   id: string;
   /** Settled, by the entry `seq`: answered, or over with its round, or handed to the lead. */
   end?: { seq: number } & (
-    | { how: "answered"; by: Teller; text: string; here: boolean }
-    | { how: "done" | "failed" | "cancelled" | "relayed" }
+    | (Extract<QuestionEnd, { why: "answered" }> & {
+        /** By a reply to the ask: its seq in the origin. */
+        reply?: number;
+      })
+    | Exclude<QuestionEnd, { why: "answered" }>
   );
 }
 
@@ -649,7 +708,7 @@ interface Asked extends QuestionData {
 function waits(entries: readonly ViewEntry[]) {
   const open = new Set<string>();
   const questions = new Map<string, Asked>();
-  let over: { how: "done" | "failed" | "cancelled"; seq: number } | undefined;
+  let over: { why: "done" | "failed" | "cancelled"; seq: number } | undefined;
   for (const e of entries) {
     const r = reportOf(e);
     const w = waitOf(e);
@@ -663,25 +722,26 @@ function waits(entries: readonly ViewEntry[]) {
     if (s) {
       open.delete(s);
       const a = questions.get(s);
-      const said = saidOf(e);
-      const by = e.data?.by;
-      if (a && !a.end)
+      if (a && !a.end) {
+        const { by, name, said, reply } = e.data ?? {};
         a.end =
           r === "question"
-            ? { how: "relayed", seq: e.seq }
+            ? { why: "relayed", seq: e.seq }
             : {
-                how: "answered",
+                why: "answered",
                 seq: e.seq,
-                by: said?.by ?? {
+                by: {
                   id: typeof by === "string" ? by : e.author.id,
+                  ...(typeof name === "string" ? { name } : {}),
                 },
-                text: said?.text ?? e.text,
-                here: said?.answer === s,
+                text: typeof said === "string" ? said : e.text,
+                ...(typeof reply === "number" ? { reply } : {}),
               };
+      }
     }
     if (r === "reopened") over = undefined;
     else if (ENDS.has(r)) {
-      over ??= { how: r as "done" | "failed" | "cancelled", seq: e.seq };
+      over ??= { why: r as "done" | "failed" | "cancelled", seq: e.seq };
       for (const a of questions.values())
         if (!a.end) {
           a.end = over;
@@ -800,8 +860,8 @@ export function createCrew(options: CrewOptions): Crew {
     options.id ??
     (() => `${Date.now().toString(36)}${(++n).toString(36)}`.slice(-12));
   let asking = 0;
-  const newQuestion = (task: string) =>
-    `${task}:q-${Date.now().toString(36)}${(++asking).toString(36)}`;
+  const newQuestion = () =>
+    `q-${Date.now().toString(36)}${(++asking).toString(36)}`;
   const workerOf =
     options.worker ??
     ((task: string): Member => ({ id: `worker:${task}`, kind: "agent" }));
@@ -841,7 +901,7 @@ export function createCrew(options: CrewOptions): Crew {
     for (const e of [...entries].reverse()) {
       const r = reportOf(e);
       if (r === undefined) {
-        if (instructs(e)) spoken = true;
+        if (e.author.id === lead && e.kind === "message") spoken = true;
         continue;
       }
       const ends = ENDS.has(r);
@@ -895,10 +955,9 @@ export function createCrew(options: CrewOptions): Crew {
       if (e.author.id === lead && e.kind === "message") break;
       const said = saidOf(e);
       if (!said || e.kind !== "message") continue;
-      const question =
-        said.answer === undefined
-          ? undefined
-          : (questions.get(said.answer)?.text ?? "");
+      const question = said.answers.length
+        ? said.answers.map((x) => questions.get(x)?.text ?? "").join(" / ")
+        : undefined;
       told.unshift({
         seq: e.seq,
         by: said.by,
@@ -925,6 +984,8 @@ export function createCrew(options: CrewOptions): Crew {
   const questionFor = (t: Task, a: Asked): TaskQuestion => ({
     id: a.id,
     task: t.id,
+    title: t.title,
+    heading: text.asking({ ref: t.ref, title: t.title }),
     worker: t.worker,
     origin: t.origin ?? "",
     since: a.since,
@@ -966,7 +1027,8 @@ export function createCrew(options: CrewOptions): Crew {
               by: by.id,
               ...(by.name === undefined ? {} : { name: by.name }),
               said: given.text,
-              answer: a.id,
+              answers: [a.id],
+              ...(from ? { reply: from.seq } : {}),
               ...(from
                 ? { quoted: { stream: from.stream, seqs: [from.seq] } }
                 : {}),
@@ -981,6 +1043,19 @@ export function createCrew(options: CrewOptions): Crew {
       if (e instanceof InboxError && e.code === "conflict") return false;
       throw e;
     }
+  }
+
+  /** Nothing was written: the question it was to answer ended first, by the entry `seq`, which the lead has now seen. */
+  async function ended(
+    id: string,
+    seq: number,
+    own: boolean,
+  ): Promise<AppendResult> {
+    if (own) await inbox.seen(lead, id, seq);
+    return {
+      status: "held",
+      entries: await inbox.history(id, { after: seq - 1, limit: 1 }),
+    };
   }
 
   /** People cannot be asked: the question is the lead's after all. */
@@ -1025,6 +1100,7 @@ export function createCrew(options: CrewOptions): Crew {
    * question is over is closed.
    */
   let following: { ready: Promise<void>; close(): void } | null = null;
+  let unheard: (() => void) | null = null;
   async function follow(people: AskPeople, e: Entry) {
     const asks = reportOf(e.body) === "question" ? waitOf(e.body) : undefined;
     if (asks || resumeOf(e.body) || ENDS.has(reportOf(e.body))) {
@@ -1040,21 +1116,48 @@ export function createCrew(options: CrewOptions): Crew {
       for (const a of questions.values()) {
         const { end } = a;
         if (end?.seq !== e.seq) continue;
-        await people.close(
-          questionFor(t, a),
-          end.how === "answered"
-            ? {
-                done: "answered",
-                line: text.answered(end.by, end.text),
-                ...(end.here ? {} : { elsewhere: end.by.id }),
-              }
-            : { done: "closed", line: text.unanswered(end.how) },
-        );
+        await people.close(questionFor(t, a), {
+          done: end.why === "answered" ? "answered" : "closed",
+          line: endLine(end),
+          ...(end.why === "answered" && end.reply === undefined
+            ? { elsewhere: end.by.id }
+            : {}),
+        });
       }
     } else if (e.kind === "message" && e.replyTo !== undefined) {
       const got = await people.read(e);
-      if (got) await crew.answer(got.task, got.question, got.answer);
+      const t = got && (await get(got.task));
+      if (!got || !t) return;
+      let a = (await questionsIn(t)).get(got.question);
+      if (a && !a.end && got.answer) {
+        if (await takeAnswer(t, a, got.answer)) await changed(t.id);
+        // Which one counted is what the record says now.
+        a = (await questionsIn(t)).get(got.question);
+      }
+      const end = a?.end;
+      if (!a || !end || (end.why === "answered" && end.reply === e.seq)) return;
+      await people.say(questionFor(t, a), text.late(end), {
+        key: `late:${e.seq}`,
+        to: { seq: e.seq, author: e.author.id },
+      });
     }
+  }
+  const endLine = (end: QuestionEnd) =>
+    end.why === "answered"
+      ? text.answered(end.by, end.text)
+      : text.unanswered(end.why);
+
+  /** A chat that could not be shown how a question ended is told. */
+  async function showEnd(people: AskPeople, d: Delivery) {
+    const got = await people.unshown(d);
+    const t = got && (await get(got.task));
+    const a = t && (await questionsIn(t)).get(got.question);
+    if (!t || !a?.end) return;
+    const { bridge, chat, thread } = d;
+    await people.say(questionFor(t, a), endLine(a.end), {
+      key: `unshown:${bridge}:${chat}`,
+      only: { bridge, chat, ...(thread === undefined ? {} : { thread }) },
+    });
   }
 
   async function get(id: string) {
@@ -1180,10 +1283,7 @@ export function createCrew(options: CrewOptions): Crew {
       if (rep === "reopened" || FINISHED.has(pendingStatus)) return;
       if (asks.size > 0 && (rep === undefined || rep === "progress")) return;
       if (rep === undefined) {
-        if (
-          ev.entry.kind === "message" &&
-          (ev.entry.author.id === lead || saidOf(body))
-        )
+        if (ev.entry.author.id === lead && ev.entry.kind === "message")
           pendingStatus = "running";
       } else if (rep === "progress") pendingStatus = "running";
       else if (rep === "question" || rep === "done" || rep === "failed")
@@ -1384,7 +1484,7 @@ export function createCrew(options: CrewOptions): Crew {
       parts.push(
         `${t.status === "question" ? "asks" : "last"}: ${short(t.last)}`,
       );
-    for (const q of asked) parts.push(text.listAsked(q.text));
+    for (const q of asked) parts.push(text.listAsked(q));
     if (told.length > LISTED) parts.push(`… ${told.length - LISTED} more`);
     for (const x of told.slice(-LISTED))
       parts.push(text.listTold(x.by, x.text, x.question));
@@ -1419,6 +1519,12 @@ export function createCrew(options: CrewOptions): Crew {
             })().catch((x) => report(e.stream, x));
           },
         });
+        unheard ??= inbox.on((ev) => {
+          if (ev.kind === "sync_failed")
+            void showEnd(people, ev.delivery).catch((x) =>
+              report(ev.delivery.stream, x),
+            );
+        });
         // What was answered while nobody was here is there before its worker is.
         await following.ready;
       } else
@@ -1437,6 +1543,8 @@ export function createCrew(options: CrewOptions): Crew {
       closed = true;
       following?.close();
       following = null;
+      unheard?.();
+      unheard = null;
       queue.length = 0;
       for (const [id, w] of [...live]) {
         live.delete(id);
@@ -1490,8 +1598,12 @@ export function createCrew(options: CrewOptions): Crew {
     },
 
     async send(task, said, o = {}) {
-      const { by, quote, basis }: SendOptions =
-        "stream" in o ? { quote: o } : o;
+      const {
+        by,
+        quote,
+        basis,
+        answers = [],
+      }: SendOptions = "stream" in o ? { quote: o } : o;
       const id = taskId(task);
       const t = await get(id);
       const other = by === undefined || by === lead ? undefined : by;
@@ -1510,32 +1622,46 @@ export function createCrew(options: CrewOptions): Crew {
         });
         if (newer.length > 0) return { status: "held", entries: newer };
       }
-      // The worker waits for one answer to each of these: this is it, unless a person's is there.
+      /** Those it answers: nothing is written when one of them is over. */
       const open: Asked[] = [];
-      if (t && !reopen)
-        for (const a of (await questionsIn(t)).values()) {
-          if (a.end) continue;
-          const given = following
+      const named = new Set(typeof answers === "string" ? [answers] : answers);
+      for (const x of named) {
+        const find = async () => t && (await questionsIn(t)).get(x);
+        let a = await find();
+        if (!t || !a) throw new QuestionError(x, id);
+        // A person's reply that is there already was first.
+        const given =
+          !a.end && following
             ? await options.questions?.answer(questionFor(t, a))
             : null;
-          if (given) await takeAnswer(t, a, given);
-          else open.push(a);
+        if (given) {
+          await takeAnswer(t, a, given);
+          a = (await find()) ?? a;
         }
+        if (!a.end) open.push(a);
+        // One the lead was asked after all is answered by any message of its.
+        else if (a.end.why !== "relayed") return ended(id, a.end.seq, !other);
+      }
       const from =
         t && other !== undefined ? await teller(t, other) : undefined;
-      const words = from ? text.instruction(from, said) : said;
-      const write = (settles: Asked | undefined) => {
+      const words = open.length
+        ? text.answer(from ?? null, said, open.map((a) => a.text).join(" / "))
+        : from
+          ? text.instruction(from, said)
+          : said;
+      const write = () => {
         const data = {
           ...(reopen ? { task: "reopened" } : {}),
           ...(from
             ? {
                 by: from.id,
                 ...(from.name === undefined ? {} : { name: from.name }),
-                said,
               }
             : {}),
+          ...(from || open.length ? { said } : {}),
+          ...(open.length ? { answers: open.map((a) => a.id) } : {}),
           ...(q ? { quoted: q.data } : {}),
-          ...(settles ? taskResumed(settles.id) : {}),
+          ...(open[0] ? taskResumed(open[0].id) : {}),
         };
         return inbox.append(
           id,
@@ -1547,30 +1673,22 @@ export function createCrew(options: CrewOptions): Crew {
               ...(Object.keys(data).length ? { data } : {}),
             },
             ...(from && t ? { mentions: [t.worker] } : {}),
-            ...(settles ? { key: answerKey(settles.id) } : {}),
+            ...(open[0] ? { key: answerKey(open[0].id) } : {}),
           },
           from ? { basis: null } : basis === undefined ? {} : { basis },
         );
       };
       let r: AppendResult;
       try {
-        r = await write(open[0]);
+        r = await write();
       } catch (e) {
-        if (!(e instanceof InboxError && e.code === "conflict" && e.entry))
-          throw e;
-        // Answered in between. The lead is told how; what someone else says stands by itself.
-        if (from) r = await write(undefined);
-        else {
-          const { seq } = e.entry;
-          await inbox.seen(lead, id, seq);
-          return {
-            status: "held",
-            entries: await inbox.history(id, { after: seq - 1, limit: 1 }),
-          };
-        }
+        // Answered in between.
+        if (e instanceof InboxError && e.code === "conflict" && e.entry)
+          return ended(id, e.entry.seq, !other);
+        throw e;
       }
       if (r.status !== "added") return r;
-      // The one message answers them all.
+      // One entry has one key: the others it answers are settled beside it.
       for (const a of open.slice(1))
         await inbox
           .append(
@@ -1581,7 +1699,11 @@ export function createCrew(options: CrewOptions): Crew {
               key: answerKey(a.id),
               body: {
                 text: said,
-                data: { by: from?.id ?? lead, ...taskResumed(a.id) },
+                data: {
+                  by: from?.id ?? lead,
+                  ...(from?.name === undefined ? {} : { name: from.name }),
+                  ...taskResumed(a.id),
+                },
               },
             },
             { basis: null },
@@ -1596,15 +1718,6 @@ export function createCrew(options: CrewOptions): Crew {
         await changed(id);
       }
       return r;
-    },
-
-    async answer(task, question, given) {
-      const t = await get(taskId(task));
-      const a = t && (await questionsIn(t)).get(question);
-      if (!t || !a || a.end) return false;
-      const did = await takeAnswer(t, a, given);
-      if (did) await changed(t.id);
-      return did;
     },
 
     async stop(task, reason, o = {}) {
@@ -1650,7 +1763,11 @@ export function createCrew(options: CrewOptions): Crew {
             seq: e.seq,
             at: e.at,
             kind,
-            text: said?.text ?? wordsOf(e),
+            text:
+              said?.text ??
+              (answersOf(e).length && typeof e.data?.said === "string"
+                ? e.data.said
+                : wordsOf(e)),
             by,
             ...(q?.options.length ? { options: [...q.options] } : {}),
             ...(quoted ? { quoted } : {}),
@@ -1667,9 +1784,9 @@ export function createCrew(options: CrewOptions): Crew {
           item(
             e.seq === 1
               ? "brief"
-              : said?.answer === undefined
-                ? "instruction"
-                : "answer",
+              : answersOf(e).length
+                ? "answer"
+                : "instruction",
           );
         else if (waitOf(e)) item("waiting");
         else if (resumeOf(e)) item("resumed");
@@ -1825,10 +1942,16 @@ export function createCrew(options: CrewOptions): Crew {
         defineTool({
           name: names.send,
           description:
-            "Send a task's worker more instructions, or the answer to its question. Sent to a finished task, it reopens it: the same worker picks up where it left off. What people said in this stream in this turn that the task does not have yet goes with it as written, with their files (`from` picks other entries, or none with []).",
+            "Send a task's worker more instructions, or the answer to its question. A question people were asked stays open for them unless `answers` names it. Sent to a finished task, it reopens it: the same worker picks up where it left off. What people said in this stream in this turn that the task does not have yet goes with it as written, with their files (`from` picks other entries, or none with []).",
           input: s.object({
             task: s.string().describe("The task ref (inbox:stream/<id>)."),
             text: s.string({ min: 1 }),
+            answers: s
+              .array(s.string(), { min: 1, max: 8 })
+              .describe(
+                `Ids of questions people were asked (in the task list, ${names.list}) that this answers: they are not asked any more.`,
+              )
+              .optional(),
             from,
           }),
           effect: "write",
@@ -1846,12 +1969,19 @@ export function createCrew(options: CrewOptions): Crew {
             if (failed) return failed;
             let r: Awaited<ReturnType<Crew["send"]>>;
             try {
-              r = await crew.send(t.id, input.text, quote);
+              r = await crew.send(t.id, input.text, {
+                ...(quote ? { quote } : {}),
+                ...(input.answers ? { answers: input.answers } : {}),
+              });
             } catch (e) {
+              if (e instanceof QuestionError)
+                return fail("invalid_input", e.message, {
+                  issues: [{ path: "answers", message: e.message }],
+                });
               return quoteFailed(e);
             }
             if (r.status === "held")
-              return fail("held", "someone wrote there since you last read", {
+              return fail("held", "nothing was sent: this came first", {
                 retry: "fix_input",
                 details: { entries: r.entries.map((e) => e.text) },
               });
@@ -2018,7 +2148,7 @@ export function createCrew(options: CrewOptions): Crew {
                       ? {
                           // Asked once this is written (`follow`), so it is in the record whatever comes.
                           question: { ...question, since: origin.seq },
-                          ...taskWaiting(newQuestion(t.id)),
+                          ...taskWaiting(newQuestion()),
                         }
                       : labels.length
                         ? { question }
