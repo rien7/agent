@@ -371,7 +371,14 @@ export function piHost(input: PiHostOptions): ContextHost & {
         if (isAssistant(e.message)) {
           const used = tokensOf(e.message.usage);
           s.usage = s.usage ? add(s.usage, used) : used;
-          s.tokens = used.input + used.output;
+          // A call that failed says nothing of the context's size: it mostly reports no usage.
+          const size = used.input + used.output;
+          if (
+            size > 0 &&
+            e.message.stopReason !== "error" &&
+            e.message.stopReason !== "aborted"
+          )
+            s.tokens = size;
           emit(modelCall(e.message, callStart, now()));
           callStart = null;
           emit({ kind: "usage", tokens: s.usage, session: id });

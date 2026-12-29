@@ -378,6 +378,71 @@ describe("pi host", () => {
     await host.close(id);
   });
 
+  test("a call that failed or was aborted leaves the context's size as it was", async () => {
+    const m = fauxModel([
+      fauxAssistantMessage("a first answer of some length"),
+      fauxAssistantMessage("", { stopReason: "error", errorMessage: "503" }),
+      fauxAssistantMessage("", { stopReason: "aborted" }),
+      fauxAssistantMessage("an answer again"),
+    ]);
+    // A call that fails reports no usage, whatever the faux model counts.
+    const options = () => {
+      const { model, streamFn } = m.session();
+      const zeroed: typeof streamFn = (...args) => {
+        const stream = streamFn(...args);
+        const push = stream.push.bind(stream);
+        stream.push = (e) => {
+          if (e.type === "error")
+            Object.assign(e.error.usage, {
+              input: 0,
+              output: 0,
+              cacheRead: 0,
+              cacheWrite: 0,
+            });
+          push(e);
+        };
+        return stream;
+      };
+      return { model, streamFn: zeroed };
+    };
+    const host = piHost({ options, tools: () => [] });
+    const id = await host.open({
+      conversation: "c",
+      opening: { kind: "option", mode: "replace", text: "SYS" },
+      owns: {},
+      sink: {
+        record: () => {},
+        compacted: () => {},
+        started: () => {},
+        withdrawn: () => {},
+      },
+    });
+    const session = host.live(id);
+    const turn = async (n: number) => {
+      await host.send({
+        conversation: "c",
+        session: id,
+        messageId: String(n),
+        text: `message ${n}`,
+      });
+      const outcome = await new Promise<string>((r) => {
+        session?.events((e) => {
+          if (e.kind === "turn_ended") r(e.outcome);
+        });
+      });
+      await session?.agent.waitForIdle();
+      return [outcome, host.observed(id).tokens] as const;
+    };
+    const [first, size] = await turn(1);
+    expect(first).toBe("completed");
+    expect(size).toBeGreaterThan(0);
+    expect(await turn(2)).toEqual(["failed", size]);
+    expect(await turn(3)).toEqual(["aborted", size]);
+    const [, grown] = await turn(4);
+    expect(grown).toBeGreaterThan(size ?? 0);
+    await host.close(id);
+  });
+
   test("an image without a media type gets one by its extension", async () => {
     const dir = await mkdtemp(join(tmpdir(), "pi-img-"));
     await writeFile(join(dir, "a.JPG"), "x");
