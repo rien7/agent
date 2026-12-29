@@ -14,6 +14,7 @@
  * path masks them.
  */
 
+import type { ReadSpan } from "@rien7/agent-inbox";
 import type { RunEvent, Tokens } from "@rien7/agent-run";
 import { addUsage } from "@rien7/agent-run";
 import type { ToolEvent } from "@rien7/agent-tools";
@@ -65,7 +66,14 @@ export interface TurnJournal {
   failure?: string;
   why?: string;
   ms?: number;
+  /** From a send to the first thing the model put out (`TurnEnd.firstOutputMs`): of the first send that got any. */
+  firstOutputMs?: number;
+  /** With what it cost, where the runtime prices it. */
   usage?: Tokens;
+  /** The entries it was given, by stream: with its text, and steered in. */
+  read?: ReadSpan[];
+  /** The messages the agent posted while it ran, in order: known once it ended. */
+  posted?: { stream: string; seq: number }[];
   /** What came next: a resend, a follow-up, nothing. */
   next?: "resend" | "follow_up" | "none";
   steps: JournalStep[];
@@ -201,7 +209,11 @@ export function createJournal(kv: KeyValue, o: JournalOptions = {}): Journal {
           const t = e.turn;
           const prior = live.get(t.id);
           const j: TurnJournal = prior
-            ? { ...prior, attempt: t.attempt }
+            ? {
+                ...prior,
+                attempt: t.attempt,
+                ...(t.read?.length ? { read: t.read } : {}),
+              }
             : {
                 turn: t.id,
                 reason: t.reason,
@@ -209,6 +221,7 @@ export function createJournal(kv: KeyValue, o: JournalOptions = {}): Journal {
                 attempt: t.attempt,
                 ...(t.parent ? { parent: t.parent } : {}),
                 ...(t.note ? { note: t.note } : {}),
+                ...(t.read?.length ? { read: t.read } : {}),
                 startedAt: at,
                 steps: [],
               };
@@ -221,13 +234,36 @@ export function createJournal(kv: KeyValue, o: JournalOptions = {}): Journal {
           save(j);
           return;
         }
-        case "notice":
+        case "notice": {
+          const j = live.get(e.turn.id);
+          if (j && e.turn.read?.length) j.read = e.turn.read;
           return step(e.turn.id, {
             at,
             kind: "notice",
             streams: [...e.streams],
             steered: e.steered,
           });
+        }
+        case "steer_dropped": {
+          // It can come after the turn's end.
+          const { id, read } = e.turn;
+          const reread = (j: TurnJournal) => {
+            if (read?.length) j.read = read;
+            else delete j.read;
+          };
+          const j = live.get(id);
+          if (j) {
+            reread(j);
+            save(j);
+          } else
+            later(async () => {
+              const kept = await get(id);
+              if (!kept) return;
+              reread(kept);
+              await kv.put(`turn/${id}`, kept);
+            });
+          return;
+        }
         case "approval":
           return step(e.turn?.id, {
             at,
@@ -281,6 +317,10 @@ export function createJournal(kv: KeyValue, o: JournalOptions = {}): Journal {
           if (end.failure) j.failure = end.failure;
           if (end.reason) j.why = end.reason;
           j.ms = (j.ms ?? 0) + end.ms;
+          if (end.firstOutputMs !== undefined)
+            j.firstOutputMs ??= end.firstOutputMs;
+          if (end.turn.read?.length) j.read = end.turn.read;
+          if (end.posts?.length) j.posted = [...(j.posted ?? []), ...end.posts];
           if (end.usage)
             j.usage = j.usage ? addUsage(j.usage, end.usage) : end.usage;
           j.next = e.next ? (e.next.resend ? "resend" : "follow_up") : "none";

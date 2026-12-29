@@ -112,12 +112,12 @@ An `error` or `aborted` span has status code 2 and `error.type` (the tool's outc
 
 | In a turn | Type | Facts |
 | --- | --- | --- |
-| the turn | `turn` span | `conversation`, `turn`, `reason`, `attempt`, `focus`, `parent`, `native`, `read` (the entries it was given: stream, from, to); at the end `outcome`, `failure`, `why`, `ms`, `posted`, `unanswered`, `next`, `tokens.*`; `note` from `masked` |
+| the turn | `turn` span | `conversation`, `turn`, `reason`, `attempt`, `focus`, `parent`, `native`, `read` (the entries it was given: stream, from, to); at the end `outcome`, `failure`, `why`, `ms`, `firstOutputMs`, `posted`, `posts` (the entries it wrote: stream, seq), `unanswered`, `next`, `tokens.*`, `cost` (US dollars, where the runtime prices it); `note` from `masked` |
 | a session opened or resumed for it | `context.opened`, `context.resumed` | `session`, `reason`, `warm`, `previous`, `trigger`, `plan`, `chars`, the packing (below), `failed` sources; the opening's text at `full` |
 | what was sent | `context.sent` | `session`, `message`, `replayed`, `pending` (its turn has not started), `images`, `opening` (the opening went with it), `chars`, `drift.*`, `budget.turn`, `budget.used`, the packing, `failed` sources; the text at `full` |
 | a waiting message's turn started; a message the model never got | `context.committed`, `context.withdrawn` | `session`, `message` |
 | the decision after it | `context.decided` | `event`, `action`, `reason`, `warm`, `due`, `outcome`, `session`, `next` |
-| a model call | `model` span, from when the runtime says it began | `provider`, `stop`, `ms`, `tokens.*`, `chars`; output at `full` (only from adapters that report calls one by one: pi does, oar reports running totals only) |
+| a model call | `model` span, from when the runtime says it began | `provider`, `stop`, `ms`, `tokens.*`, `cost`, `chars`; output at `full` (only from adapters that report calls one by one: pi does, oar reports running totals only) |
 | a kit tool call | `tool` span, `origin: "kit"` | `call`, `parentCall`, `effect`, `from` (who gave it), `exposure`, `title`, `inputHash`; at the end `outcome`, `retry`, `issues` (paths), `policy` (that denied or held it), `asked` (what the ask answered), `chars`, `maxChars`, `ms`, `facts.*` (the tool's own); `input`, `detail`, `summary` from `masked`; `output` at `full` |
 | the runtime's own tool call | `tool` span, `origin: "runtime"` | `call`, `session`, `inputHash`, `failed`; `input` (token-masked) from `masked`. A kit tool the runtime calls by the same id is one span; one it calls under its own prefix for the name (an MCP host tool: `mcp__kit__save` for `save`, not `autosave`) is nested in it |
 | the runtime's words | `text` | `chars`; the text at `full` |

@@ -142,6 +142,12 @@ export function driverEvent(e: Event, root?: string): DriverEvent | null {
         status: e.status,
         ...(e.summary ? { summary: e.summary } : {}),
       };
+    // What the model puts out itself.
+    case "text_delta":
+    case "reasoning":
+    case "tool_call_started":
+    case "tool_call_input_delta":
+      return { kind: "activity", output: true };
     case "turn_started":
     case "control_rejected":
       return null;

@@ -16,6 +16,11 @@ export interface Tokens {
   reasoning?: number;
   cacheRead?: number;
   cacheWrite?: number;
+  /**
+   * What they cost in US dollars, as the runtime prices them (0: it says they
+   * cost nothing). Absent: it reported no price. oar reports none.
+   */
+  cost?: number;
 }
 
 /** One thing a sub-agent did. Times are epoch milliseconds. */
@@ -49,8 +54,12 @@ export type SubagentEvent =
   | { kind: "turn_ended"; at: number; outcome: string };
 
 export type DriverEvent =
-  /** Anything the root agent did: text, a tool call, usage. Keeps the watchdog quiet. */
-  | { kind: "activity" }
+  /**
+   * Anything the root agent did: text, a tool call, usage. Keeps the watchdog
+   * quiet. `output`: it came from the model (words, thinking, a tool call), so
+   * the first one says how long the turn waited for it.
+   */
+  | { kind: "activity"; output?: true }
   | {
       kind: "turn_ended";
       outcome: "completed" | "aborted" | "failed";

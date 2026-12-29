@@ -126,6 +126,7 @@ describe("resendOverflow", () => {
     outcome: "failed",
     failure: "input_too_large",
     posted: [],
+    posts: [],
     unanswered: [],
     ms: 1,
     ...over,

@@ -594,6 +594,21 @@ describe("driverEvent", () => {
     ).toEqual({ kind: "activity" });
   });
 
+  test("what the model puts out is told from the rest", () => {
+    for (const body of [
+      { kind: "text_delta", text: "a" },
+      { kind: "reasoning", content: {} },
+      { kind: "tool_call_started", callId: "c", tool: "t" },
+      { kind: "tool_call_input_delta", callId: "c", delta: "{" },
+    ]) {
+      expect(driverEvent(ev(body))).toEqual({ kind: "activity", output: true });
+      expect(driverEvent(ev(body, ["sub"]))).toEqual({ kind: "activity" });
+    }
+    expect(
+      driverEvent(ev({ kind: "tool_call_ended", callId: "c", result: "ok" })),
+    ).toEqual({ kind: "activity" });
+  });
+
   test("a child session's records: its turn is not ours; its usage, approvals and the exit are", () => {
     const child = (body: Record<string, unknown>) =>
       ({ agentPath: [], sessionId: "child", ...body }) as never;

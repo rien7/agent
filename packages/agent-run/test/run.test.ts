@@ -420,6 +420,71 @@ describe("run", () => {
     expect(events.at(-1)).toMatchObject({ kind: "usage", turn: null });
   });
 
+  test("usage: what the runtime prices is summed as the tokens are; what it does not price has no cost", async () => {
+    const { inbox, driver, run, say, ends, events } = setup();
+    await inbox.saveStream(S1);
+    await run.start();
+    await say("hi");
+    await until(() => run.current()?.state === "active", "active");
+    for (const cost of [0.25, 0.75])
+      driver.emit({
+        kind: "usage",
+        session: "x",
+        tokens: { input: 100 * cost, output: 4 * cost, cost },
+      });
+    driver.emit({
+      kind: "usage",
+      session: "y",
+      tokens: { input: 5, output: 1 },
+    });
+    await inbox.append("s1", { author: "a", body: { text: "ok" } });
+    driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => ends().length === 1, "end");
+    expect(ends()[0]?.end.usage).toEqual({ input: 80, output: 4, cost: 0.75 });
+    const usage = events.filter((e) => e.kind === "usage");
+    expect(usage.map((e) => e.tokens.cost)).toEqual([0.25, 0.5, undefined]);
+  });
+
+  test("a turn's end says how long the model's first output took, and each message posted while it ran", async () => {
+    const { inbox, driver, run, say, ends } = setup();
+    await inbox.saveStream(S1);
+    await inbox.saveStream({ ...S1, id: "s2" });
+    await run.start();
+    // Before anything was sent: a session says again what it did before.
+    driver.emit({ kind: "activity", output: true });
+    await say("hi");
+    await until(() => run.current()?.state === "active", "active");
+    // The runtime at work is not the model putting something out.
+    driver.emit({ kind: "activity" });
+    await new Promise((r) => setTimeout(r, 30));
+    driver.emit({ kind: "activity", output: true });
+    await new Promise((r) => setTimeout(r, 30));
+    driver.emit({ kind: "activity", output: true });
+    const post = async (stream: string) => {
+      const r = await inbox.append(stream, {
+        author: "a",
+        body: { text: "x" },
+      });
+      if (!("entry" in r)) throw new Error("not appended");
+      return { stream, seq: r.entry.seq };
+    };
+    const posts = [await post("s2"), await post("s1")];
+    driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => ends().length === 1, "end");
+    const end = ends()[0]?.end;
+    expect(end?.firstOutputMs).toBeGreaterThanOrEqual(25);
+    expect(end?.firstOutputMs).toBeLessThan((end?.ms ?? 0) - 20);
+    expect(end?.posted).toEqual(["s1"]);
+    expect(end?.posts).toEqual(posts);
+    // The next turn starts over: nothing came out of the model in it.
+    await say("again");
+    await until(() => run.current()?.state === "active", "active again");
+    driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => ends().length === 2, "second end");
+    expect(ends()[1]?.end.posts).toEqual([]);
+    expect(ends()[1]?.end).not.toHaveProperty("firstOutputMs");
+  });
+
   test("usage: a report names its session, and what no agent's own count covers", async () => {
     const { inbox, driver, run, say, events } = setup();
     await inbox.saveStream(S1);
