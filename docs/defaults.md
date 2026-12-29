@@ -694,6 +694,7 @@ Every value a package uses when an option is not given, by package. Each package
 | `screenTimeoutMs` | `30_000` | A screen taking longer is aborted; what it decided by then counts. Longer than one judge call with its retries (`judgeDefaults.http.deadlineMs`). |
 | `screenOnError` | `"skip"` | The verdict when the screen fails or times out (screened items are not addressed to the reader). |
 | `screenContext` | `3` | Screened-out entries shown at the next turn. |
+| `keepScreened` | `500` | Streams with screened-out entries not yet told that are remembered; the oldest are forgotten, untold. |
 
 ### `wake`: `defaultWakePolicy` (`WakePolicy`, the run's `wake`).
 

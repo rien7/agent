@@ -18,6 +18,8 @@ export const runDefaults = {
     screenOnError: "skip",
     /** Screened-out entries shown at the next turn. */
     screenContext: 3,
+    /** Streams with screened-out entries not yet told that are remembered; the oldest are forgotten, untold. */
+    keepScreened: 500,
   },
   /** `defaultWakePolicy` (`WakePolicy`, the run's `wake`). */
   wake: {
