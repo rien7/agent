@@ -124,10 +124,14 @@ export interface TurnEnd {
   reason?: string;
   /** Focused streams the reader posted a message in during the turn. */
   posted: string[];
+  /** Every message the reader posted while the turn ran, in any stream, in order. */
+  posts: { stream: string; seq: number }[];
   /** Focused streams where someone waited on the reader when the turn began and got neither a post nor done. Not those where only other agents did: replying to an agent is optional. */
   unanswered: string[];
   /** From the send to the end. */
   ms: number;
+  /** From the send to the first thing the model put out: words, thinking or a tool call. Absent: nothing came, or the driver does not tell output apart. */
+  firstOutputMs?: number;
   /** What the runtime reported using during the turn; absent: it reported nothing. */
   usage?: Tokens;
 }
@@ -135,7 +139,7 @@ export interface TurnEnd {
 /** `a` + `b`; a part only one of them has is kept as it is. */
 export function addUsage(a: Tokens, b: Tokens): Tokens {
   const out: Tokens = { input: a.input + b.input, output: a.output + b.output };
-  for (const k of ["reasoning", "cacheRead", "cacheWrite"] as const)
+  for (const k of ["reasoning", "cacheRead", "cacheWrite", "cost"] as const)
     if (a[k] !== undefined || b[k] !== undefined)
       out[k] = (a[k] ?? 0) + (b[k] ?? 0);
   return out;
@@ -148,7 +152,7 @@ function growth(total: Tokens, base: Tokens | undefined): Tokens {
     input: Math.max(0, total.input - base.input),
     output: Math.max(0, total.output - base.output),
   };
-  for (const k of ["reasoning", "cacheRead", "cacheWrite"] as const)
+  for (const k of ["reasoning", "cacheRead", "cacheWrite", "cost"] as const)
     if (total[k] !== undefined)
       out[k] = Math.max(0, (total[k] ?? 0) - (base[k] ?? 0));
   return out;
@@ -605,6 +609,9 @@ export function createRun(options: RunOptions): Run {
   let taken: string | null = null;
   let stalled = false;
   let sentAt = 0;
+  /** The runtime was given the turn: what the model puts out from here is the turn's. */
+  let sent = false;
+  let firstOutputMs: number | undefined;
   let used: Tokens | null = null;
   // Each session's last running total: what is new is the growth past it.
   const totals = new Map<string, Tokens>();
@@ -628,6 +635,7 @@ export function createRun(options: RunOptions): Run {
     at: number;
   } = { last: "turn_started", at: 0 };
   const posted = new Set<string>();
+  let posts: TurnEnd["posts"] = [];
   const notices = new Set<string>();
   /** The chat's texts steered into this turn and the one before, by the id the driver was given. */
   const steers = new Map<
@@ -991,7 +999,10 @@ export function createRun(options: RunOptions): Run {
     stalled = false;
     early = [];
     used = null;
+    sent = false;
+    firstOutputMs = undefined;
     posted.clear();
+    posts = [];
     approvals.clear();
     emit({ kind: "turn_starting", turn: { ...turn } });
     const fresh =
@@ -1082,6 +1093,7 @@ export function createRun(options: RunOptions): Run {
         turn = null;
         return;
       }
+      sent = true;
       await engine.send(conversation, {
         id,
         text,
@@ -1188,7 +1200,10 @@ export function createRun(options: RunOptions): Run {
     early = [];
     used = null;
     sentAt = t;
+    sent = true;
+    firstOutputMs = undefined;
     posted.clear();
+    posts = [];
     approvals.clear();
     atStart = { waiting: new Set(), done: new Map() };
     // It pays what is owed: the runtime brought the work back itself.
@@ -1288,8 +1303,10 @@ export function createRun(options: RunOptions): Run {
       ...(failure === undefined ? {} : { failure }),
       ...(reason === undefined ? {} : { reason }),
       posted: t.focus.filter((s) => posted.has(s)),
+      posts,
       unanswered,
       ms: Math.max(0, now() - sentAt),
+      ...(firstOutputMs === undefined ? {} : { firstOutputMs }),
       ...(used ? { usage: used } : {}),
     };
     if (outcome === "exited") await driver.close().catch(report);
@@ -1655,6 +1672,9 @@ export function createRun(options: RunOptions): Run {
       case "activity":
       case "model":
       case "subagent":
+        // A session bound before the send says again what it did before.
+        if (e.kind === "activity" && e.output && turn && sent)
+          firstOutputMs ??= Math.max(0, now() - sentAt);
         if (turn?.state === "active") watch(e.kind);
         return;
       case "runtime_turn":
@@ -1697,7 +1717,7 @@ export function createRun(options: RunOptions): Run {
         const delta = grew(key, e.tokens);
         const own = e.own ? grew(`${key}\u0000own`, e.own) : undefined;
         if (turn?.state === "active") watch(e.kind);
-        if (delta.input === 0 && delta.output === 0) return;
+        if (delta.input === 0 && delta.output === 0 && !delta.cost) return;
         if (turn) used = used ? addUsage(used, delta) : delta;
         const rest = own ? growth(delta, own) : undefined;
         emit({
@@ -1769,7 +1789,10 @@ export function createRun(options: RunOptions): Run {
           if (ev.kind !== "appended") return;
           const s = ev.stream.id;
           if (ev.entry.author.id === reader) {
-            if (ev.entry.kind === "message" && turn) posted.add(s);
+            if (ev.entry.kind === "message" && turn) {
+              posted.add(s);
+              posts.push({ stream: s, seq: ev.entry.seq });
+            }
             return;
           }
           if (!ev.behind.includes(reader)) return;

@@ -239,3 +239,84 @@ describe("what the journal keeps", () => {
     );
   });
 });
+
+describe("what a turn was given, posted, waited and cost", () => {
+  const read = (from: number, to: number) => [{ stream: "s1", from, to }];
+  const end = (over: object, next: unknown = null) =>
+    ({
+      kind: "turn_ended",
+      end: {
+        turn: turn("t1"),
+        outcome: "completed",
+        ms: 5,
+        posts: [],
+        ...over,
+      },
+      next,
+    }) as unknown as RunEvent;
+
+  test("from its start and steers to its end; a resend adds to it", async () => {
+    const r = rig();
+    r.j.run(started("t1", { read: read(1, 2) }));
+    expect(await r.j.get("t1")).toMatchObject({ read: read(1, 2) });
+    expect(await r.j.get("t1")).not.toHaveProperty("posted");
+    r.j.run({
+      kind: "notice",
+      turn: turn("t1", { read: read(1, 3) }),
+      streams: ["s1"],
+      steered: true,
+      read: read(3, 3),
+    });
+    expect((await r.j.get("t1"))?.read).toEqual(read(1, 3));
+    r.j.run(
+      end(
+        {
+          turn: turn("t1", { read: read(1, 3) }),
+          posts: [{ stream: "s1", seq: 4 }],
+          usage: { input: 10, output: 1, cost: 0.5 },
+        },
+        { resend: true, delayMs: 1 },
+      ),
+    );
+    r.j.run(started("t1", { attempt: 2, read: read(1, 3) }));
+    r.j.run(
+      end({
+        turn: turn("t1", { read: read(1, 3) }),
+        posts: [{ stream: "s2", seq: 9 }],
+        firstOutputMs: 40,
+        usage: { input: 10, output: 1, cost: 0.25 },
+      }),
+    );
+    expect(await r.j.get("t1")).toMatchObject({
+      attempt: 2,
+      read: read(1, 3),
+      posted: [
+        { stream: "s1", seq: 4 },
+        { stream: "s2", seq: 9 },
+      ],
+      firstOutputMs: 40,
+      usage: { input: 20, output: 2, cost: 0.75 },
+    });
+  });
+
+  test("a steer the model never got is not what the turn was given, told during it or after it", async () => {
+    const kv = memoryKv();
+    const r = rig({}, kv);
+    const dropped = (left?: ReturnType<typeof read>): RunEvent => ({
+      kind: "steer_dropped",
+      turn: turn("t1", left ? { read: left } : {}),
+      read: read(3, 3),
+    });
+    r.j.run(started("t1", { read: read(1, 3) }));
+    r.j.run(dropped(read(1, 2)));
+    expect((await r.j.get("t1"))?.read).toEqual(read(1, 2));
+    r.j.run(end({ turn: turn("t1", { read: read(1, 2) }) }));
+    r.j.run(dropped());
+    await r.j.flush();
+    expect(await createJournal(kv).get("t1")).not.toHaveProperty("read");
+    // Of a turn no longer kept: nothing is made.
+    r.j.run({ ...dropped(), turn: turn("gone") } as RunEvent);
+    await r.j.flush();
+    expect(await kv.get("turn/gone")).toBeUndefined();
+  });
+});

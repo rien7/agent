@@ -97,6 +97,10 @@ const tokens = (t: Tokens | undefined, prefix = "tokens"): Attrs =>
         ...(t.cacheWrite === undefined
           ? {}
           : { [`${prefix}.cacheWrite`]: t.cacheWrite }),
+        // US dollars, not a count of tokens.
+        ...(t.cost === undefined
+          ? {}
+          : { [prefix === "tokens" ? "cost" : `${prefix}.cost`]: t.cost }),
       }
     : {};
 
@@ -726,7 +730,11 @@ export function watchAgent(
               ...(end.failure ? { failure: end.failure } : {}),
               ...(end.reason ? { why: maskTokens(end.reason) } : {}),
               ms: end.ms,
+              ...(end.firstOutputMs === undefined
+                ? {}
+                : { firstOutputMs: end.firstOutputMs }),
               posted: end.posted,
+              ...(end.posts?.length ? { posts: end.posts } : {}),
               unanswered: end.unanswered,
               next: e.next ? (e.next.resend ? "resend" : "follow_up") : "none",
               ...(e.next?.delayMs === undefined

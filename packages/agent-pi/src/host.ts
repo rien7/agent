@@ -47,7 +47,7 @@ import type {
   Surface,
   TraceEvent,
 } from "@rien7/agent-context/core";
-import type { DriverEvent, Tokens } from "@rien7/agent-run";
+import { addUsage, type DriverEvent, type Tokens } from "@rien7/agent-run";
 import { piDefaults } from "./defaults.ts";
 import { repairTranscript } from "./transcript.ts";
 
@@ -110,38 +110,21 @@ const keyOf = (session: string) => `pi/session/${session}`;
 /** The conversation's newest session: a closed one that is not it was replaced, and its transcript goes. */
 const latestOf = (conversation: string) => `pi/latest/${conversation}`;
 
-/** All input (cache reads and writes included), as the run counts it. */
+/** All input (cache reads and writes included), as the run counts it, and what pi's catalog prices the call at. */
 const tokensOf = (u: Usage): Tokens => ({
   input: u.input + u.cacheRead + u.cacheWrite,
   output: u.output,
   ...(u.reasoning === undefined ? {} : { reasoning: u.reasoning }),
   cacheRead: u.cacheRead,
   cacheWrite: u.cacheWrite,
-});
-
-const add = (a: Tokens, b: Tokens): Tokens => ({
-  input: a.input + b.input,
-  output: a.output + b.output,
-  ...(a.reasoning !== undefined || b.reasoning !== undefined
-    ? { reasoning: (a.reasoning ?? 0) + (b.reasoning ?? 0) }
-    : {}),
-  cacheRead: (a.cacheRead ?? 0) + (b.cacheRead ?? 0),
-  cacheWrite: (a.cacheWrite ?? 0) + (b.cacheWrite ?? 0),
+  ...(u.cost === undefined ? {} : { cost: u.cost.total }),
 });
 
 const isAssistant = (m: AgentMessage | undefined): m is AssistantMessage =>
   (m as { role?: string } | undefined)?.role === "assistant";
 
-/** A transcript's usage so far: the session's total carries over a resume. */
-const usageIn = (messages: readonly AgentMessage[]): Tokens | null => {
-  let total: Tokens | null = null;
-  for (const m of messages)
-    if (isAssistant(m) && m.usage) {
-      const used = tokensOf(m.usage);
-      total = total ? add(total, used) : used;
-    }
-  return total;
-};
+/** Whether a streamed piece of an answer has something of the model's in it, and is not only its start or a block's. */
+const isOutput = (type: string): boolean => type.endsWith("_delta");
 
 /** An image's media type: its own, else by its file's extension. */
 const mediaTypeOf = (i: ImageInput): string =>
@@ -302,6 +285,8 @@ export function piHost(input: PiHostOptions): ContextHost & {
     off: () => void;
   }
   const live = new Map<string, Live>();
+  /** What each session used since this host opened it, or first resumed it: what an earlier process did was counted then. */
+  const used = new Map<string, Tokens>();
 
   async function start(
     request: OpenRequest,
@@ -342,7 +327,7 @@ export function piHost(input: PiHostOptions): ContextHost & {
       agent,
       log: [],
       listeners: new Set(),
-      usage: usageIn(messages),
+      usage: used.get(id) ?? null,
       tokens: null,
       sending: false,
       emit: (e) => {
@@ -373,10 +358,11 @@ export function piHost(input: PiHostOptions): ContextHost & {
         callStart = now();
       if (e.type === "message_end") {
         if (isAssistant(e.message)) {
-          const used = tokensOf(e.message.usage);
-          s.usage = s.usage ? add(s.usage, used) : used;
+          const call = tokensOf(e.message.usage);
+          s.usage = s.usage ? addUsage(s.usage, call) : call;
+          used.set(id, s.usage);
           // A call that failed says nothing of the context's size: it mostly reports no usage.
-          const size = used.input + used.output;
+          const size = call.input + call.output;
           if (
             size > 0 &&
             e.message.stopReason !== "error" &&
@@ -397,7 +383,12 @@ export function piHost(input: PiHostOptions): ContextHost & {
       } else if (e.type === "agent_end") {
         await save();
         emit(endOf(e.messages));
-      } else if (e.type !== "agent_start") emit({ kind: "activity" });
+      } else if (e.type !== "agent_start")
+        emit(
+          e.type === "message_update" && isOutput(e.assistantMessageEvent.type)
+            ? { kind: "activity", output: true }
+            : { kind: "activity" },
+        );
     });
     live.set(id, s);
     await save();
@@ -461,8 +452,10 @@ export function piHost(input: PiHostOptions): ContextHost & {
       if (
         conversation !== undefined &&
         (await store.get(latestOf(conversation))) !== id
-      )
+      ) {
+        used.delete(id);
         await store.put(keyOf(id), undefined);
+      }
     },
     observed(id) {
       const s = live.get(id);

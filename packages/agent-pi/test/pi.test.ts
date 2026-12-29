@@ -303,7 +303,7 @@ describe("pi host", () => {
     await two.close(next);
   });
 
-  test("usage totals carry over a resume; a failing store is told and the run goes on; a second send while one starts is refused; image types come from the extension", async () => {
+  test("usage counts from when this host took the session up, not what an earlier process used; a failing store is told and the run goes on; a second send while one starts is refused; image types come from the extension", async () => {
     const m = fauxModel();
     const sink = {
       record: () => {},
@@ -328,9 +328,18 @@ describe("pi host", () => {
     };
     const turn = async (host: ReturnType<typeof piHost>, id: string) => {
       const totals: number[] = [];
+      const calls: number[] = [];
+      let output = false;
       const ended = new Promise<void>((r) =>
         host.live(id)?.events((e) => {
-          if (e.kind === "usage") totals.push(e.tokens.input + e.tokens.output);
+          if (e.kind === "usage") {
+            totals.push(e.tokens.input + e.tokens.output);
+            // What pi prices goes along; the faux model costs nothing.
+            expect(e.tokens.cost).toBe(0);
+          }
+          if (e.kind === "model" && e.tokens)
+            calls.push(e.tokens.input + e.tokens.output);
+          if (e.kind === "activity" && e.output) output = true;
           if (e.kind === "turn_ended") r();
         }),
       );
@@ -341,12 +350,13 @@ describe("pi host", () => {
         text: "hi",
       });
       await ended;
-      return totals.at(-1) ?? 0;
+      expect(output).toBe(true);
+      return { total: totals.at(-1) ?? 0, call: calls.at(-1) ?? 0 };
     };
     const one = piHost({ options: m.session, tools: () => [], store });
     const id = await one.open({ conversation: "c", opening, owns: {}, sink });
     const first = await turn(one, id);
-    expect(first).toBeGreaterThan(0);
+    expect(first.total).toBeGreaterThan(0);
     await one.close(id);
 
     const two = piHost({
@@ -364,7 +374,17 @@ describe("pi host", () => {
     });
     broken = true;
     const second = await turn(two, id);
-    expect(second).toBeGreaterThan(first);
+    expect(second.total).toBe(second.call);
+    // A refresh by the same host goes on counting.
+    await two.resume?.({
+      conversation: "c",
+      session: id,
+      opening,
+      owns: {},
+      sink,
+    });
+    const third = await turn(two, id);
+    expect(third.total).toBe(second.total + third.call);
     expect(failures.length).toBeGreaterThan(0);
     broken = false;
 
