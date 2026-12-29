@@ -6,6 +6,8 @@ export const contextDefaults = {
     separator: "\n\n",
     /** Turn records kept per conversation (to replay a resend); at least 1. */
     keepTurns: 20,
+    /** The trace is stored at most this long (ms) after it changed; at once when a turn ends. */
+    traceMs: 1_000,
     /** How `opening` blocks reach a new session: with the stable ones, or in front of its first message. */
     openingBlocks: "opening",
   },

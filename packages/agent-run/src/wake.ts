@@ -28,6 +28,8 @@
  *   wake.
  *
  * `noteWake` records a wake into the state; neither function mutates.
+ * `forget` drops what the state no longer needs, so it does not grow with
+ * every stream there ever was.
  * `weigh` is `decide` with what it held back, and by which of these rules.
  */
 
@@ -85,6 +87,8 @@ export interface Screened {
   from: number;
   to: number;
   count: number;
+  /** When the screen last let some pass (ms): the oldest are forgotten first. */
+  at?: number;
 }
 
 export interface WakeState {
@@ -288,7 +292,7 @@ export function noteScreening(
 /**
  * The state after a screen's verdicts: `skip` adds `[from, to]` to what is
  * told later; `later` holds the stream until `notBefore`; both a skip and
- * a wake end its screening.
+ * a wake end its screening. `now` (ms) dates the skips, for `forget`.
  */
 export function noteScreen(
   state: WakeState,
@@ -297,6 +301,7 @@ export function noteScreen(
     | { stream: string; verdict: "skip"; from: number; to: number }
     | { stream: string; verdict: "later"; notBefore: number }
   )[],
+  now?: number,
 ): WakeState {
   const screening = { ...state.screening };
   const screened = { ...state.screened };
@@ -312,13 +317,13 @@ export function noteScreen(
     delete screening[v.stream];
     if (v.verdict === "skip" && v.to >= v.from) {
       const prev = screened[v.stream];
-      screened[v.stream] = prev
-        ? {
-            from: Math.min(prev.from, v.from),
-            to: Math.max(prev.to, v.to),
-            count: prev.count + (v.to - v.from + 1),
-          }
-        : { from: v.from, to: v.to, count: v.to - v.from + 1 };
+      const at = now ?? prev?.at;
+      screened[v.stream] = {
+        from: Math.min(prev?.from ?? v.from, v.from),
+        to: Math.max(prev?.to ?? v.to, v.to),
+        count: (prev?.count ?? 0) + (v.to - v.from + 1),
+        ...(at === undefined ? {} : { at }),
+      };
     }
   }
   return { ...state, screening, screened };
@@ -383,4 +388,58 @@ export function park(
       parkedAt: p.seq,
     };
   return { ...state, streams };
+}
+
+/**
+ * The state without what it no longer needs, given all `items` of the inbox;
+ * the same object when there is nothing to drop.
+ * - A stream the inbox does not list has nothing unread: its strikes and its
+ *   parking go. One that is listed keeps them.
+ * - A screening window goes with the last unread entry it was for.
+ * - What a screen let pass is read, so its stream need not be listed: the
+ *   `keepScreened` streams it did so for last are kept. The reader is not told
+ *   of the others; their entries are in the record like any.
+ */
+export function forget(
+  state: WakeState,
+  items: readonly InboxItem[],
+  keepScreened: number = runDefaults.run.keepScreened,
+): WakeState {
+  const listed = new Set(items.map((i) => i.stream));
+  const unread = new Set(
+    items.filter((i) => i.unread > 0).map((i) => i.stream),
+  );
+  const streams = only(state.streams, (s) => listed.has(s));
+  const screening = only(state.screening, (s) => unread.has(s));
+  let screened = state.screened;
+  const told = Object.entries(screened ?? {});
+  if (told.length > keepScreened) {
+    // Not by the order of the keys: a store need not keep it.
+    told.sort(
+      ([a, x], [b, y]) => (y.at ?? 0) - (x.at ?? 0) || (a < b ? -1 : 1),
+    );
+    screened = Object.fromEntries(told.slice(0, Math.max(0, keepScreened)));
+  }
+  if (
+    streams === state.streams &&
+    screening === state.screening &&
+    screened === state.screened
+  )
+    return state;
+  return {
+    ...state,
+    streams,
+    ...(screening ? { screening } : {}),
+    ...(screened ? { screened } : {}),
+  };
+}
+
+/** `map` with the keys that pass; the same object when all do. */
+function only<M extends Record<string, unknown> | undefined>(
+  map: M,
+  keep: (key: string) => boolean,
+): M {
+  const all = Object.entries(map ?? {});
+  const kept = all.filter(([k]) => keep(k));
+  return kept.length === all.length ? map : (Object.fromEntries(kept) as M);
 }

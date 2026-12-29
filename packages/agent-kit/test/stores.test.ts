@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import {
   createInbox,
+  createMemoryStore,
   createSqliteStore,
   type Deliver,
   type Stream,
@@ -19,9 +20,13 @@ import {
   asyncTool,
   createAgent,
   inboxApprove,
+  type KeyValue,
+  keySegment,
   memoryKv,
+  moveKeys,
   pgKv,
   prefixKv,
+  segmentName,
   sqliteKv,
 } from "../src/index.ts";
 import { reminders } from "../src/plugins/reminders.ts";
@@ -33,12 +38,221 @@ import { kvContract } from "../src/testkit.ts";
 const pglite = await PGlite.create();
 let pgN = 0;
 
+const tmp = () => join(mkdtempSync(join(tmpdir(), "kit-")), "kv.db");
+/** Another connection to a store's file, or another client's store on its table. */
+const others = new WeakMap<KeyValue, () => KeyValue | Promise<KeyValue>>();
+
 describe.each([
-  ["memory", async () => memoryKv()],
-  ["sqlite", async () => sqliteKv({ db: new Database(":memory:") })],
-  ["pg", async () => pgKv({ client: pglite, prefix: `k${pgN++}_` })],
-] as const)("kv contract: %s", (_name, make) => {
-  kvContract((name, fn) => test(name, fn), make);
+  ["memory", async () => memoryKv(), undefined],
+  [
+    "sqlite",
+    async () => {
+      const file = tmp();
+      const open = () => sqliteKv({ db: new Database(file) });
+      const kv = open();
+      others.set(kv, open);
+      return kv;
+    },
+    true,
+  ],
+  [
+    "pg",
+    async () => {
+      const prefix = `k${pgN++}_`;
+      const open = () => pgKv({ client: pglite, prefix });
+      const kv = await open();
+      others.set(kv, open);
+      return kv;
+    },
+    true,
+  ],
+] as const)("kv contract: %s", (_name, make, several) => {
+  kvContract((name, fn) => test(name, fn), make, {
+    ...(several
+      ? {
+          again: (kv) => {
+            const open = others.get(kv);
+            if (!open) throw new Error("not one of these");
+            return open();
+          },
+        }
+      : {}),
+  });
+});
+
+describe("kv: several writers, whole ports, names in keys", () => {
+  test("processes that update one key of a SQLite file at once lose nothing", async () => {
+    const file = tmp();
+    const kv = sqliteKv({ db: new Database(file) });
+    const script = join(import.meta.dir, "fixtures", "kv-writer.ts");
+    const children = ["p", "q", "r"].map((name) =>
+      Bun.spawn([process.execPath, script, file, name, "40"], {
+        stderr: "pipe",
+      }),
+    );
+    for (const c of children) {
+      expect(await new Response(c.stderr).text()).toBe("");
+      expect(await c.exited).toBe(0);
+    }
+    const all = (await kv.get("all")) as string[];
+    expect(all).toHaveLength(120);
+    expect(new Set(all).size).toBe(120);
+  }, 20_000);
+
+  test("Postgres: a put between an update's read and its write is not lost", async () => {
+    const prefix = `k${pgN++}_`;
+    const kv = await pgKv({ client: pglite, prefix });
+    for (const [was, put] of [
+      [undefined, "put"],
+      ["old", "put"],
+      ["old", undefined],
+    ]) {
+      await kv.put("k", was);
+      let between = true;
+      // A client whose first write waits until another's went in.
+      const slow = await pgKv({
+        prefix,
+        client: {
+          transaction: (f) => pglite.transaction((tx) => f(tx as never)),
+          query: async (text, params) => {
+            if (between && /^(INSERT|UPDATE|DELETE)/.test(text)) {
+              between = false;
+              await kv.put("k", put);
+            }
+            return pglite.query(text, params);
+          },
+        },
+      });
+      expect(await slow.update("k", (v) => `${v}+`)).toBe(`${put}+`);
+      expect(await kv.get("k")).toBe(`${put}+`);
+    }
+  });
+
+  test("an update waits for the inbox's transaction, and a store made meanwhile is fine", async () => {
+    const db = new Database(":memory:");
+    const kv = sqliteKv({ db });
+    const updates = Array.from({ length: 5 }, (_, i) =>
+      kv.update("k", (v) => [...((v as number[]) ?? []), i]),
+    );
+    for (let i = 0; i < 20; i++) {
+      await Promise.resolve();
+      sqliteKv({ db, prefix: `t${i}_` });
+    }
+    await Promise.all(updates);
+    expect(await kv.get("k")).toEqual([0, 1, 2, 3, 4]);
+  });
+
+  test("a store without the whole port is refused where it is given", async () => {
+    const { get, put } = memoryKv();
+    const half = { get, put } as unknown as KeyValue;
+    const says = /no `update`, `list`/;
+    expect(() => prefixKv(half, "x/")).toThrow(says);
+    const inbox = createInbox({ store: createMemoryStore() });
+    const made = (o: object) =>
+      createAgent({ id: "a", inbox, runtime: scriptedAdapter(), ...o }).then(
+        () => "made",
+        (e: Error) => e.message,
+      );
+    expect(await made({ store: half })).toMatch(says);
+    expect(await made({ kv: () => half })).toMatch(says);
+  });
+
+  test("segments: no two lists of names make one key, and a plain name is as it was", () => {
+    const names = [
+      "a",
+      "a/b",
+      "a|b",
+      "b",
+      "",
+      "%",
+      "%2F",
+      "%7C",
+      "/",
+      "|",
+      "中",
+    ];
+    for (const sep of ["/", "|"]) {
+      const keys = new Set<string>();
+      for (const x of names)
+        for (const y of names) keys.add([x, y].map(keySegment).join(sep));
+      expect(keys.size).toBe(names.length ** 2);
+    }
+    for (const n of names) expect(segmentName(keySegment(n))).toBe(n);
+    for (const n of ["a", "agent:a", "task:t-1", "telegram:12", "小明 (work)"])
+      expect(keySegment(n)).toBe(n);
+  });
+
+  /** A plugin that keeps one value under `name` of its storage. */
+  const keeper = (plugin: string, name?: string) => {
+    const got: { kv?: KeyValue } = {};
+    const p: AgentPlugin = {
+      name: plugin,
+      setup: (ctx) => {
+        got.kv = ctx.kv(name);
+        return {};
+      },
+    };
+    return { p, kv: () => got.kv as KeyValue };
+  };
+  const boot = (store: KeyValue, id: string, plugins: AgentPlugin[]) =>
+    createAgent({
+      id,
+      inbox: createInbox({ store: createMemoryStore() }),
+      runtime: scriptedAdapter(),
+      store,
+      plugins,
+    });
+
+  test("agents and plugins whose names have a separator do not reach each other's storage", async () => {
+    const store = memoryKv();
+    const one = keeper("p", "q");
+    const two = keeper("p/q");
+    const three = keeper("q");
+    await boot(store, "a", [one.p, two.p]);
+    await boot(store, "a/p", [three.p]);
+    await one.kv().put("k", 1);
+    await two.kv().put("k", 2);
+    await three.kv().put("k", 3);
+    expect([...store.data.keys()].sort()).toEqual([
+      "kv/a%2Fp/q/k",
+      "kv/a/p%2Fq/k",
+      "kv/a/p/q/k",
+    ]);
+  });
+
+  test("keys of an earlier version: a plain name's are read; another's are not lost unseen, and move once", async () => {
+    const store = memoryKv();
+    await store.put("kv/a/p/k", "kept");
+    const plain = keeper("p");
+    await boot(store, "a", [plain.p]);
+    expect(await plain.kv().get("k")).toBe("kept");
+
+    await store.put("kv/team/a/p/k", "old");
+    const other = keeper("p");
+    const start = () => boot(store, "team/a", [other.p]);
+    await expect(start()).rejects.toThrow(
+      'moveKeys(store, "kv/team/a/", "kv/team%2Fa/")',
+    );
+    expect(await moveKeys(store, "kv/team/a/", "kv/team%2Fa/")).toBe(1);
+    await start();
+    expect(await other.kv().get("k")).toBe("old");
+    expect(await store.list("kv/team/a/")).toEqual([]);
+    expect(await moveKeys(store, "kv/team/a/", "kv/team%2Fa/")).toBe(0);
+  });
+
+  test("moveKeys: what is there already stays; prefixes that are none are refused", async () => {
+    const kv = memoryKv();
+    await kv.put("x/1", "old");
+    await kv.put("x/2", "old");
+    await kv.put("y/1", "new");
+    await moveKeys(kv, "x/", "y/");
+    expect(Object.fromEntries(kv.data)).toEqual({
+      "y/1": '"new"',
+      "y/2": '"old"',
+    });
+    await expect(moveKeys(kv, "x", "z/")).rejects.toThrow("ends with");
+    await expect(moveKeys(kv, "y/", "y/z/")).rejects.toThrow("each other");
+  });
 });
 
 describe("one SQLite connection, several stores", () => {

@@ -164,9 +164,7 @@ const told = async (inbox: Inbox, stream = "chat") =>
   );
 /** What is still kept for held calls. */
 const kept = (kv: ReturnType<typeof memoryKv>) =>
-  [...kv.data].filter(
-    ([k, v]) => v !== "null" && /^(held|apply|applied)\|/.test(k),
-  );
+  [...kv.data.keys()].filter((k) => /^(held|apply|applied)\|/.test(k));
 
 const setup = (o: Partial<Boot> = {}) => {
   const w = work();
@@ -771,11 +769,8 @@ describe("a worker's held call, and its task cancelled", () => {
   async function team(w = work()) {
     const inbox = createInbox({ store: createMemoryStore() });
     await inbox.saveStream(chat("lead"));
-    const kept = new Map<string, unknown>();
-    const kv: KeyValue = {
-      get: async (k) => structuredClone(kept.get(k)),
-      put: async (k, v) => void kept.set(k, structuredClone(v)),
-    };
+    const kv = memoryKv();
+    const kept = kv.data;
     const approvals = inboxApprove({ inbox, store: kv });
     const runtime = scriptedAdapter();
     const plugin = crew({
@@ -827,9 +822,8 @@ describe("a worker's held call, and its task cancelled", () => {
       },
     };
   }
-  const nothingKept = (kept: Map<string, unknown>) =>
-    [...kept].filter(([k, v]) => v != null && /^(held|apply|applied)\|/.test(k))
-      .length === 0;
+  const nothingKept = (kept: Map<string, string>) =>
+    [...kept.keys()].every((k) => !/^(held|apply|applied)\|/.test(k));
 
   test("not answered: the ask closes, the call is never run, and the lead is told both", async () => {
     const r = await team();

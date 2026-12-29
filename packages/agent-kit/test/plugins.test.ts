@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { memoryContextStore } from "@rien7/agent-context";
 import {
   createInbox,
   createMemoryStore,
@@ -23,6 +22,7 @@ import {
   asyncTool,
   createAgent,
   type KeyValue,
+  memoryKv,
   withPrefix,
 } from "../src/index.ts";
 import { reminders } from "../src/plugins/reminders.ts";
@@ -267,7 +267,7 @@ describe("plugin services", () => {
   test("kv is namespaced by agent and plugin; reminders keep theirs there", async () => {
     const spaces = new Map<string, KeyValue>();
     const kv = (ns: string) => {
-      const m = spaces.get(ns) ?? memoryContextStore();
+      const m = spaces.get(ns) ?? memoryKv();
       spaces.set(ns, m);
       return m;
     };
@@ -296,7 +296,7 @@ describe("plugin services", () => {
       at: new Date(Date.now() + 3_600_000).toISOString(),
       text: "later",
     });
-    expect(await spaces.get("a/reminders")?.get("reminders")).toHaveLength(1);
+    expect(await spaces.get("a/reminders")?.list("reminders/")).toHaveLength(1);
     await r.end();
     await r.agent.close();
   });

@@ -139,3 +139,44 @@ export function sqlSetup<T>(db: SqlDatabase, fn: () => T): T {
     );
   return fn();
 }
+
+/**
+ * From now on, what is deleted or written over through this connection is
+ * zeroed in the database file (`PRAGMA secure_delete`), for every table.
+ * SQLite leaves it on the page otherwise, until the page is used again. It
+ * does nothing for what was deleted before (`VACUUM` does), for another
+ * connection's deletes, or for the WAL (`sqlTruncateWal`).
+ */
+export function sqlSecureDelete(db: SqlDatabase): void {
+  // It answers with a row, which `exec` drops.
+  db.exec("PRAGMA secure_delete = ON");
+}
+
+/**
+ * Move the WAL into the database file and empty it, queued like any other
+ * call: the WAL has earlier versions of its pages until then, deleted rows
+ * included. False: another connection is reading or writing, so some is left;
+ * try again later. It does not wait for them, as that would block the
+ * process. Without a WAL there is nothing to do, and it is true.
+ */
+export function sqlTruncateWal(db: SqlDatabase): Promise<boolean> {
+  return sqlQueue(db, () => {
+    const { timeout } = db.prepare("PRAGMA busy_timeout").get() as {
+      timeout: number;
+    };
+    db.exec("PRAGMA busy_timeout = 0");
+    try {
+      const row = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as {
+        busy: number;
+      };
+      return row.busy === 0;
+    } catch (e) {
+      // How a lock on the whole database is said.
+      if (/locked|busy/i.test(e instanceof Error ? e.message : ""))
+        return false;
+      throw e;
+    } finally {
+      db.exec(`PRAGMA busy_timeout = ${timeout}`);
+    }
+  });
+}

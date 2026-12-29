@@ -392,6 +392,33 @@ describe("out", () => {
     expect(tg.state.deleted).toEqual(tg.state.sent.map((m) => m.id));
   });
 
+  test("what was sent together: a stored part that is not what it should be is left out", async () => {
+    const bridge = make({ files: { open: async () => ({ bytes: JPEG }) } });
+    const h = await home(bridge, CHAT);
+    const now = Date.now();
+    h.place.set(
+      "together",
+      JSON.parse(
+        `{"__proto__":{"ids":[1],"at":${now}},"a":null,"b":{"ids":"1","at":${now}},"c":{"ids":["1"]},"d:7":{"ids":["7","8"],"at":${now}}}`,
+      ),
+    );
+    open.push(h.run());
+    const attachments = [
+      { name: "a", uri: "u" },
+      { name: "b", uri: "v" },
+    ];
+    await until(async () => {
+      await h.say("x", { attachments });
+      return Object.keys(h.place.get("together") as object).includes("d:7");
+    }, "it to be stored again");
+    const kept = h.place.get("together") as object;
+    expect(Object.keys(kept)).not.toContain("a");
+    expect(Object.keys(kept)).not.toContain("b");
+    expect(Object.keys(kept)).not.toContain("c");
+    expect(Object.hasOwn(kept, "__proto__")).toBe(false);
+    expect(Object.keys(kept).length).toBeGreaterThan(1);
+  });
+
   test("text too long for a caption goes before its file", async () => {
     const { say } = await setup({
       files: { open: async () => ({ bytes: JPEG }) },

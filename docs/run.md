@@ -36,6 +36,7 @@
    - `stop()` aborts. An abort that does not end the turn within 3 s replaces the session, as does a runtime that exited.
 8. **Recovery.**
    - Only the turn in flight, what comes next, the wake memory and the runtime's background work are stored (`RunStore`); everything else is in the inbox.
+   - The wake memory keeps to what is open. Each decision drops the strikes, the parking and the screening window of a stream the inbox no longer lists for the reader (`forget`).
    - After a restart, a committed turn is resent once with its id. An unconfirmed one is dropped: its entries are still unread.
    - **What comes next is stored too** (`RunRecord.next: { turn, at }`): a resend, a follow-up or a recovery, as the turn that will be sent (its id, `attempt`, `reason`, `focus`, `note`, `parent`, `read`), and when it is due. A record without it has nothing to come.
      - It is written in the save that ends the turn before it. Until that save the record keeps the ended turn, and no other turn of the run's own begins, so a restart finds the one or the other.
@@ -72,6 +73,7 @@ Entries not addressed to the agent (outside events, a group's other talk) can be
 - **Gathered.** A stream's screen items wait `screenWindowMs` (default 30 s) from when they were first seen, and are screened together, in one call. Quiet hours and `autoPerHour` hold them too, because a screened-in wake is an `auto` wake.
 - **`skip` marks them read for the reader.** `seen` moves past them, so they never pile up as unread. They stay in the record: `inbox_read before=` pages back through them, and recall finds them.
 - **Told once.** The stream's next turn, whatever woke it, gets one note with how many entries were let pass, up to which `#seq` and how to page back, plus the last `screenContext` of them (default 3).
+- **Remembered for 500 streams** (`runDefaults.run.keepScreened`). A stream that never wakes the agent would keep its note for ever, so beyond that number the ones screened longest ago are forgotten: the reader is not told of those entries, and still finds them in the record.
 - **Failures.** A screen that fails gives `screenOnError` (default `skip`). One that takes longer than `screenTimeoutMs` (default 30 s, past the judge's own deadline) is aborted: what it has decided by then counts, and it can mark the rest `later`. One that still has not returned after `graceMs` gives `screenOnError` for every item. `judgeScreen` judges up to `concurrency` items at once (default 4); a call cut off by the abort counts as a transient failure. The run emits `screened` with each stream's verdict and the error, and the kit's journal keeps these (`journal.screens()`). Closing the run aborts a screen in flight and drops its verdicts: its items stay unseen, and nothing is emitted.
 - **After `close`, no turn starts**, whatever was about to start one (a wake, a follow-up, a resend, a recovery); a send the runtime takes while the run closes is aborted.
 - **Never screened:** a direct chat, a mention, a reply to the agent's own entry. Those wake as before, because `classify` sees `waitingUnread`.

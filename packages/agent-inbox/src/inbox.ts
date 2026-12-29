@@ -448,7 +448,10 @@ export interface Inbox {
   /** The stream bound to an outside chat (and thread); null: none. */
   bound(binding: Binding): Promise<string | null>;
   /** What a bridge's `connect` gets: this inbox, for the bridge with this id. `kv`: where it keeps its own place (the host's). `runBridges` calls it. */
-  port(bridge: string, options: { kv: BridgeKv } & PortHooks): BridgePort;
+  port(
+    bridge: string,
+    options: { kv: BridgeKv; secrets?: BridgeKv } & PortHooks,
+  ): BridgePort;
   append(
     stream: string,
     input: AppendInput,
@@ -1351,7 +1354,7 @@ export function createInbox(options: InboxOptions): Inbox {
     bound: (b) =>
       store.transaction((tx) => tx.bound(b.bridge, b.chat, b.thread ?? null)),
 
-    port(bridge, { kv, ...hooks }) {
+    port(bridge, { kv, secrets, ...hooks }) {
       // Statuses go out in the order they came (their streams are looked up).
       let last: Promise<unknown> = Promise.resolve();
       return {
@@ -1375,6 +1378,7 @@ export function createInbox(options: InboxOptions): Inbox {
             .catch(report);
         },
         kv,
+        ...(secrets ? { secrets } : {}),
       };
     },
 

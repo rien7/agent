@@ -78,7 +78,7 @@ The inbox has no approvals (see decision 11 in `inbox.md`). An ask is an ordinar
 - **Lasting grants are on record.** `grants(principal?)` lists those that stand (`LastingGrant { principal, what, by?, at?, ask? }`): whom it is given to, what for (`tool:<name>`, or `runtime:<tool, else kind of request>` for a runtime's own requests), who answered, when, and the ask answered (`{ id, stream, seq }`). Facts only; the words are the host's.
   - A grant is stored when the answer is read, before the ask shows its outcome, and not only when the agent calls again. A host that sees the ask's edit (`done: "answered"`) can list it.
   - One that stands stays as it was first given, whatever is answered later.
-  - One stored by an earlier version (`true`) still allows. A store lists nothing, so it is listed once a call has used it, with its `principal` and `what` alone. It can be revoked before that.
+  - One stored by an earlier version (`true`) still allows, and is listed with its `principal` and `what` alone. Only where a name has a `%` or `|` in it is it asked about again: its key did not say for certain whose it was.
 - **A grant can be taken back.** `revoke(principal, what, { by })` resolves true, or false when there was none (nothing is kept then). Narrowing needs no person, so who may call it is the host's to say; `by` and the time are kept in the store.
   - From the next call on, a person is asked again, and may grant it again.
   - Calls it let through already go on, a held call that is being run on its answer included. Stopping work is the run's to do.
@@ -92,7 +92,7 @@ The inbox has no approvals (see decision 11 in `inbox.md`). An ask is an ordinar
   - A held call refused this way is refused on retry, and its requester is not woken to call again.
 - **Runtime requests wait in the runtime.** The decision goes to it as it arrives. A request the runtime stops waiting on is closed.
 - **Asked elsewhere.** When the ask is not in the requester's own stream, it records `home`. That stream gets a note while it waits and another when it is over: a message mentioning the requester for a held call, which wakes it; an event otherwise. A request's `waitMarks` adds data to both notes (a crew passes `taskWaiting` / `taskResumed`, and `taskStopped` with `taskEndKey` for "deny and stop").
-- **State.** `store` keeps lasting grants (with their list, and when one was taken back), which ask stands for each held call (an index into the record: if it is lost, the call is asked again), and the calls to run on their answer. Pass a durable one, such as the kit's `kv`. The runtime requests being waited on live in memory, as the runtime's wait does.
+- **State.** `store` keeps lasting grants (one key each, and when one was taken back), which ask stands for each held call (an index into the record: if it is lost, the call is asked again), and the calls to run on their answer. Pass a durable one, such as the kit's `kv`. The runtime requests being waited on live in memory, as the runtime's wait does. What is settled or taken back is deleted from the store, row and all; a `null` an earlier version left in its place reads as absent. A held call is told from another by a SHA-256 of its input, so an answer counts for that input only.
 
 **Run on the answer** (`holdWhen({ …, apply: "on_answer" })`). By default an allowed call has to be made again by the agent. With `apply`, the kit runs it:
 
@@ -110,7 +110,7 @@ holdWhen({ match: (t) => t.name === "publish", reason: "publishing is confirmed"
 - Made again before the outcome is told, the call answers `text.applying(tool)` and is not run a second time. With `waitMs`, an answer inside the window lets the call itself through.
 - **It expires.** A call is run within `applyMs` of being held (default 24 h), or not at all, also when it was allowed in time and no process ran since. Then it is dropped from the store, its ask is closed (`done: "closed"`), and the agent is told once: expired, call again if it is still wanted (`data: { expired, tool }`). That happens at the moment itself while a process runs, else at the next start. A later answer runs and grants nothing. One that began before is settled by its receipt instead. The window is not `onceMs`, which counts from the answer to the retry: this one has to hold the time a person takes to answer.
 - **It ends with the work it was for.** A crew's task that is stopped, by anyone and in any way, ends the calls its worker has kept: each is dropped, its ask is closed, and a message in the task's stream says that it was not run and will not be (`text.withdrawn`, `data: { withdrawn, tool }`). One that was being run then says that it may have taken effect (`began: true`), and its ask stays answered. The lead reads it beside the stop, which wakes it. A later answer runs nothing, and neither does the task when it is reopened: the worker makes the call again if it still wants it. The approver reads the stop off the record, as the request's stop mark (`waitMarks.stopped`) in the requester's own stream after the call was held, so one it missed is acted on at the next start. A worker that is only closed (a restart) keeps its calls.
-- **No secret is stored.** A tool whose input has a `secret()` field has ordinary holds, whatever `apply` says: the agent calls again, and reads the ordinary text. So does a call with a token-shaped string in its input (what events mask at every level). Anything else is kept as given until the call is run, refused or expired. If what was kept is lost, the agent is told to call again.
+- **No secret is stored,** so a kept call is in `store` as it was given and does not go through the kit's `secrets`. It is no more private than the turn's record of the same call, and it is deleted once it is settled. A tool whose input has a `secret()` field has ordinary holds, whatever `apply` says: the agent calls again, and reads the ordinary text. So does a call with a token-shaped string in its input (what events mask at every level). Anything else is kept as given until the call is run, refused or expired. If what was kept is lost, the agent is told to call again.
 - The agent takes part through `Approve.applies(agent, run)`, from its start until its close. An approve without it (a host's own function) leaves such holds ordinary, silently: the agent calls again, and that is what the text it reads tells it. To change requests on their way, wrap with `routeApprove(approve, (request) => request)`, which keeps it; a plain closure loses it. A crew's workers have it.
 - A tool called inside another tool is not one to run by itself, so its hold is an ordinary one; those called through the catalog are run.
 
@@ -154,7 +154,7 @@ interface AgentPlugin { name: string; about?: PluginAbout; requires?: string[]; 
 | Member | What it is |
 | --- | --- |
 | `agent`, `conversation`, `plugin`, `inbox`, `runtime`, `now()`, `turn()` | where it is installed |
-| `kv(name?)` | its own storage, under `kv/<agent>/<plugin>[/<name>]/` in the kit's `store` |
+| `kv(name?)` | its own storage, under `kv/<agent>/<plugin>[/<name>]/` in the kit's `store` (a `KeyValue`, see "Persistence") |
 | `background(name, task)` | idle-time work: the run gives way to a turn (`task(signal)` is aborted) |
 | `toolsChanged()` | read the tool sets again |
 | `bridges` | the agent's bridges; the kit runs their inbound side |
@@ -207,7 +207,7 @@ Ours, each its own entry point (`@rien7/agent/kit/<name>`), so a host pulls in o
   | `run` | worker run options (`wake`, watchdog…); their `policies` come after the crew's report reminder (default transient retries; no answer reminder: a worker answers by reporting) |
 - `reminders({ store?, stream?, clock? })` adds `remind`, `reminder_list` and `reminder_cancel`. A due reminder is written into the stream the turn was about, as a `system` clock, which wakes the agent. Reminders are kept in the plugin's `kv` by default (or a `ReminderStore`), so they survive restarts when the host's `kv` does; overdue ones fire at start.
 - `asks({ prefix? })` adds `ask_person` (see "Approvals through the inbox").
-- `journal({ keep?, maxSteps? })` keeps the agent's recent turns (see "Journal"); read it through the value.
+- `journal({ keep?, maxSteps?, flushMs? })` keeps the agent's recent turns (see "Journal"); read it through the value.
 - `screen({ judge, instructions, when?, threshold?, perHour?, perDay?, … })` puts streams where nothing waits on the agent to a judge before they cost a turn (`judgeScreen`, "Screening" in `run.md`). `when(item)` picks which of them (default all). Its budget counts in the plugin's kv, so a restart does not reset it.
 
 `postAs(inbox, stream, member, body)` writes as a system member, adding it to the stream first: how reminders and async tools wake the agent.
@@ -360,13 +360,56 @@ Pass `inboxApprove` a part of it too (`prefixKv(store, "approvals/")`) for lasti
 
 Not kept, since it ends with the process: the runtime's session, a runtime's wait for an approval, timers, inbox listeners. A restart recovers from the record: the run resends an interrupted turn (`recover`), the context sends its blocks again to a new session, jobs left running are written as interrupted, and `inboxApprove` closes the runtime asks an earlier process left open (`ready`).
 
+**What is kept, and how it changes.** Each thing that is one of several has a key of its own, so writers of different ones never meet, and what several change is changed with `update`:
+
+| Keys | |
+| --- | --- |
+| `reminders/<id>`, `book/<name>` (contacts), `skill/<name>`, `apply\|<agent>\|…` (calls to run on their answer) | one key each, found with `list`. A skill's `base` is checked as it is written |
+| `opened/<name>` (contacts), `calls` (the screen's budget), `running` (jobs), `turn` (receipts), `state/<peer>` (`agentPeers`) | changed with `update`. A peer's turns count in every process, and a person's attention in one starts the count again in all |
+
+- **Bounds.** Of the chats opened with a contact the newest are kept (kitDefaults.contacts.opened), and none once the contact is removed. A peer's place is kept in the streams it is still in, the last written in first (kitDefaults.agentPeers.marks). An older chat is still the contact's by its stream; attention shown in an older stream while the agent was down is not looked for.
+- **What an earlier version left** is read where it was: the arrays of reminders and contacts go as their items do, held calls and the list of those to run are gone through as before, and a skills `index` is dropped with the next change. A held call's row that nothing will come back to (its ask closed or gone, its answer older than `onceMs`, a `null`) is deleted at the approver's start, and now and then while it runs.
+- **Not carried over:** a lasting grant kept as `true` (before 0.8.2) to a principal, or for a tool, with `%` or `|` in its name. The old key could stand for someone else's as well, so a person is asked again. The same goes for what was kept under a contact's or a peer's name with a `%` and no separator: its opened chats and its count start again.
+- **Read with a look.** What comes back is checked for its least shape, and a part that is none is left out. Dictionaries by an id have no prototype, so no id is special.
+
 One SQLite connection can hold the inbox and the kv: `sqliteKv` waits for the connection's queue, so a write is never part of an inbox transaction that rolls back (see the SQLite connection note in `memory.md`).
 
-`kvContract` (`/testkit`) is what every store passes: JSON values by key, copies out, `undefined` deletes.
+A store is a `KeyValue`, four methods over JSON values:
+
+| Method | |
+| --- | --- |
+| `get(key)` | a copy of the value; `undefined`: no such key |
+| `put(key, value)` | `undefined` deletes the key; `null` is a value like any other |
+| `update(key, fn)` | what the value is becomes what `fn` makes of it, atomically against every other write of the key, other processes' too. `fn` is synchronous, does nothing else, and may be called again. A throw changes nothing. Returns what is stored now |
+| `list(prefix)` | every key that starts with `prefix`, with its value, in no promised order. No character is special |
+
+- **All four are needed.** A store without `update` or `list` is refused where it is given (`checkKv`: `createAgent`, `prefixKv`…). There is no fallback to a `get` and a `put`: that loses writes, between processes unseen, and a store that cannot be atomic should be known at the start. A host's own store gets `update` from what it stands on: a transaction, a compare-and-set, a version column.
+- **`sqliteKv`** updates in a transaction of its own (`BEGIN IMMEDIATE`), begun and ended in one turn of the connection's queue. It sets `busy_timeout` on the connection (kitDefaults.kv.busyTimeoutMs), as the inbox and the index do.
+  Two options, both off by default:
+  - **`reader`:** a second connection to the same file, which can be read-only, for `get` and `list`. They then do not wait for what is queued on `db`, such as a long inbox transaction. Writes and `update` stay on `db`, in turn. It needs WAL mode and the same file, and is refused otherwise. Reads through it see what is committed: a write that was not awaited may not be there yet, and inside an inbox transaction they see the state before it (without a `reader`, such a read is refused as `nested`).
+  - **`erase`:** see "What deleting leaves" below.
+- **`pgKv`** writes over the row version it read (`xmin`) and reads again when another writer was first. It has an index on `key COLLATE "C"` for `list`, made at creation on a table that lacks it. The table itself is as it was.
+- **Secrets are not in it.** `createAgent({ secrets })` is the host's storage for them, two methods (`SecretStore`: `get(key)`, `set(key, value)`, where `undefined` deletes): the system's keychain, a secrets service. What bridges need again after a restart goes there, under `<agent>/bridge/<id>/`. Without it such things are in memory only, and what that costs is the bridge's to say (`messengers.md`).
+  - **`sealedSecrets({ kv, keys })`** makes one over any store, for a host that has a key and no such place: AES-GCM, with the key from the host. `kv` is best a prefix of its own (`prefixKv(store, "secrets/")`). A value is bound to its name. One that does not open, or is not sealed, is an error. The first of `keys` seals and all of them open, so a key is replaced by putting the new one in front. The package has no key and makes none: where the host keeps it is what the sealing is worth.
+- **`kvContract(test, make, { again? })`** (`/testkit`) is what every store passes. With `again`, a second store over the same table, it checks between the two as well.
+
+**What deleting leaves.** A deleted row is gone for every reader, but a database keeps its bytes for a while: SQLite on the page and in the WAL, Postgres in the dead row until a vacuum, and in its WAL. Held calls (their input), receipts and a bridge's place are such rows. The host opens the database, so none of this is changed unless it asks:
+- **`sqliteKv({ db, erase: true })`**, or `erase: (key) => boolean` for some keys only. It turns on `PRAGMA secure_delete` for the connection, so for the inbox's tables on it too. After such a key is deleted it empties the WAL (`wal_checkpoint(TRUNCATE)`), and once at the start, for what an earlier process left. The delete resolves after that. While another connection reads, the WAL cannot be emptied: the delete resolves all the same, and it is tried again every `kitDefaults.kv.eraseRetryMs` until it is.
+- **`sqlSecureDelete(db)`** and **`sqlTruncateWal(db)`** (`@rien7/agent/index`) are the same two steps for a host that decides itself when, such as at an idle point. `sqlTruncateWal` says `false` when a reader was in the way.
+- **What it does not reach:** rows deleted before it was on (run `VACUUM` once), a value written over, which stays in the WAL until that is next emptied, deletes through a connection of another process that has not turned it on, backups, replicas and file system snapshots. On Postgres it is the host's: vacuum settings and how long WAL and backups are kept.
+
+**Names in keys.** A key joins its parts with `/` or `|`, and some parts are anyone's to choose. So each name goes in as a segment (`keySegment`), with `%`, `/` and `|` escaped, and two lists of names never make one key. A plugin does the same with names of its own; the `name` it gives to `ctx.kv(name)` is a path of its making, left as it is. With the `kv` option the host gets the namespace with its names already escaped.
+
+- A name without those three characters is its own segment, so keys written before names were escaped are the same as now.
+- An agent, a plugin, a bridge or a conversation with one of them in its name had its keys under another prefix. When the store still has some there, the agent does not start, and says what to move: `moveKeys(store, from, to)`, once, while nothing else uses them. It is not done by itself, because the old prefix may be another agent's as well. With the `kv` option, moving is the host's to check.
 
 ## Journal
 
 The `journal()` plugin keeps the newest 50 turns (`keep`) in its kv. Each `TurnJournal` records why the turn ran (`reason`, `focus`, `parent`, a follow-up's `note`), its steps (tool calls with outcome, masked summary and time; notices; approvals; stalls; recoveries), how it ended (`outcome`, `failure`, `why`, `next`), `ms` and `usage`. A resend adds to the same record. `list({ limit? })` returns the newest first, and `get(turn)` returns one record. `screens({ limit? })` gives the screenings between turns, newest first (see "Screening" in `run.md`). It holds no model text, which is the runtime's own record. `judgeScreen({ judge, instructions, store?, … })` (`/screen`) is the screen without the plugin, for `run: { screen }`.
+
+- **When it is stored.** A record is stored as its turn begins and as it ends. The steps between are stored together, at most `flushMs` (default 1 s) after the first unsaved one, and more steps do not put that off. `flushMs: 0` stores each at once. Reading through the plugin's value always has them all.
+- **What a crash can lose:** the last `flushMs` of steps of the turn that was running. Its start is stored, so the turn is listed, without an `endedAt`. Closing the agent stores what is left.
+- **`index`** is one key with the order of the turns, which their own keys do not say, and it is what `keep` counts. It is written once per turn, at its start (at its end only if it is not there). Agents that write to one journal at the same time lose none of each other's turns.
 
 ## Activity
 

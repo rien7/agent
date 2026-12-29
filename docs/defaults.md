@@ -69,6 +69,7 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `separator` | `"\n\n"` | Between the context and the user's text. |
 | `keepTurns` | `20` | Turn records kept per conversation (to replay a resend); at least 1. |
+| `traceMs` | `1_000` | The trace is stored at most this long (ms) after it changed; at once when a turn ends. |
 | `openingBlocks` | `"opening"` | How `opening` blocks reach a new session: with the stable ones, or in front of its first message. |
 
 ### `budget`: `deriveContextBudget` / `windowOf`.
@@ -412,6 +413,7 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `keep` | `50` | Turns kept (and screenings; the page size of `list` and `screens`). |
 | `maxSteps` | `200` | Steps kept per turn. |
+| `flushMs` | `1_000` | A running turn's steps are stored at most this long after the first unsaved one, together; its start and its end at once. |
 
 ### `mcp`: MCP servers the kit serves (`mcpPlugin`, `loadPlugin`; `ServerPolicy`).
 
@@ -447,6 +449,8 @@ Every value a package uses when an option is not given, by package. Each package
 | Key | Default | What |
 | --- | --- | --- |
 | `prefix` | `"kit_"` | Table name prefix: the table is `<prefix>kv`. |
+| `busyTimeoutMs` | `5000` | `PRAGMA busy_timeout` (ms) of a SQLite connection: wait this long for another process's write lock. |
+| `eraseRetryMs` | `5000` | `erase`: when a reader kept the WAL from being emptied, try again after this long. |
 
 ### `reminders`: The `reminders` plugin (`RemindersOptions`).
 
@@ -461,6 +465,7 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `prefix` | `""` | Before the tools' names. |
 | `kind` | `"chat"` | `Stream.kind` of a conversation it creates. |
+| `opened` | `200` | Chats opened with one contact that are remembered as theirs, the newest. |
 
 ### `agentPeers`: The `agent-peers` plugin (`AgentPeersOptions`).
 
@@ -472,6 +477,7 @@ Every value a package uses when an option is not given, by package. Each package
 | `member` | `{ id: "agent-peers", kind: "system", name: "agent-peers" }` | Who writes the notices. |
 | `readIsEnough` | `false` | Whether a peer's messages stop waiting once read. |
 | `status` | `false` | Whether the agent sees that a peer is working on a reply, or gone. |
+| `marks` | `200` | Streams with one peer whose place is kept, the last written in: where attention shown while down is looked for. |
 | `checkMs` | `30_000` | How often to look for a person's attention from other processes while something is parked. |
 
 ### `crew`: The `crew` plugin (`CrewPluginOptions`, `CrewPlugin`).
@@ -690,6 +696,7 @@ Every value a package uses when an option is not given, by package. Each package
 | `screenTimeoutMs` | `30_000` | A screen taking longer is aborted; what it decided by then counts. Longer than one judge call with its retries (`judgeDefaults.http.deadlineMs`). |
 | `screenOnError` | `"skip"` | The verdict when the screen fails or times out (screened items are not addressed to the reader). |
 | `screenContext` | `3` | Screened-out entries shown at the next turn. |
+| `keepScreened` | `500` | Streams with screened-out entries not yet told that are remembered; the oldest are forgotten, untold. |
 
 ### `wake`: `defaultWakePolicy` (`WakePolicy`, the run's `wake`).
 

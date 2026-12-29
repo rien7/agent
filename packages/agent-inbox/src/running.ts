@@ -18,6 +18,8 @@ export interface RunBridgesOptions extends PortHooks {
   bridges: readonly Bridge[];
   /** Where each bridge keeps its own place in its outside platform. */
   kv: (bridge: string) => BridgeKv;
+  /** Where each bridge keeps what is secret (`BridgePort.secrets`). Absent: it keeps none over a restart. */
+  secrets?: (bridge: string) => BridgeKv;
   /** Waits (ms) before one whose `connect` ended is connected again. Default: inboxDefaults.bridges.reconnectMs. */
   reconnectMs?: readonly number[];
   /** How long `close` waits for bridges to stop (ms). Default: inboxDefaults.bridges.closeMs. */
@@ -50,6 +52,7 @@ export function runBridges(options: RunBridgesOptions): RunningBridges {
   function run(bridge: Bridge): Promise<void> {
     const inner = inbox.port(bridge.id, {
       kv: options.kv(bridge.id),
+      ...(options.secrets ? { secrets: options.secrets(bridge.id) } : {}),
       ...(identify ? { identify } : {}),
       ...(route ? { route } : {}),
     });

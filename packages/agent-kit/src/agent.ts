@@ -82,6 +82,7 @@ import {
 } from "./activity.ts";
 import { routeApprove } from "./approvals.ts";
 import { kitDefaults } from "./defaults.ts";
+import { keySegment } from "./keys.ts";
 import {
   LoginError,
   type LoginOptions,
@@ -97,6 +98,7 @@ import {
   isAgentPeers,
 } from "./plugins/agent-peers.ts";
 import { createReceipts, hasReceipts, type Receipts } from "./receipts.ts";
+import type { SecretStore } from "./secrets.ts";
 import { onList, skillUse } from "./skill-use.ts";
 import {
   combineSkills,
@@ -105,7 +107,7 @@ import {
   type SkillSource,
 } from "./skills.ts";
 import { skillReadTool, skillsCatalogSource } from "./skills-context.ts";
-import { prefixKv } from "./stores.ts";
+import { checkKv, memoryKv as memoryStore, prefixKv } from "./stores.ts";
 import { type SurfaceTool, surfaceOf, watchAgent } from "./telemetry.ts";
 import { TrustError, type TrustSubject } from "./trust.ts";
 import type {
@@ -161,11 +163,18 @@ export interface KitOptions {
    * jobs). Default in memory. `sqliteKv` / `pgKv` beside the inbox.
    */
   store?: KeyValue;
+  /**
+   * Where what is secret goes, by the host's own means (the system's keychain,
+   * a secrets service, `sealedSecrets` over a store): tokens its bridges need
+   * again after a restart, under `<agent>/bridge/<id>/`. Absent: they are in
+   * memory only, and never in `store`.
+   */
+  secrets?: SecretStore;
   /** A context store per conversation, over `store`'s. */
   contextStore?: (conversation: string) => ContextStore;
   /** The recall index; default in memory. */
   index?: () => SearchIndex;
-  /** Plugins' storage by namespace (`<agent>/<plugin>[/<name>]`), over `store`'s. */
+  /** Plugins' storage by namespace (`<agent>/<plugin>[/<name>]`, the names as `keySegment` writes them), over `store`'s. */
   kv?: (namespace: string) => KeyValue;
   calls?: KitCalls;
   /** Held tool calls and the runtime's permission requests; absent: holds fail `held`, runtime requests are only reported. */
@@ -181,12 +190,13 @@ export interface KitOptions {
 
 const memoryKv = new WeakMap<KitOptions, Map<string, KeyValue>>();
 
+/** Storage of its own for each list of names. The last may be a path of the plugin's own making. */
 function kvOf(kit: KitOptions, namespace: string): KeyValue {
-  if (kit.kv) return kit.kv(namespace);
+  if (kit.kv) return checkKv(kit.kv(namespace));
   if (kit.store) return prefixKv(kit.store, `kv/${namespace}/`);
   const m = memoryKv.get(kit) ?? new Map<string, KeyValue>();
   memoryKv.set(kit, m);
-  const kv = m.get(namespace) ?? memoryContextStore();
+  const kv = m.get(namespace) ?? memoryStore();
   m.set(namespace, kv);
   return kv;
 }
@@ -198,8 +208,46 @@ function contextStoreOf(
 ): ContextStore | null {
   return (
     kit.contextStore?.(conversation) ??
-    (kit.store ? prefixKv(kit.store, `ctx/${conversation}/`) : null)
+    (kit.store ? prefixKv(kit.store, `ctx/${keySegment(conversation)}/`) : null)
   );
+}
+
+/**
+ * Names go into keys as segments (`keySegment`). An earlier version wrote
+ * them as they were, which is the same for a name without `%`, `/` and `|`.
+ * For one that has any, what it kept is under another prefix, which may hold
+ * another agent's keys as well: moving it is the host's to decide
+ * (`moveKeys`), and starting without it would lose it unseen.
+ */
+async function refuseOldKeys(kit: KitOptions, spec: AssembleSpec) {
+  if (!kit.store) return;
+  const agent = keySegment(spec.agent);
+  const names = kit.kv
+    ? []
+    : [
+        ...(spec.plugins ?? []).map((p) => ["", p.name] as const),
+        ...(spec.bridges ?? []).map((b) => ["bridge/", b.id] as const),
+      ];
+  const moved = [
+    ...(kit.kv ? [] : [[`kv/${spec.agent}/`, `kv/${agent}/`]]),
+    ...names.map(([of, name]) => [
+      `kv/${agent}/${of}${name}/`,
+      `kv/${agent}/${of}${keySegment(name)}/`,
+    ]),
+    ...(kit.contextStore || spec.contextStore
+      ? []
+      : [
+          [
+            `ctx/${spec.conversation}/`,
+            `ctx/${keySegment(spec.conversation)}/`,
+          ],
+        ]),
+  ] as [string, string][];
+  for (const [old, now] of moved)
+    if (old !== now && (await kit.store.list(old)).length > 0)
+      throw new Error(
+        `the store has keys an earlier version wrote under ${JSON.stringify(old)}, and they are now under ${JSON.stringify(now)}: move them once, with \`moveKeys(store, ${JSON.stringify(old)}, ${JSON.stringify(now)})\``,
+      );
 }
 
 /** A set's tool on the turn's scope: the set's own scope is derived inside, so every call meets the same pipeline. */
@@ -327,6 +375,8 @@ export async function assemble(
   kit: KitOptions,
   spec: AssembleSpec,
 ): Promise<Assembled> {
+  if (kit.store) checkKv(kit.store);
+  await refuseOldKeys(kit, spec);
   const parts: PluginParts[] = spec.own ? [spec.own] : [];
   const inbox = asAgent(kit.inbox, spec, parts);
   const now = kit.now ?? (() => new Date());
@@ -367,7 +417,10 @@ export async function assemble(
       now,
       turn: spec.turn,
       kv: (name) =>
-        kvOf(kit, `${spec.agent}/${p.name}${name ? `/${name}` : ""}`),
+        kvOf(
+          kit,
+          `${keySegment(spec.agent)}/${keySegment(p.name)}${name ? `/${name}` : ""}`,
+        ),
       bridges: spec.bridges ?? [],
       poke: () => spec.poke?.(),
       trace: async (c) => {
@@ -460,7 +513,7 @@ export async function assemble(
   // Writes done in a turn are not done again when it is resumed.
   const receipts = !(spec.receipts ?? kitDefaults.agent.receipts)
     ? undefined
-    : createReceipts(kvOf(kit, `${spec.agent}/receipts`), {
+    : createReceipts(kvOf(kit, `${keySegment(spec.agent)}/receipts`), {
         agent: spec.agent,
         now,
       });
@@ -876,12 +929,22 @@ export async function assemble(
       for (const p of [...parts].reverse())
         await p.close?.().catch(() => undefined);
       await attached.close();
+      await theEngine.flush().catch(() => undefined);
       live.close();
       // What it recorded is stored or sent, within a bound: a slow sink does not hold the close.
       if (kit.telemetry) await flushed(kit.telemetry);
     },
   };
 }
+
+/** Each bridge's part of the host's secret storage. */
+const secretsOf = (all: SecretStore, agent: string) => (bridge: string) => {
+  const at = `${keySegment(agent)}/bridge/${keySegment(bridge)}/`;
+  return {
+    get: (k: string) => all.get(at + k),
+    set: (k: string, v: unknown) => all.set(at + k, v),
+  };
+};
 
 const flushed = (t: Telemetry): Promise<void> => {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1219,7 +1282,8 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
     ...(o.runStore
       ? { store: o.runStore }
       : o.store
-        ? { store: kvRunStore(o.store, `run/${o.id}`) }
+        ? // The id is the whole rest of the key, so nothing can run into it.
+          { store: kvRunStore(o.store, `run/${o.id}`) }
         : {}),
     wake: {
       ...(a.agentPerMinute === undefined
@@ -1342,9 +1406,10 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
           inbox: o.inbox,
           bridges,
           kv: (id) => {
-            const kv = kvOf(o, `${o.id}/bridge/${id}`);
+            const kv = kvOf(o, `${keySegment(o.id)}/bridge/${keySegment(id)}`);
             return { get: (k) => kv.get(k), set: (k, v) => kv.put(k, v) };
           },
+          ...(o.secrets ? { secrets: secretsOf(o.secrets, o.id) } : {}),
           ...a.hooks,
         });
     },

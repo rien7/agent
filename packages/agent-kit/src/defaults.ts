@@ -89,6 +89,8 @@ export const kitDefaults = {
     keep: 50,
     /** Steps kept per turn. */
     maxSteps: 200,
+    /** A running turn's steps are stored at most this long after the first unsaved one, together; its start and its end at once. */
+    flushMs: 1_000,
   },
   /** MCP servers the kit serves (`mcpPlugin`, `loadPlugin`; `ServerPolicy`). */
   mcp: {
@@ -131,6 +133,10 @@ export const kitDefaults = {
   kv: {
     /** Table name prefix: the table is `<prefix>kv`. */
     prefix: "kit_",
+    /** `PRAGMA busy_timeout` (ms) of a SQLite connection: wait this long for another process's write lock. */
+    busyTimeoutMs: 5000,
+    /** `erase`: when a reader kept the WAL from being emptied, try again after this long. */
+    eraseRetryMs: 5000,
   },
   /** The `reminders` plugin (`RemindersOptions`). */
   reminders: {
@@ -145,6 +151,8 @@ export const kitDefaults = {
     prefix: "",
     /** `Stream.kind` of a conversation it creates. */
     kind: "chat",
+    /** Chats opened with one contact that are remembered as theirs, the newest. */
+    opened: 200,
   },
   /** The `agent-peers` plugin (`AgentPeersOptions`). */
   agentPeers: {
@@ -160,6 +168,8 @@ export const kitDefaults = {
     readIsEnough: false,
     /** Whether the agent sees that a peer is working on a reply, or gone. */
     status: false,
+    /** Streams with one peer whose place is kept, the last written in: where attention shown while down is looked for. */
+    marks: 200,
     /** How often to look for a person's attention from other processes while something is parked. */
     checkMs: 30_000,
   },

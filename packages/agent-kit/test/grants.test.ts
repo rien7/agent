@@ -215,20 +215,78 @@ describe("lasting grants on record", () => {
     last.close();
   });
 
-  test("one stored before there were records allows, is listed once used, and can be taken back", async () => {
+  test("one stored before there were records allows, is listed, and can be taken back", async () => {
     const r = await rig();
     await r.kv.put("always|a|tool:save", true);
-    await r.kv.put("always|b|tool:save", true);
-    expect(await r.approvals.grants()).toEqual([]);
-    expect(await r.approvals.approve(hold("x"))).toBe("allow");
+    // A slash was no trouble in those keys, though it is written otherwise now.
+    await r.kv.put("always|b/c|tool:save", true);
     expect(await r.approvals.grants()).toEqual([
       { principal: "a", what: "tool:save" },
+      { principal: "b/c", what: "tool:save" },
     ]);
-    expect(await r.approvals.revoke("a", "tool:save", { by: "p" })).toBe(true);
+    expect(await r.approvals.approve(hold("x"))).toBe("allow");
+    expect(await r.approvals.approve({ ...hold("x"), agent: "b/c" })).toBe(
+      "allow",
+    );
+    for (const who of ["a", "b/c"]) {
+      expect(await r.approvals.revoke(who, "tool:save", { by: "p" })).toBe(
+        true,
+      );
+      expect(
+        await r.approvals.approve({ ...hold("x"), agent: who }),
+      ).toMatchObject(HELD);
+    }
     expect(await r.approvals.grants()).toEqual([]);
-    expect(await r.approvals.approve(hold("x"))).toMatchObject(HELD);
-    // Not listed yet, it can be all the same.
-    expect(await r.approvals.revoke("b", "tool:save", { by: "p" })).toBe(true);
+    r.approvals.close();
+  });
+
+  test("0.8.2 kept names as they are, and a list: a grant that says whose it is stands under its old key, one that was taken back stays so", async () => {
+    const r = await rig();
+    const what = "tool:save";
+    const old = (principal: string) => ({ principal, what, by: "p", at: 1 });
+    await r.kv.put("always|a|b|tool:save", old("a|b"));
+    await r.kv.put("always|c|tool:save", null);
+    // From before: whose this is, the key does not say.
+    await r.kv.put("always|d|e|tool:save", true);
+    await r.kv.put("grants|", [{ principal: "a|b", what }]);
+    await r.kv.put("offer|gone|3", { principal: "a", what });
+    r.approvals.close();
+    const next = r.approver();
+    await next.ready;
+    const as = (agent: string) => next.approve({ ...hold("x"), agent });
+    expect(await next.grants()).toEqual([old("a|b")]);
+    expect(await as("a|b")).toBe("allow");
+    expect(await as("d|e")).toMatchObject(HELD);
+    // What none needs any more is gone.
+    for (const k of ["grants|", "always|c|tool:save", "offer|gone|3"])
+      expect(r.kv.data.has(k)).toBe(false);
+    expect(await next.revoke("a|b", what, { by: "p" })).toBe(true);
+    expect(await as("a|b")).toMatchObject(HELD);
+    expect(await next.grants()).toEqual([]);
+    next.close();
+
+    // An "always" answered before 0.8.2 took it back does not grant it again.
+    const q = await rig();
+    await q.approvals.approve({ ...hold("y"), agent: "a", principal: "a/b" });
+    await q.kv.put("revoked|a/b|tool:save", { by: "p", at: Date.now() + 9e6 });
+    await answer(q.inbox, "always");
+    expect(await q.approvals.grants()).toEqual([]);
+    q.approvals.close();
+  });
+
+  test("two approvers on one store lose none of each other's grants", async () => {
+    const r = await rig();
+    const other = r.approver();
+    const who = ["a", "b", "c", "d"];
+    for (const [i, agent] of who.entries()) {
+      await (i % 2 ? other : r.approvals).approve({ ...hold("x"), agent });
+      await answer(r.inbox, "always");
+    }
+    const all = async (x: typeof other) =>
+      (await x.grants()).map((g) => g.principal).sort();
+    expect(await all(r.approvals)).toEqual(who);
+    expect(await all(other)).toEqual(who);
+    other.close();
     r.approvals.close();
   });
 });
@@ -239,6 +297,7 @@ describe("a lasting grant taken back", () => {
     await r.approvals.approve(hold("x"));
     await answer(r.inbox, "always");
     expect(await r.approvals.revoke("a", "tool:save", { by: "q" })).toBe(true);
+    expect([...r.kv.data.keys()]).not.toContain("always|a|tool:save");
     expect(await r.kv.get("revoked|a|tool:save")).toEqual({
       by: "q",
       at: expect.any(Number),
