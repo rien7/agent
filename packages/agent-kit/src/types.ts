@@ -63,6 +63,7 @@ import type {
 } from "@rien7/agent-tools";
 import type { PartsActivity, PartsEvent, PartsWatch } from "./activity.ts";
 import type { Agent, AgentOptions, KitOptions } from "./agent.ts";
+import type { PartFacts, PluginAbout, PluginStatus } from "./plugin-status.ts";
 import type { SkillInput, SkillSource } from "./skills.ts";
 
 /** The one scope every plugin's tools are derived from: the turn running now. */
@@ -421,6 +422,12 @@ export interface PluginContext {
    * said again without, it no longer can.
    */
   work(id: string, facts: WorkFacts | null, cancel?: CancelWork): void;
+  /**
+   * How one of its parts stands now (an MCP server, a skill…), for whoever
+   * watches the agent (`Agent.plugins`): said again when it changes; null:
+   * the plugin no longer has it.
+   */
+  status(id: string, facts: PartFacts | null): void;
   /** The kit's approve, if any (to route a spawned agent's). */
   approve?: Approve;
   /** Another agent on the same kit (stores, runtime, policies, approve): a crew's worker, say. Not started. */
@@ -516,6 +523,8 @@ export interface PluginParts extends Capabilities, PortHooks {
 
 export interface AgentPlugin {
   name: string;
+  /** What it says about itself, listed with its parts (`Agent.plugins`). */
+  about?: PluginAbout;
   /** Plugins that must be installed with it (by name); checked at assembly. */
   requires?: readonly string[];
   setup(ctx: PluginContext): PluginParts | Promise<PluginParts>;
@@ -610,8 +619,10 @@ export interface Assembled {
   cancel: PartsWatch["cancel"];
   /** Cancel work of an agent it spawned. */
   cancelIn: PartsWatch["cancelIn"];
-  /** Every change to that. */
+  /** Every change to that, and to the plugins' parts. */
   on(listener: (event: PartsEvent) => void): () => void;
+  /** The installed plugins and how their parts stand. */
+  plugins(): PluginStatus[];
   /** Whether `writesTo` lets it write in a stream to these chats. */
   mayWrite(stream: Stream, to: readonly Binding[]): Promise<boolean>;
   /** Tell the plugins' run observers (and the kit's telemetry). */

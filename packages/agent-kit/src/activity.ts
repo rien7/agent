@@ -21,6 +21,11 @@ import type {
 } from "@rien7/agent-run";
 import type { AskAnswer, ErrorCode, ToolEvent } from "@rien7/agent-tools";
 import type { Agent } from "./agent.ts";
+import {
+  type PluginActivity,
+  type PluginWatch,
+  watchPlugins,
+} from "./plugin-status.ts";
 import { hostsName } from "./telemetry.ts";
 import type { CancelWork, WorkFacts } from "./types.ts";
 
@@ -102,7 +107,11 @@ export interface WorkerActivity {
   event: { kind: "opened" } | { kind: "closed" } | AgentEvent;
 }
 
-export type PartsEvent = ToolActivity | WorkActivity | WorkerActivity;
+export type PartsEvent =
+  | ToolActivity
+  | WorkActivity
+  | WorkerActivity
+  | PluginActivity;
 
 /** All an agent's listener hears: its run's events, and what goes on beside it. */
 export type AgentEvent = RunEvent | PartsEvent;
@@ -134,6 +143,8 @@ export interface PartsWatch {
   ): Promise<CancelOutcome>;
   /** An agent was spawned; what is returned is it, and its closing is noticed. */
   spawned(agent: Agent): Agent;
+  /** The installed plugins and their parts. */
+  plugins: PluginWatch;
   close(): void;
 }
 
@@ -228,6 +239,8 @@ export function watchParts(now: () => number): PartsWatch {
     });
   }
 
+  const plugins = watchPlugins(now, emit);
+
   const endRuntime = (at: number) => {
     for (const c of [...calls.values()]) if (c.origin === "runtime") end(c, at);
   };
@@ -299,6 +312,8 @@ export function watchParts(now: () => number): PartsWatch {
     },
 
     turnEnded: () => endRuntime(now()),
+
+    plugins,
 
     work(plugin, id, facts, cancel) {
       const key = workKey(plugin, id);

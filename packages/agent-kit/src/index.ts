@@ -10,6 +10,8 @@ export * from "./asks.ts";
 export * from "./async.ts";
 export * from "./defaults.ts";
 export * from "./files.ts";
+export * from "./plugin-policy.ts";
+export * from "./plugin-status.ts";
 export * from "./post.ts";
 export * from "./prefix.ts";
 export * from "./questions.ts";
