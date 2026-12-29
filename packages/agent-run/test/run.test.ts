@@ -5,6 +5,7 @@ import {
   type InboxItem,
   type InboxTool,
   inboxSource,
+  inboxText,
   inboxTools,
   type Stream,
 } from "@rien7/agent-inbox";
@@ -697,9 +698,11 @@ describe("chat mode", () => {
     await until(() => run.current()?.state === "active", "active");
     expect(sends).toHaveLength(1);
     const lines = sends[0]?.text.split("\n") ?? [];
-    expect(lines).toHaveLength(2);
+    expect(lines).toHaveLength(4);
     expect(lines[0]).toMatch(/^\[2\d{3}-.*\] 看看这张 \[a\.png, b\.pdf\]$/);
     expect(lines[1]).toContain("是哪里");
+    // How they are answered, in a line after them.
+    expect(lines[3]).toBe(inboxText().answer());
     expect(sends[0]?.text).not.toContain("inbox:stream/s1");
     expect(sends[0]?.images).toEqual([
       { path: "/tmp/a.png", mediaType: "image/png" },
@@ -744,7 +747,7 @@ describe("chat mode", () => {
     await until(() => run.current()?.state === "active", "active");
     await say("二");
     await until(() => driver.steered.length === 1, "steered");
-    expect(driver.steered[0]).toMatch(/\] 二$/);
+    expect(driver.steered[0]).toMatch(/\] 二\n/);
     await until(async () => (await inbox.cursor("a", "s1")).seen === 2, "read");
 
     driver.canSteer = false;
@@ -784,10 +787,10 @@ describe("chat mode", () => {
     await run.start();
     await say("one");
     await until(() => run.current()?.state === "active", "active");
-    expect(sends[0]?.text).toMatch(/\] one\n\nWITH one$/);
+    expect(sends[0]?.text).toMatch(/\] one\n\nWITH one\n/);
     await say("two");
     await until(() => driver.steered.length === 1, "steered");
-    expect(driver.steered[0]).toMatch(/\] two\n\nWITH two$/);
+    expect(driver.steered[0]).toMatch(/\] two\n\nWITH two\n/);
     expect(asked).toEqual(["starting", "active"]);
     await run.close();
   });
@@ -831,7 +834,7 @@ describe("chat mode", () => {
     await inbox.done("a", "s1", { through: 2 });
     driver.emit({ kind: "turn_ended", outcome: "completed" });
     await until(() => sends.length === 2, "a turn of its own");
-    expect(sends[1]?.text).toMatch(/\] 三$/);
+    expect(sends[1]?.text).toMatch(/\] 三\n/);
     expect(sends[1]?.text).not.toContain("二");
 
     // With the turn's end, and after it.
@@ -841,7 +844,7 @@ describe("chat mode", () => {
     driver.emit({ kind: "steer_dropped", id: driver.steerIds[2] ?? "" });
     driver.emit({ kind: "turn_ended", outcome: "completed" });
     await until(() => sends.length === 3, "a third turn");
-    expect(sends[2]?.text).toMatch(/\] 四$/);
+    expect(sends[2]?.text).toMatch(/\] 四\n/);
     expect(ends()[1]?.end.turn.read).toEqual([
       { stream: "s1", from: 3, to: 3 },
     ]);
@@ -854,7 +857,7 @@ describe("chat mode", () => {
     expect(sends).toHaveLength(3);
     driver.emit({ kind: "steer_dropped", id: driver.steerIds[3] ?? "" });
     await until(() => sends.length === 4, "a fourth turn");
-    expect(sends[3]?.text).toMatch(/\] 五$/);
+    expect(sends[3]?.text).toMatch(/\] 五\n/);
     expect(events.filter((e) => e.kind === "steer_dropped")).toHaveLength(3);
     await run.close();
   });
