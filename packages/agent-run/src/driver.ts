@@ -145,7 +145,9 @@ export interface Driver {
   /**
    * Put text into the running turn; false when the runtime cannot or did not
    * take it. With an `id`, a driver that can tell reports a steer that was
-   * taken and then lost as `steer_dropped`.
+   * taken and then lost as `steer_dropped`. It settles while the runtime
+   * lives: until then the turn gets no other text, also when it is sent
+   * again. With the runtime gone (`exited`, `close`) it counts as not taken.
    */
   steer(
     text: string,

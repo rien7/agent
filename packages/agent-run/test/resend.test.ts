@@ -323,4 +323,19 @@ describe("a turn that outgrew the context", () => {
     expect(stored).toMatchObject({ turn: { renewed: 1 } });
     await r.run.close();
   });
+
+  test("a steer the old session never answers does not hold up the new one, which gets its text", async () => {
+    const r = await setup({ policies: [resendOverflow()] });
+    const steer = r.driver.steer.bind(r.driver);
+    r.driver.steer = () => new Promise<boolean>(() => {});
+    await r.say("two");
+    await new Promise((x) => setTimeout(x, 30));
+    r.driver.steer = steer;
+    r.driver.emit(TOO_LARGE);
+    await again(r, 2);
+    expect(r.did.some((d) => d.startsWith("renew"))).toBe(true);
+    await until(() => r.driver.steered.length === 1, "steered");
+    expect(r.driver.steered[0]).toMatch(/\] two\n/);
+    await r.run.close();
+  });
 });

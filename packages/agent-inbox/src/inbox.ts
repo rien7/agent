@@ -358,8 +358,9 @@ export interface Exchange {
 export interface MarkRule {
   /** The set is kept under this name. A rule that changed takes another. */
   name: string;
-  /** Whether an entry can be in the set at all, by what it was written as: one that cannot is not looked at again, whatever it is changed to. Most of a record is told apart by this alone. A wiped one is not asked about: it says nothing of what it was. */
+  /** Whether an entry can be in the set at all, by what it was written as: one that cannot is not looked at again, whatever it is changed to. Most of a record is told apart by this alone. Of a wiped one that was changed, it is asked with what the change says; one that says nothing is in no set. */
   may(entry: Entry): boolean;
+  /** Asked only of an entry that `may` said yes to. */
   has(at: Exchange): boolean;
 }
 
@@ -589,8 +590,10 @@ const END_OF_TIME = "9999-12-31T23:59:59.999Z";
 const EDIT_SCAN = 1000;
 /** Entries a set of marks is brought forward by in one transaction. */
 const MARK_PAGE = 200;
-/** Before a set's name: its place in the log. */
+/** Before a set's name: its place in the log, and the marks of what waits to be looked at again (`forgotten`). */
 const MARK_PLACE = "mark:";
+/** Most that may wait in a set. */
+const MARKS_WAITING = 500;
 /** Entries looked back through for the last one a receipt can name. */
 const RECEIPT_SCAN = 200;
 /** Receipts kept for parts whose ids are not stored yet. */
@@ -942,11 +945,42 @@ export function createInbox(options: InboxOptions): Inbox {
     return { entry: now(e, near), replies };
   }
 
+  /** An entry of a rule's set, as it reads now; null: it is not in it. `has` is asked only of what `may` lets by. */
+  async function holds(
+    tx: InboxTx,
+    rule: MarkRule,
+    stream: string,
+    seq: number,
+  ): Promise<Exchange | null> {
+    const e = await tx.entry(stream, seq);
+    if (!e || changes(e) || !(e.wiped || rule.may(e))) return null;
+    const at = await exchange(tx, stream, seq);
+    if (!at) return null;
+    if (e.wiped) {
+      // What it was written as is gone. What a change made of it stands for that.
+      if (at.entry.wiped) return null;
+      const { wiped: _, ...rest } = e;
+      const { text, data, attachments, refs } = at.entry;
+      const body: EntryBody = {
+        text,
+        ...(data ? { data } : {}),
+        ...(attachments ? { attachments } : {}),
+        ...(refs ? { refs } : {}),
+      };
+      if (!rule.may({ ...rest, body })) return null;
+    }
+    return rule.has(at) ? at : null;
+  }
+
   /** Bring a rule's marks forward by a page of the log; false: there is more. */
   async function markOn(tx: InboxTx, rule: MarkRule): Promise<boolean> {
     const name = MARK_PLACE + rule.name;
     const place = async () => (await tx.position(name)) ?? 0;
-    if ((await place()) >= (await tx.head())) return true;
+    if (
+      (await place()) >= (await tx.head()) &&
+      (await tx.marked(name)).length === 0
+    )
+      return true;
     // One at a time, and no entry meanwhile: an older look at an entry must not be written over a newer.
     await tx.holdLog();
     const from = await place();
@@ -966,23 +1000,38 @@ export function createInbox(options: InboxOptions): Inbox {
         touch(await tx.entry(e.stream, of.replyTo));
     }
     for (const [id, seqs] of touched)
-      for (const seq of seqs) {
-        const at = await exchange(tx, id, seq);
-        await tx.mark(rule.name, id, seq, at !== null && rule.has(at));
-      }
+      for (const seq of seqs)
+        await tx.mark(
+          rule.name,
+          id,
+          seq,
+          (await holds(tx, rule, id, seq)) !== null,
+        );
     const more = page.length === MARK_PAGE;
     // At the end it is the head: the last entries may have been purged.
     await tx.savePosition(
       name,
       more ? (page.at(-1) as Entry).rev : await tx.head(),
     );
-    return !more;
+    const again = await tx.marked(name);
+    for (const { stream, seq } of again.slice(0, MARK_PAGE)) {
+      await tx.mark(name, stream, seq, false);
+      await tx.mark(
+        rule.name,
+        stream,
+        seq,
+        (await holds(tx, rule, stream, seq)) !== null,
+      );
+    }
+    return !more && again.length <= MARK_PAGE;
   }
 
   /**
    * What these said is forgotten, which the log does not tell: what they
-   * answered or changed may be in a set again. It is put in every set there
-   * is; whoever asks for one looks at each, and takes out what is not of it.
+   * answered or changed may be in a set again. For each set it is noted, to
+   * be looked at when the set is next asked for. A set that has too many
+   * waiting, as one nobody asks for any more has in time, is let go: asked
+   * for again, it is made anew from the record.
    */
   async function forgotten(tx: InboxTx, gone: readonly Purged[]) {
     const about = gone.filter(
@@ -993,16 +1042,30 @@ export function createInbox(options: InboxOptions): Inbox {
     await tx.holdLog();
     const sets = await tx.positions(MARK_PLACE);
     if (sets.length === 0) return;
-    const again = async (stream: string, seq: number | undefined) => {
+    const again = new Map<string, { stream: string; seq: number }>();
+    const note = async (stream: string, seq: number | undefined) => {
       const e = seq === undefined ? null : await tx.entry(stream, seq);
       if (e && !changes(e))
-        for (const set of sets)
-          await tx.mark(set.slice(MARK_PLACE.length), stream, e.seq, true);
+        again.set(JSON.stringify([stream, e.seq]), { stream, seq: e.seq });
       return e;
     };
     for (const e of about) {
-      const of = await again(e.stream, e.target);
-      await again(e.stream, e.target === undefined ? e.replyTo : of?.replyTo);
+      const of = await note(e.stream, e.target);
+      await note(e.stream, e.target === undefined ? e.replyTo : of?.replyTo);
+    }
+    if (again.size === 0) return;
+    for (const set of sets) {
+      const waiting = await tx.marked(set);
+      if (waiting.length + again.size <= MARKS_WAITING) {
+        for (const { stream, seq } of again.values())
+          await tx.mark(set, stream, seq, true);
+        continue;
+      }
+      for (const m of waiting) await tx.mark(set, m.stream, m.seq, false);
+      const name = set.slice(MARK_PLACE.length);
+      for (const m of await tx.marked(name))
+        await tx.mark(name, m.stream, m.seq, false);
+      await tx.removePosition(set);
     }
   }
 
@@ -1640,10 +1703,8 @@ export function createInbox(options: InboxOptions): Inbox {
           const look = async (id: string, seq: number) => {
             if (!streams.has(id)) streams.set(id, await tx.stream(id));
             const stream = streams.get(id);
-            const e = stream && (await tx.entry(id, seq));
-            if (!e || !(e.wiped || rule.may(e))) return null;
-            const at = await exchange(tx, id, seq);
-            return at && rule.has(at) ? { ...at, stream } : null;
+            const at = stream && (await holds(tx, rule, id, seq));
+            return at ? { ...at, stream } : null;
           };
           const out: Marked[] = [];
           const over: { stream: string; seq: number }[] = [];
@@ -1653,7 +1714,7 @@ export function createInbox(options: InboxOptions): Inbox {
             if (at) out.push(at);
             else over.push(m);
           }
-          // Wiped or purged since, or only put in to be looked at (`forgotten`). Looked at again with the log held: it may just have been put back.
+          // Wiped or purged since: the log does not tell. Looked at again with the log held: it may just have been put back.
           if (over.length > 0) await tx.holdLog();
           for (const m of over)
             if (!(await look(m.stream, m.seq)))
