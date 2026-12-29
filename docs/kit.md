@@ -241,7 +241,7 @@ createAgent({
 **Bridges** (`createAgent({ bridges, bridging?, writesTo? })`): how it is connected.
 
 - While the agent runs, each bridge with `connect` is kept connected (`runBridges` of `@rien7/agent/inbox/bridges`), with its place in the kit's store under `kv/<agent>/bridge/<id>/`. `bridging` is `{ reconnectMs?, closeMs?, onError? }`.
-- `agent.links()` says how each of them stands: `connecting`, `connected`, `down` (since when, why, and when it is tried again), or `idle` without an account (`inbox.md`, `runBridges`). Each change is a `bridge` event of `agent.on`: `{ kind: "bridge", link }`.
+- `agent.links()` says how each of them stands: `connecting`, `connected`, `down` (since when, why, and when it is tried again), or `idle` without an account (`inbox.md`, `runBridges`). Each change is a `bridge` event of `agent.on`: `{ kind: "bridge", link }`. `agent.retryBridge(id)` tries one that is `down` again at once.
 - `agent.sync({ limit? })` sends what is due through them, and tells the other sides what the agent read (`Bridge.read`). When is the host's choice: after a turn, or on a timer.
 - **Typing.** While a turn about a bound stream runs, the kit has its bridges show that a reply is being written (`Bridge.typing`), again before each showing goes away (at 0.8 of `Bridge.typingMs`; 5 s for a bridge that does not say). It is a courtesy: nothing waits for it, and one that fails changes nothing. It is not shown where `writesTo` does not let the agent write, nor while the turn waits for a person's answer (nothing is being written then; a request from between turns does not count). It ends when the turn ends or is being stopped. A `writesTo` of the host's own is therefore also asked once per turn, for the stream's bindings.
 - What comes in is asked of the plugins' `identify` and `route` first, then of the inbox's own. A stranger's new chat therefore goes to the host's `route`, and is passed over without one.
@@ -521,7 +521,7 @@ const agent = await createAgent({
 })
 agent.start() / close() / call(name, input) / tools() / answer(id, decision) / run / engine
 agent.activity() / on(listener)   // what it is doing now, and every change ("Activity")
-agent.links()                     // how its bridges stand with their platforms ("Bridges, contacts and other agents")
+agent.links() / retryBridge(id)   // how its bridges stand with their platforms ("Bridges, contacts and other agents")
 agent.plugins()                   // its plugins and how their parts stand ("External plugins", plugins.md)
 agent.skills()                    // its skills: who gave each, who may use it, what it takes ("Instructions and skills")
 agent.reconnect({ plugin, id })   // connect to a `reconnectable` part now: "ready" | "failed" | "not_found"

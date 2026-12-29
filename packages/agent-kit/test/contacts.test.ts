@@ -484,6 +484,7 @@ describe("the kit's bridges and whom it writes to", () => {
     expect(found).toEqual(told);
     expect(heard.slice(0, 3)).toEqual(["down", "connecting", "down"]);
     expect(heard.at(-1)).toBe("connected");
+    expect(agent.retryBridge("x")).toBe(false);
     await agent.close();
     expect(agent.links()).toEqual([]);
     // Telemetry has what became of it, not each try.

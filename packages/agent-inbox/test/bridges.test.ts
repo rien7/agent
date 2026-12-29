@@ -844,6 +844,11 @@ describe("runBridges", () => {
     drop(new Error("gone"));
     await until(() => running.links()[0]?.state === "down", "down again");
     expect(running.links()[0]).toMatchObject({ failures: 1, error: "gone" });
+    // Its next try is a minute away, unless someone asks for it.
+    expect(running.retry("out")).toBe(false);
+    expect(running.retry("tg")).toBe(true);
+    await until(() => running.links()[0]?.state === "connected", "asked for");
+    expect(running.retry("tg")).toBe(false);
     // What the bridge says of itself: another account, or none.
     say("connecting");
     expect(running.links()[0]).not.toHaveProperty("error");
