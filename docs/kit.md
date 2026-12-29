@@ -69,12 +69,21 @@ The inbox has no approvals (see decision 11 in `inbox.md`). An ask is an ordinar
 - `decisionOf(ask, after, members)` is the first reply, in stream order, that is an answer by someone who may give it; else `closed` when the ask was edited closed, else `open`. Since the stream is ordered, the first answer wins without anyone holding a lock. `askAt(inbox, stream, seq)` and `asksIn(inbox, stream)` read it from an inbox.
 - The asker edits the ask when it ends: `done: "closed"` when nobody waits for it any more, `done: "answered"` with the outcome as its last line (display only). The edit takes the buttons away.
 
-**`inboxApprove({ inbox, who?, store?, onceMs?, applyMs?, waitMs?, member?, text? })`** returns `{ approve, open(), close() }`:
+**`inboxApprove({ inbox, who?, store?, onceMs?, applyMs?, waitMs?, member?, text? })`** returns `{ approve, grants(principal?), revoke(principal, what, { by }), open(), ready, close() }`:
 - **Where.** In `request.where`, else the turn's stream. If nobody may answer there, the request is denied.
 - **Who.** `who(request, stream)`, else the stream's people.
 - **Held tool calls do not wait.** A held call fails `held`, and the model reads `text.held(reason)`: a person was asked; do not call again or work around it; you are told when they answer. The reply wakes the requester when the ask is in its own stream (a reply to a card is for whoever the card mentions). The agent calls again, and the decision is read from the record then: allowed or refused once, for `onceMs` (default 1 h). A second hold of the same call before the answer reuses the open ask. "Always" grants the tool to the request's `principal`, which defaults to the agent.
 - **`waitMs`** (default 0): wait this long for an answer before failing `held`, for when someone is right there. An answer inside the window lets the call through; a later one goes the usual way.
 - **"Always" is a person's to say.** Where the host lets an agent answer (`who`), its "always" allows that one call and grants nothing for good. The grant is stored only after looking at who wrote the answer, so it does not matter how the answer came: by option, as text, live or read later.
+- **Lasting grants are on record.** `grants(principal?)` lists those that stand (`LastingGrant { principal, what, by?, at?, ask? }`): whom it is given to, what for (`tool:<name>`, or `runtime:<tool, else kind of request>` for a runtime's own requests), who answered, when, and the ask answered (`{ id, stream, seq }`). Facts only; the words are the host's.
+  - A grant is stored when the answer is read, before the ask shows its outcome, and not only when the agent calls again. A host that sees the ask's edit (`done: "answered"`) can list it.
+  - One that stands stays as it was first given, whatever is answered later.
+  - One stored by an earlier version (`true`) still allows. A store lists nothing, so it is listed once a call has used it, with its `principal` and `what` alone. It can be revoked before that.
+- **A grant can be taken back.** `revoke(principal, what, { by })` resolves true, or false when there was none (nothing is kept then). Narrowing needs no person, so who may call it is the host's to say; `by` and the time are kept in the store.
+  - From the next call on, a person is asked again, and may grant it again.
+  - Calls it let through already go on, a held call that is being run on its answer included. Stopping work is the run's to do.
+  - An "always" answered before it no longer counts, on whichever call. That call is asked about again. One kept to be run on the answer (`apply`) that has not begun is not run: its ask is closed and the agent told, as when it expires.
+  - An "Allow" of a single call was not the grant, and stands.
 - **`everyTime`** holds (`holdWhen({ everyTime: true })`): no "always" option, and no lasting grant answers them.
 - **Several holds on one call.** Policies' holds are asked in order. A person's answer covers the call, so further holds on it are not asked again; a lasting grant covers only the holds it answers.
 - **Deny and stop** (option `stop`, on tool and runtime asks). It refuses the request and stops the requester's work, so it does not try another way.
@@ -83,7 +92,7 @@ The inbox has no approvals (see decision 11 in `inbox.md`). An ask is an ordinar
   - A held call refused this way is refused on retry, and its requester is not woken to call again.
 - **Runtime requests wait in the runtime.** The decision goes to it as it arrives. A request the runtime stops waiting on is closed.
 - **Asked elsewhere.** When the ask is not in the requester's own stream, it records `home`. That stream gets a note while it waits and another when it is over: a message mentioning the requester for a held call, which wakes it; an event otherwise. A request's `waitMarks` adds data to both notes (a crew passes `taskWaiting` / `taskResumed`, and `taskStopped` with `taskEndKey` for "deny and stop").
-- **State.** `store` keeps lasting grants, which ask stands for each held call (an index into the record: if it is lost, the call is asked again), and the calls to run on their answer. Pass a durable one, such as the kit's `kv`. The runtime requests being waited on live in memory, as the runtime's wait does.
+- **State.** `store` keeps lasting grants (with their list, and when one was taken back), which ask stands for each held call (an index into the record: if it is lost, the call is asked again), and the calls to run on their answer. Pass a durable one, such as the kit's `kv`. The runtime requests being waited on live in memory, as the runtime's wait does.
 
 **Run on the answer** (`holdWhen({ …, apply: "on_answer" })`). By default an allowed call has to be made again by the agent. With `apply`, the kit runs it:
 

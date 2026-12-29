@@ -1,0 +1,398 @@
+import { describe, expect, test } from "bun:test";
+import { createInbox, createMemoryStore, type Inbox } from "@rien7/agent-inbox";
+import {
+  defineTool,
+  holdWhen,
+  ok,
+  s,
+  type ToolPolicy,
+} from "@rien7/agent-tools";
+import {
+  type ApprovalRequest,
+  answerAsk,
+  asksIn,
+  createAgent,
+  type InboxApproveOptions,
+  inboxApprove,
+  memoryKv,
+  type TurnScope,
+} from "../src/index.ts";
+import { scriptedAdapter } from "../src/testing.ts";
+
+const until = async (
+  cond: () => boolean | Promise<boolean>,
+  what: string,
+  ms = 2_000,
+) => {
+  const end = Date.now() + ms;
+  while (!(await cond())) {
+    if (Date.now() > end) throw new Error(`timed out: ${what}`);
+    await new Promise((r) => setTimeout(r, 2));
+  }
+};
+
+/** A tool that records its runs; `gate` holds one open. */
+function work(name = "save") {
+  const ran: string[] = [];
+  const o: { gate?: Promise<void> } = {};
+  const tool = defineTool({
+    name,
+    description: "Save a note.",
+    input: s.object({ text: s.string() }),
+    effect: "write",
+    run: async ({ text }) => {
+      ran.push(text);
+      await o.gate;
+      return ok({ text }, `saved ${text}`);
+    },
+  });
+  return { ran, tool, o };
+}
+
+/** An inbox whose clock and the approver's are one, and moves at each reading: no two moments are the same. */
+async function rig(options: Partial<InboxApproveOptions> = {}) {
+  let t = 0;
+  const now = () => {
+    t = Math.max(t + 1, Date.now());
+    return t;
+  };
+  const inbox = createInbox({
+    store: createMemoryStore(),
+    now: () => new Date(now()).toISOString(),
+  });
+  await inbox.saveStream({
+    id: "chat",
+    kind: "chat",
+    members: [
+      { id: "p", kind: "person" },
+      { id: "a", kind: "agent" },
+      { id: "b", kind: "agent" },
+    ],
+    bindings: [],
+  });
+  const kv = memoryKv();
+  const approver = () => inboxApprove({ inbox, store: kv, now, ...options });
+  return { inbox, kv, now, approver, approvals: approver() };
+}
+
+const { tool: saveTool } = work();
+let calls = 0;
+const hold = (
+  text: string,
+  more: { agent?: string; principal?: string; everyTime?: true } = {},
+): ApprovalRequest => ({
+  kind: "tool",
+  agent: "a",
+  turn: { agent: "a", conversation: "agent:a", turn: "t", stream: "chat" },
+  tool: saveTool as never,
+  call: { id: `c${++calls}`, tool: "save", input: { text } },
+  reason: "writes are confirmed",
+  signal: new AbortController().signal,
+  ...more,
+});
+const HELD = { pending: expect.any(String) };
+
+const lastAsk = async (inbox: Inbox) => {
+  const a = (await asksIn(inbox, "chat")).at(-1);
+  if (!a) throw new Error("no ask");
+  return a;
+};
+/** Answer an ask (the last one) and wait until that was acted on. */
+async function answer(
+  inbox: Inbox,
+  choice: string,
+  o: { by?: string; seq?: number } = {},
+) {
+  const seq = o.seq ?? (await lastAsk(inbox)).seq;
+  const find = async () =>
+    (await asksIn(inbox, "chat")).find((x) => x.seq === seq);
+  const a = await find();
+  if (!a) throw new Error("no ask");
+  await answerAsk(inbox, "chat", {
+    ask: a.ask,
+    seq,
+    by: o.by ?? "p",
+    choice,
+  });
+  if ((o.by ?? "p") === "p")
+    await until(async () => (await find())?.ask.done === "answered", "shown");
+  return a;
+}
+
+describe("lasting grants on record", () => {
+  test("a person's lasting answer is listed as it is answered, with its facts, and allows from then on", async () => {
+    const r = await rig();
+    expect(await r.approvals.grants()).toEqual([]);
+    expect(await r.approvals.approve(hold("x"))).toMatchObject(HELD);
+    expect(await r.approvals.grants()).toEqual([]);
+    const a = await answer(r.inbox, "always");
+    const d = (await asksIn(r.inbox, "chat"))[0]?.decision;
+    if (d?.state !== "answered") throw new Error("not answered");
+    const grant = {
+      principal: "a",
+      what: "tool:save",
+      by: "p",
+      at: Date.parse(d.at),
+      ask: { id: a.ask.id, stream: "chat", seq: a.seq },
+    };
+    // Before the agent calls again.
+    expect(await r.approvals.grants()).toEqual([grant]);
+    expect(await r.approvals.approve(hold("x"))).toBe("allow");
+    expect(await r.approvals.approve(hold("y"))).toBe("allow");
+    expect(await r.approvals.grants()).toEqual([grant]);
+    r.approvals.close();
+  });
+
+  test("allowed once, refused, or 'always' from an agent the host lets answer: none", async () => {
+    const r = await rig({ who: () => ["p", "b"] });
+    for (const choice of ["allow", "deny"]) {
+      await r.approvals.approve(hold(choice));
+      await answer(r.inbox, choice);
+      await r.approvals.approve(hold(choice));
+    }
+    await r.approvals.approve(hold("x"));
+    await answer(r.inbox, "always", { by: "b" });
+    expect(await r.approvals.approve(hold("x"))).toBe("allow");
+    expect(await r.approvals.approve(hold("x"))).toMatchObject(HELD);
+    expect(await r.approvals.grants()).toEqual([]);
+    r.approvals.close();
+  });
+
+  test("a runtime's own requests are granted, listed and taken back too", async () => {
+    const r = await rig();
+    const answers: unknown[] = [];
+    const ask = () =>
+      r.approvals.approve({
+        kind: "runtime",
+        agent: "a",
+        turn: {
+          agent: "a",
+          conversation: "agent:a",
+          turn: "t",
+          stream: "chat",
+        },
+        requestId: "q",
+        type: "permission",
+        ask: { kind: "approval", tool: "Bash" },
+        signal: new AbortController().signal,
+        answer: async (d) => void answers.push(d),
+      });
+    expect(await ask()).toBe("pending");
+    const a = await answer(r.inbox, "always");
+    await until(() => answers.length === 1, "answered");
+    expect(await r.approvals.grants()).toMatchObject([
+      { what: "runtime:Bash", by: "p", ask: { id: a.ask.id, seq: a.seq } },
+    ]);
+    expect(await ask()).toBe("allow");
+    expect(await r.approvals.revoke("a", "runtime:Bash", { by: "p" })).toBe(
+      true,
+    );
+    expect(await ask()).toBe("pending");
+    r.approvals.close();
+  });
+
+  test("they outlive the approver, and are listed by principal", async () => {
+    const r = await rig();
+    await r.approvals.approve(hold("x"));
+    await answer(r.inbox, "always");
+    await r.approvals.approve(hold("x", { principal: "a/crew/w" }));
+    await answer(r.inbox, "always");
+    r.approvals.close();
+    const next = r.approver();
+    const of = async (p?: string) =>
+      (await next.grants(p)).map((g) => g.principal);
+    expect(await of()).toEqual(["a", "a/crew/w"]);
+    expect(await of("a")).toEqual(["a"]);
+    expect(await of("a/crew/w")).toEqual(["a/crew/w"]);
+    expect(await of("b")).toEqual([]);
+    expect(await next.approve(hold("y"))).toBe("allow");
+    // Taken back for one, it stands for the other; and that outlives it too.
+    expect(await next.revoke("a", "tool:save", { by: "p" })).toBe(true);
+    next.close();
+    const last = r.approver();
+    expect((await last.grants()).map((g) => g.principal)).toEqual(["a/crew/w"]);
+    expect(await last.approve(hold("y"))).toMatchObject(HELD);
+    last.close();
+  });
+
+  test("one stored before there were records allows, is listed once used, and can be taken back", async () => {
+    const r = await rig();
+    await r.kv.put("always|a|tool:save", true);
+    await r.kv.put("always|b|tool:save", true);
+    expect(await r.approvals.grants()).toEqual([]);
+    expect(await r.approvals.approve(hold("x"))).toBe("allow");
+    expect(await r.approvals.grants()).toEqual([
+      { principal: "a", what: "tool:save" },
+    ]);
+    expect(await r.approvals.revoke("a", "tool:save", { by: "p" })).toBe(true);
+    expect(await r.approvals.grants()).toEqual([]);
+    expect(await r.approvals.approve(hold("x"))).toMatchObject(HELD);
+    // Not listed yet, it can be all the same.
+    expect(await r.approvals.revoke("b", "tool:save", { by: "p" })).toBe(true);
+    r.approvals.close();
+  });
+});
+
+describe("a lasting grant taken back", () => {
+  test("the next call is held again, also the very one that was asked about; who did is kept; a person may grant it again", async () => {
+    const r = await rig();
+    await r.approvals.approve(hold("x"));
+    await answer(r.inbox, "always");
+    expect(await r.approvals.revoke("a", "tool:save", { by: "q" })).toBe(true);
+    expect(await r.kv.get("revoked|a|tool:save")).toEqual({
+      by: "q",
+      at: expect.any(Number),
+    });
+    expect(await r.approvals.grants()).toEqual([]);
+    expect(await r.approvals.approve(hold("x"))).toMatchObject(HELD);
+    expect(await r.approvals.approve(hold("y"))).toMatchObject(HELD);
+    await answer(r.inbox, "always");
+    expect(await r.approvals.grants()).toHaveLength(1);
+    expect(await r.approvals.approve(hold("z"))).toBe("allow");
+    r.approvals.close();
+  });
+
+  test("one that is not there: false, and nothing is kept", async () => {
+    const r = await rig();
+    expect(await r.approvals.revoke("a", "tool:none", { by: "p" })).toBe(false);
+    expect([...r.kv.data.keys()]).toEqual([]);
+    r.approvals.close();
+  });
+
+  test("an 'always' given before it on another call grants nothing after it; an 'allow' of one call stands", async () => {
+    const r = await rig();
+    const seqs: number[] = [];
+    for (const text of ["x", "y", "z"]) {
+      await r.approvals.approve(hold(text));
+      seqs.push((await lastAsk(r.inbox)).seq);
+    }
+    await answer(r.inbox, "always", { seq: seqs[0] as number });
+    await answer(r.inbox, "always", { seq: seqs[1] as number });
+    await answer(r.inbox, "allow", { seq: seqs[2] as number });
+    await r.approvals.revoke("a", "tool:save", { by: "p" });
+    expect(await r.approvals.approve(hold("y"))).toMatchObject(HELD);
+    expect(await r.approvals.grants()).toEqual([]);
+    expect(await r.approvals.approve(hold("z"))).toBe("allow");
+    expect(await r.approvals.approve(hold("z"))).toMatchObject(HELD);
+    r.approvals.close();
+  });
+
+  test("the answer that gave it does not give it again, though the approver's clock is behind", async () => {
+    const r = await rig({ now: () => Date.now() - 60_000 });
+    await r.approvals.approve(hold("x"));
+    await answer(r.inbox, "always");
+    await r.approvals.revoke("a", "tool:save", { by: "p" });
+    expect(await r.approvals.approve(hold("x"))).toMatchObject(HELD);
+    expect(await r.approvals.grants()).toEqual([]);
+    r.approvals.close();
+  });
+});
+
+describe("lasting grants and an agent's calls", () => {
+  async function agentOn(
+    r: Awaited<ReturnType<typeof rig>>,
+    w: ReturnType<typeof work>,
+    policies: ToolPolicy<TurnScope>[],
+    approvals = r.approvals,
+  ) {
+    const agent = await createAgent({
+      id: "a",
+      inbox: r.inbox,
+      runtime: scriptedAdapter(),
+      chat: "chat",
+      tools: [w.tool],
+      calls: { policies },
+      approve: approvals.approve,
+      wake: { quietMs: 5, maxWaitMs: 20 },
+      run: { noticeMs: 5, tickMs: 0 },
+    });
+    await agent.start();
+    return {
+      agent,
+      async turn() {
+        await r.inbox.append(
+          "chat",
+          { author: "p", body: { text: "go" }, mentions: ["a"] },
+          { basis: null },
+        );
+        await until(() => agent.run.current()?.state === "active", "turn");
+      },
+    };
+  }
+  const confirm = (more: object = {}) =>
+    holdWhen<TurnScope>({
+      match: (t) => t.name === "save",
+      reason: "writes are confirmed",
+      ...more,
+    });
+  const heldResult = { ok: false, error: { code: "held" } };
+
+  test("a call it let through already runs to its end", async () => {
+    const r = await rig();
+    const w = work();
+    await r.kv.put("always|a|tool:save", true);
+    const { agent, turn } = await agentOn(r, w, [confirm()]);
+    await turn();
+    let go = () => {};
+    w.o.gate = new Promise((done) => {
+      go = done;
+    });
+    const running = agent.call("save", { text: "x" });
+    await until(() => w.ran.length === 1, "it runs");
+    expect(await r.approvals.revoke("a", "tool:save", { by: "p" })).toBe(true);
+    expect((await agent.call("save", { text: "y" })).result).toMatchObject(
+      heldResult,
+    );
+    go();
+    expect((await running).text).toBe("saved x");
+    expect(w.ran).toEqual(["x"]);
+    await agent.close();
+    r.approvals.close();
+  });
+
+  test("'always' covers the further holds of the call it answered, though it is a grant by then", async () => {
+    const r = await rig();
+    const w = work();
+    const { agent, turn } = await agentOn(r, w, [
+      confirm(),
+      confirm({ reason: "each", everyTime: true }),
+    ]);
+    await turn();
+    await agent.call("save", { text: "x" });
+    await answer(r.inbox, "always");
+    expect(await r.approvals.grants()).toHaveLength(1);
+    expect((await agent.call("save", { text: "x" })).text).toBe("saved x");
+    expect((await agent.call("save", { text: "y" })).result).toMatchObject(
+      heldResult,
+    );
+    await agent.close();
+    r.approvals.close();
+  });
+
+  test("a call to be run on its 'always', taken back before it ran, is not run; the agent is told", async () => {
+    const r = await rig();
+    const w = work();
+    const policies = [confirm({ apply: "on_answer" })];
+    const one = await agentOn(r, w, policies);
+    await one.turn();
+    await one.agent.call("save", { text: "x" });
+    const { seq } = await lastAsk(r.inbox);
+    await one.agent.close();
+    // Answered while the agent is away: granted at once, run once it is back.
+    await answer(r.inbox, "always");
+    expect(await r.approvals.grants()).toHaveLength(1);
+    await r.approvals.revoke("a", "tool:save", { by: "p" });
+    const two = await agentOn(r, w, policies);
+    const told = async () =>
+      (await r.inbox.history("chat", { after: 0, limit: 100 })).filter(
+        (e) => e.data?.expired !== undefined,
+      );
+    await until(async () => (await told()).length === 1, "told");
+    const ask = (await asksIn(r.inbox, "chat")).find((a) => a.seq === seq);
+    expect(ask?.ask.done).toBe("closed");
+    expect(w.ran).toEqual([]);
+    expect(await r.approvals.grants()).toEqual([]);
+    await two.agent.close();
+    r.approvals.close();
+  });
+});
