@@ -1316,6 +1316,7 @@ export function createRun(options: RunOptions): Run {
           ? [words.fromAgents()]
           : []),
         ...more.map((c) => c.text),
+        ...(words.answer() ? [words.answer()] : []),
       ].join("\n\n"),
       images,
       from: (entries[0] as ViewEntry).seq,

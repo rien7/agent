@@ -291,6 +291,8 @@ describe("plugin directories", () => {
     const text = opening?.kind === "option" ? opening.text : "";
     expect(text).toContain("X MECHANISM");
     expect(text).toContain("- tools-x-fetching: When fetching things.");
+    // In chat mode the agent is told that only what it posts is read.
+    expect(text).toContain("reaches nobody there");
     expect((await agent.call("tools-x-echo", { text: "you" })).text).toBe(
       "hello you",
     );
