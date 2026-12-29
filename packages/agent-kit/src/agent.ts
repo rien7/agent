@@ -559,7 +559,7 @@ export async function assemble(
       }
     : undefined;
   const onEvent = (e: ToolEvent, t = spec.turn()) => {
-    live.tool(e);
+    live.tool(e, t?.stream);
     quiet(() => watch.tool(e, t));
     quiet(() => kit.calls?.onEvent?.(e, t));
     for (const o of toolObservers) quiet(() => o(e, t));

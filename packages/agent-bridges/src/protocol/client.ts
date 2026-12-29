@@ -30,9 +30,12 @@ import {
   readEvent,
   readTarget,
   type WireAbout,
+  type WireAnswer,
+  type WireAsk,
   type WireAuthor,
+  type WireDoing,
   type WireEdit,
-  type WireError,
+  WireError,
   type WireEvent,
   type WireOpen,
   type WireSend,
@@ -57,9 +60,46 @@ export interface ProtocolBridgeOptions {
   timeoutMs?: number;
   /** Default: bridgesDefaults.protocolClient.silenceMs. */
   silenceMs?: number;
-  /** An event that made no sense was passed over. */
+  /** An event that made no sense was passed over, or a message was taken without its ask, which could not be read. */
   onError?: (error: unknown) => void;
 }
+
+/** What someone on the other side is doing about one chat. Of no fact: nothing. */
+export interface PeerActivity extends BridgeTarget, WireDoing {
+  /** Who, as their messages name them here. */
+  by: Member;
+}
+
+/** The bridge, and what the other side says that is no message: for a host that shows it. None of it is recorded. */
+export interface ProtocolBridge extends Bridge {
+  /**
+   * What the other side is doing now, where it is anything: as it said
+   * last, and nothing while not connected. `messages` are ours, by the ids
+   * they have there (`Inbox.find`). Only from a side that said it may tell
+   * (`can.activity`), and bounded (`bridgesDefaults.protocolClient`).
+   */
+  activity(): PeerActivity[];
+  /** Hears each change; `activity()` has it already. A listener that throws is ignored. */
+  on(listener: (activity: PeerActivity) => void): () => void;
+  /**
+   * Answer an ask of theirs (its message's id) by an option's id. The answer
+   * is in their record, not in ours: whoever keeps the conversation here
+   * replies to the ask's entry with the option's label instead, which is the
+   * same answer. Absent: the other side takes none. Rejects when it is not
+   * ours to answer, or is over.
+   */
+  answer?(
+    target: BridgeTarget,
+    externalId: string,
+    option: string,
+    options: { key: string },
+  ): Promise<{ externalId: string }>;
+}
+
+/** The ask a message of the other side's is (`data.peerAsk`), as it is now; undefined: it is none. */
+export const peerAskOf = (e: {
+  data?: Record<string, unknown>;
+}): WireAsk | undefined => e.data?.peerAsk as WireAsk | undefined;
 
 /** Before the ids of what we sent. */
 const OURS = "out:";
@@ -69,11 +109,12 @@ const PLACE = "after";
 /** The bridge to what is served at `url`. Asks it what it can do first, unless `about` is given. */
 export async function protocolBridge(
   options: ProtocolBridgeOptions,
-): Promise<Bridge> {
+): Promise<ProtocolBridge> {
   const doFetch: Fetch = options.fetch ?? ((r) => fetch(r));
   const url = options.url.replace(/\/+$/, "");
+  const limits = bridgesDefaults.protocolClient;
   const { timeoutMs, silenceMs } = {
-    ...bridgesDefaults.protocolClient,
+    ...limits,
     ...(options.timeoutMs === undefined
       ? {}
       : { timeoutMs: options.timeoutMs }),
@@ -131,14 +172,68 @@ export async function protocolBridge(
   const name = options.member?.name ?? about.name;
   if (name !== undefined) member.name = name;
 
+  const memberId = (id: string) =>
+    id === about.id ? member.id : `${member.id}/${id}`;
   const who = (a: WireAuthor): Member =>
     a.id === about.id
       ? member
       : {
-          id: `${member.id}/${a.id}`,
+          id: memberId(a.id),
           kind: kindOf(a),
           ...(a.name === undefined ? {} : { name: a.name }),
         };
+
+  /** What was last said of each in each chat, where it is anything. */
+  const doing = new Map<string, PeerActivity>();
+  const listeners = new Set<(a: PeerActivity) => void>();
+
+  /** Whether there is room for one more agent in this chat, or one more chat. */
+  function room({ chat, thread }: BridgeTarget): boolean {
+    const chats = new Set<string>();
+    let here = 0;
+    for (const d of doing.values()) {
+      chats.add(JSON.stringify([d.chat, d.thread ?? null]));
+      if (d.chat === chat && d.thread === thread) here++;
+    }
+    return here > 0
+      ? here < limits.activityAgents
+      : chats.size < limits.activityChats;
+  }
+
+  /**
+   * Whether the chat is bound here is not looked at: a bridge's port does
+   * not tell, and a chat may be bound only once something comes in it. What
+   * is kept is bounded instead.
+   */
+  function does({ chat, thread, by, ...said }: PeerActivity) {
+    const key = JSON.stringify([chat, thread ?? null, by.id]);
+    const n = limits.activityItems;
+    const facts: WireDoing = {
+      ...said,
+      ...(said.calls ? { calls: said.calls.slice(0, n) } : {}),
+      ...(said.approvals ? { approvals: said.approvals.slice(0, n) } : {}),
+      ...(said.work ? { work: said.work.slice(0, n) } : {}),
+      ...(said.messages ? { messages: said.messages.slice(-n) } : {}),
+    };
+    const a: PeerActivity = {
+      chat,
+      ...(thread === undefined ? {} : { thread }),
+      by,
+      ...facts,
+    };
+    if (Object.keys(facts).length > 0) {
+      if (!doing.has(key) && !room(a)) return;
+      doing.set(key, a);
+    }
+    // Nothing, and that was known.
+    else if (!doing.delete(key)) return;
+    for (const l of [...listeners])
+      try {
+        l(structuredClone(a));
+      } catch {
+        // A listener does not change what happens.
+      }
+  }
 
   const messagePath = (id: string) => `/messages/${encodeURIComponent(id)}`;
 
@@ -149,7 +244,13 @@ export async function protocolBridge(
   }
 
   /** What an event says, to the port. Throws only when the inbox cannot take it. */
-  async function take(port: BridgePort, e: WireEvent, cursor?: string) {
+  async function take(
+    port: BridgePort,
+    e: WireEvent,
+    cursor?: string,
+    /** It has an ask that could not be read. */
+    askLost = false,
+  ) {
     const target: BridgeTarget = {
       chat: e.chat,
       ...(e.thread === undefined ? {} : { thread: e.thread }),
@@ -159,6 +260,11 @@ export async function protocolBridge(
         return port.read(target, e.id, who(e.by).id);
       case "status":
         return port.status(target, e.state);
+      case "activity": {
+        if (!about.can.activity) return;
+        const { type: _, by, ...rest } = e;
+        return does({ ...rest, by: who(by) });
+      }
       default: {
         // Not theirs to say, change or take back.
         if (e.id.startsWith(OURS)) return;
@@ -173,7 +279,14 @@ export async function protocolBridge(
         // Written there, but not later than now: their clock is not ours.
         if (!Number.isNaN(at))
           input.at = new Date(Math.min(at, Date.now())).toISOString();
-        if (e.type !== "retract") input.body = bodyOf(e);
+        if (e.type !== "retract")
+          input.body = bodyOf(
+            e.ask?.who
+              ? { ...e, ask: { ...e.ask, who: e.ask.who.map(memberId) } }
+              : e,
+          );
+        // What the ask was is not what it is now, and that is not known.
+        if (e.type === "edit" && askLost) input.body.data ??= {};
         if (e.type !== "message") input.target = e.id;
         else if (e.replyTo !== undefined) input.replyTo = e.replyTo;
         await port.ingest(input);
@@ -184,20 +297,42 @@ export async function protocolBridge(
   async function onFrame(port: BridgePort, f: Frame) {
     if (f.data !== undefined) {
       let e: WireEvent | null = null;
+      let askLost = false;
       try {
-        e = readEvent(JSON.parse(f.data));
+        const said = JSON.parse(f.data);
+        e = readEvent(said);
+        askLost =
+          (e?.type === "message" || e?.type === "edit") &&
+          (said.ask ?? undefined) !== undefined &&
+          e.ask === undefined;
+        if (askLost)
+          options.onError?.(new WireError("an ask that cannot be read here"));
       } catch (error) {
         // Asked for again it would be the same: pass over it.
         options.onError?.(error as WireError);
       }
-      if (e) await take(port, e, f.id);
+      if (e) await take(port, e, f.id, askLost);
     }
     if (f.id !== undefined) await port.kv.set(PLACE, f.id);
   }
 
-  const bridge: Bridge = {
+  /** The id is ours to choose; another would let the other side answer for it. */
+  function kept(answer: unknown, id: string) {
+    if (fields(answer, "answer").externalId !== id)
+      throw new BridgeError("the other side keeps other ids than ours", {
+        retryable: false,
+      });
+    return { externalId: id };
+  }
+
+  const bridge: ProtocolBridge = {
     id: options.id,
     limits: about.limits,
+    activity: () => structuredClone([...doing.values()]),
+    on(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
     async send(target, part, { key }) {
       const id = `${OURS}${key}`;
       const body: WireSend = {
@@ -210,14 +345,15 @@ export async function protocolBridge(
         ...(part.actions?.length ? { actions: part.actions } : {}),
         ...(part.replyTo === undefined ? {} : { replyTo: part.replyTo }),
       };
-      const said = fields(await call("POST", "/messages", body), "answer");
-      if (said.externalId !== id)
-        throw new BridgeError("the other side keeps other ids than ours", {
-          retryable: false,
-        });
-      return { externalId: id };
+      return kept(await call("POST", "/messages", body), id);
     },
   };
+  if (about.can.asks)
+    bridge.answer = async (target, ask, option, { key }) => {
+      const id = `${OURS}${key}`;
+      const body: WireAnswer = { ...target, key: id, option };
+      return kept(await call("POST", `${messagePath(ask)}/answer`, body), id);
+    };
   if (about.can.edit)
     bridge.edit = async (target, ids, parts) => {
       const last = ids.length - 1;
@@ -312,6 +448,9 @@ export async function protocolBridge(
         clearTimeout(timer);
         signal.removeEventListener("abort", stop);
         stop();
+        // What it was doing is not known any more.
+        for (const { chat, thread, by } of [...doing.values()])
+          does({ chat, ...(thread === undefined ? {} : { thread }), by });
       }
     };
   return bridge;

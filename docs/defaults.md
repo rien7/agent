@@ -14,6 +14,7 @@ Every value a package uses when an option is not given, by package. Each package
 | `everyMs` | `5_000` | How often an event stream looks for entries without being told (other processes). |
 | `page` | `100` | Entries read from the record at a time. |
 | `readScan` | `50` | Entries looked back through for the last one the peer knows, for a read receipt. |
+| `messages` | `50` | Entries looked through, of what is unread and of what the turn was given, for the peer's messages in an activity. |
 
 ### `protocolClient`: `protocolBridge` (`ProtocolBridgeOptions`).
 
@@ -21,6 +22,9 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `timeoutMs` | `30_000` | A request (not the event stream) taking longer fails, and may be retried. |
 | `silenceMs` | `30_000` | An event stream silent this long is taken for dead: longer than a server's heartbeat. |
+| `activityChats` | `500` | Most chats the other side's activity is kept of; of more it is not taken. |
+| `activityAgents` | `32` | Most agents of the other side whose activity is kept in one chat; of more it is not taken. |
+| `activityItems` | `100` | Most items of each list in an activity; the rest is cut (of messages, the oldest). |
 
 ### `messenger`: What `telegramBridge` and `wechatBridge` have in common.
 

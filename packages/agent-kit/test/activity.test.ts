@@ -204,6 +204,7 @@ describe("activity: tool calls", () => {
       tool: "fetch",
       title: "Fetch a page",
       origin: "kit",
+      stream: "chat",
       startedAt: expect.any(Number),
     });
     g.open();

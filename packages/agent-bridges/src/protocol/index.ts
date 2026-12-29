@@ -5,13 +5,23 @@
  * over an inbox. `wire.ts` says what goes over the wire.
  */
 export { bridgesDefaults } from "../defaults.ts";
+export type {
+  ActivityPart,
+  ActivityShare,
+  ActivitySource,
+  SourceActivity,
+} from "./activity.ts";
 export * from "./client.ts";
 export * from "./server.ts";
 export type {
   WireAbout,
+  WireAnswer,
+  WireAsk,
   WireAuthor,
+  WireDoing,
   WireEdit,
   WireEvent,
+  WireMessageState,
   WireOpen,
   WireSend,
 } from "./wire.ts";

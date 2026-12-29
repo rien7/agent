@@ -259,12 +259,26 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
   const newId =
     options.id ?? (() => `ask-${Date.now().toString(36)}${(++n).toString(36)}`);
   /** Who acts on a decision as it arrives: runtime requests, and held calls inside `waitMs`. */
-  const live = new Map<string, (d: Answered) => Promise<void>>();
+  const live = new Map<
+    string,
+    (d: Answered, stream: string) => Promise<void>
+  >();
   /** Who stops the requester of a held call, while this process remembers it. */
   const stoppers = new Map<string, (by: string) => Promise<void>>();
 
   const grantKey = (principal: string, what: string) =>
     `always|${principal}|${what}`;
+  /**
+   * The lasting grant an "always" gives, when a person gave it. From anyone
+   * else a host lets answer (`who`), it allows this once: what widens needs
+   * a person, whichever way the answer came.
+   */
+  async function grantLasting(key: string, d: Answered, stream: string) {
+    if (d.choice !== LASTING) return;
+    const [e] = await inbox.history(stream, { after: d.seq - 1, limit: 1 });
+    if (e?.seq === d.seq && e.author.kind === "person")
+      await store.put(key, true);
+  }
   // One run on the answer is run for the agent that made it, so it is that agent's alone.
   const heldKey = (r: ToolRequest) =>
     `held|${r.principal ?? r.agent}|${r.tool.name}|${hash(stable(r.call.input))}${r.apply ? `|${r.agent}` : ""}`;
@@ -425,14 +439,16 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
   async function settleTool(
     r: ToolRequest,
     d: Answered,
+    stream: string,
   ): Promise<"allow" | "deny"> {
     await forget(r);
     if (refused(d)) return "deny";
     covered.add(r.call);
-    if (d.choice === LASTING && !r.everyTime)
-      await store.put(
+    if (!r.everyTime)
+      await grantLasting(
         grantKey(r.principal ?? r.agent, `tool:${r.tool.name}`),
-        true,
+        d,
+        stream,
       );
     return "allow";
   }
@@ -593,7 +609,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
         left.push(key);
         if (!began) next = Math.min(next ?? Infinity, h.apply.at + applyMs);
         if (d?.state !== "answered" || !run) continue;
-        if (d.choice === LASTING && grant) await store.put(grant, true);
+        if (grant) await grantLasting(grant, d, h.stream);
         busy.add(id);
         void applyNow(run, agent, key, h.apply, s.ask, h.stream);
       }
@@ -705,7 +721,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
         return { pending: text.applying(r.tool.name) };
       }
       if (d?.state === "answered" && now() - Date.parse(d.at) <= onceMs)
-        return settleTool(r, d);
+        return settleTool(r, d, h.stream);
       // Closed, gone or stale: ask again.
       await forget(r);
     }
@@ -730,7 +746,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
       if (waitMs > 0) {
         const d = await within(p.ask.id, waitMs, r.signal);
         if (d) {
-          const decided = await settleTool(r, d);
+          const decided = await settleTool(r, d, p.stream);
           if (d.choice === "stop") await stopFor(p.ask, d, r.stop);
           return decided;
         }
@@ -790,9 +806,8 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     if (await store.get(grantKey(principal, what))) return "allow" as const;
     // Waited on from before it is posted, so the start-up sweep leaves it.
     const id = newId();
-    live.set(id, async (d) => {
-      if (d.choice === LASTING)
-        await store.put(grantKey(principal, what), true);
+    live.set(id, async (d, stream) => {
+      await grantLasting(grantKey(principal, what), d, stream);
       await r.answer(refused(d) ? "deny" : "allow");
       if (d.choice === "stop" && p) await stopFor(p.ask, d, r.stop);
     });
@@ -873,7 +888,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     live.delete(s.ask.id);
     const stop = stoppers.get(s.ask.id);
     stoppers.delete(s.ask.id);
-    await act?.(d);
+    await act?.(d, stream);
     if (s.ask.kind !== "tool") {
       if (d.choice !== "stop")
         await tellHome(s.ask, text.replied(label), false);
