@@ -1138,6 +1138,8 @@ export interface Agent {
   activity(): Activity;
   /** How each of its bridges with an inbound side stands with its platform: connecting, connected, down since when and why (`bridge` events tell each change). Not started, or closed: none. */
   links(): BridgeLink[];
+  /** Try a bridge that is `down` again now, instead of at its `retryAt`. False: nothing was waiting. */
+  retryBridge(bridge: string): boolean;
   /** Its plugins and how each of their parts stands (`plugin` events tell each change). */
   plugins(): PluginStatus[];
   /**
@@ -1480,6 +1482,7 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
       await a.close();
     },
     links: () => (closed ? [] : (bridging?.links() ?? [])),
+    retryBridge: (bridge) => !closed && (bridging?.retry(bridge) ?? false),
     plugins: () => a.plugins(),
     skills: () => a.skills(),
     reconnect: async (part, { agent } = {}) =>

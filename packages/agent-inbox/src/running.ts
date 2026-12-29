@@ -59,6 +59,8 @@ export interface RunBridgesOptions extends PortHooks {
 export interface RunningBridges {
   /** How each bridge with `connect` stands. Closed: none. */
   links(): BridgeLink[];
+  /** Try one that is `down` again now, instead of at its `retryAt`. False: nothing was waiting. */
+  retry(bridge: string): boolean;
   /** Disconnect them all; resolves once they stopped, or after `closeMs`. */
   close(): Promise<void>;
 }
@@ -79,6 +81,8 @@ export function runBridges(options: RunBridgesOptions): RunningBridges {
     }
   };
 
+  /** Ends the wait of a bridge before it is connected again. */
+  const waiting = new Map<string, () => void>();
   const links = new Map<string, BridgeLink>();
   /** `fresh`: only what is said now counts, not what it failed with before. */
   const link = (
@@ -190,13 +194,21 @@ export function runBridges(options: RunBridgesOptions): RunningBridges {
         },
         true,
       );
-      await pause(ms, signal);
+      const sooner = new AbortController();
+      waiting.set(bridge.id, () => sooner.abort());
+      await pause(ms, AbortSignal.any([signal, sooner.signal]));
+      waiting.delete(bridge.id);
     }
   }
 
   const running = bridges.filter((b) => b.connect).map(run);
   return {
     links: () => [...links.values()].map((l) => ({ ...l })),
+    retry(bridge) {
+      const go = waiting.get(bridge);
+      go?.();
+      return go !== undefined;
+    },
     async close() {
       ctrl.abort();
       links.clear();

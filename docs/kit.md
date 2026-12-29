@@ -241,7 +241,7 @@ createAgent({
 **Bridges** (`createAgent({ bridges, bridging?, writesTo? })`): how it is connected.
 
 - While the agent runs, each bridge with `connect` is kept connected (`runBridges` of `@rien7/agent/inbox/bridges`), with its place in the kit's store under `kv/<agent>/bridge/<id>/`. `bridging` is `{ reconnectMs?, closeMs?, onError? }`.
-- `agent.links()` says how each of them stands: `connecting`, `connected`, `down` (since when, why, and when it is tried again), or `idle` without an account (`inbox.md`, `runBridges`). Each change is a `bridge` event of `agent.on`: `{ kind: "bridge", link }`.
+- `agent.links()` says how each of them stands: `connecting`, `connected`, `down` (since when, why, and when it is tried again), or `idle` without an account (`inbox.md`, `runBridges`). Each change is a `bridge` event of `agent.on`: `{ kind: "bridge", link }`. `agent.retryBridge(id)` tries one that is `down` again at once.
 - `agent.sync({ limit? })` sends what is due through them, and tells the other sides what the agent read (`Bridge.read`). When is the host's choice: after a turn, or on a timer.
 - **Typing.** While a turn about a bound stream runs, the kit has its bridges show that a reply is being written (`Bridge.typing`), again before each showing goes away (at 0.8 of `Bridge.typingMs`; 5 s for a bridge that does not say). It is a courtesy: nothing waits for it, and one that fails changes nothing. It is not shown where `writesTo` does not let the agent write, nor while the turn waits for a person's answer (nothing is being written then; a request from between turns does not count). It ends when the turn ends or is being stopped. A `writesTo` of the host's own is therefore also asked once per turn, for the stream's bindings.
 - What comes in is asked of the plugins' `identify` and `route` first, then of the inbox's own. A stranger's new chat therefore goes to the host's `route`, and is passed over without one.
@@ -356,18 +356,19 @@ INSTRUCTIONS.md
 
 ## Persistence
 
-What must outlive the process is the inbox (its own SQLite or Postgres store) and one key-value table beside it: `createAgent({ store })` with `sqliteKv({ db })` or `pgKv({ client })` (`memoryKv()` by default). The kit splits it by key prefix (`prefixKv`):
+What must outlive the process is the inbox (its own SQLite or Postgres store) and one key-value table beside it: `createAgent({ store })` with `sqliteKv({ db })` or `pgKv({ client })` (`memoryKv()` by default). The kit splits it by key prefix (`prefixKv`). Every key, who writes it and what a restart does to work under way is in `stores.md`:
 
 | Prefix | What | Lost, it would mean |
 | --- | --- | --- |
-| `run/<agent>` | the turn in flight and the wake counts | a message already marked read never answered |
+| `run/<agent>` | the turn in flight, the one due next, the wake counts, background work that ran or is owed a turn | a message already marked read never answered |
 | `ctx/<conversation>/` | the context: sessions, compaction, blocks sent once, turn records | the summaries and hand-over gone; the context rebuilt from scratch |
 | `kv/<agent>/<plugin>/…` | plugins' storage: reminders, jobs, contacts and their budgets | reminders never fire; an agent waits for a job forever |
+| `kv/<agent>/receipts/turn` | what the turn wrote | a turn sent again does its writes twice |
 | `kv/<agent>/bridge/<id>/…` | a bridge's own place in its outside platform | it reads back further than needed (each message is still taken once), or misses what came while down |
 
 Pass `inboxApprove` a part of it too (`prefixKv(store, "approvals/")`) for lasting grants and for the calls to run on their answer. It reads replies through an inbox consumer (`approvals/<member>`, decision 12 in `inbox.md`), so an answer given while no process ran is acted on at the next start, before the asks still open are closed. Hosts that run several processes on one record create the inbox with `pollMs`, so runs and crews hear entries the other processes wrote. Spawned agents (workers) share the store under their own ids.
 
-Not kept, since it ends with the process: the runtime's session, a runtime's wait for an approval, timers, inbox listeners. A restart recovers from the record: the run resends an interrupted turn (`recover`), the context sends its blocks again to a new session, jobs left running are written as interrupted, and `inboxApprove` closes the runtime asks an earlier process left open (`ready`).
+Not kept, since it ends with the process: a runtime's wait for an approval, timers, inbox listeners. A restart recovers from the record: the run resends an interrupted turn (`recover`), the context resumes its session where the runtime still has it and otherwise sends its blocks again to a new one, jobs left running are written as interrupted, and `inboxApprove` closes the runtime asks an earlier process left open (`ready`).
 
 **What is kept, and how it changes.** Each thing that is one of several has a key of its own, so writers of different ones never meet, and what several change is changed with `update`:
 
@@ -520,7 +521,7 @@ const agent = await createAgent({
 })
 agent.start() / close() / call(name, input) / tools() / answer(id, decision) / run / engine
 agent.activity() / on(listener)   // what it is doing now, and every change ("Activity")
-agent.links()                     // how its bridges stand with their platforms ("Bridges, contacts and other agents")
+agent.links() / retryBridge(id)   // how its bridges stand with their platforms ("Bridges, contacts and other agents")
 agent.plugins()                   // its plugins and how their parts stand ("External plugins", plugins.md)
 agent.skills()                    // its skills: who gave each, who may use it, what it takes ("Instructions and skills")
 agent.reconnect({ plugin, id })   // connect to a `reconnectable` part now: "ready" | "failed" | "not_found"
