@@ -92,7 +92,7 @@ Entries not addressed to the agent (outside events, a group's other talk) can be
 `@rien7/agent/run/crew`: a lead agent hands work to workers that run on their own, so it keeps talking while they work. It is built from the inbox and runs; it stores nothing else.
 
 - **A task is a stream** (`kind: "task"`): the lead, its worker, and the crew (a `system` member). Nobody else is in it, so a worker reaches people only through the lead. The lead's messages there are the worker's instructions.
-- **A worker is another agent** with its own run, in chat mode on the task stream: the brief and later instructions are its turns' text, steered in while it works. The host starts it: `start({ task, conversation, policy, observe }) → { stop, close }`, resolved once it runs. The crew says when, and gives the worker its report reminder (`policy`, first among its turn policies) and what it watches (`observe`, every event of the worker's run); it never runs the worker itself. The kit builds a full agent (`createAgent`); without the kit, `startWorkerRun(request, { inbox, engine, driver, source?, store?, run? })` runs a bare one. Its context conversation is `task:<id>`. `workerSource()` tells it its task and how to report (stable).
+- **A worker is another agent** with its own run, in chat mode on the task stream: the brief and later instructions are its turns' text, steered in while it works. The host starts it: `start({ task, conversation, policy, observe }) → { stop, close(options?) }`, resolved once it runs. The crew says when, and gives the worker its report reminder (`policy`, first among its turn policies) and what it watches (`observe`, every event of the worker's run); it never runs the worker itself. The kit builds a full agent (`createAgent`); without the kit, `startWorkerRun(request, { inbox, engine, driver, source?, store?, run? })` runs a bare one. Its context conversation is `task:<id>`. `workerSource()` tells it its task and how to report (stable).
 - **Its lead is an agent, and not optional to answer.** What waits on a worker wakes it as a person's message would (`workerClassify`), and it is not told that a reply is optional (`workerText`).
 - **One level.** Workers do not start workers: only the lead has the task tools.
 - **Origin.** `task_start` records the stream the lead started the task from (`Task.origin`, in the brief's data). People are asked there on the worker's behalf.
@@ -116,7 +116,7 @@ Entries not addressed to the agent (outside events, a group's other talk) can be
   - the entry keeps `data.quoted: { stream, seqs }`. `crew.create({ …, quote })` and `crew.send(task, text, quote)` do the same for a host, which names the entries itself.
 - **Lifecycle:**
   - At most `max` workers (default 3) run at once; the rest queue.
-  - Done, failed and stopped tasks release their worker.
+  - Done, failed and stopped tasks release their worker, for good (`close({ forget: true })`): the turn it was in and what it still had to come (a resend, a follow-up, one a restart brought back) leave its run's record, so none of it is sent when the task is reopened. A worker of a host's own passes the option on to its run's `close`. Closing the crew does not forget: its workers go on at the next start.
   - A worker whose turn ends without a report is reminded once; if it still has not reported, or its turn failed for good, the crew fails the task (an event by `crew`).
   - Not while it waits on a person: an entry with `taskWaiting(id)` as its data in the task stream makes the task `waiting` (no reminder, no failure, `[waiting, …]` in the lead's list) until one with `taskResumed(id)` arrives there. Whoever asks for the worker writes them (the kit's approvals do); the crew only reads them.
   - Stopped from elsewhere: an entry with `taskStopped(by?)` as its data (`task: "cancelled"`) stops the task, whoever writes it except the lead. Its worker is stopped and the timeline shows `stopped` by `by`. A person's "deny and stop" on a worker's approval writes one, and so can a UI. It wakes the lead, as every stop that is not its own does.
@@ -146,7 +146,7 @@ const run = createRun({
   wake?, policies?, store?, text?, words?, chat?, image?, onApproval?,
   watchdogMs?, noticeMs?, graceMs?, tickMs?, recoverAttempts?, now?, id?,
 })
-run.start() / stop() / close() / poke()
+run.start() / stop() / close({ forget? }) / poke()   // forget: no turn of it comes again at the next start
 run.scope()        // for toHostTools(tools, { scope: () => run.scope() })
 run.focus()        // for inboxSource({ focus: () => run.focus() })
 run.background(name, task) / current() / activity() / on(listener)

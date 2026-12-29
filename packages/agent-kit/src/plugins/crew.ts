@@ -9,10 +9,11 @@
  */
 
 import type { Trace, TraceAction, TraceNote } from "@rien7/agent-context/core";
-import type { Member } from "@rien7/agent-inbox";
+import type { InboxItem, Member } from "@rien7/agent-inbox";
 import {
   type RunOptions,
   retryTransient,
+  runDefaults,
   type WakePolicy,
 } from "@rien7/agent-run";
 import {
@@ -23,6 +24,7 @@ import {
   createCrew,
   crewToolNames,
   type Report,
+  TASK_KIND,
   type Task,
   taskClassify,
   taskResumed,
@@ -305,9 +307,9 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
           ctx.telemetry.point("worker", { ...facts, state: "started" });
           return {
             stop: () => w.run.stop(),
-            close: async () => {
+            close: async (o) => {
               workers.delete(task.id);
-              await w.close();
+              await w.close(o);
               ctx.telemetry.point("worker", { ...facts, state: "closed" });
             },
           };
@@ -352,6 +354,13 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
         if (e.kind === "task") tell(e.task);
       });
       const wakes = taskClassify(() => "never", options.wakeOn);
+      const wakeOn = new Set<unknown>(
+        options.wakeOn ?? runDefaults.taskClassify.on,
+      );
+      /** By task, the last entry that wakes the lead: a note written after it (a held call that ended with the task, say) does not hide it. */
+      const news = new Map<string, number>();
+      const isNews = (item: InboxItem) =>
+        item.seen < (news.get(item.stream) ?? 0);
       return {
         ...(options.instructions === false
           ? {}
@@ -379,7 +388,26 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
             }),
           },
         ],
-        classify: (item) => (wakes(item) === "person" ? "person" : undefined),
+        observe: {
+          inbox: (e) => {
+            if (e.kind === "seen") {
+              if (
+                e.reader === ctx.agent &&
+                e.seen >= (news.get(e.stream) ?? Infinity)
+              )
+                news.delete(e.stream);
+            } else if (
+              e.kind === "appended" &&
+              e.stream.kind === TASK_KIND &&
+              e.entry.author.id !== ctx.agent &&
+              e.stream.members.some((m) => m.id === ctx.agent) &&
+              wakeOn.has(e.entry.body.data?.task)
+            )
+              news.set(e.stream.id, e.entry.seq);
+          },
+        },
+        classify: (item) =>
+          isNews(item) || wakes(item) === "person" ? "person" : undefined,
         async start() {
           await c.start();
           // Those from before a restart that still queue.

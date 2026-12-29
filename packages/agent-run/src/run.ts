@@ -434,8 +434,11 @@ export interface Run {
   start(): Promise<void>;
   /** Stop the running turn. */
   stop(): Promise<void>;
-  /** Stop everything and detach. */
-  close(): Promise<void>;
+  /**
+   * Stop everything and detach. The record keeps the turn in flight and what
+   * comes next, for the next start; `forget`: neither, what it did is over.
+   */
+  close(options?: { forget?: boolean }): Promise<void>;
   /** The tools' scope while a turn runs; null between turns. `read`: the entries the turn was given (`Turn.read`). */
   scope(): RunScope | null;
   /** The streams the current turn is about (for the inbox source's `focus`). */
@@ -622,10 +625,12 @@ export function createRun(options: RunOptions): Run {
   // The runtime's background work, and what ended since the last turn began.
   const tasks: NonNullable<RunRecord["tasks"]> = {};
   let owed: RunRecord["owed"];
+  /** Closed for good: whatever is still being settled, no turn comes again. */
+  let forgotten = false;
   const record = (): RunRecord => ({
     // One the runtime began meanwhile is dropped by a restart anyway.
-    turn: unsettled ?? turn,
-    ...(kept ? { next: kept } : {}),
+    turn: forgotten ? null : (unsettled ?? turn),
+    ...(kept && !forgotten ? { next: kept } : {}),
     wake,
     ...(Object.keys(tasks).length > 0 ? { tasks } : {}),
     ...(owed ? { owed } : {}),
@@ -1521,13 +1526,15 @@ export function createRun(options: RunOptions): Run {
       if (turn) await halt();
     },
 
-    async close() {
+    async close({ forget = false } = {}) {
       closed = true;
+      forgotten ||= forget;
       for (const k of Object.keys(timers) as (keyof typeof timers)[]) clear(k);
       for (const off of offs.splice(0)) off();
       bg?.ctrl.abort();
       screening?.abort();
       if (turn) await driver.abort().catch(report);
+      if (forget && started) await save().catch(report);
     },
 
     scope() {

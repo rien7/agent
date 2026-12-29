@@ -935,7 +935,8 @@ export interface Agent {
   /** Send what is due through its bridges, and tell them what it read (`inbox.sync`, with itself as `reader`): the host's to call, after a turn or as often as it likes. */
   sync(options?: { limit?: number }): Promise<SyncResult>;
   start(): Promise<void>;
-  close(): Promise<void>;
+  /** `forget`: what it was at is over, so no turn of it comes again at the next start (`Run.close`). */
+  close(options?: { forget?: boolean }): Promise<void>;
   /** What it is doing now, the agents it spawned included. Closed: nothing. */
   activity(): Activity;
   /**
@@ -1178,14 +1179,14 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
     },
     sync: (options) => o.inbox.sync(bridges, { ...options, reader: o.id }),
     answer,
-    async close() {
+    async close(options) {
       closed = true;
       untype();
       await bridging?.close();
       unobserve();
       offDriver();
       for (const id of [...open.keys()]) settle(id);
-      await theRun.close();
+      await theRun.close(options);
       await a.close();
     },
     activity: () => ({

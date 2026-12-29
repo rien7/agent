@@ -185,8 +185,12 @@ export interface WorkerRequest {
 export interface WorkerHandle {
   /** Stop its running turn. */
   stop(): Promise<void>;
-  /** Release it (its run, its runtime session). */
-  close(): Promise<void>;
+  /**
+   * Release it (its run, its runtime session). `forget`: its task is over, so
+   * no turn of it may come again, not when the task is reopened either
+   * (`Run.close`); without it, it goes on at the next start.
+   */
+  close(options?: { forget?: boolean }): Promise<void>;
 }
 
 export interface CrewOptions {
@@ -639,9 +643,9 @@ export function createCrew(options: CrewOptions): Crew {
     pending.catch(() => undefined);
     live.set(id, {
       stop: async () => (await pending).stop(),
-      close: async () => {
+      close: async (o) => {
         off();
-        await (await pending).close();
+        await (await pending).close(o);
       },
     });
     try {
@@ -693,7 +697,7 @@ export function createCrew(options: CrewOptions): Crew {
     retiring.add(id);
     try {
       live.delete(id);
-      await w.close().catch((e) => report(id, e));
+      await w.close({ forget: true }).catch((e) => report(id, e));
     } finally {
       retiring.delete(id);
     }
@@ -1290,9 +1294,9 @@ export async function startWorkerRun(
   return {
     run,
     stop: () => run.stop(),
-    close: async () => {
+    close: async (o) => {
       off();
-      await run.close();
+      await run.close(o);
     },
   };
 }

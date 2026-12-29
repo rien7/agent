@@ -92,8 +92,8 @@ function rig(
       run = h.run;
       return {
         stop: h.stop,
-        close: async () => {
-          await h.close();
+        close: async (o) => {
+          await h.close(o);
           w.closed = true;
         },
       };
@@ -435,6 +435,64 @@ describe("crew", () => {
     ]);
     expect(store.record?.next?.turn).toMatchObject({ attempt: 2 });
     await second.crew.close();
+  });
+
+  test("cancelled with a resend a restart brought back: it never goes, not when the task is reopened either", async () => {
+    const inbox = createInbox({ store: createMemoryStore() });
+    const store = memoryRunStore();
+    const first = rig({ inbox, store });
+    await first.crew.start();
+    const t = await first.crew.create({ title: "x", brief: "do x" });
+    const w = first.workers.get(t.id) as Worker;
+    await until(
+      async () => (await inbox.cursor(t.worker, t.id)).seen > 0,
+      "x runs",
+    );
+    w.driver.emit({
+      kind: "turn_ended",
+      outcome: "failed",
+      failure: "overloaded",
+    });
+    await until(() => store.record?.turn === null, "its end kept");
+    await first.crew.close();
+    // A restart keeps it. Due soon.
+    const next = store.record?.next;
+    if (!next) throw new Error("nothing to come");
+    next.at = Date.now() + 60;
+
+    const second = rig({ inbox, store });
+    await second.crew.start();
+    await second.crew.stop(t.id, "moot", { by: "p" });
+    await sleep(120);
+    expect(second.workers.get(t.id)?.sends).toEqual([]);
+    expect(store.record).toMatchObject({ turn: null });
+    expect(store.record).not.toHaveProperty("next");
+    // Reopened, it works on what it is told now.
+    await second.crew.send(t.id, "do y");
+    const again = second.workers.get(t.id) as Worker;
+    await until(() => again.sends.length > 0, "the new turn");
+    expect(again.sends[0]).toContain("do y");
+    await sleep(60);
+    expect(again.sends).toHaveLength(1);
+    await second.crew.close();
+  });
+
+  test("cancelled in the middle of a turn, that turn is not sent again when the task is reopened", async () => {
+    const store = memoryRunStore();
+    const r = rig({ store });
+    await r.crew.start();
+    const t = await r.crew.create({ title: "x", brief: "do x" });
+    await until(
+      async () => (await r.inbox.cursor(t.worker, t.id)).seen > 0,
+      "x runs",
+    );
+    await r.crew.stop(t.id, "moot", { by: "p" });
+    await r.crew.send(t.id, "do y");
+    const again = r.workers.get(t.id) as Worker;
+    await until(() => again.sends.length > 0, "the new turn");
+    expect(again.sends[0]).toContain("do y");
+    expect(store.record?.turn?.attempt).toBe(1);
+    await r.crew.close();
   });
 
   test("after a restart a task still waiting stays waiting until every ask it waits on is over", async () => {

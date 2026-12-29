@@ -6,14 +6,25 @@ import {
   type Stream,
 } from "@rien7/agent-inbox";
 import { createTelemetry, memorySink } from "@rien7/agent-telemetry";
-import { ok, s, type ToolResult } from "@rien7/agent-tools";
+import {
+  type Leeway,
+  ok,
+  s,
+  type Tool,
+  type ToolResult,
+} from "@rien7/agent-tools";
 import {
   type AgentEvent,
   type AgentOptions,
   type AgentPlugin,
+  type ApplyHeld,
+  type ApprovalRequest,
   asyncTool,
   type CancelWork,
   createAgent,
+  memoryKv,
+  type ToolSet,
+  type TurnScope,
   type WorkFacts,
 } from "../src/index.ts";
 import { crew } from "../src/plugins/crew.ts";
@@ -132,20 +143,33 @@ async function rig(
 /** A tool `render` whose job does what `run` does. */
 const jobs = (
   run: (signal: AbortSignal) => Promise<ToolResult>,
+  leeway?: Leeway,
 ): AgentPlugin => ({
   name: "jobs",
   setup: (ctx) => {
     let n = 0;
+    const only = (set: ToolSet<TurnScope>): ToolSet<TurnScope> =>
+      leeway
+        ? {
+            ...set,
+            tools: (set.tools as Tool<TurnScope>[]).map((t) => ({
+              ...t,
+              leeway,
+            })),
+          }
+        : set;
     return {
       tools: [
-        asyncTool(ctx, {
-          name: "render",
-          description: "Render a long report.",
-          input: s.object({}),
-          effect: "read",
-          id: () => `j${++n}`,
-          run: (_, job) => run(job.signal),
-        }),
+        only(
+          asyncTool(ctx, {
+            name: "render",
+            description: "Render a long report.",
+            input: s.object({}),
+            effect: "read",
+            id: () => `j${++n}`,
+            run: (_, job) => run(job.signal),
+          }),
+        ),
       ],
     };
   },
@@ -423,6 +447,38 @@ describe("cancel: a crew's task", () => {
     await r.agent.close();
   });
 
+  test("a resend its worker had to come goes with it, also when it is reopened", async () => {
+    const plugin = team({
+      run: {
+        ...fast.run,
+        wake: fast.wake,
+        policies: [
+          (end) =>
+            end.outcome === "failed" ? { resend: true, delayMs: 80 } : null,
+        ],
+      },
+    });
+    const r = await rig({ store: memoryKv(), plugins: [plugin] });
+    const t = await plugin.crew().create({ title: "one", brief: "do x" });
+    const worker = () => r.runtime.conversations.get(`task:${t.id}`);
+    const now = () => r.agent.activity().workers[0];
+    await until(() => now()?.turn?.state === "active", "its turn");
+    worker()?.driver.emit({ kind: "turn_ended", outcome: "failed" });
+    await until(() => now()?.next?.reason !== undefined, "a resend to come");
+    const old = worker();
+    expect(
+      await r.agent.cancel({ plugin: "crew", id: t.id }, { by: "p" }),
+    ).toBe("cancelled");
+    await plugin.crew().send(t.id, "do y");
+    await until(() => now()?.turn?.state === "active", "reopened");
+    expect(now()?.turn).toMatchObject({ attempt: 1, reason: "person" });
+    await new Promise((x) => setTimeout(x, 120));
+    expect(old?.sent()).toHaveLength(1);
+    expect(worker()?.sent()).toHaveLength(1);
+    expect(worker()?.sent()[0]).toContain("do y");
+    await r.agent.close();
+  });
+
   test("a worker's own work, under its agent's id", async () => {
     const plugin = team({
       worker: {
@@ -513,6 +569,64 @@ describe("cancel: the rest", () => {
         attrs: expect.objectContaining({ state: "cancelled", by: "p" }),
       }),
     );
+  });
+
+  test("no policy sees it, the widening hold neither; a job held first is no job until it is allowed", async () => {
+    const asked: ApprovalRequest[] = [];
+    const seen: string[] = [];
+    const approvals = {} as { run?: () => Promise<void> };
+    const r = await rig({
+      calls: {
+        policies: [
+          {
+            id: "see",
+            before: async (c) => {
+              seen.push(c.tool);
+              return { allow: true };
+            },
+          },
+        ],
+        widening: { apply: "on_answer" },
+      },
+      approve: Object.assign(
+        async (q: ApprovalRequest) => {
+          asked.push(q);
+          return "pending" as const;
+        },
+        {
+          applies: (_: string, run: ApplyHeld) => {
+            approvals.run = async () => {
+              const q = asked[0];
+              if (q?.kind !== "tool" || !q.apply) throw new Error("not held");
+              await run(q.apply, {
+                ask: "k1",
+                store: memoryKv(),
+                tell: async () => undefined,
+              });
+            };
+            return () => undefined;
+          },
+        },
+      ),
+      plugins: [jobs(untilAborted, "widens")],
+    });
+    const item = { plugin: "jobs", id: "j1" };
+    await r.turn();
+    const held = await r.agent.call("render", {});
+    expect(held.result).toMatchObject({ error: { code: "held" } });
+    expect(r.agent.activity().work).toEqual([]);
+    expect(await r.agent.cancel(item, { by: "p" })).toBe("not_found");
+    // Allowed: the call runs, and what it began is work like any other.
+    await approvals.run?.();
+    expect(r.agent.activity().work).toMatchObject([{ id: "j1" }]);
+    await r.agent.call("message_post", { text: "on it" });
+    await r.end();
+    const before = [...seen];
+    expect(await r.agent.cancel(item, { by: "p" })).toBe("cancelled");
+    expect((await r.written()).map((e) => e.data?.by)).toEqual(["p"]);
+    expect(asked).toHaveLength(1);
+    expect(seen).toEqual(before);
+    await r.agent.close();
   });
 
   test("a plugin's own work: only while it says how; one that fails to stop goes on", async () => {

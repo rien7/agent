@@ -18,7 +18,9 @@
  *   kept with its ask, and an allowing answer has the agent run it (`applies`)
  *   and be told the outcome. Answered while the agent was away, that happens
  *   when it starts. One not run within `applyMs` of being held expires: its
- *   ask is closed, and the agent told so.
+ *   ask is closed, and the agent told so. So does one whose requester was
+ *   stopped (a crew's task cancelled), by whoever: its stop mark in its own
+ *   stream says so.
  * - One answer covers the call: when several policies hold it, a person is
  *   asked once.
  * - "Deny and stop" refuses and stops the requester's work: asked elsewhere
@@ -88,6 +90,8 @@ export interface ApprovalText {
   applied(tool: string, outcome: string): string;
   /** Told to the requester in its own stream: the call was not run within `applyMs`, and will not be. */
   expired(tool: string): string;
+  /** Written in the requester's own stream: its work was stopped while the call was kept to be run on the answer. `began`: it was being run then. */
+  withdrawn(tool: string, began: boolean): string;
   /** Told to the requester in its own stream when it was asked elsewhere: its held call was answered. */
   answered(tool: string, decision: "allow" | "deny"): string;
   /** The ask's last line once answered. */
@@ -122,6 +126,10 @@ export const defaultApprovalText: ApprovalText = {
     `The held call to ${tool} was allowed and has been run. Its outcome: ${outcome}`,
   expired: (tool) =>
     `The held call to ${tool} expired: it was not run, and an answer to it no longer counts. Call it again if it is still wanted.`,
+  withdrawn: (tool, began) =>
+    began
+      ? `The held call to ${tool} was allowed, and was being run when the work it was for was stopped: it may have taken effect.`
+      : `The held call to ${tool} was not run, and will not be: the work it was for was stopped.`,
   answered: (tool, d) =>
     d === "allow"
       ? `The held call to ${tool} was allowed: call it again.`
@@ -174,6 +182,8 @@ interface Posted {
   ask: AskData;
   stream: string;
   seq: number;
+  /** Asked elsewhere: the note's seq in the requester's own stream. */
+  home?: number;
 }
 
 /** Which ask stands for a held call. */
@@ -188,6 +198,8 @@ interface HeldAsk {
     at: number;
     /** The lasting grant "always" gives; absent for `everyTime`. */
     grant?: string;
+    /** Asked elsewhere: where its own stream was then. A stop mark after it ends the call. */
+    home?: number;
   };
 }
 
@@ -357,8 +369,9 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
       mentions: [r.agent],
     });
     if (!e) return null;
-    if (away)
-      await postAs(
+    const note =
+      away &&
+      (await postAs(
         inbox,
         away,
         member,
@@ -368,8 +381,13 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
         },
         undefined,
         { kind: "event" },
-      );
-    return { ask: data, stream, seq: e.seq };
+      ));
+    return {
+      ask: data,
+      stream,
+      seq: e.seq,
+      ...(note ? { home: note.seq } : {}),
+    };
   }
 
   /** Show how the ask ended, on the ask itself (bridges edit it, buttons go). */
@@ -451,6 +469,46 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     timers.set(agent, timer);
   }
 
+  /** Whether the requester's work was stopped since the call was held, by its own stream: whoever stopped it, and also when it was taken up again since. */
+  async function stoppedSince(ask: AskData, since: number | undefined) {
+    const { stream, stopped } = ask.home ?? {};
+    if (!stream || !stopped || since === undefined) return false;
+    const is = (data: Record<string, unknown> | undefined) =>
+      Object.entries(stopped).every(
+        ([k, v]) => stable(data?.[k]) === stable(v),
+      );
+    for (let after = since; ; ) {
+      const page = await inbox.history(stream, { after, limit: 200 });
+      if (page.some((e) => is(e.data))) return true;
+      const last = page.at(-1);
+      if (!last || page.length < 200) return false;
+      after = last.seq;
+    }
+  }
+
+  /** It ends with the work it was for. The ask of one that was answered and began stays as it was answered. */
+  async function withdraw(
+    ask: AskData,
+    stream: string,
+    seq: number,
+    call: HeldCall,
+    began: boolean,
+  ) {
+    stoppers.delete(ask.id);
+    if (!began)
+      await mark(
+        { ask, stream, seq },
+        "closed",
+        text.closed,
+        `closed:${ask.id}`,
+      );
+    await tellCall(ask, stream, text.withdrawn(call.tool, began), {
+      withdrawn: ask.id,
+      tool: call.tool,
+      ...(began ? { began: true } : {}),
+    });
+  }
+
   /** Too late to run it. Each step is keyed, so one cut short is done again. */
   async function expire(
     ask: AskData,
@@ -517,6 +575,12 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
         }
         // One that began is not too late: its receipt says what became of it.
         const began = (await createReceipts(receiptsOf(id)).read()) !== null;
+        if (s && (await stoppedSince(s.ask, h.apply.home))) {
+          await withdraw(s.ask, h.stream, h.seq, h.apply.call, began);
+          await store.put(key, null);
+          if (began) await createReceipts(receiptsOf(id)).clear();
+          continue;
+        }
         if (s && overdue(h.apply) && !began) {
           await expire(s.ask, h.stream, h.seq, h.apply.call);
           await store.put(key, null);
@@ -569,9 +633,8 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
       // Not told: it stays, and its receipt says how far it came.
     } finally {
       busy.delete(id);
-      // The agent was started again while its last run was being cut off.
-      const now = appliers.get(agent);
-      if (now && now !== run) sweepSoon(agent);
+      // Its run was cut off: the agent was started again meanwhile, or its work was stopped.
+      if (appliers.get(agent) !== run) sweepSoon(agent);
     }
   }
 
@@ -591,7 +654,10 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
       limit: kitDefaults.asks.limit,
     });
     return recent.some(
-      (e) => e.data?.applied === ask.id || e.data?.expired === ask.id,
+      (e) =>
+        e.data?.applied === ask.id ||
+        e.data?.expired === ask.id ||
+        e.data?.withdrawn === ask.id,
     );
   }
 
@@ -692,6 +758,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
         ask: p.ask.id,
         call: apply,
         at: now(),
+        ...(p.home === undefined ? {} : { home: p.home }),
         ...(r.everyTime
           ? {}
           : { grant: grantKey(r.principal ?? r.agent, `tool:${r.tool.name}`) }),
@@ -833,8 +900,11 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
   });
   // Another process may be the one that consumes a reply to an agent of this one.
   const unhear = inbox.on((e) => {
-    if (e.kind === "appended" && isReply(e.entry))
-      for (const agent of appliers.keys()) sweepSoon(agent);
+    if (e.kind !== "appended") return;
+    if (isReply(e.entry)) for (const agent of appliers.keys()) sweepSoon(agent);
+    // It may be a stop: for those here with a call still to be run.
+    else if (e.entry.body.data)
+      for (const m of e.stream.members) if (timers.has(m.id)) sweepSoon(m.id);
   });
 
   // A runtime's wait does not survive its process: what an earlier one left open is closed.

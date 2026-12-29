@@ -352,9 +352,9 @@ export function watchParts(now: () => number): PartsWatch {
       tell({ kind: "opened" });
       return {
         ...agent,
-        async close() {
+        async close(options) {
           try {
-            await agent.close();
+            await agent.close(options);
           } finally {
             off();
             if (workers.delete(agent)) tell({ kind: "closed" });
