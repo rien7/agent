@@ -637,6 +637,8 @@ export function createRun(options: RunOptions): Run {
   const posted = new Set<string>();
   let posts: TurnEnd["posts"] = [];
   const notices = new Set<string>();
+  /** The turn that is being told of them. */
+  let telling: Turn | null = null;
   /** The chat's texts steered into this turn and the one before, by the id the driver was given. */
   const steers = new Map<
     string,
@@ -1438,9 +1440,22 @@ export function createRun(options: RunOptions): Run {
     };
   }
 
+  /** One at a time in a turn: what is being steered in is not marked read yet, and would be steered in again. */
   async function notify() {
     const t = turn;
-    if (!t || t.state !== "active") return;
+    if (!t || t.state !== "active" || telling === t) return;
+    telling = t;
+    try {
+      await tellNew(t);
+    } finally {
+      if (telling === t) telling = null;
+    }
+    // What came meanwhile.
+    if (turn === t && notices.size > 0 && !timers.notice)
+      arm("notice", noticeMs, () => void notify().catch(report));
+  }
+
+  async function tellNew(t: Turn) {
     const all = await inbox.list(reader);
     if (turn?.id !== t.id) return;
     // Parked streams wait for a later turn; they are not told in this one.

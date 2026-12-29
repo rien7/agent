@@ -270,6 +270,7 @@ function setup(
     store?: ReturnType<typeof memoryRunStore>;
     chat?: boolean;
     carry?: RunOptions["carry"];
+    watchdogMs?: number;
   } = {},
 ) {
   let n = 0;
@@ -324,7 +325,8 @@ function setup(
     store: opts.store ?? memoryRunStore(),
     wake: { quietMs: 15, maxWaitMs: 100 },
     noticeMs: 10,
-    watchdogMs: 80,
+    // Longer than any test: a machine that stalls is not a turn that does.
+    watchdogMs: opts.watchdogMs ?? 60_000,
     graceMs: 30,
     tickMs: 0,
     ...(opts.chat ? { chat: "s1" } : {}),
@@ -624,7 +626,9 @@ describe("run", () => {
   });
 
   test("the watchdog stops a quiet turn as stalled; an approval pauses it", async () => {
-    const { inbox, driver, run, say, ends, events } = setup();
+    const { inbox, driver, run, say, ends, events } = setup({
+      watchdogMs: 80,
+    });
     await inbox.saveStream(S1);
     await run.start();
     await say("hi");
@@ -924,6 +928,96 @@ describe("chat mode", () => {
     await until(() => sends.length === 4, "a fourth turn");
     expect(sends[3]?.text).toMatch(/\] 五\n/);
     expect(events.filter((e) => e.kind === "steer_dropped")).toHaveLength(3);
+    await run.close();
+  });
+
+  test("a text that comes while another is being steered in is steered in alone, after it", async () => {
+    const { inbox, driver, run, say, events } = setup({ chat: true });
+    const steer = driver.steer.bind(driver);
+    const open: (() => void)[] = [];
+    let calls = 0;
+    // The runtime takes its time.
+    driver.steer = async (...a) => {
+      calls++;
+      await new Promise<void>((r) => open.push(r));
+      return steer(...a);
+    };
+    await inbox.saveStream(S1);
+    await run.start();
+    await say("one");
+    await until(() => run.current()?.state === "active", "active");
+    await say("two");
+    await until(() => calls === 1, "steering");
+    await say("three");
+    await say("four");
+    // Well past `noticeMs`.
+    await sleep(60);
+    expect(calls).toBe(1);
+    open.shift()?.();
+    await until(() => calls === 2, "the next");
+    open.shift()?.();
+    await until(async () => (await inbox.cursor("a", "s1")).seen === 4, "read");
+    await sleep(40);
+    expect(calls).toBe(2);
+    expect(driver.steered[0]).toMatch(/\] two\n/);
+    expect(driver.steered[0]).not.toContain("three");
+    expect(driver.steered[1]).toMatch(/\] three\n.*\] four\n/s);
+    expect(driver.steered[1]).not.toContain("two");
+    expect(events.filter((e) => e.kind === "notice")).toMatchObject([
+      { steered: true, read: [{ stream: "s1", from: 2, to: 2 }] },
+      { steered: true, read: [{ stream: "s1", from: 3, to: 4 }] },
+    ]);
+    await run.close();
+  });
+
+  test("a text steered in and not marked read yet is not steered in again", async () => {
+    const { inbox, driver, run, say } = setup({ chat: true });
+    await inbox.saveStream(S1);
+    await run.start();
+    await say("one");
+    await until(() => run.current()?.state === "active", "active");
+    // A record that is slow to write.
+    const seen = inbox.seen.bind(inbox);
+    let mark = () => {};
+    inbox.seen = async (...a) => {
+      await new Promise<void>((r) => {
+        mark = r;
+      });
+      return seen(...a);
+    };
+    await say("two");
+    await until(() => driver.steered.length === 1, "steered");
+    await say("three");
+    await sleep(60);
+    expect(driver.steered).toHaveLength(1);
+    mark();
+    await until(() => driver.steered.length === 2, "the next");
+    mark();
+    expect(driver.steered[1]).toMatch(/\] three\n/);
+    expect(driver.steered[1]).not.toContain("two");
+    await run.close();
+  });
+
+  test("a steer that never returns holds back its own turn's texts only", async () => {
+    const { inbox, driver, run, say, ends, sends } = setup({ chat: true });
+    const steer = driver.steer.bind(driver);
+    driver.steer = () => new Promise<boolean>(() => {});
+    await inbox.saveStream(S1);
+    await run.start();
+    await say("one");
+    await until(() => run.current()?.state === "active", "active");
+    await say("two");
+    await sleep(40);
+    driver.steer = steer;
+    driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => ends().length === 1, "ended");
+    await until(
+      () => sends.length === 2 && run.current()?.state === "active",
+      "a turn for what was not taken",
+    );
+    await say("three");
+    await until(() => driver.steered.length === 1, "steered");
+    expect(driver.steered[0]).toMatch(/\] three\n/);
     await run.close();
   });
 
