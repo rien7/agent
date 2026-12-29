@@ -4,7 +4,12 @@ import {
   codexRuntime,
   type Event,
   piRuntime,
+  ResumeCwdError,
   type Runtime,
+  SessionNotFoundError,
+  type SessionOptions,
+  SessionUnavailableError,
+  UnsupportedOptionError,
 } from "@botiverse/oar";
 import { installedSessionCapabilities } from "@botiverse/oar/capabilities";
 import { scriptedRuntime } from "@botiverse/oar/testing";
@@ -19,11 +24,13 @@ import { scriptedSource } from "@rien7/agent-context/testing";
 import {
   composeInput,
   connect,
+  inputOf,
   oarHost,
   observe,
   onCompaction,
   openingOptions,
   ownedOptions,
+  resumeGone,
   surfaceFromOar,
   traceEvent,
 } from "../src/context.ts";
@@ -466,4 +473,211 @@ describe("oarHost: an accepted input the runtime drops", () => {
       expect(await say("m4")).toContain("- x");
     },
   );
+});
+
+/** Session ids across played runtimes: one runtime's new session is never another's. */
+let playedIds = 0;
+
+/** A runtime the test plays: each open is recorded; `refuse` says what an open throws. */
+function playedRuntime(
+  refuse: (options: SessionOptions) => unknown = () => null,
+  images = true,
+) {
+  const opens: SessionOptions[] = [];
+  const prompts: { text: string; images?: unknown }[] = [];
+  const runtime = {
+    id: "x",
+    session: async (_: unknown, options: SessionOptions) => {
+      opens.push(options);
+      const error = refuse(options);
+      if (error) throw error;
+      const id = options.resume ?? `s${++playedIds}`;
+      return {
+        id,
+        capabilities: { images },
+        events: () => () => {},
+        rawEvents: () => () => {},
+        prompt: async (text: string, o: { images?: unknown }) => {
+          prompts.push({ text, ...(o.images ? { images: o.images } : {}) });
+          return { kind: "accepted" };
+        },
+        contextUsage: () => ({ value: null }),
+        dispose: async () => {},
+      };
+    },
+  };
+  return { runtime: runtime as never, opens, prompts };
+}
+
+const playedHost = (
+  played: ReturnType<typeof playedRuntime>,
+  refused: SessionOptions extends never ? never : Record<string, unknown> = {},
+) =>
+  oarHost({
+    runtime: played.runtime,
+    installation: {} as never,
+    declaration: { refusedSessionOptions: refused as never },
+    options: () => ({ cwd: process.cwd() }),
+  });
+
+describe("oarHost: a resume that fails", () => {
+  const native = { method: "x", native: {} };
+  test("gone only when the runtime does not keep the session, or cannot be asked again", () => {
+    expect(resumeGone(new SessionNotFoundError("s", "no such", native))).toBe(
+      true,
+    );
+    for (const reason of ["archived", "in_use"] as const)
+      expect(
+        resumeGone(
+          new SessionUnavailableError("s", reason, { reason, ...native }),
+        ),
+      ).toBe(false);
+    const cwd = (reason: "listing_unavailable" | "not_listed") =>
+      new ResumeCwdError("cwd", {
+        sessionId: "s",
+        requestedCwd: "/a",
+        reason,
+      });
+    expect(resumeGone(cwd("listing_unavailable"))).toBe(false);
+    expect(resumeGone(cwd("not_listed"))).toBe(true);
+    expect(resumeGone(new UnsupportedOptionError("model", "no"))).toBe(true);
+    expect(resumeGone(new Error("crashed"))).toBe(true);
+    expect(resumeGone("crashed")).toBe(true);
+  });
+
+  test("after a restart: a session held elsewhere is kept and tried again; one the runtime lost is replaced", async () => {
+    const store = memoryContextStore();
+    const first = playedHost(playedRuntime());
+    const before = createContext({ host: first, store, sources: [] });
+    const { session } = await before.send("c", { id: "m1", text: "one" });
+
+    // Another controller holds it: the call fails, the session stays recorded.
+    let held = true;
+    const again = playedRuntime((o) =>
+      o.resume && held
+        ? new SessionUnavailableError(o.resume, "in use", {
+            reason: "in_use",
+            method: "x",
+            native: {},
+          })
+        : null,
+    );
+    const host = playedHost(again);
+    const after = createContext({ host, store, sources: [] });
+    await expect(after.send("c", { id: "m2", text: "two" })).rejects.toThrow(
+      `could not resume session ${session}`,
+    );
+    expect(await after.session("c")).toBe(session);
+    // Let go of: the next call resumes the same session.
+    held = false;
+    expect((await after.send("c", { id: "m3", text: "three" })).session).toBe(
+      session,
+    );
+    expect(again.opens.map((o) => o.resume)).toEqual([session, session]);
+
+    // Gone from the runtime: a new session takes its place.
+    const lost = playedRuntime((o) =>
+      o.resume ? new SessionNotFoundError(o.resume, "gone", native) : null,
+    );
+    const third = createContext({ host: playedHost(lost), store, sources: [] });
+    const next = await third.send("c", { id: "m4", text: "four" });
+    expect(next.session).not.toBe(session);
+    expect(lost.opens.map((o) => o.resume)).toEqual([session, undefined]);
+  });
+});
+
+describe("oarHost: an opening option the runtime refuses at open", () => {
+  const opening = {
+    kind: "option",
+    mode: "append",
+    text: "RULES",
+  } as const;
+  const request = (conversation: string) => ({
+    conversation,
+    opening,
+    owns: {},
+    sink: { record() {}, compacted() {}, withdrawn() {} },
+  });
+
+  test("goes in the other option, then and at every later open", async () => {
+    const played = playedRuntime((o) =>
+      o.appendSystemPrompt !== undefined
+        ? new UnsupportedOptionError("appendSystemPrompt", "not this version")
+        : null,
+    );
+    const host = playedHost(played);
+    await host.open(request("a") as never);
+    await host.open(request("b") as never);
+    expect(
+      played.opens.map((o) => [o.appendSystemPrompt, o.systemPrompt]),
+    ).toEqual([
+      ["RULES", undefined],
+      [undefined, "RULES"],
+      [undefined, "RULES"],
+    ]);
+  });
+
+  test("fails with the runtime's error when the other is refused too, or the refusal is another option's", async () => {
+    const both = playedRuntime(
+      (o) =>
+        new UnsupportedOptionError(
+          o.appendSystemPrompt !== undefined
+            ? "appendSystemPrompt"
+            : "systemPrompt",
+          "no",
+        ),
+    );
+    await expect(playedHost(both).open(request("a") as never)).rejects.toThrow(
+      UnsupportedOptionError,
+    );
+    expect(both.opens).toHaveLength(2);
+    const declared = playedRuntime(
+      () => new UnsupportedOptionError("appendSystemPrompt", "no"),
+    );
+    await expect(
+      playedHost(declared, { systemPrompt: { reason: "x" } }).open(
+        request("a") as never,
+      ),
+    ).rejects.toThrow("no");
+    expect(declared.opens).toHaveLength(1);
+    const other = playedRuntime(
+      () => new UnsupportedOptionError("model", "no model"),
+    );
+    await expect(playedHost(other).open(request("a") as never)).rejects.toThrow(
+      "no model",
+    );
+    expect(other.opens).toHaveLength(1);
+  });
+});
+
+describe("oarHost: images", () => {
+  test("a session that takes none gets their paths after the text", async () => {
+    const image = { path: "/tmp/a.png", mediaType: "image/png" } as const;
+    expect(inputOf("hi", [image], true)).toEqual({
+      text: "hi",
+      images: [image],
+    });
+    expect(inputOf("hi", [image], false).text).toBe(
+      "hi\n\n(Images with this message, as files: /tmp/a.png)",
+    );
+    expect(inputOf("", [image], false, (p) => `files ${p}`)).toEqual({
+      text: "files /tmp/a.png",
+    });
+    expect(inputOf("hi", [], false)).toEqual({ text: "hi" });
+
+    for (const takes of [true, false]) {
+      const played = playedRuntime(undefined, takes);
+      const engine = createContext({
+        host: playedHost(played),
+        store: memoryContextStore(),
+        sources: [],
+      });
+      await engine.send("c", { id: "m1", text: "see", images: [image] });
+      expect(played.prompts[0]).toEqual(
+        takes
+          ? { text: "see", images: [image] }
+          : { text: "see\n\n(Images with this message, as files: /tmp/a.png)" },
+      );
+    }
+  });
 });

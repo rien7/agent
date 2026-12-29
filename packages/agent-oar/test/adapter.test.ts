@@ -419,3 +419,52 @@ describe.each([
     },
   );
 });
+
+test("oar: the same tools again are not sent again; a served call takes the newest binding", async () => {
+  const sets: (readonly HostTool[])[] = [];
+  const runtime = scriptedRuntime({ turn: async () => undefined });
+  const adapter = oarAdapter({
+    runtime,
+    installation: (await runtime.installation?.()) as never,
+    declaration: { refusedSessionOptions: {} },
+    sessionOptions: () => ({ cwd: process.cwd() }),
+    serve: async ({ tools }) => {
+      sets.push(tools);
+      return {
+        server: { name: "agent", type: "http", url: "http://127.0.0.1:1" },
+        setTools: (t: readonly HostTool[]) => {
+          sets.push(t);
+        },
+        close: async () => undefined,
+      } as never;
+    },
+  });
+  const attached = await adapter.attach("c");
+  const bound = (tool: Tool<unknown>, by: string) => ({
+    tool,
+    call: async () => ({ result: ok(by), text: by }) as never,
+  });
+  const signal = new AbortController().signal;
+  await attached.setTools([bound(echo("a"), "first")]);
+  await attached.setTools([bound(echo("a"), "second")]);
+  expect(sets).toHaveLength(1);
+  // The runtime still holds the first set's handler: it runs the newest binding.
+  expect(await sets[0]?.[0]?.handler({}, { signal })).toBe("second");
+  await attached.setTools([bound(echo("a"), "x"), bound(echo("b"), "y")]);
+  expect(sets.map((t) => t.map((x) => x.name))).toEqual([["a"], ["a", "b"]]);
+  await attached.close();
+});
+
+test("oar: what the runtime refuses the adapter does not carry", async () => {
+  const runtime = scriptedRuntime({ turn: async () => undefined });
+  const make = (refused: Record<string, unknown>) =>
+    oarAdapter({
+      runtime,
+      installation: {} as never,
+      declaration: { refusedSessionOptions: refused as never },
+      sessionOptions: () => ({ cwd: process.cwd() }),
+    }).carries;
+  expect(make({})).toEqual({ mcp: true, deny: true });
+  expect(make({ mcpServers: { reason: "x" } })).toEqual({ deny: true });
+  expect(make({ disallowedTools: { reason: "x" } })).toEqual({ mcp: true });
+});

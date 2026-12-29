@@ -913,3 +913,34 @@ describe("subagentEvents", () => {
     ).toEqual({ kind: "usage", tokens: { input: 5, output: 1 } });
   });
 });
+
+describe("oar driver: a steer's images", () => {
+  test("go as their paths to a session that takes none, as images to one that does", async () => {
+    const image = { path: "/tmp/a.png", mediaType: "image/png" } as const;
+    for (const takes of [false, true]) {
+      const steered: { text: string; images?: unknown }[] = [];
+      const driver = oarDriver({
+        conversation: "c",
+        engine: { session: async () => "one", recycle: async () => undefined },
+        live: sessions((id) => ({
+          id,
+          capabilities: { images: takes },
+          events: () => () => {},
+          records: () => [],
+          steer: async (text: string, o: { images?: unknown }) => {
+            steered.push({ text, ...(o.images ? { images: o.images } : {}) });
+            return { kind: "accepted", requestId: "r1" };
+          },
+        })),
+        imagesText: (paths: readonly string[]) => `files: ${paths.join(" ")}`,
+      } as unknown as Parameters<typeof oarDriver>[0]);
+      await driver.bind();
+      await driver.steer("look", [image]);
+      expect(steered).toEqual([
+        takes
+          ? { text: "look", images: [image] }
+          : { text: "look\n\nfiles: /tmp/a.png" },
+      ]);
+    }
+  });
+});
