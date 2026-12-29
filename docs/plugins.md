@@ -89,7 +89,7 @@
 
 Reasons: `manifest_unreadable`, `name_invalid`, `path_outside`, `spec_invalid`, `transport_unsupported`, `missing_env`, `connect_failed`, `name_clash` (another server has a tool of that name; on a part that is not `failed`, only the tools in `message` are left out), `skill_invalid`, `untrusted`, `policy`, `unsupported`. Messages are masked of token-shaped strings.
 
-Part ids: `server:<name>`, `skill:<name>` (the plugin's own name for it), `instructions`, `mcp` (the servers file), `skills:<path>`, `manifest` (a folder that is not a plugin), and the component's kind for what is unsupported. A part's `since` is when it last changed. `reconnectable`: the host can have it connected to now (`agent.reconnect`; for a worker's part, with `{ agent }`). `loginable`: a person can log in to it (`agent.login`), whether or not someone has. `trustable`: what it runs needs a person's approval, given or not (`agent.trustSubject`).
+Part ids: `server:<name>`, `skill:<name>` (the plugin's own name for it), `instructions`, `mcp` (the servers file), `skills:<path>`, `manifest` (a folder that is not a plugin), and the component's kind for what is unsupported. A part's `since` is when it last changed. `reconnectable`: the host can have it connected to now (`agent.reconnect`; for a worker's part, with `{ agent }`). `loginable`: a person can log in to it (`agent.login`), whether or not someone has. `trustable`: what it runs needs a person's approval, given or not (`agent.trustSubject`). `fetchable`: a server over HTTP the host can send its own requests to, with its headers and login (`agent.serverFetch`).
 
 ## Policy
 

@@ -29,6 +29,7 @@ import {
   type PluginActivity,
   type PluginWatch,
   type ReconnectOutcome,
+  ServerFetchError,
   type TrustOptions,
   watchPlugins,
 } from "./plugin-status.ts";
@@ -158,6 +159,13 @@ export interface PartsWatch {
   ): Promise<LoginStart>;
   completeLoginIn(state: string, given: string): Promise<void>;
   logoutIn(agent: string, part: PartRef): Promise<void>;
+  /** A request to the server of a part of such an agent. */
+  fetchIn(
+    agent: string,
+    part: PartRef,
+    url: string | URL,
+    init?: RequestInit,
+  ): Promise<Response>;
   /** What a part of such an agent would run, and a person's approval of it. */
   trustSubjectIn(agent: string, part: PartRef): Promise<TrustSubject>;
   trustIn(agent: string, part: PartRef, options: TrustOptions): Promise<void>;
@@ -191,7 +199,10 @@ export function watchParts(now: () => number): PartsWatch {
   /** What the first of them that has it says. */
   const found = async <A>(
     f: (w: Agent) => Promise<A>,
-    Problem: typeof LoginError | typeof TrustError = LoginError,
+    Problem:
+      | typeof LoginError
+      | typeof TrustError
+      | typeof ServerFetchError = LoginError,
   ): Promise<A> => {
     for (const w of [...workers.keys()])
       try {
@@ -202,7 +213,9 @@ export function watchParts(now: () => number): PartsWatch {
     throw new Problem("not_found", "no agent has it");
   };
   const hostOnly =
-    (Problem: typeof LoginError | typeof TrustError) =>
+    (
+      Problem: typeof LoginError | typeof TrustError | typeof ServerFetchError,
+    ) =>
     async (): Promise<never> => {
       throw new Problem(
         "host_only",
@@ -418,6 +431,8 @@ export function watchParts(now: () => number): PartsWatch {
     completeLoginIn: (state, given) =>
       found((w) => w.completeLogin(state, given)),
     logoutIn: (agent, part) => found((w) => w.logout(part, { agent })),
+    fetchIn: (agent, part, url, init) =>
+      found((w) => w.serverFetch(part, { agent })(url, init), ServerFetchError),
     trustSubjectIn: (agent, part) =>
       found((w) => w.trustSubject(part, { agent }), TrustError),
     trustIn: (agent, part, options) =>
@@ -437,6 +452,7 @@ export function watchParts(now: () => number): PartsWatch {
         login: hostOnly(LoginError),
         completeLogin: hostOnly(LoginError),
         logout: hostOnly(LoginError),
+        serverFetch: () => hostOnly(ServerFetchError),
         trustSubject: hostOnly(TrustError),
         trust: hostOnly(TrustError),
         untrust: hostOnly(TrustError),

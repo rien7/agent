@@ -93,6 +93,8 @@ export interface PartStatus extends PartFacts {
   loginable?: true;
   /** It runs something that needs a person's approval, given or not (`Agent.trustSubject`). */
   trustable?: true;
+  /** The host can send requests to its server, with its headers and login (`Agent.serverFetch`). */
+  fetchable?: true;
 }
 
 /** A part, as what names it. */
@@ -130,6 +132,8 @@ export interface PartActions {
       ) => Promise<LoginStart & { complete(given: string): Promise<void> }>)
     | undefined;
   logout?: (() => Promise<void>) | undefined;
+  /** A request to the part's server: rejects with a `ServerFetchError`. */
+  fetch?: ServerFetch | undefined;
   /** What it would run now; approve it; revoke that, and what it runs. Each rejects with a `TrustError`. */
   trust?:
     | {
@@ -178,6 +182,41 @@ export class LoginError extends Error {
   }
 }
 
+/**
+ * A request to a part's server, as `fetch` takes one. A path is of the
+ * server's URL; any other origin is refused. Redirects are not followed: a
+ * 3xx is the answer.
+ */
+export type ServerFetch = (
+  url: string | URL,
+  init?: RequestInit,
+) => Promise<Response>;
+
+/**
+ * Why a request to a part's server was not sent, or not answered by it.
+ * - `not_found`: no such part, or one with no server over HTTP.
+ * - `elsewhere`: the URL is of another origin than the server's. Its headers and login go there alone.
+ * - `needs_login`: the server wants a login, or more than the login allows (`Agent.login`).
+ * - `unsettled`: the login could not be refreshed or read for now. It is kept: try again.
+ * - `host_only`: a plugin asked, through an agent it spawned.
+ */
+export type ServerFetchProblem =
+  | "not_found"
+  | "elsewhere"
+  | "needs_login"
+  | "unsettled"
+  | "host_only";
+
+/** A request to a part's server that did not come about. The message has no token or secret. */
+export class ServerFetchError extends Error {
+  constructor(
+    readonly reason: ServerFetchProblem,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 /** What a plugin says about itself (`AgentPlugin.about`). */
 export interface PluginAbout {
   description?: string;
@@ -214,6 +253,11 @@ export interface PluginWatch {
   login(part: PartRef, options?: LoginOptions): Promise<LoginStart>;
   completeLogin(state: string, given: string): Promise<void>;
   logout(part: PartRef): Promise<void>;
+  fetch(
+    part: PartRef,
+    url: string | URL,
+    init?: RequestInit,
+  ): Promise<Response>;
   trustSubject(part: PartRef): Promise<TrustSubject>;
   trust(part: PartRef, options: TrustOptions): Promise<void>;
   untrust(part: PartRef): Promise<void>;
@@ -277,6 +321,7 @@ export function watchPlugins(
         ...(actions?.reconnect ? { reconnectable: true as const } : {}),
         ...(actions?.login ? { loginable: true as const } : {}),
         ...(actions?.trust ? { trustable: true as const } : {}),
+        ...(actions?.fetch ? { fetchable: true as const } : {}),
       };
       if (had && JSON.stringify(was) === JSON.stringify(is)) return;
       const part: PartStatus = { id, ...is, since: now() };
@@ -330,6 +375,15 @@ export function watchPlugins(
       if (!logout)
         throw new LoginError("not_found", `${plugin} ${id} has no login`);
       await logout();
+    },
+    async fetch({ plugin, id }, url, init) {
+      const fetch = actionsOf.get(refKey(plugin, id))?.fetch;
+      if (!fetch)
+        throw new ServerFetchError(
+          "not_found",
+          `${plugin} ${id} has no server to send to`,
+        );
+      return fetch(url, init);
     },
     trustSubject: async (part) => trustOf(part).subject(),
     trust: async (part, options) => trustOf(part).approve(options),

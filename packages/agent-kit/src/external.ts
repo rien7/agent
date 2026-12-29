@@ -59,7 +59,13 @@ import {
 import type { CredentialStore } from "./credentials.ts";
 import { kitDefaults } from "./defaults.ts";
 import { type FormEvent, formAsker } from "./mcp-ask.ts";
-import { beginLogin, canonicalUrl, maskAll, vaultOf } from "./mcp-auth.ts";
+import {
+  beginLogin,
+  canonicalUrl,
+  hostFetch,
+  maskAll,
+  vaultOf,
+} from "./mcp-auth.ts";
 import {
   type LinkOptions,
   type LinkUser,
@@ -473,6 +479,8 @@ interface McpServer extends McpTools {
   /** Absent: it has no login, or there is no store for one. */
   login?: PartActions["login"];
   logout?: PartActions["logout"];
+  /** Absent: it is not over HTTP. */
+  fetch?: PartActions["fetch"];
   /** Absent: it runs nothing here, or the host asks for no approval. */
   trust?: PartActions["trust"];
 }
@@ -976,6 +984,20 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
           logout: () => at.vault.forget(at.url),
         }
       : {}),
+    ...("url" in spec
+      ? {
+          // Its token only where it has a login; its headers as it is configured.
+          fetch: hostFetch(
+            {
+              url: canonicalUrl(spec.url),
+              headers: spec.headers ?? {},
+              vault: at ? vault : null,
+              now: o.now ?? Date.now,
+            },
+            at !== null,
+          ),
+        }
+      : {}),
     ...(gate
       ? {
           trust: {
@@ -1255,6 +1277,7 @@ async function served(
         reconnect: () => reconnect(s),
         ...(s.mcp.login ? { login: (o) => login(s, o) } : {}),
         ...(s.mcp.logout ? { logout: s.mcp.logout } : {}),
+        ...(s.mcp.fetch ? { fetch: s.mcp.fetch } : {}),
         ...(s.mcp.trust ? { trust: s.mcp.trust } : {}),
       },
     );

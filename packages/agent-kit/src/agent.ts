@@ -90,6 +90,8 @@ import {
   type PartRef,
   type PluginStatus,
   type ReconnectOutcome,
+  type ServerFetch,
+  ServerFetchError,
   type TrustOptions,
 } from "./plugin-status.ts";
 import {
@@ -911,6 +913,8 @@ export async function assemble(
     loginIn: live.loginIn,
     completeLoginIn: live.completeLoginIn,
     logoutIn: live.logoutIn,
+    fetch: live.plugins.fetch,
+    fetchIn: live.fetchIn,
     trustSubject: live.plugins.trustSubject,
     trust: live.plugins.trust,
     untrust: live.plugins.untrust,
@@ -1167,6 +1171,16 @@ export interface Agent {
   completeLogin(state: string, callback: string): Promise<void>;
   /** Delete a part's stored login, for everyone with that store. It is not revoked at its provider. */
   logout(part: PartRef, options?: { agent?: string }): Promise<void>;
+  /**
+   * Requests of the host's own to the server of a part `plugins()` lists as
+   * `fetchable` (an MCP server over HTTP): to its origin alone, with its
+   * configured headers and its stored login, refreshed as a connection's is.
+   * A path is of the server's URL. The token is never the host's to see, and
+   * no tool can have this, nor a plugin through an agent it spawned. Each
+   * request rejects with a `ServerFetchError`; `needs_login`: begin one
+   * (`login`). `agent`: as for `reconnect`.
+   */
+  serverFetch(part: PartRef, options?: { agent?: string }): ServerFetch;
   /**
    * What a part `plugins()` lists as `trustable` (a stdio server) would run,
    * read off the disk now: for the host to show a person. Arguments are as
@@ -1481,6 +1495,15 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
         ? a.logoutIn(agent, part)
         : a.logout(part));
     },
+    serverFetch:
+      (part, { agent } = {}) =>
+      async (url, init) => {
+        if (closed)
+          throw new ServerFetchError("not_found", "the agent is closed");
+        return agent !== undefined && agent !== o.id
+          ? a.fetchIn(agent, part, url, init)
+          : a.fetch(part, url, init);
+      },
     trustSubject: async (part, { agent } = {}) => {
       if (closed) throw new TrustError("not_found", "the agent is closed");
       return agent !== undefined && agent !== o.id
