@@ -47,7 +47,12 @@ import {
   lineMetaOf,
   lineMetaToKeep,
 } from "./core/lineage.ts";
-import { type Line, type Snapshot, splitLines } from "./core/lines.ts";
+import {
+  type Line,
+  occurrences,
+  type Snapshot,
+  splitLines,
+} from "./core/lines.ts";
 import { links } from "./core/links.ts";
 import {
   advance,
@@ -67,6 +72,7 @@ import {
 } from "./core/upkeep.ts";
 import { memoryDefaults } from "./defaults.ts";
 import type { DocInfo, MemoryStore, WriteOp } from "./store/types.ts";
+import { inner, seenIn, type Within } from "./within.ts";
 
 export interface MemoryPolicy {
   layout: Layout;
@@ -206,6 +212,8 @@ interface OwnOptions extends ApplyOptions {
   amend?: (m: LineMeta) => LineMeta;
   /** Every document in `bases` must still be known, changed here or not: gone without a trace, the space was cleared. */
   standing?: boolean;
+  /** It is made through a part of the space (`narrowSpace`), which is what the guard is asked about and what the result tells of. */
+  within?: Within;
 }
 
 /**
@@ -348,9 +356,13 @@ export function openMemory(deps: {
     }
 
     const { live: prev, tombstones } = await metaFor(before);
+    const { within } = options;
+    const seen = {
+      before: seenIn(before, within),
+      after: seenIn(after, within),
+    };
     const g = guard({
-      before,
-      after,
+      ...seen,
       mode: options.mode ?? memoryDefaults.apply.mode,
       by: attribution.kind,
       meta: prev,
@@ -361,6 +373,17 @@ export function openMemory(deps: {
         return null;
       return { ok: false, reason: "guard", violations: g.violations };
     }
+    // How many notes there are is not the part's to be told.
+    if (
+      within &&
+      after.size > before.size &&
+      after.size > policy.guard.maxFiles
+    )
+      return {
+        ok: false,
+        reason: "rejected",
+        detail: "there is no room for another note",
+      };
 
     const lin = lineage(
       new Map([...tombstones.map((t) => [t.lineId, t] as const), ...prev]),
@@ -368,6 +391,9 @@ export function openMemory(deps: {
       after,
       attribution,
     );
+    const lines = within
+      ? linesChanged(seen.before, seen.after)
+      : { added: lin.added, retired: lin.retired.map((m) => m.lineId) };
     const live = new Map<string, LineMeta>();
     for (const [id, m] of lin.meta) {
       const { retiredAt: _, ...rest } = options.meta?.get(id) ?? m;
@@ -404,8 +430,7 @@ export function openMemory(deps: {
       return {
         ok: true,
         docs: r.docs,
-        added: lin.added,
-        retired: lin.retired.map((m) => m.lineId),
+        ...lines,
       };
     }
 
@@ -440,8 +465,7 @@ export function openMemory(deps: {
         key: d.op.key,
         version: d.version,
       })),
-      added: lin.added,
-      retired: lin.retired.map((m) => m.lineId),
+      ...lines,
     };
   };
 
@@ -645,7 +669,22 @@ export function openMemory(deps: {
       return cp;
     },
   };
+  inner.set(space, {
+    apply: (changes, attribution, options, within) =>
+      change(changes, attribution, { ...options, within }),
+    clock,
+  });
   return space;
+}
+
+/** The lines a write brought into the notes and took out of them. */
+function linesChanged(before: Snapshot, after: Snapshot) {
+  const had = occurrences(before);
+  const has = occurrences(after);
+  return {
+    added: [...has.keys()].filter((id) => !had.has(id)),
+    retired: [...had.keys()].filter((id) => !has.has(id)),
+  };
 }
 
 /** Whether a key belongs in the notes space under a layout (entry note or a note). */
