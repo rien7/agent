@@ -2253,8 +2253,16 @@ export interface WorkerRunParts {
 export const workerClassify = (item: InboxItem): WakeClass =>
   item.waitingUnread > 0 ? "person" : "never";
 
-/** What a worker is not told: its lead's messages are not optional to answer (`InboxText.fromAgents`). */
-export const workerText = { fromAgents: () => "" };
+/**
+ * What a worker is not told: its lead's messages are not optional to answer
+ * (`InboxText.fromAgents`), and it answers with its report, not the inbox
+ * tools it does not have (`InboxText.inline`, `InboxText.answer`).
+ */
+export const workerText = {
+  fromAgents: () => "",
+  inline: () => "",
+  answer: () => "",
+};
 
 /** A worker by hand (no kit): a run in chat mode on the task, wired as the request asks. */
 export async function startWorkerRun(

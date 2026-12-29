@@ -844,6 +844,43 @@ describe("tools, source, archive", () => {
     );
   });
 
+  test("a stream that is the turn's own text: how it is answered, said once per session", async () => {
+    const { inbox, tg } = setup();
+    await inbox.saveStream(S1);
+    await tg("501", "你好");
+    const scope = { conversation: "a-main", now: "2026-12-25T11:00:00.000Z" };
+    const source = inboxSource({
+      inbox,
+      reader: () => "a",
+      focus: () => ["s1"],
+      inline: () => ["s1"],
+      text: inboxText("x_"),
+    });
+    const blocks = await source.blocks(scope);
+    const how = blocks.find((b) => b.id === "inbox.inline");
+    expect(how?.delivery).toBe("stable");
+    expect(how?.text).toContain("inbox:stream/s1");
+    expect(how?.text).toContain("x_message_post");
+    expect(how?.text).toContain("x_inbox_done");
+    // No unread block for it: its entries are the turn's text.
+    expect(blocks.some((b) => b.id === "inbox.focus.0")).toBe(false);
+    // Nothing inline, or nothing to say: no block.
+    const none = inboxSource({ inbox, reader: () => "a", focus: () => ["s1"] });
+    expect(
+      (await none.blocks(scope)).some((b) => b.id === "inbox.inline"),
+    ).toBe(false);
+    const quiet = inboxSource({
+      inbox,
+      reader: () => "a",
+      focus: () => ["s1"],
+      inline: () => ["s1"],
+      text: { ...inboxText(), inline: () => "" },
+    });
+    expect(
+      (await quiet.blocks(scope)).some((b) => b.id === "inbox.inline"),
+    ).toBe(false);
+  });
+
   test("the text names the tools under their prefix", () => {
     const t = inboxText("x_");
     expect(t.turn(["s1"])).toContain("x_message_post");

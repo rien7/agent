@@ -62,7 +62,7 @@ describe("kit", () => {
     await say(inbox, "chat", "在吗");
     await until(() => agent.run.current()?.state === "active", "turn");
     const c = runtime.conversations.get("agent:a");
-    expect(c?.sent()[0]).toMatch(/\] 在吗$/);
+    expect(c?.sent()[0]).toMatch(/\] 在吗\n/);
     await agent.call("message_post", { text: "在" });
     await agent.call("message_post", { text: "什么事？" });
     c?.driver.emit({ kind: "turn_ended", outcome: "completed" });
@@ -390,6 +390,11 @@ describe("kit", () => {
       "1 entry of inbox:stream/chat went with it as written",
     );
     expect(JSON.stringify(wc?.host.opens[0]?.opening)).toContain("task_report");
+    // A worker answers with its report: it is not told how a chat is answered.
+    expect(JSON.stringify(wc?.host.opens[0]?.opening)).not.toContain(
+      "reaches nobody",
+    );
+    expect(wc?.sent()[0]).not.toContain("reaches nobody");
     expect(wc?.tools.map((t) => t.tool.name)).toEqual(["task_report"]);
     const report = wc?.tools[0];
     let out:
@@ -447,7 +452,7 @@ describe("kit", () => {
     await second.agent.start();
     const c = second.runtime.conversations.get("agent:a");
     await until(() => (c?.sent().length ?? 0) === 1, "reminder wakes", 3_000);
-    expect(c?.sent()[0]).toMatch(/\] \(reminder\) 该出门了$/);
+    expect(c?.sent()[0]).toMatch(/\] \(reminder\) 该出门了\n/);
     expect(await store.all()).toEqual([]);
     c?.driver.emit({ kind: "turn_ended", outcome: "completed" });
     await second.agent.close();

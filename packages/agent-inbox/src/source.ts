@@ -80,6 +80,17 @@ export function inboxSource(options: InboxSourceOptions): InboxSource {
       const inline = new Set(options.inline?.(scope.conversation) ?? []);
       const blocks: Block[] = [];
       const marks: { stream: string; from: number; through: number }[] = [];
+      // How a stream that is the turn's own text is answered: said once per session.
+      const how = inline.size ? say.inline([...inline]) : "";
+      if (how)
+        blocks.push({
+          id: `${id}.inline`,
+          source: id,
+          delivery: "stable",
+          text: how,
+          summary: "how inline streams are answered",
+          priority: 100,
+        });
       for (const [i, stream] of focus.entries()) {
         if (recent > 0) {
           const back = await options.inbox.earlier(reader, stream, {

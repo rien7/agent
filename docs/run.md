@@ -82,7 +82,7 @@ Entries not addressed to the agent (outside events, a group's other talk) can be
 
 ## Chat mode
 
-`createRun({ chat: streamId })` is for an agent people text, like messaging a contact. The person texts; the agent answers with as many messages as it wants (`message_post`, one call per message), at the moments it chooses, or with none. Its own output text is not sent: it is its thinking.
+`createRun({ chat: streamId })` is for an agent people text, like messaging a contact. The person texts; the agent answers with as many messages as it wants (`message_post`, one call per message), at the moments it chooses, or with none. Its own output text is not sent: it is its thinking. The agent is told so, once per session (the inbox source's `inline` block), and in a line after each turn's messages (`inboxText().answer()`; empty: no line, as for a crew's worker).
 
 - **Input:** the chat's new messages are the turn's own text, as they were written, one per line with the time, attachments named. Images among the attachments go with it (`image(attachment)` maps one to a path; default: an image media type with an absolute path as uri). Give the inbox source `inline: () => [chat]` so the messages are not repeated in the context; the chat's recent read messages still repeat once per session.
 - **What goes with a text** (`carry(entries, turn)`): something the host has for it, such as a skill it asks for, follows the messages, in the turn's text and in a steered one.

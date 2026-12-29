@@ -128,6 +128,10 @@ export interface InboxText {
   fromAgents(): string;
   /** A chat's new messages as a turn's own text: one per line, with the time, attachments named; a non-person author is named, an agent marked. */
   chat(entries: readonly ViewEntry[]): string;
+  /** Once per session, for streams whose messages are the turn's own text (`inline`): how they are answered. Empty: nothing is said. */
+  inline(streams: readonly string[]): string;
+  /** After a chat's messages as a turn's own text (or steered into one): how they are answered, in a line. Empty: nothing is said. */
+  answer(): string;
   /** Entries a screen let pass without the reader (marked read for it), with the last few of them. */
   screened(
     stream: string,
@@ -160,6 +164,9 @@ export function inboxText(
         `${s.count} entries up to #${s.to} in ${STREAM_PREFIX}${stream} were screened as not needing you and marked read; ${t.read} with before=${s.to + 1} pages back through them.`,
         ...(last.length ? ["The last of them:", ...last.map(entryLine)] : []),
       ].join("\n"),
+    inline: (streams) =>
+      `Messages in ${refs(streams)} come to you as your turn's own text. Your own output text reaches nobody there: they read only what you send with ${t.post}, one call per message. When no reply is needed, mark the stream done with ${t.done}.`,
+    answer: () => `(Reply with ${t.post}: your output text reaches nobody.)`,
     fromAgents: () =>
       `Messages marked as an agent's are from other agents. Replying to them is optional: reply only when you have something to add. When you have not, ${t.done} is enough, or nothing at all.`,
     chat: (entries) =>
