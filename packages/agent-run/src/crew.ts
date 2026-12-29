@@ -80,6 +80,7 @@ import {
   type RunEngine,
   type RunEvent,
   type RunOptions,
+  resendOverflow,
   retryTransient,
   type TurnPolicy,
 } from "./run.ts";
@@ -2281,7 +2282,10 @@ export async function startWorkerRun(
     words: parts.run?.words ?? { ...inboxText(), ...workerText },
     ...(parts.source ? { source: parts.source } : {}),
     ...(parts.store ? { store: parts.store } : {}),
-    policies: [request.policy, ...(parts.run?.policies ?? [retryTransient()])],
+    policies: [
+      request.policy,
+      ...(parts.run?.policies ?? [retryTransient(), resendOverflow()]),
+    ],
   });
   const off = run.on(request.observe);
   await run.start();

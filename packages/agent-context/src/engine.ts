@@ -108,7 +108,9 @@ import {
   type TraceEvent,
   type TurnInput,
   type TurnRecord,
+  traceRead,
   traceSession,
+  traceTurn,
   withdrawTurn,
 } from "./core/index.ts";
 import { contextDefaults } from "./defaults.ts";
@@ -416,6 +418,19 @@ export interface IdleResult {
   error?: unknown;
 }
 
+/** Why a turn does not go on in a new session, and the same in words. */
+export type NotRenewed = {
+  ok: false;
+  /**
+   * - `fresh`: the session was new and the turn had done nothing: its own input is too large.
+   * - `unrecorded`: the trace may not have every call of the turn (the host records none, or a process ended meanwhile).
+   * - `unlisted`: its calls cannot be shown in full: too many, or no source gives them (`traceSource`).
+   * - `failed`: the opening could not be built, or the session not opened.
+   */
+  why: "fresh" | "unrecorded" | "unlisted" | "failed";
+  reason: string;
+};
+
 export interface ContextEngine {
   /** Open the conversation's session if it has none. */
   open(conversation: string, options?: { trigger?: string }): Promise<string>;
@@ -457,6 +472,17 @@ export interface ContextEngine {
     conversation: string,
     reason: Extract<RecycleReason, "switch" | "restart">,
   ): Promise<IdleResult>;
+  /**
+   * The turn of this message ended because the context was too large for it.
+   * Replace the session with one whose opening lists everything the turn did
+   * (`traceSource`), so that sending the message again goes on from there.
+   * Refused, with the session as it was, when that would not help or cannot
+   * be promised.
+   */
+  renew(
+    conversation: string,
+    messageId: string,
+  ): Promise<{ ok: true; session: string } | NotRenewed>;
   record(conversation: string, event: TraceEvent): Promise<void>;
   compacted(conversation: string): Promise<void>;
   /** A reference to its card, through the resolver of its kind. */
@@ -486,13 +512,22 @@ interface State {
   stableFrom: Record<string, string>;
   /** The drift measured at the last turn. */
   drift: StableDelta;
+  /** The session was opened for this message's turn to go on in, and it was not sent yet. */
+  resend?: string;
 }
 
 /** A turn's context as stored: with what the ledger needs to record it again. */
-type StoredTurn = TurnRecord & { session: string; tokens?: number };
+type StoredTurn = TurnRecord & {
+  session: string;
+  tokens?: number;
+  /** What of it is its session's opening, at its start: characters of the text, and blocks. Another session has its own. */
+  lead?: { chars: number; blocks: number };
+};
 
 interface Failure {
   failed: Gathered["failed"] | string;
+  /** What the turn that goes on did is not in the opening in full. */
+  unlisted?: boolean;
   error?: unknown;
 }
 
@@ -829,8 +864,17 @@ export function createContext(options: ContextOptions): ContextEngine {
     st: State,
     input: TurnInput,
     message: { text: string; images?: readonly ImageInput[] },
+    again: boolean,
   ): Promise<boolean> {
     const id = input.messageId;
+    await inTrace(conversation, async () => {
+      const trace = await loadTrace(conversation, st.session);
+      traces.set(conversation, traceTurn(trace, id, again));
+      // What is stored says that the turn ended: not once it goes on.
+      if (trace.turn?.id !== id || !trace.turn.ended) return;
+      unsaved.add(conversation);
+      await saveTrace(conversation);
+    });
     const send = () =>
       host.send({
         conversation,
@@ -844,14 +888,25 @@ export function createContext(options: ContextOptions): ContextEngine {
       await send();
       return false;
     }
-    const staged = {
-      ...st,
+    const { resend: _, ...sent } = st;
+    const staged: State = {
+      ...sent,
       ledger: ledgerToJson(stageTurn(ledger, input)),
     };
     wait(conversation, id);
     try {
       await save(conversation, staged);
-      if ((await send())?.pending) return true;
+      if ((await send())?.pending) {
+        // Which turn the next calls are of is not known here.
+        await inTrace(conversation, async () => {
+          const { turn: _, ...trace } = await loadTrace(
+            conversation,
+            st.session,
+          );
+          traces.set(conversation, trace);
+        });
+        return true;
+      }
     } catch (e) {
       settled(conversation, id);
       await save(conversation, {
@@ -865,10 +920,17 @@ export function createContext(options: ContextOptions): ContextEngine {
     return false;
   }
 
+  const inTrace = <T>(c: string, fn: () => Promise<T>) =>
+    lock(`trace/${c}`, fn);
+
   async function loadTrace(c: string, session: string): Promise<Trace> {
-    const cached =
-      traces.get(c) ?? ((await store.get(key.trace(c))) as Trace | undefined);
-    return traceSession(cached ?? openTrace(c, session), session);
+    const cached = traces.get(c);
+    if (cached) return traceSession(cached, session);
+    const stored = (await store.get(key.trace(c))) as Trace | undefined;
+    return traceSession(
+      stored ? traceRead(stored) : openTrace(c, session),
+      session,
+    );
   }
 
   function tellRecorded(c: string, session: string, event: TraceEvent) {
@@ -922,6 +984,8 @@ export function createContext(options: ContextOptions): ContextEngine {
     opening: ContextScope["opening"] | undefined,
     observed: Observed,
     strict: boolean,
+    /** What the turn that goes on did has to be in it. */
+    listed = false,
   ) {
     const budget = budgetOf(observed);
     const scope: ContextScope = {
@@ -956,6 +1020,20 @@ export function createContext(options: ContextOptions): ContextEngine {
     const first = g.blocks.some(apart)
       ? pack(g.blocks.filter(apart), Math.max(0, budget.stable - packed.tokens))
       : null;
+    if (listed) {
+      const list = [...packed.placed, ...(first?.placed ?? [])].find(
+        (p) => p.level === "full" && p.block.turn === opening?.resend,
+      );
+      // Beside the budget, and no larger than all of it.
+      if (!list || estimateTokens(list.block.text, rates) > budget.stable)
+        return {
+          ok: false as const,
+          failed: list
+            ? "what the turn already did is too much to show"
+            : "no source shows what the turn already did",
+          unlisted: true,
+        };
+    }
     const block: Block | null = first?.text
       ? {
           id: "opening.first",
@@ -987,6 +1065,8 @@ export function createContext(options: ContextOptions): ContextEngine {
       warm: boolean;
       previous?: string;
       trigger?: string;
+      /** The message whose turn goes on in it. */
+      resend?: string | undefined;
       observed?: Observed;
     },
   ): Promise<{ ok: true; state: State } | ({ ok: false } & Failure)> {
@@ -995,12 +1075,17 @@ export function createContext(options: ContextOptions): ContextEngine {
       warm: extra.warm,
       ...(extra.previous ? { previous: extra.previous } : {}),
       ...(extra.trigger ? { trigger: extra.trigger } : {}),
+      ...(extra.resend ? { resend: extra.resend } : {}),
     };
+    const did = extra.resend
+      ? (await inTrace(conversation, () => loadTrace(conversation, "")))?.turn
+      : undefined;
     const built = await buildOpening(
       conversation,
       opening,
       extra.observed ?? {},
       reason === "recycle",
+      did !== undefined && did.calls.length > 0,
     );
     if (!built.ok) {
       tell(() => ({
@@ -1047,6 +1132,7 @@ export function createContext(options: ContextOptions): ContextEngine {
       opens: built.opens,
       stableFrom: built.stableFrom,
       drift: NO_DRIFT,
+      ...(extra.resend ? { resend: extra.resend } : {}),
     };
     await save(conversation, state);
     tell(() => ({
@@ -1075,7 +1161,11 @@ export function createContext(options: ContextOptions): ContextEngine {
     const st = await load(conversation);
     if (st) {
       if (!host.holds || host.holds(st.session)) return st;
-      const resumed = await resumeIn(conversation, st, {});
+      // Nothing was sent in one opened for a turn to go on in, and resumed it
+      // would not say what that turn did.
+      const resumed = st.resend
+        ? { ok: false as const, keep: false, failed: "not resumed" }
+        : await resumeIn(conversation, st, {});
       if (resumed.ok) return (await load(conversation)) ?? st;
       // The session is not at fault: it is tried again by the next call.
       if (resumed.keep)
@@ -1093,10 +1183,16 @@ export function createContext(options: ContextOptions): ContextEngine {
   }
 
   /** Open a new session in place of this one, then close it. Failing leaves it as it was. */
-  async function replace(conversation: string, st: State, warm: boolean) {
+  async function replace(
+    conversation: string,
+    st: State,
+    warm: boolean,
+    resend = st.resend,
+  ) {
     const opened = await openSession(conversation, "recycle", {
       warm,
       previous: st.session,
+      resend,
       observed: host.observed(st.session),
     });
     if (opened.ok) await host.close(st.session).catch(() => {});
@@ -1289,10 +1385,21 @@ export function createContext(options: ContextOptions): ContextEngine {
         const recorded = (await store.get(
           key.turn(conversation, message.id),
         )) as StoredTurn | undefined;
-        if (recorded) {
-          const st = await ensure(conversation);
-          // Not in this session's ledger (the first try failed, or another
-          // session had it): recorded again as what it carried.
+        const st = await ensure(
+          conversation,
+          recorded ? undefined : message.id,
+        );
+        const ledger = ledgerFromJson(st.ledger);
+        // In the session it was packed for, exactly as it was. Another one
+        // lacks its own opening and what that session held besides: there it
+        // goes behind them.
+        if (
+          recorded &&
+          (recorded.session === st.session ||
+            ledger.messages.includes(message.id))
+        ) {
+          // Not in the ledger (the first try failed): recorded again as what
+          // it carried.
           const pending = await deliver(
             conversation,
             st,
@@ -1304,6 +1411,7 @@ export function createContext(options: ContextOptions): ContextEngine {
               resolvable: false,
             },
             recorded,
+            true,
           );
           tell(() => ({
             kind: "sent",
@@ -1328,8 +1436,6 @@ export function createContext(options: ContextOptions): ContextEngine {
             failed: [],
           };
         }
-        const st = await ensure(conversation, message.id);
-        const ledger = ledgerFromJson(st.ledger);
         const at = now();
         const observed = host.observed(st.session);
         const budget = budgetOf(observed);
@@ -1364,8 +1470,20 @@ export function createContext(options: ContextOptions): ContextEngine {
           ...(options.rates ? { rates: options.rates } : {}),
         });
 
+        const lead = recorded?.lead ?? { chars: 0, blocks: 0 };
+        const said = recorded
+          ? {
+              text: recorded.text.slice(lead.chars),
+              blocks: recorded.blocks.slice(lead.blocks),
+              images: recorded.images,
+            }
+          : { text: message.text, blocks: [], images: message.images };
         const h = held(ledger);
-        const blocks: Block[] = present(g.blocks);
+        // What the message has in it does not go beside it, not in a newer version either.
+        const has = new Set(said.blocks.map((b) => b.key ?? b.id));
+        const blocks: Block[] = present(g.blocks).filter(
+          (b) => !has.has(b.delivery === "once" ? onceKey(b) : b.id),
+        );
         // Of a change that is gone again the model is told too.
         const change =
           db?.block ?? (deltaTold(ledger) && !unknown ? restoredBlock() : null);
@@ -1376,7 +1494,8 @@ export function createContext(options: ContextOptions): ContextEngine {
         );
         const turnBudget = Math.max(
           0,
-          Math.min(budget.turnCap, budget.turnTotal - used),
+          Math.min(budget.turnCap, budget.turnTotal - used) -
+            (recorded?.tokens ?? 0),
         );
         const packed = packTurn(blocks, {
           budget: turnBudget,
@@ -1398,16 +1517,20 @@ export function createContext(options: ContextOptions): ContextEngine {
           parts.push(st.opens.block.text);
           deliveredBlocks.push(delivered(st.opens.block, "full"));
         }
+        const opened = {
+          chars: parts.reduce((n, p) => n + p.length + sep.length, 0),
+          blocks: deliveredBlocks.length,
+        };
         if (packed.text) parts.push(packed.text);
-        deliveredBlocks.push(...packed.delivered);
-        parts.push(message.text);
+        deliveredBlocks.push(...packed.delivered, ...said.blocks);
+        parts.push(said.text);
         const text = parts.join(sep);
 
-        const images = message.images?.length
-          ? message.images.map((i) => ({ ...i }))
+        const images = said.images?.length
+          ? said.images.map((i) => ({ ...i }))
           : undefined;
         // Part of the message, like its text: not context the epoch's limit is for.
-        const tokens = packed.tokens - packed.outside;
+        const tokens = packed.tokens - packed.outside + (recorded?.tokens ?? 0);
         const record: StoredTurn = {
           messageId: message.id,
           at,
@@ -1416,6 +1539,7 @@ export function createContext(options: ContextOptions): ContextEngine {
           blocks: deliveredBlocks,
           session: st.session,
           tokens,
+          ...(opened.chars > 0 ? { lead: opened } : {}),
         };
         await store.put(key.turn(conversation, message.id), record);
         await prune(conversation, message.id);
@@ -1433,6 +1557,7 @@ export function createContext(options: ContextOptions): ContextEngine {
             ...(db && !deltaDeferred ? { deltaComplete: db.complete } : {}),
           },
           { text, ...(images ? { images } : {}) },
+          recorded !== undefined,
         );
         tell(() => ({
           kind: "sent",
@@ -1440,7 +1565,7 @@ export function createContext(options: ContextOptions): ContextEngine {
           conversation,
           session: st.session,
           messageId: message.id,
-          replayed: false,
+          replayed: recorded !== undefined,
           ...(pending ? { pending } : {}),
           text,
           images: images?.length ?? 0,
@@ -1463,7 +1588,7 @@ export function createContext(options: ContextOptions): ContextEngine {
         return {
           session: st.session,
           text,
-          replayed: false,
+          replayed: recorded !== undefined,
           pending,
           packed,
           failed: g.failed,
@@ -1562,6 +1687,52 @@ export function createContext(options: ContextOptions): ContextEngine {
           await recycleNow(conversation, st, reason, true, decision),
         );
       }),
+
+    renew: async (conversation, messageId) => {
+      // What the failed turn reported comes first, its end included.
+      await inTrace(conversation, async () => {});
+      return lock(conversation, async () => {
+        const not = (why: NotRenewed["why"], reason: string): NotRenewed => ({
+          ok: false,
+          why,
+          reason,
+        });
+        const st = await load(conversation);
+        const turn = st
+          ? (
+              await inTrace(conversation, () =>
+                loadTrace(conversation, st.session),
+              )
+            ).turn
+          : undefined;
+        if (!st || turn?.id !== messageId || !turn.ended || turn.partial)
+          return not(
+            "unrecorded",
+            "what the turn already did is not known in full",
+          );
+        const ledger = ledgerFromJson(st.ledger);
+        if (
+          turn.calls.every((c) => c.session !== st.session) &&
+          ledger.messages.every((m) => m === messageId)
+        )
+          return not(
+            "fresh",
+            "the session was new, so the turn's own input is too large",
+          );
+        const opened = await replace(conversation, st, true, messageId);
+        if (!opened.ok)
+          return opened.unlisted
+            ? not("unlisted", String(opened.failed))
+            : not("failed", failure("no new session", opened).message);
+        const { session } = opened.state;
+        told(conversation, "host", st.session, {
+          decision: { action: "recycle", reason: "overflow", warm: true },
+          outcome: "done",
+          session,
+        });
+        return { ok: true, session };
+      });
+    },
 
     record: (conversation, event) =>
       lock(`trace/${conversation}`, async () => {

@@ -271,9 +271,10 @@ export function createReceipts(
         id: "receipts",
         async blocks(scope): Promise<readonly Block[]> {
           if (!scope.opening) return [];
-          const t = turn();
+          // Between turns, the one that goes on in the session being opened.
+          const t = turn()?.turn ?? scope.opening.resend;
           const r = asReceipts(await kv.get(KEY));
-          if (!t || !r || r.turn !== t.turn) return [];
+          if (!t || !r || r.turn !== t) return [];
           const lines = Object.values(r.calls).map((c) =>
             c.state === "done"
               ? `✓ ${c.tool} ${c.input} → ${summary(c.result ? resultText(c.result) : "", 160)}`
@@ -287,7 +288,7 @@ export function createReceipts(
               delivery: "opening",
               standing: "record",
               priority: 30,
-              attrs: { turn: t.turn, calls: String(lines.length) },
+              attrs: { turn: t, calls: String(lines.length) },
               text: `This turn went on in a new session. Before that it already did:\n${lines.join("\n")}\nDo not do these again; a call marked ? may have taken effect, so check first.`,
             },
           ];

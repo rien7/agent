@@ -6,6 +6,9 @@
  *   standing `own`.
  * - `trace.actions`: the replaced session's last actions, failed ones
  *   prefixed with `!`; standing `record`. Longer when warm.
+ * - `trace.turn`: every call of a turn that outgrew the replaced session and
+ *   goes on in this one, always in full (`Block.turn`); the actions are then
+ *   those before it.
  * - `trace.note.N`: the agent's last words of its last turns, when warm;
  *   standing `own`.
  *
@@ -32,9 +35,13 @@ export interface TraceSourceOptions {
   notes?: number;
   /** Tokens per note. Default: contextDefaults.traceSource.noteTokens. */
   noteTokens?: number;
+  /** What is said before and after the calls of a turn that goes on. Default: contextDefaults.traceSource.turnBefore and turnAfter. */
+  turnText?: { before: string; after: string };
   /** Default: contextDefaults.traceSource.id. */
   id?: string;
 }
+
+const MARK = { done: "✓", failed: "!", started: "?" } as const;
 
 const time = (iso: string) => (iso.length >= 19 ? iso.slice(11, 19) : iso);
 
@@ -52,6 +59,47 @@ export function traceSource(options: TraceSourceOptions): ContextSource {
       if (!trace) return [];
       const previous = opening.previous;
       const out: Block[] = [];
+
+      // One with calls that are not in it does not say what was done.
+      const did = trace.turn;
+      const turn =
+        did &&
+        did.id === opening.resend &&
+        did.calls.length > 0 &&
+        !did.more &&
+        !did.partial
+          ? did
+          : null;
+      if (turn) {
+        const say = options.turnText ?? {
+          before: contextDefaults.traceSource.turnBefore,
+          after: contextDefaults.traceSource.turnAfter,
+        };
+        const count = (state: string) =>
+          turn.calls.filter((c) => c.state === state).length;
+        out.push({
+          id: `${id}.turn`,
+          source: id,
+          delivery: "opening",
+          standing: "record",
+          priority: 40,
+          whole: true,
+          turn: turn.id,
+          attrs: {
+            calls: String(turn.calls.length),
+            ...(count("failed") ? { failed: String(count("failed")) } : {}),
+            ...(count("started") ? { unsure: String(count("started")) } : {}),
+          },
+          text: [
+            say.before,
+            ...turn.calls.map(
+              (c) =>
+                `${MARK[c.state]} ${time(c.at)} ${c.tool}${c.detail ? ` ${c.detail}` : ""}`,
+            ),
+            say.after,
+          ].join("\n"),
+        });
+      }
 
       const plan = trace.plan;
       if (
@@ -79,7 +127,11 @@ export function traceSource(options: TraceSourceOptions): ContextSource {
         ? (options.warmActions ?? contextDefaults.traceSource.warmActions)
         : (options.actions ?? contextDefaults.traceSource.actions);
       const actions = trace.actions
-        .filter((a) => a.session === previous)
+        .filter(
+          (a) =>
+            a.session === previous &&
+            (!turn?.calls[0] || a.at < turn.calls[0].at),
+        )
         .slice(-limit);
       if (actions.length > 0) {
         const failed = actions.filter((a) => a.failed).length;

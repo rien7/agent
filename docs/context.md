@@ -25,7 +25,7 @@ Discussed and built in this order; each depends only on the ones above it.
 
 ## Decisions
 
-1. **Turn context is part of the record.** What goes with a user message is stored with it (`TurnRecord`: message id, the exact text, the ledger entries) and replayed verbatim, never recomputed; on retry the first record wins. Nothing is attached without being stored: context that disappears from earlier messages changes the cached prefix and hides what the model's earlier answers relied on.
+1. **Turn context is part of the record.** What goes with a user message is stored with it (`TurnRecord`: message id, the exact text, the ledger entries) and replayed verbatim, never recomputed; on retry the first record wins. Another session than the one it went to also gets what that session lacks, in front of it ("A message sent again in another session"). Nothing is attached without being stored: context that disappears from earlier messages changes the cached prefix and hides what the model's earlier answers relied on.
 2. **Stable context is not rewritten mid-session.** A session keeps the stable context it opened with (`StableSnapshot`). `stableDelta` gives the cumulative change since then, line by line and order-insensitive; it is delivered as a once block. Drift beyond `budget.drift` recycles the session at the next idle point.
 3. **Blocks carry content and delivery, not wording.** Framing is the host's renderer; the default renderer is a neutral tag format. A renderer keeps each block's text inside its frame: the default escapes the `<` of `<context` and `</context` in text and summaries (`framedText`), so content quoting the format cannot close its block or open another.
 4. **Lower levels, never cut text.** A block has up to three levels: full text, a one-line `summary` (≤ 80 tokens), or a count shared with the other blocks of its source. With a `ref` the full text is one tool call away, so lowering loses nothing; the model never sees half a list it could take for the whole. Without a resolve tool, lowered blocks are reported as not retrievable. A `whole` block is the exception: part of what was asked (something a person attached to the message), it always goes out in full.
@@ -97,7 +97,7 @@ No runtime declares `compactionEvents` yet (unmeasured); refresh at compaction i
 
 ## Sources
 
-`ContextSource { id, blocks(scope), resolve?, watch? }`: capabilities by presence. `scope.opening` is present only while a new session's opening is built (`reason: new | recycle`, `warm`, the `previous` session, the `trigger` message); sources return `opening` blocks only then. Every source passes `sourceContract` (`/testkit`): well-formed blocks naming the source, opening blocks only in an opening, the same scope gives the same blocks, every ref it gives resolves.
+`ContextSource { id, blocks(scope), resolve?, watch? }`: capabilities by presence. `scope.opening` is present only while a new session's opening is built (`reason: new | recycle`, `warm`, the `previous` session, the `trigger` message, the message to `resend`); sources return `opening` blocks only then. Every source passes `sourceContract` (`/testkit`): well-formed blocks naming the source, opening blocks only in an opening, the same scope gives the same blocks, every ref it gives resolves.
 
 A block may carry `standing` (`live` state read now, the agent's `own` earlier notes, a `record` of what happened) and neutral `attrs`; the default renderer writes both as attributes, so the model weighs an old note against live state without being told how.
 
@@ -105,10 +105,12 @@ A block may carry `standing` (`live` state read now, the agent's `own` earlier n
 | --- | --- | --- |
 | `memorySource(space)` | `@rien7/agent/memory` | stable: the entry note (ref `memory:doc/<key>`), the notes catalog (`- key: title`, no times so edits elsewhere are not drift); every note resolves |
 | `inboxSource({ inbox, reader, focus })` | `@rien7/agent/inbox` | turn: each focused stream's unread entries (`record`), one line per other inbox item; once per session (so again after a compaction): the focused stream's last read entries |
-| `traceSource({ read })` | `/sources` | opening, on a recycle: the replaced session's last actions (`record`, failed ones `!`); when warm, the open steps of its todo list if written within 2 h (`own`) and its last words of its last turns (`own`) |
+| `traceSource({ read })` | `/sources` | opening, on a recycle: the replaced session's last actions (`record`, failed ones `!`); when warm, the open steps of its todo list if written within 2 h (`own`) and its last words of its last turns (`own`). For a turn that goes on in the new session: all its calls (`trace.turn`), and the actions are then those before it |
 | the host's own | the host | e.g. its work items, open questions, running workers, as `live` blocks |
 
 The trace (`core/trace`) is recorded from the runtime's events as they happen: tool calls with a one-line detail and failure, the text after a turn's last tool call, and the todo list (`core/plan`: `TodoWrite`, `update_plan`, codex `turn/plan/updated`, ACP `plan`; each call replaces the list). It also keeps which files the calls were about (`paths`: what those that did not fail named as `path` or `file_path`, the last 200).
+
+It also keeps the turn being worked on (`turn`: the message's id and every call since it was first sent, in whichever sessions, up to 500), each `started`, `done` or `failed`. A call whose input has none of the fields the detail comes from shows the start of its input. A turn that may miss calls says so: `partial` when a process died within it or calls came after its end, `more` for those past the limit.
 
 **When it is stored.** The engine has the trace in memory, and what reads it through the engine (`engine.trace`, the opening of a recycled session) sees it as it is. In the store it is written at once when a turn ends (`turn_ended`), and otherwise at most `traceMs` (default 1 s) after its first change since the last write, with all the changes in between: a tool call is three events, and each used to write the whole trace. So of a process that dies within a turn, the trace loses at most the last `traceMs` of tool calls and todo list changes. The text of the turn that was running is stored only with a later event, so its last words may be missing, as before. Nothing else waits: the ledger, what a message carried and the turn records are stored before the host gets the message. `engine.flush()` stores what is due (the kit calls it as an agent closes). A write that fails is made with the next change. `traceMs: 0` stores every change as it comes.
 
@@ -125,9 +127,26 @@ The trace (`core/trace`) is recorded from the runtime's events as they happen: t
 | `adopt(conversation, session, { lastTurnAt? })` | takes over a session from before the engine, as opened with the stable context as it stands |
 | `idle(conversation, turn_end \| tick)` | `decide`; compacts, refreshes (resume with the current opening) or recycles. A recycle builds the new opening first and keeps the old session when any source fails or the open fails |
 | `recycle(conversation, switch \| restart)` | the host needs a new session now (model or runtime changed, cannot resume) |
+| `renew(conversation, messageId)` | this message's turn outgrew the session: a new one for it to go on in, or why not ("A turn that goes on in a new session") |
 | `record` / `compacted` | the runtime's events; the oar host feeds them through the sink, and late events of a replaced session are ignored |
 | `flush()` | stores what was put off (the trace, "When it is stored"); before the store is closed |
 | `resolve(ref)` | the first source that has it, for the host's resolve tool |
+
+**A turn that goes on in a new session.** After a turn failed because the context was too large, `renew` recycles warm (reason `overflow`), and the next `send` of the same message goes to the new session. That is safe only if the model can see what the turn already did, so:
+
+- The opening carries every call of the turn, in full and beside the budget: a block that names the message (`Block.turn`), which `traceSource` gives as `trace.turn`. `✓` is a call that ended, `!` one that failed (perhaps after part of its effect), `?` one not seen to end, which may have taken effect. The words around it are `turnText`.
+- It is refused, and the session stays, with `why`:
+
+| `why` | When |
+| --- | --- |
+| `fresh` | the session had this message alone and the turn made no call in it: the input itself is too large |
+| `unrecorded` | the calls may not all be known: the host reports no turn ends, a process died within the turn, calls came after its end, or the message was sent `pending` (the calls until its turn started are not told apart) |
+| `unlisted` | more calls than are kept, a list larger than the stable budget, or no source that gives it |
+| `failed` | a source failed, or the host could not open the session |
+
+- A session opened for this and lost before the message went (a restart) is replaced once more, with the list, and not resumed without it.
+
+**A message sent again in another session** than it was recorded for keeps its text, and gets in front what that session lacks: its own opening where that goes with the first message (the old session's is taken off), and the turn and once blocks that are neither held there nor in the message. The record is then this one. In its own session it goes verbatim.
 
 `observe(event)` sees what the engine did, as `ContextEvent`s: `opened` and `resumed` (with what the opening packed), `open_failed`, `committed` and `withdrawn`, `sent` (which blocks went out at which level, which were lowered or skipped, the drift, the budget, failed sources, the exact text), `decided` (an idle point's decision and outcome), `compacted`, `synced`, `sync_failed`, and `recorded` (each runtime event as the trace records it). It sees and does not steer; a throwing observer is ignored. Without one the engine builds no events (the packing facts hash every block). The kit turns these into telemetry (`telemetry.md`). `onRecord(event, { session })` hears only the runtime's events, as `recorded` has them, and costs nothing else: the kit always listens, to know the tool calls in flight.
 

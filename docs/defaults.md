@@ -152,6 +152,8 @@ Every value a package uses when an option is not given, by package. Each package
 | `warmActions` | `30` | Actions shown after a warm recycle. |
 | `notes` | `2` | Last notes shown when warm. |
 | `noteTokens` | `400` | Tokens per note. |
+| `turnBefore` | (text, 218 characters) | Before the list of what a turn already did, in the session it goes on in (`turnText`). |
+| `turnAfter` | (text, 122 characters) | After that list. |
 
 ### `block`: `Block` fields.
 
@@ -731,6 +733,13 @@ Every value a package uses when an option is not given, by package. Each package
 | `failures` | `["rate_limited", "overloaded", "provider", "runtime_exited"]` | Turn failures that pass, so the turn is resent. |
 | `backoffMs` | `[30_000, 120_000]` | The wait before each resend; the last repeats. |
 | `attempts` | `3` | Most sends of one turn, the first included. |
+
+### `resendOverflow`: `resendOverflow`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `failures` | `["input_too_large"]` | Turn failures that say the context was too large for the turn. |
+| `times` | `1` | Most times one turn goes on in a new session. |
 
 ### `crew`: `createCrew` (`CrewOptions`).
 

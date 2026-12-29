@@ -54,6 +54,13 @@ export const runDefaults = {
     /** Most sends of one turn, the first included. */
     attempts: 3,
   },
+  /** `resendOverflow`. */
+  resendOverflow: {
+    /** Turn failures that say the context was too large for the turn. */
+    failures: ["input_too_large"],
+    /** Most times one turn goes on in a new session. */
+    times: 1,
+  },
   /** `createCrew` (`CrewOptions`). */
   crew: {
     /** Workers running at once; the rest queue. */

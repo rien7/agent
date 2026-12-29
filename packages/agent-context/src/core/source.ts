@@ -47,6 +47,11 @@ export interface ContextScope {
     previous?: string;
     /** The message the new session opens to answer, so it is not shown twice. */
     trigger?: string;
+    /**
+     * The message whose turn outgrew the session being replaced: it is sent
+     * again in this one, and has to see what it did already (`Block.turn`).
+     */
+    resend?: string;
   };
 }
 

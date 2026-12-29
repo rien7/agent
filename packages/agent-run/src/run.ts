@@ -99,6 +99,15 @@ export interface RunEngine {
     conversation: string,
     event: { kind: "turn_end"; queued: boolean } | { kind: "tick" },
   ): Promise<unknown>;
+  /**
+   * Replace the session, whose context was too large for this message's turn,
+   * with one that is told everything the turn did. Not `ok`: that would not
+   * help or cannot be promised, and the session is as it was.
+   */
+  renew?(
+    conversation: string,
+    messageId: string,
+  ): Promise<{ ok: true } | { ok: false; reason: string }>;
 }
 
 export type TurnOutcome =
@@ -148,6 +157,12 @@ function growth(total: Tokens, base: Tokens | undefined): Tokens {
 export interface FollowUp {
   /** Send the same turn again (same id: the engine replays it). */
   resend?: boolean;
+  /**
+   * With `resend`: in a new session that is told what the turn already did
+   * (`RunEngine.renew`). When the engine refuses, the policies after this one
+   * are asked, and without another answer the turn is not sent again.
+   */
+  renew?: boolean;
   /** A new turn's text (a follow-up). */
   note?: string;
   focus?: string[];
@@ -195,6 +210,30 @@ export function retryTransient(
         backoff[Math.min(end.turn.attempt - 1, backoff.length - 1)] ?? 60_000,
     };
   };
+}
+
+/**
+ * Send a turn that outgrew the context again, in a new session that is told
+ * what the turn already did. Not one whose own input is too large, and not one
+ * whose calls are not all known: those fail (`TurnEnd.reason` says why).
+ */
+export function resendOverflow(
+  options: {
+    failures?: readonly string[];
+    /** Most times one turn goes on in a new session. Default: runDefaults.resendOverflow.times. */
+    times?: number;
+  } = {},
+): TurnPolicy {
+  const failures: readonly string[] =
+    options.failures ?? runDefaults.resendOverflow.failures;
+  const times = options.times ?? runDefaults.resendOverflow.times;
+  return (end) =>
+    end.outcome === "failed" &&
+    end.failure !== undefined &&
+    failures.includes(end.failure) &&
+    (end.turn.renewed ?? 0) < times
+      ? { resend: true, renew: true }
+      : null;
 }
 
 export type RunEvent =
@@ -534,6 +573,7 @@ export function createRun(options: RunOptions): Run {
   const policies = options.policies ?? [
     answerReminder({ text: words }),
     retryTransient(),
+    resendOverflow(),
   ];
   const store = options.store ?? memoryRunStore();
   const now = options.now ?? Date.now;
@@ -605,6 +645,8 @@ export function createRun(options: RunOptions): Run {
   let steered = 0;
   /** What the turn was given before anything was steered in. */
   let given: readonly ReadSpan[] | undefined;
+  /** Of that, what was steered into an earlier send of it. */
+  let before: readonly ReadSpan[] | undefined;
   /** Dropped steers being made unread; a turn's end waits for it. */
   let undoing: Promise<void> = Promise.resolve();
   let atStart: { waiting: Set<string>; done: Map<string, number> } = {
@@ -945,6 +987,7 @@ export function createRun(options: RunOptions): Run {
     turn = { ...t, state: "starting" };
     turnBefore = t.id;
     given = t.read;
+    before = t.steered;
     stalled = false;
     early = [];
     used = null;
@@ -1130,6 +1173,7 @@ export function createRun(options: RunOptions): Run {
     const t = now();
     keepSteersOf(turnBefore);
     given = undefined;
+    before = undefined;
     turn = {
       id: newId(),
       focus: [],
@@ -1249,20 +1293,28 @@ export function createRun(options: RunOptions): Run {
       ...(used ? { usage: used } : {}),
     };
     if (outcome === "exited") await driver.close().catch(report);
-    if (engine.idle)
-      await engine
-        .idle(conversation, { kind: "turn_end", queued: false })
-        .catch(report);
     let next: FollowUp | null = null;
     for (const p of policies) {
       const f = p(end);
-      if (f) {
-        next = f;
-        break;
+      if (!f) continue;
+      if (f.resend && f.renew && !t.native) {
+        const refused = await renew(t);
+        if (refused !== null) {
+          const not = `not sent again: ${refused}`;
+          end.reason = end.reason ? `${end.reason} (${not})` : not;
+          continue;
+        }
       }
+      next = f;
+      break;
     }
     // A turn the runtime began has no text of ours to send again.
     if (next?.resend && t.native) next = null;
+    // A session just opened for the turn to go on in has nothing to settle.
+    if (engine.idle && !(next?.resend && next.renew))
+      await engine
+        .idle(conversation, { kind: "turn_end", queued: false })
+        .catch(report);
     if (next) {
       const at = now() + (next.delayMs ?? 0);
       follow = next.resend
@@ -1288,6 +1340,51 @@ export function createRun(options: RunOptions): Run {
     await save();
     if (ending === t) ending = null;
     emit({ kind: "turn_ended", end, next });
+  }
+
+  /** Have the engine replace the session for the turn to go on in; why not, when it does not. */
+  async function renew(t: Turn): Promise<string | null> {
+    if (!engine.renew) return "the engine cannot move a turn to a new session";
+    const before = t.renewed;
+    // Counted first: a restart in the middle does not make room for another.
+    t.renewed = (before ?? 0) + 1;
+    try {
+      await save();
+      const r = await engine.renew(conversation, t.id);
+      if (r.ok) {
+        await unsteer(t).catch(report);
+        return null;
+      }
+      if (before === undefined) delete t.renewed;
+      else t.renewed = before;
+      return r.reason;
+    } catch (e) {
+      // It may have been replaced all the same, so it stays counted.
+      report(e);
+      return e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  /** What was steered into the turn is not in its text: unread again, it is steered into the resend. */
+  async function unsteer(t: Turn) {
+    for (const [id, s] of steers) {
+      if (s.turn.id !== t.id) continue;
+      await s.settled;
+      steers.delete(id);
+    }
+    const gone = t.steered ?? [];
+    delete t.steered;
+    for (const s of gone) {
+      await inbox.unseen(reader, s.stream, s.from);
+      t.read = (t.read ?? []).flatMap((r) =>
+        r.stream !== s.stream || r.to < s.from
+          ? [r]
+          : r.from < s.from
+            ? [{ ...r, to: s.from - 1 }]
+            : [],
+      );
+    }
+    if (!t.read?.length) delete t.read;
   }
 
   /** The chat's unread messages as text and images, not yet marked read. */
@@ -1402,7 +1499,12 @@ export function createRun(options: RunOptions): Run {
       }
       await inbox.seen(reader, read.stream, read.to);
       s.seen = true;
-      if (turn?.id === t.id) turn.read = addRead(turn.read, [read]);
+      if (turn?.id === t.id) {
+        turn.read = addRead(turn.read, [read]);
+        turn.steered = addRead(turn.steered, [read]);
+        // Marked read, so a restart has to know whose it is.
+        await save().catch(report);
+      }
       return true;
     } finally {
       settle();
@@ -1428,11 +1530,16 @@ export function createRun(options: RunOptions): Run {
         const t = s.turn;
         if (turn === t || ending === t) {
           let read = given?.length ? addRead(given, []) : undefined;
+          let kept = before?.length ? addRead(before, []) : undefined;
           for (const o of steers.values())
-            if (o.turn === t && o.seen && !o.dropped)
+            if (o.turn === t && o.seen && !o.dropped) {
               read = addRead(read, [o.read]);
+              kept = addRead(kept, [o.read]);
+            }
           if (read) t.read = read;
           else delete t.read;
+          if (kept) t.steered = kept;
+          else delete t.steered;
         }
         emit({
           kind: "steer_dropped",

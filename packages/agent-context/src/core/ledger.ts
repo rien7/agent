@@ -62,6 +62,8 @@ export type RecycleReason =
   | "cold"
   /** The context nears the window and the runtime cannot compact it. */
   | "window"
+  /** A turn outgrew the session's context, and goes on in a new one (`engine.renew`). */
+  | "overflow"
   /** The host restarted and cannot resume the session. */
   | "restart"
   /** The host changed what the session runs on (model, runtime). */

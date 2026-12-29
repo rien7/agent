@@ -51,6 +51,7 @@ import {
   type RunImage,
   type RunOptions,
   type RunStore,
+  resendOverflow,
   retryTransient,
   type TurnPolicy,
   type WakeClass,
@@ -1346,6 +1347,7 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
       ...(o.turnPolicies ?? [
         answerReminder({ text: words }),
         retryTransient(),
+        resendOverflow(),
       ]),
     ],
     ...(o.now ? { now: () => (o.now as () => Date)().getTime() } : {}),
