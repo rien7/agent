@@ -216,6 +216,24 @@ export interface RuntimeQuestion {
   /** Free text is an answer too. */
   allowOther: boolean;
   secret: boolean;
+  /** It may be left without an answer (a form's field). */
+  optional?: true;
+}
+
+/** The form an MCP server asks a person to fill in during a call (`elicitation/create`). Its fields are the request's `questions`, by name. */
+export interface QuestionForm {
+  /** Who asks: the server's name. */
+  server: string;
+  /** What it says it wants, in its words. */
+  message: string;
+  /** The fields as the server gave them: a flat JSON schema. */
+  schema: {
+    type: "object";
+    properties: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+    required?: readonly string[];
+  };
+  /** The tool call it belongs to; absent: one of several under way, and the server does not say which. */
+  call?: { id: string; tool: string };
 }
 
 /** What a runtime's request asks, read off it by the adapter. */
@@ -302,6 +320,8 @@ export type ApprovalRequest = ApprovalRouting &
         requestId: string;
         type: string;
         questions: readonly RuntimeQuestion[];
+        /** An MCP server asks, not the runtime. `answer` rejects (`FormError`) when an answer does not fit, and the form stays open. */
+        form?: QuestionForm;
         signal: AbortSignal;
         answer(answer: QuestionAnswer): Promise<void>;
       }

@@ -38,6 +38,12 @@ export interface ToolContext<S> {
   scope: S;
   /** Aborts on the runtime's cancel, the tool's timeout, or the server closing. */
   signal: AbortSignal;
+  /**
+   * The call waits for something that is not its own time (a person, say):
+   * its timeout, and that of the call it was made in, stands still until
+   * what this returns is called. `invoke` gives it.
+   */
+  pause?(): () => void;
   /** Call another tool through the same pipeline (validation, policies, events): for tools that dispatch. */
   invoke(tool: Tool<S>, input: unknown): Promise<ToolResult>;
 }

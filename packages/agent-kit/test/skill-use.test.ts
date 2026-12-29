@@ -12,6 +12,7 @@ import { loadPlugin } from "../src/external.ts";
 import {
   type AgentOptions,
   checkSkill,
+  combineSkills,
   createAgent,
   fillSkill,
   inboxScope,
@@ -858,4 +859,56 @@ describe("on disk", () => {
         "Read",
       ]);
     }));
+});
+
+describe("a skill whose text is made when it is asked for", () => {
+  test("holds a turn to nothing: one that cannot be made again does not stop the turn", async () => {
+    const inbox = createInbox({ store: createMemoryStore() });
+    await inbox.saveStream(CHAT);
+    let up = true;
+    const live: SkillSource = {
+      live: true,
+      list: async () => [{ name: "made", description: "Made.", hash: "1" }],
+      read: async (name, args) => {
+        if (!up) throw new Error("it is down");
+        return name === "made"
+          ? { ...skill("made"), body: `for ${args} $0`, hash: "1" }
+          : null;
+      },
+    };
+    const o = { skills: inlineSkills([skill("made-not")]), live, inbox };
+    await inbox.append(
+      "chat",
+      {
+        author: "p",
+        body: { text: "x", data: { skill: { name: "made", args: "me" } } },
+      },
+      { basis: null },
+    );
+    const turn: TurnScope = {
+      agent: "a",
+      conversation: "c",
+      turn: "t",
+      read: [{ stream: "chat", from: 1, to: 1 }],
+    };
+    const before = await skillUse(o).given(turn);
+    // As it was made: the arguments are the source's to put in.
+    expect(before.map((g) => g.body)).toEqual(["for me $0"]);
+    // Another skill's name is that one's, for a person too; of two live ones, the first's.
+    const taken = await skillUse({
+      ...o,
+      skills: inlineSkills([skill("made", { body: "MINE" })]),
+    }).given(turn);
+    expect(taken.map((g) => g.body)).toEqual(["MINE\n\nArguments: me"]);
+    const two = combineSkills([
+      { source: live },
+      { source: { ...live, read: async () => null } },
+    ]);
+    expect(two.live).toBe(true);
+    expect(await two.list()).toHaveLength(1);
+    expect((await two.read("made", "x"))?.body).toBe("for x $0");
+    up = false;
+    // After a restart nothing of it is remembered.
+    expect(await skillUse(o).given(turn)).toEqual([]);
+  });
 });

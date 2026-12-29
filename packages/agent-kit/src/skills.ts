@@ -37,6 +37,7 @@ import {
 } from "./frontmatter.ts";
 import { keySegment, segmentName } from "./keys.ts";
 import { isObject, isString } from "./shape.ts";
+import type { SkillArgs } from "./skill-args.ts";
 import { checkKv } from "./stores.ts";
 import type { KeyValue } from "./types.ts";
 
@@ -99,7 +100,16 @@ export interface SkillDoc extends SkillInput, SkillMeta {}
 
 export interface SkillSource {
   list(): Promise<SkillMeta[]>;
-  read(name: string): Promise<SkillDoc | null>;
+  /** `args`: what a person gave with it, for a `live` source; another puts nothing of them in. */
+  read(name: string, args?: SkillArgs): Promise<SkillDoc | null>;
+  /**
+   * Its skills' texts are made when a person asks for one, from the
+   * arguments they give (an MCP server's prompts). So they are for people
+   * only: not in the model's catalog, and not written where a runtime finds
+   * skills. The text is given as it is read. A name another skill has is
+   * that one's.
+   */
+  live?: true;
 }
 
 /** Skills the host keeps and edits (an app's, say). The agent has no tool to write them. */
@@ -475,7 +485,8 @@ export function kvSkills(kv: KeyValue): SkillStore {
 /**
  * Several sources as one. `prefix` names a source's skills `<prefix>-<name>`
  * (an outside plugin's, so they cannot take another's name). Two skills
- * with one name fail `list`.
+ * with one name fail `list`, but for a `live` source's: of these the first
+ * has it.
  */
 export function combineSkills(
   parts: readonly { source: SkillSource; prefix?: string }[],
@@ -490,17 +501,24 @@ export function combineSkills(
     for (const [i, p] of parts.entries())
       for (const m of await p.source.list()) {
         const name = named(p, m.name);
-        if (out.has(name)) throw new Error(`two skills are named ${name}`);
+        if (out.has(name)) {
+          // What a server lists may change at any time: no agent fails for it.
+          if (p.source.live) continue;
+          throw new Error(`two skills are named ${name}`);
+        }
         out.set(name, { meta: { ...m, name }, part: i, own: m.name });
       }
     return out;
   };
   return {
+    ...(parts.length && parts.every((p) => p.source.live)
+      ? { live: true as const }
+      : {}),
     list: async () => [...(await all()).values()].map((x) => x.meta),
-    async read(name) {
+    async read(name, args) {
       const hit = (await all()).get(name);
       if (!hit) return null;
-      const d = await parts[hit.part]?.source.read(hit.own);
+      const d = await parts[hit.part]?.source.read(hit.own, args);
       return d ? { ...d, name } : null;
     },
   };

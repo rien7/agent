@@ -53,7 +53,12 @@ import {
   type Member,
   type StreamState,
 } from "@rien7/agent-inbox";
-import { type AskAnswer, redact, summary } from "@rien7/agent-tools";
+import {
+  type AskAnswer,
+  maskTokens,
+  redact,
+  summary,
+} from "@rien7/agent-tools";
 import {
   type AskData,
   type AskOption,
@@ -65,6 +70,7 @@ import {
 } from "./asks.ts";
 import { kitDefaults } from "./defaults.ts";
 import { keySegment } from "./keys.ts";
+import { FormError } from "./mcp-form.ts";
 import { postAs } from "./post.ts";
 import { createReceipts } from "./receipts.ts";
 import { isCount, isObject, isString, listOf } from "./shape.ts";
@@ -76,10 +82,12 @@ import type {
   HeldCall,
   KeyValue,
   QuestionAnswer,
+  QuestionForm,
   RuntimeQuestion,
 } from "./types.ts";
 
 type ToolRequest = Extract<ApprovalRequest, { kind: "tool" }>;
+type QuestionRequest = Extract<ApprovalRequest, { kind: "question" }>;
 type Answered = Extract<Decision, { state: "answered" }>;
 
 /** What asks say; every text can be replaced. */
@@ -87,6 +95,14 @@ export interface ApprovalText {
   tool(r: ToolRequest, input: string): string;
   runtime(r: Extract<ApprovalRequest, { kind: "runtime" }>): string;
   question(r: Extract<ApprovalRequest, { kind: "question" }>): string;
+  /** One field of a form an MCP server asks for (none: it only wants a yes). `first`: nothing was asked of it yet. `wrong`: why the last answer did not fit. */
+  form(
+    r: Extract<ApprovalRequest, { kind: "question" }>,
+    form: QuestionForm,
+    at: { first: boolean; question?: string; wrong?: string | undefined },
+  ): string;
+  /** What a form's asks offer beside a field's own options. */
+  formOptions: { accept: string; skip: string; decline: string };
   /** What the model reads for a held call while a person is asked. */
   held(reason: string): string;
   /** The same for a call that is run on the answer. */
@@ -113,6 +129,13 @@ export interface ApprovalText {
   options: { once: string; always: string; deny: string; stop: string };
 }
 
+/** The ids of what a form's asks offer beside a field's own options (which are numbered). */
+const FORM = {
+  accept: "form-accept",
+  skip: "form-skip",
+  decline: "form-decline",
+} as const;
+
 const where = (r: ApprovalRequest) =>
   r.context ? `${r.context} · ${r.agent}` : r.agent;
 
@@ -123,6 +146,17 @@ export const defaultApprovalText: ApprovalText = {
     `${where(r)} asks to ${r.ask.text ?? (r.ask.tool ? `use ${r.ask.tool}` : r.type)}`,
   question: (r) =>
     `${where(r)} asks: ${r.questions.map((q) => q.question).join(" / ")}`,
+  form: (r, { server, message }, { first, question, wrong }) =>
+    [
+      ...(first ? [`${where(r)} · ${server} asks: ${message}`] : []),
+      ...(question ? [question] : []),
+      ...(wrong ? [`(${wrong})`] : []),
+    ].join("\n"),
+  formOptions: {
+    accept: "Accept",
+    skip: "Leave empty",
+    decline: "Decline to answer",
+  },
   held: (reason) =>
     `${reason}. A person was asked. Do not call it again or work around it until they answer; you are told when they do, then call it again.`,
   heldToApply: (reason) =>
@@ -615,7 +649,8 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     }
   }
   const labelOf = (ask: AskData, d: Answered) =>
-    ask.options.find((o) => o.id === d.choice)?.label ?? d.text ?? "";
+    ask.options.find((o) => o.id === d.choice)?.label ??
+    maskTokens(d.text ?? "");
 
   async function post(
     r: ApprovalRequest,
@@ -1062,17 +1097,17 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     await inOrder(r.agent, () => store.put(key, kept));
   }
 
-  const closeOn = (signal: AbortSignal, p: Posted) =>
-    signal.addEventListener(
-      "abort",
-      () => {
-        if (!live.delete(p.ask.id)) return;
-        void mark(p, "closed", text.closed)
-          .then(() => tellHome(p.ask, text.closed, false))
-          .catch(() => undefined);
-      },
-      { once: true },
-    );
+  const closeOn = (signal: AbortSignal, p: Posted) => {
+    const close = () => {
+      if (!live.delete(p.ask.id)) return;
+      void mark(p, "closed", text.closed)
+        .then(() => tellHome(p.ask, text.closed, false))
+        .catch(() => undefined);
+    };
+    // It may have been over while it was posted.
+    if (signal.aborted) close();
+    else signal.addEventListener("abort", close, { once: true });
+  };
 
   async function runtime(r: Extract<ApprovalRequest, { kind: "runtime" }>) {
     const grant: Granted = {
@@ -1104,7 +1139,90 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     return "pending" as const;
   }
 
-  async function question(r: Extract<ApprovalRequest, { kind: "question" }>) {
+  /**
+   * A form, one ask for each field, in order; what does not fit is asked
+   * again. One with a secret field is declined: a reply stays in the record.
+   */
+  async function form(r: QuestionRequest, of: QuestionForm) {
+    if (r.questions.some((q) => q.secret)) return "deny" as const;
+    const answers: Record<string, { selected?: string[]; text?: string }> = {};
+    const labels = text.formOptions;
+    const finish = async () => {
+      try {
+        await r.answer({ answers: { ...answers } });
+      } catch (e) {
+        if (!(e instanceof FormError)) throw e;
+        const wrong = new Map(e.issues.map((i) => [i.field, i.message]));
+        const again = r.questions.filter((q) => wrong.has(q.id));
+        if (!again.length || !(await next(again, wrong)))
+          await r.answer({ declined: true });
+      }
+    };
+    /** Ask for the first of these; the rest once it is answered. False: there is nobody to ask. */
+    const next = async (
+      todo: readonly RuntimeQuestion[],
+      wrong?: ReadonlyMap<string, string>,
+    ): Promise<boolean> => {
+      if (r.signal.aborted) return true;
+      const [q, ...rest] = todo;
+      const opts: AskOption[] = (q ? (q.options ?? []) : []).map((o, i) => ({
+        id: String(i + 1),
+        label: o.label,
+      }));
+      const id = newId();
+      live.set(id, async (d) => {
+        if (d.choice === FORM.decline) return r.answer({ declined: true });
+        if (q && d.choice !== FORM.skip) {
+          const label = opts.find((o) => o.id === d.choice)?.label;
+          const said = d.text ?? "";
+          answers[q.id] =
+            label !== undefined
+              ? { selected: [label] }
+              : q.multiSelect
+                ? {
+                    selected: said.split(",").map((t) => {
+                      const v = t.trim();
+                      return opts.find((o) => o.id === v)?.label ?? v;
+                    }),
+                  }
+                : { text: said };
+        } else if (q) delete answers[q.id];
+        if (rest.length === 0) return finish();
+        if (!(await next(rest, wrong))) await r.answer({ declined: true });
+      });
+      const p = await post(
+        r,
+        {
+          kind: "question",
+          title: text.form(r, of, {
+            first: !wrong && q === r.questions[0],
+            ...(q ? { question: q.question } : {}),
+            ...(q && wrong?.has(q.id) ? { wrong: wrong.get(q.id) } : {}),
+          }),
+          options: [
+            ...opts,
+            ...(q ? [] : [{ id: FORM.accept, label: labels.accept }]),
+            ...(q?.optional ? [{ id: FORM.skip, label: labels.skip }] : []),
+            { id: FORM.decline, label: labels.decline },
+          ],
+          ...(q && (opts.length === 0 || q.allowOther || q.multiSelect)
+            ? { text: true }
+            : {}),
+        },
+        id,
+      );
+      if (!p) {
+        live.delete(id);
+        return false;
+      }
+      closeOn(r.signal, p);
+      return true;
+    };
+    return (await next(r.questions)) ? ("pending" as const) : ("deny" as const);
+  }
+
+  async function question(r: QuestionRequest) {
+    if (r.form) return form(r, r.form);
     const qs = r.questions;
     const only: RuntimeQuestion | undefined =
       qs.length === 1 && !qs[0]?.multiSelect ? qs[0] : undefined;

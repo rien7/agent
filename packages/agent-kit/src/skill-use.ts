@@ -86,8 +86,13 @@ const KEPT = 100;
 /** Entries read back at once. */
 const PAGE = 200;
 
+/** A live skill's text could not be had: it holds a turn to nothing, so the turn goes on without it. */
+class NotMade extends Error {}
+
 export function skillUse(o: {
   skills: SkillSource;
+  /** Those whose text is made for the person who asks (`SkillSource.live`); a name in `skills` is not looked up here. */
+  live?: SkillSource;
   inbox: Pick<Inbox, "earlier">;
   /** `skill_read`'s name, where the agent has it. */
   tool?: string;
@@ -107,7 +112,14 @@ export function skillUse(o: {
 
   async function read(call: SkillCall): Promise<Outcome> {
     const doc = await o.skills.read(call.name);
-    if (!doc) return { call, why: say.noSkill };
+    if (!doc) {
+      const made = await o.live?.read(call.name, call.args).catch((e) => {
+        throw new NotMade(e instanceof Error ? e.message : String(e));
+      });
+      return made
+        ? { call, doc: made, body: made.body }
+        : { call, why: say.noSkill };
+    }
     if (!forPerson(doc)) return { call, why: say.notForPeople };
     return { call, doc, body: fillSkill(doc.body, call.args, doc.arguments) };
   }
@@ -220,9 +232,18 @@ export function skillUse(o: {
       );
       // One that was given and cannot be read now fails this: what it holds the turn to is unknown.
       const got = await Promise.all(
-        [...calls].flatMap(([k, c]) => (lost.has(k) ? [] : [resolve(c)])),
+        [...calls].flatMap(([k, c]) =>
+          lost.has(k)
+            ? []
+            : [
+                resolve(c).catch((e) => {
+                  if (e instanceof NotMade) return null;
+                  throw e;
+                }),
+              ],
+        ),
       );
-      return got.filter((g): g is GivenSkill => "doc" in g);
+      return got.filter((g): g is GivenSkill => g !== null && "doc" in g);
     },
   };
 }
