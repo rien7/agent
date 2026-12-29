@@ -124,7 +124,7 @@ describe("oar driver: requests of a session that is left", () => {
   });
 });
 
-describe("oar driver: steers", () => {
+describe("oar driver: inputs", () => {
   /** A driver on a session the test plays; `answer` holds the runtime's answer to a steer back. */
   async function steering(answer?: Promise<void>) {
     const heard: DriverEvent[] = [];
@@ -234,6 +234,39 @@ describe("oar driver: steers", () => {
     r.end();
     await grace();
     await r.move("two");
+    expect(r.lost()).toEqual([]);
+  });
+
+  test("a prompt the runtime deals with itself completes the turn; another input, or one with a turn, does not", async () => {
+    const r = await steering();
+    const ends = () => r.heard.filter((e) => e.kind === "turn_ended");
+    r.say({ kind: "input_handled", requestId: "other" });
+    expect(ends()).toEqual([]);
+    r.say({ kind: "input_handled", requestId: "p", inputId: "i" });
+    expect(ends()).toEqual([{ kind: "turn_ended", outcome: "completed" }]);
+    // Said again, it ends nothing more; a run it started is a turn of its own.
+    r.say({ kind: "input_handled", requestId: "p", inputId: "i" });
+    expect(ends()).toHaveLength(1);
+    r.say({ kind: "turn_active" });
+    expect(r.heard.at(-2)?.kind).toBe("runtime_turn");
+    r.end();
+    expect(ends()).toHaveLength(2);
+
+    // Its run began before it was told of: that run's end is the turn's.
+    r.say({ kind: "turn_started", requestId: "p2", input: "go" });
+    r.say({ kind: "turn_active" });
+    r.say({ kind: "input_handled", requestId: "p2" });
+    expect(ends()).toHaveLength(2);
+    r.end();
+    expect(ends()).toHaveLength(3);
+
+    // A steer it dealt with is not lost, and ends nothing.
+    r.say({ kind: "turn_started", requestId: "p3", input: "go" });
+    await r.driver.steer("a", undefined, "a");
+    r.say({ kind: "input_handled", requestId: "r1", inputId: r.inputs[0] });
+    expect(ends()).toHaveLength(3);
+    r.end(["p3"]);
+    await grace();
     expect(r.lost()).toEqual([]);
   });
 

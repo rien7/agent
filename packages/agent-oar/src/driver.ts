@@ -10,6 +10,10 @@
  * A turn the runtime runs without a send of ours shows as `turn_active`
  * while no turn is open: the driver reports it as `runtime_turn`.
  *
+ * A runtime can deal with a prompt itself and begin no turn for it
+ * (`input_handled`): nothing would end the turn then, so it is reported as
+ * completed there.
+ *
  * A steer the runtime took can still be lost: it says so (`input_dropped`),
  * or its turn ends and names the inputs it covered (`inputIds`) without it.
  * A steer that came too late for its turn can open one of the runtime's own,
@@ -334,6 +338,8 @@ export function oarDriver(options: OarDriverOptions): Driver {
   const asked = new Set<string>();
   /** Whether a turn is open in the current session: ours from its prompt, else the runtime's own. */
   let open = false;
+  /** Our prompt, until the runtime shows a turn for it: by its request id. */
+  let prompted: string | null = null;
   /** Steers sent, until it is known whether the model got them, by input id. */
   const steers = new Map<
     string,
@@ -409,6 +415,7 @@ export function oarDriver(options: OarDriverOptions): Driver {
     current?.off();
     current = null;
     open = false;
+    prompted = null;
     loseAll();
     // Nobody can answer a session that was left: its requests are withdrawn.
     for (const requestId of [...asked]) {
@@ -428,12 +435,26 @@ export function oarDriver(options: OarDriverOptions): Driver {
       const off = session.events(
         (e) => {
           if (e.agentPath.length === 0 && e.sessionId === session.id) {
-            if (e.kind === "turn_started") open = true;
-            else if (e.kind === "turn_active" && !open) {
+            const handled =
+              e.kind === "input_handled" && open && e.requestId === prompted;
+            if (e.kind === "turn_started") {
               open = true;
-              emit({ kind: "runtime_turn" });
+              prompted = e.requestId;
+            } else if (e.kind === "turn_active") {
+              // Whatever turn this is, its own end is told.
+              prompted = null;
+              if (!open) {
+                open = true;
+                emit({ kind: "runtime_turn" });
+              }
             }
             follow(e);
+            if (handled) {
+              open = false;
+              prompted = null;
+              emit({ kind: "turn_ended", outcome: "completed" });
+              return;
+            }
           }
           const d = driverEvent(e, session.id);
           if (d?.kind === "turn_ended" || d?.kind === "exited") open = false;
