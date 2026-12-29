@@ -305,6 +305,8 @@ describe("workers are agents", () => {
     await until(() => runtime.conversations.has(`task:${t.id}`), "worker");
     const w = runtime.conversations.get(`task:${t.id}`);
     await until(() => (w?.sent().length ?? 0) === 1, "worker turn");
+    // Said once the send is saved: after the runtime has the text.
+    await until(() => runSeen.includes("turn_started"), "worker turn started");
     expect(runSeen).toContain("turn_started");
     expect(spaces).toContain(`${t.worker}/probe`);
     w?.driver.emit({ kind: "approval", requestId: "r9", type: "permission" });
