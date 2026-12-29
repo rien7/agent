@@ -1,0 +1,349 @@
+/** MCP servers used by mount point: values of each one's own, connections shared where they are the same. */
+import { afterAll, describe, expect, test } from "bun:test";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  createInbox,
+  createMemoryStore,
+  type Stream,
+} from "@rien7/agent-inbox";
+import {
+  loadPlugin,
+  type McpPluginOptions,
+  mcpPlugin,
+} from "../src/external.ts";
+import {
+  type AgentPlugin,
+  createAgent,
+  type MountPoint,
+} from "../src/index.ts";
+import { scriptedAdapter } from "../src/testing.ts";
+
+const dirs: string[] = [];
+const temp = async () => {
+  const d = await mkdtemp(join(tmpdir(), "mounts-"));
+  dirs.push(d);
+  return d;
+};
+afterAll(async () => {
+  for (const d of dirs) await rm(d, { recursive: true, force: true });
+});
+const SERVER = join(import.meta.dir, "fixtures", "mcp-server.ts");
+const CHAT: Stream = {
+  id: "chat",
+  kind: "chat",
+  members: [
+    { id: "p", kind: "person" },
+    { id: "a", kind: "agent" },
+  ],
+  bindings: [],
+};
+const point = (id: string, more: Partial<MountPoint> = {}): MountPoint => ({
+  id,
+  plugins: ["fx"],
+  open: true,
+  ...more,
+});
+
+async function rig(plugin: AgentPlugin, points: MountPoint[]) {
+  const inbox = createInbox({ store: createMemoryStore() });
+  await inbox.saveStream(CHAT);
+  const runtime = scriptedAdapter();
+  const agent = await createAgent({
+    id: "a",
+    inbox,
+    runtime,
+    chat: "chat",
+    plugins: [plugin],
+    mounts: { points: () => points, plugins: ["fx"] },
+    wake: { quietMs: 5, maxWaitMs: 20 },
+    run: { noticeMs: 5, tickMs: 0 },
+  });
+  await agent.start();
+  await inbox.append(
+    "chat",
+    { author: "p", body: { text: "hi" } },
+    { basis: null },
+  );
+  const end = Date.now() + 5_000;
+  while (agent.run.current()?.state !== "active") {
+    if (Date.now() > end) throw new Error("no turn");
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  const call = async (name: string, input: object = {}) =>
+    (await agent.call(name, input)).result;
+  const parts = () =>
+    Object.fromEntries(
+      (agent.plugins().find((p) => p.plugin === "fx")?.parts ?? []).map((p) => [
+        p.id,
+        [p.state, p.mounts],
+      ]),
+    );
+  const opening = () =>
+    JSON.stringify(runtime.conversations.get("agent:a")?.host.opens[0]);
+  return { agent, call, parts, points, opening };
+}
+/** A server whose environment is `values` of the mount point. */
+const served = (
+  log: string,
+  values: Record<string, Record<string, string>>,
+  o: McpPluginOptions = {},
+) =>
+  mcpPlugin(
+    "fx",
+    [
+      {
+        name: "s",
+        command: process.execPath,
+        args: [SERVER],
+        env: { LOG: log, GREETING: "plain " },
+      },
+    ],
+    {
+      mountSpec: (s, mount) =>
+        values[mount] && "command" in s
+          ? { ...s, env: { ...s.env, ...values[mount] } }
+          : undefined,
+      ...o,
+    },
+  );
+const starts = (log: string) =>
+  existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").length : 0;
+
+describe("MCP servers by mount point", () => {
+  test("each has its own values; the same values are one connection", async () => {
+    const log = join(await temp(), "log");
+    const r = await rig(served(log, { "3": { GREETING: "three " } }), [
+      point("1"),
+      point("2"),
+      point("3", { name: "third" }),
+    ]);
+    expect(starts(log)).toBe(2);
+    expect(r.parts()).toEqual({
+      "server:s": ["ready", ["1", "2"]],
+      "server:s@3": ["ready", ["3"]],
+    });
+    for (const [mount, text] of [
+      ["1", "plain x"],
+      ["2", "plain x"],
+      ["third", "three x"],
+    ])
+      expect(await r.call("s-echo", { mount, text: "x" })).toMatchObject({
+        text,
+      });
+    expect(await r.call("s-echo", { text: "x" })).toMatchObject({
+      error: { code: "invalid_input" },
+    });
+    await r.agent.close();
+  });
+
+  test("mount points come, change their values and go: servers start and stop with them", async () => {
+    const log = join(await temp(), "log");
+    const values: Record<string, Record<string, string>> = {};
+    const r = await rig(served(log, values), [point("1")]);
+    expect(starts(log)).toBe(1);
+    values["2"] = { GREETING: "two " };
+    r.points.push(point("2"));
+    await r.agent.mountsChanged();
+    expect(starts(log)).toBe(2);
+    expect(await r.call("s-echo", { mount: "2", text: "x" })).toMatchObject({
+      text: "two x",
+    });
+    // Other values: another server, and the old one is no part any more.
+    values["2"] = { GREETING: "zwei " };
+    await r.agent.mountsChanged();
+    expect(await r.call("s-echo", { mount: "2", text: "x" })).toMatchObject({
+      text: "zwei x",
+    });
+    // As the plugin has it: the first one's connection.
+    delete values["2"];
+    await r.agent.mountsChanged();
+    expect(starts(log)).toBe(3);
+    expect(r.parts()).toEqual({ "server:s": ["ready", ["1", "2"]] });
+    r.points.splice(0);
+    await r.agent.mountsChanged();
+    expect(r.parts()).toEqual({});
+    // Nobody has the tool any more.
+    expect(r.agent.tools().map((t) => t.tool.name)).not.toContain("s-echo");
+    r.points.push(point("1"));
+    await r.agent.mountsChanged();
+    expect(await r.call("s-echo", { text: "x" })).toMatchObject({
+      text: "plain x",
+    });
+    await r.agent.close();
+  });
+
+  test("one whose server does not start is not among the values, and its part says so", async () => {
+    const dir = await temp();
+    const gate = join(dir, "gate");
+    await writeFile(gate, "");
+    const r = await rig(served(join(dir, "log"), { "2": { GATE: gate } }), [
+      point("1"),
+      point("2"),
+    ]);
+    expect(r.parts()).toEqual({
+      "server:s": ["ready", ["1"]],
+      "server:s@2": ["failed", ["2"]],
+    });
+    expect(await r.call("s-echo", { text: "x" })).toMatchObject({ ok: true });
+    expect(await r.call("s-echo", { mount: "2", text: "x" })).toMatchObject({
+      error: { code: "invalid_input" },
+    });
+    await rm(gate);
+    expect(await r.agent.reconnect({ plugin: "fx", id: "server:s@2" })).toBe(
+      "ready",
+    );
+    expect(await r.call("s-echo", { mount: "2", text: "x" })).toMatchObject({
+      ok: true,
+    });
+    await r.agent.close();
+  });
+
+  test("a tool that one of them has is for that one; where they differ it is judged as what does most", async () => {
+    const dir = await temp();
+    const extras = async (name: string, tools: object[]) => {
+      const f = join(dir, name);
+      await writeFile(f, JSON.stringify(tools));
+      return { EXTRAS: f };
+    };
+    const effects: string[] = [];
+    const r = await rig(
+      served(join(dir, "log"), {
+        "1": await extras("1.json", [
+          { name: "look", annotations: { readOnlyHint: true } },
+        ]),
+        "2": await extras("2.json", [
+          { name: "look", annotations: { destructiveHint: true } },
+          { name: "only" },
+        ]),
+      }),
+      [point("1"), point("2")],
+    );
+    for (const t of r.agent.tools())
+      if (t.tool.name === "s-look") effects.push(t.tool.effect);
+    expect(effects).toEqual(["destructive"]);
+    // The one there is.
+    expect(await r.call("s-only")).toMatchObject({ text: "ran only" });
+    expect(await r.call("s-only", { mount: "1" })).toMatchObject({
+      error: { code: "invalid_input" },
+    });
+    await r.agent.close();
+  });
+
+  test("as a domain: its instructions and values are of the open ones", async () => {
+    const log = join(await temp(), "log");
+    const r = await rig(
+      served(
+        log,
+        {
+          "1": { INSTRUCTIONS: "HOW ONE." },
+          "2": { INSTRUCTIONS: "HOW TWO." },
+        },
+        { policy: { allServers: { exposure: "discover" } } },
+      ),
+      [point("1"), point("2", { open: false })],
+    );
+    expect(r.agent.domains()).toEqual([
+      { name: "fx", about: "HOW ONE.", tools: 4, mounts: ["1"] },
+    ]);
+    expect(await r.call("domain_open", { name: "fx" })).toMatchObject({
+      value: { instructions: "HOW ONE." },
+    });
+    r.points[1] = point("2");
+    expect(await r.call("domain_open", { name: "fx" })).toMatchObject({
+      value: { instructions: "HOW ONE.\n\nHOW TWO." },
+    });
+    await r.agent.close();
+  });
+
+  test("resources have a reference for each open mount point, and prompts take one", async () => {
+    const dir = await temp();
+    const shelf = async (name: string) => {
+      const f = join(dir, name);
+      await writeFile(
+        f,
+        JSON.stringify({
+          resources: [{ uri: "file:///docs/a.md", name: "a", text: name }],
+          prompts: [
+            {
+              name: "plan",
+              arguments: [{ name: "of" }],
+              messages: [
+                {
+                  role: "user",
+                  content: { type: "text", text: `for ${name}` },
+                },
+              ],
+            },
+          ],
+        }),
+      );
+      return { SHELF: f };
+    };
+    const r = await rig(
+      served(join(dir, "log"), {
+        "1": await shelf("one"),
+        "2": await shelf("two"),
+      }),
+      [point("1"), point("2")],
+    );
+    const read = (mount: string) =>
+      r.call("context_resolve", {
+        ref: `mcp:fx/s_40${mount}/file_3A_2F_2F/docs/a.md`,
+      });
+    expect(r.opening()).toContain("mcp:fx/s_402");
+    expect(JSON.stringify(await read("2"))).toContain("two");
+    expect(JSON.stringify(await r.call("s-links", { mount: "2" }))).toContain(
+      "mcp:fx/s_402/",
+    );
+    const plan = async () =>
+      (await r.agent.skills()).find((x) => x.name === "s-plan");
+    expect((await plan())?.arguments).toMatchObject([
+      { name: "mount", required: true },
+      { name: "of" },
+    ]);
+    r.points[1] = point("2", { open: false });
+    // A closed one's cannot be read.
+    await r.call("s-echo", { text: "x" });
+    expect(JSON.stringify(await read("2"))).not.toContain("two");
+    expect((await plan())?.arguments).toEqual([{ name: "of" }]);
+    await r.agent.close();
+  });
+
+  test("a plugin's directory: values for its variables, also where the plugin itself has none", async () => {
+    const dir = await temp();
+    await writeFile(join(dir, "plugin.json"), JSON.stringify({ name: "fx" }));
+    await writeFile(
+      join(dir, "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          s: {
+            command: process.execPath,
+            args: [SERVER],
+            // biome-ignore lint/suspicious/noTemplateCurlyInString: as the loader reads it
+            env: { GREETING: "${WHO}" },
+          },
+        },
+      }),
+    );
+    const who: Record<string, string> = { "1": "one ", "2": "two " };
+    const r = await rig(
+      await loadPlugin(dir, {
+        env: {},
+        mountEnv: (m) => (who[m] ? { WHO: who[m] } : undefined),
+      }),
+      [point("1"), point("2"), point("3")],
+    );
+    expect(r.parts()).toEqual({
+      "server:s@1": ["ready", ["1"]],
+      "server:s@2": ["ready", ["2"]],
+      "server:s": ["needs_setup", ["3"]],
+    });
+    expect(await r.call("fx-echo", { mount: "2", text: "x" })).toMatchObject({
+      text: "two x",
+    });
+    await r.agent.close();
+  });
+});

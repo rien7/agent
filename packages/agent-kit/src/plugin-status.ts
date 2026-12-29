@@ -72,6 +72,8 @@ export interface PartFacts {
   reason?: PartReason;
   /** What went wrong, as said (masked of tokens). */
   message?: string;
+  /** Of a plugin used by mount point (`Mounts`): those this part is for, by id. */
+  mounts?: readonly string[];
   /** For `needs_setup`: the names of what is missing. */
   missing?: readonly string[];
   /** For an MCP server: how many of its tools the agent has. */

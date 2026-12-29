@@ -117,6 +117,8 @@ export interface Task {
   profile?: string;
   /** The stream the lead started it from (where people are asked on its behalf). */
   origin?: string;
+  /** What it was filed under when it was started (`create`): an id of the host's. */
+  mount?: string;
   /** Its worker's questions that people were asked and nobody answered yet. */
   asked?: { id: string; text: string }[];
   /** What others than the lead said to its worker since the lead last wrote there, oldest first. */
@@ -267,6 +269,8 @@ export interface Quote {
 /** The lead's tools' scope: the inbox scope and the entries its turn was given (the run's `scope().read`). */
 export interface LeadScope extends InboxScope {
   read?: readonly ReadSpan[];
+  /** What the call is for, by the host's id: a task it starts is filed under it, and a list is of those that are. */
+  mount?: string;
 }
 
 export interface CrewToolNames {
@@ -388,6 +392,8 @@ export interface CrewOptions {
   /** Tool name prefix. Default: runDefaults.crew.prefix (none). */
   prefix?: string;
   text?: Partial<CrewText>;
+  /** What `Task.mount` is called in the lead's task list. Default: the id. */
+  mountName?: (mount: string) => string;
   /** How much goes with a brief or an instruction as written. Default: runDefaults.quote. */
   quote?: { max?: number; maxChars?: number };
   /**
@@ -446,6 +452,8 @@ export interface Crew {
     profile?: string;
     origin?: string;
     quote?: Quote;
+    /** What it is filed under (`Task.mount`). */
+    mount?: string;
   }): Promise<Task>;
   /**
    * A message to the worker, from the lead or from `by`; to a finished task,
@@ -949,6 +957,8 @@ export function createCrew(options: CrewOptions): Crew {
     if (typeof profile === "string") task.profile = profile;
     const origin = first?.data?.origin;
     if (typeof origin === "string") task.origin = origin;
+    const mount = first?.data?.mount;
+    if (typeof mount === "string") task.mount = mount;
     const asked = [...questions.values()].filter((q) => !q.end);
     if (asked.length) task.asked = asked.map(({ id, text }) => ({ id, text }));
     const told: Told[] = [];
@@ -1489,7 +1499,11 @@ export function createCrew(options: CrewOptions): Crew {
     if (told.length > LISTED) parts.push(`… ${told.length - LISTED} more`);
     for (const x of told.slice(-LISTED))
       parts.push(text.listTold(x.by, x.text, x.question));
-    return `${t.ref} [${t.status}, ${age}] ${oneLine(t.title)}${parts.map((p) => ` · ${p}`).join("")}`;
+    const mount =
+      t.mount === undefined
+        ? ""
+        : ` (${oneLine(options.mountName?.(t.mount) ?? t.mount)})`;
+    return `${t.ref} [${t.status}, ${age}]${mount} ${oneLine(t.title)}${parts.map((p) => ` · ${p}`).join("")}`;
   };
 
   const crew: Crew = {
@@ -1553,7 +1567,7 @@ export function createCrew(options: CrewOptions): Crew {
       }
     },
 
-    async create({ title, brief, profile: asked, origin, quote }) {
+    async create({ title, brief, profile: asked, origin, quote, mount }) {
       const profile = asked ?? options.choose?.({ title, brief });
       if (
         profile !== undefined &&
@@ -1578,12 +1592,16 @@ export function createCrew(options: CrewOptions): Crew {
           body: {
             text: q ? `${brief}\n\n${q.text}` : brief,
             ...(q?.attachments.length ? { attachments: q.attachments } : {}),
-            ...(profile === undefined && origin === undefined && !q
+            ...(profile === undefined &&
+            origin === undefined &&
+            mount === undefined &&
+            !q
               ? {}
               : {
                   data: {
                     ...(profile === undefined ? {} : { profile }),
                     ...(origin === undefined ? {} : { origin }),
+                    ...(mount === undefined ? {} : { mount }),
                     ...(q ? { quoted: q.data } : {}),
                   },
                 }),
@@ -1887,6 +1905,7 @@ export function createCrew(options: CrewOptions): Crew {
           t = await crew.create({
             ...rest,
             ...(scope.stream === undefined ? {} : { origin: scope.stream }),
+            ...(scope.mount === undefined ? {} : { mount: scope.mount }),
             ...(quote ? { quote } : {}),
           });
         } catch (e) {
@@ -2025,7 +2044,10 @@ export function createCrew(options: CrewOptions): Crew {
           run: async (input, ctx) => {
             const denied = leadOnly(ctx.scope);
             if (denied) return denied;
-            const tasks = await crew.list({ all: input.all ?? false });
+            const { mount } = ctx.scope as LeadScope;
+            const tasks = (await crew.list({ all: input.all ?? false })).filter(
+              (t) => mount === undefined || t.mount === mount,
+            );
             const now = new Date().toISOString();
             return ok(
               tasks,

@@ -78,6 +78,13 @@ export interface Tool<S = unknown> {
   // biome-ignore lint/suspicious/noExplicitAny: input types vary per tool
   readonly callKey?: false | ((input: any, scope: S) => string);
   /**
+   * The scope of one call, by its checked input: for a tool with an input
+   * that says what the call is for. The policies, the host's ask, the
+   * handler and the calls it makes have this one. Returns an `S`.
+   */
+  // biome-ignore lint/suspicious/noExplicitAny: input types vary per tool
+  readonly scopeFor?: (input: any, scope: S) => unknown;
+  /**
    * Runs other tools through `ctx.invoke` (a catalog's call tool): its own
    * call skips the `before` policies, the inner call meets them.
    */
@@ -88,11 +95,15 @@ export interface Tool<S = unknown> {
   readonly timeoutMs?: number;
   /**
    * Facts about a finished call for its `ended` event (the key it wrote,
-   * how many hits it found). `input` is masked as in the events; a throw
-   * or undefined gives none.
+   * how many hits it found). `input` is masked as in the events; `scope` is
+   * the call's (`scopeFor`). A throw or undefined gives none.
    */
-  // biome-ignore lint/suspicious/noExplicitAny: input types vary per tool
-  readonly observe?: (input: any, result: ToolResult) => Facts | undefined;
+  readonly observe?: (
+    // biome-ignore lint/suspicious/noExplicitAny: input types vary per tool
+    input: any,
+    result: ToolResult,
+    scope: S,
+  ) => Facts | undefined;
   readonly run: (
     // biome-ignore lint/suspicious/noExplicitAny: input types vary per tool
     input: any,

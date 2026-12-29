@@ -7,6 +7,10 @@
  *
  * The stream is the one the turn is about when it is set (or `stream`), so
  * it works in a chat, a group or a task alike.
+ *
+ * Used by mount point (`Mounts`), one may be filed under a mount point: it
+ * is kept with it, the list shows it, and what is written when it is due
+ * says it.
  */
 
 import type { Member } from "@rien7/agent-inbox";
@@ -16,7 +20,7 @@ import { postAs } from "../post.ts";
 import { kvRows } from "../rows.ts";
 import { isObject, isString } from "../shape.ts";
 import { checkKv } from "../stores.ts";
-import type { AgentPlugin, KeyValue } from "../types.ts";
+import type { AgentPlugin, KeyValue, TurnScope } from "../types.ts";
 
 export interface Reminder {
   id: string;
@@ -24,6 +28,8 @@ export interface Reminder {
   /** ISO time it is due. */
   at: string;
   text: string;
+  /** The mount point it is filed under (`MountPoint.id`). */
+  mount?: string;
 }
 
 export interface ReminderStore {
@@ -44,6 +50,7 @@ export function memoryReminderStore(): ReminderStore {
 const isReminder = (v: unknown): v is Reminder =>
   isObject(v) &&
   [v.id, v.stream, v.at, v.text].every(isString) &&
+  (v.mount === undefined || isString(v.mount)) &&
   !Number.isNaN(Date.parse(v.at as string));
 
 /**
@@ -62,6 +69,8 @@ export interface RemindersOptions {
   stream?: string;
   /** Who writes them. Default: kitDefaults.reminders.clock. */
   clock?: Member;
+  /** What is written when one is due. `mount`: what its mount point is called now, when it has one. Default: its text, and under it the mount point as `(<param>: <name>)`. */
+  text?: (r: Reminder, mount: string | undefined) => string;
   id?: () => string;
 }
 
@@ -78,6 +87,15 @@ export function reminders(options: RemindersOptions = {}): AgentPlugin {
       const store =
         options.store ??
         kvReminderStore(ctx.kv(), kitDefaults.reminders.storeKey);
+      const { mounts } = ctx;
+      const nameOf = (r: Reminder) =>
+        r.mount === undefined ? undefined : (mounts?.name(r.mount) ?? r.mount);
+      const under = (r: Reminder) =>
+        `${mounts?.param ?? kitDefaults.mounts.param}: ${nameOf(r)}`;
+      const said =
+        options.text ??
+        ((r: Reminder) =>
+          r.mount === undefined ? r.text : `${r.text}\n(${under(r)})`);
       const timers = new Map<string, ReturnType<typeof setTimeout>>();
       let stopped = false;
 
@@ -85,8 +103,12 @@ export function reminders(options: RemindersOptions = {}): AgentPlugin {
         timers.delete(r.id);
         if (!(await ctx.inbox.stream(r.stream))) return store.remove(r.id);
         await postAs(ctx.inbox, r.stream, clock, {
-          text: r.text,
-          data: { reminder: r.id, at: r.at },
+          text: said(r, nameOf(r)),
+          data: {
+            reminder: r.id,
+            at: r.at,
+            ...(r.mount === undefined ? {} : { mount: r.mount }),
+          },
         });
         await store.remove(r.id);
       }
@@ -108,11 +130,12 @@ export function reminders(options: RemindersOptions = {}): AgentPlugin {
         );
       }
 
-      const scope = (t: { stream?: string }) => t;
+      const scope = (t: TurnScope) => t;
       return {
         owns: { schedule: true },
         tools: [
           {
+            mounts: { as: "label" },
             tools: [
               defineTool({
                 name: "remind",
@@ -123,7 +146,7 @@ export function reminders(options: RemindersOptions = {}): AgentPlugin {
                   text: s.string({ min: 1 }),
                 }),
                 effect: "write",
-                run: async (input, c) => {
+                run: async (input, c: { scope: TurnScope }) => {
                   const at = Date.parse(input.at);
                   if (Number.isNaN(at))
                     return fail("invalid_input", "not a time: use ISO 8601", {
@@ -137,6 +160,9 @@ export function reminders(options: RemindersOptions = {}): AgentPlugin {
                     stream,
                     at: new Date(at).toISOString(),
                     text: input.text,
+                    ...(c.scope.mount === undefined
+                      ? {}
+                      : { mount: c.scope.mount }),
                   };
                   await store.put(r);
                   arm(r);
@@ -149,18 +175,30 @@ export function reminders(options: RemindersOptions = {}): AgentPlugin {
                 input: s.object({}),
                 effect: "read",
                 idempotent: true,
-                run: async () => {
-                  const all = (await store.all()).sort((a, b) =>
-                    a.at.localeCompare(b.at),
-                  );
+                run: async (_input, c: { scope: TurnScope }) => {
+                  const { mount } = c.scope;
+                  const all = (await store.all())
+                    .filter((r) => mount === undefined || r.mount === mount)
+                    .sort((a, b) => a.at.localeCompare(b.at));
                   return ok(
                     all,
                     all.length
-                      ? all.map((r) => `${r.id} ${r.at}: ${r.text}`).join("\n")
+                      ? all
+                          .map(
+                            (r) =>
+                              `${r.id} ${r.at}${r.mount === undefined ? "" : ` (${under(r)})`}: ${r.text}`,
+                          )
+                          .join("\n")
                       : "No reminders.",
                   );
                 },
               }),
+            ],
+            scope,
+          },
+          {
+            mounts: { as: "none" },
+            tools: [
               defineTool({
                 name: "reminder_cancel",
                 description: "Cancel a reminder by its id.",

@@ -89,6 +89,59 @@ export interface TurnScope {
   stream?: string;
   /** The entries the turn was given, per stream (`Turn.read` in `@rien7/agent/run`). */
   read?: readonly ReadSpan[];
+  /**
+   * The mount point this call is for (`MountPoint.id`), of a tool used by
+   * mount point (`Mounts`). Of the call, not the turn: absent in any other
+   * call, and between calls.
+   */
+  mount?: string;
+}
+
+/** A place of the host's that plugins are used at. */
+export interface MountPoint {
+  /** Opaque: what is stored and what `TurnScope.mount` says. */
+  id: string;
+  /** What the model calls it, no two the same. Default: the id. */
+  name?: string;
+  /** Closed: its plugins stay as they are, and no call can be for it. */
+  open: boolean;
+  /** The plugins used at it, by name; `host`: the host's own tools. */
+  plugins: readonly string[];
+}
+
+/**
+ * The mount points of an agent (`AgentOptions.mounts`), and which plugins
+ * are used by them. A tool of such a plugin has one more parameter, which
+ * says the mount point a call is for; with only one it may be left out, and
+ * with none the tool cannot be used. How a set takes part is its `mounts`.
+ */
+export interface Mounts {
+  /** As they are now: read at every turn and every call. */
+  points(): readonly MountPoint[];
+  /**
+   * The plugins used by mount point (`host`: the host's own tools). One that
+   * no point has cannot be used; one that is not here is used as without
+   * mount points, whatever the points say.
+   */
+  plugins: readonly string[];
+  /** The parameter's name. A tool that has one of that name gets `at_<param>`. Default: kitDefaults.mounts.param. */
+  param?: string;
+  /** What the parameter says of itself. Default: kitDefaults.mounts.about(param). */
+  about?: string;
+}
+
+/** A plugin's own mount points (`PluginContext.mounts`). */
+export interface PluginMounts {
+  /** `Mounts.param`. */
+  param: string;
+  /** `Mounts.about`, or its default. */
+  about: string;
+  /** Those it is at, open or not, as last read. */
+  points(): readonly MountPoint[];
+  /** What the model calls one; its id where there is no such one now. */
+  name(id: string): string;
+  /** Called when they are not what they were, and at `Agent.mountsChanged`, which waits for what it returns. */
+  onChange(fn: () => void | Promise<void>): () => void;
 }
 
 /**
@@ -117,6 +170,27 @@ export interface ToolSet<S = unknown> {
    * `always` set's are not given: they belong in `PluginParts.instructions`.
    */
   instructions?: string | (() => string | undefined);
+  /** Of a plugin used by mount point (`Mounts`): how its tools take part. */
+  mounts?: {
+    /**
+     * - `one`: each call is for one mount point, `turn.mount` in `scope`,
+     *   which finds what is that one's.
+     * - `label`: a call may name one (`turn.mount`), and the tool can be used
+     *   without any: for records that say which they belong to.
+     * - `none`: these tools have nothing to do with them.
+     *
+     * Default: `one`.
+     */
+    as?: "one" | "label" | "none";
+    /** Whether a mount point the plugin is at has this tool now. Default: each has all. */
+    has?(tool: string, mount: string): boolean;
+  };
+}
+
+/** A domain of tools a session does not carry, as it is told of it. */
+export interface DomainInfo extends ToolDomainInfo {
+  /** Of tools used by mount point: the names of those they can be called for now. */
+  mounts?: readonly string[];
 }
 
 /** A tool set, or one tool on the turn's own scope. */
@@ -458,6 +532,8 @@ export interface WorkFacts {
   origin?: string;
   /** The agent that does it, when another one does. */
   agent?: string;
+  /** The mount point it is filed under (`MountPoint.id`). */
+  mount?: string;
   /** Epoch milliseconds. Default: when it was first told of. */
   startedAt?: number;
 }
@@ -491,6 +567,8 @@ export interface PluginContext {
   trace(conversation: string): Promise<Trace | null>;
   /** Work for idle time: given way to when a turn is due (the agent's run); a worker runs it at once. */
   background(name: string, task: (signal: AbortSignal) => Promise<void>): void;
+  /** Its mount points, when it is used by them (`Mounts.plugins`). */
+  mounts?: PluginMounts;
   /** Read the tool sets again (after a function-valued set changed). */
   toolsChanged(): Promise<void>;
   /** Aborts when the agent closes. */
@@ -660,6 +738,8 @@ export interface AssembleSpec {
   chat?: string;
   /** The host's own capabilities, before the plugins'. */
   own?: Capabilities;
+  /** Its mount points. */
+  mounts?: Mounts;
   /** The inbox tools; false: none; default: all, unprefixed. */
   inboxTools?: false | { prefix?: string };
   /** What the agent is told about the inbox, over `inboxText(prefix)`. */
@@ -697,7 +777,9 @@ export interface Assembled {
   /** What sessions carry now (the always tools and, with discoverable ones, the catalog tools). */
   tools(): readonly BoundTool[];
   /** The discoverable ones by domain. */
-  domains(): ToolDomainInfo[];
+  domains(): DomainInfo[];
+  /** The mount points may not be what they were: take them as they are now. */
+  mountsChanged(): Promise<void>;
   classify(item: InboxItem): WakeClass | undefined;
   /** The plugins' `identify` and `route`, as one. */
   hooks: Required<PortHooks>;

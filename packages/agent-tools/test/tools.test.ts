@@ -22,6 +22,7 @@ import {
   ToolFailure,
   toolCatalog,
   toolDefaults,
+  withField,
 } from "../src/index.ts";
 import { toolContract } from "../src/testkit.ts";
 
@@ -1043,5 +1044,162 @@ describe("a call that waits for something not its own", () => {
     go();
     await wait(80);
     expect(ended).toBe(0);
+  });
+});
+
+describe("a call's own scope", () => {
+  type At = { agent: string; at?: string };
+  const places = ["north", "south"];
+  const base = defineTool({
+    name: "put",
+    description: "Puts it there.",
+    input: s.object({ text: s.string() }),
+    effect: "write",
+    run: (i, c: { scope: At }) => ok({ ...i, at: c.scope.at ?? null }),
+  });
+  /** `base`, with an input that says which place a call is for. */
+  const placed = (o: { json?: boolean; seen?: unknown[] } = {}) =>
+    ({
+      ...base,
+      input: withField(base.input, {
+        name: "place",
+        json: () =>
+          o.json === false ? undefined : { type: "string", enum: places },
+        required: () => true,
+        check: (v) =>
+          places.includes(v as string)
+            ? { ok: true, value: v }
+            : { ok: false, issues: [{ path: "", message: "no such place" }] },
+      }),
+      scopeFor: (i: { place: string }, scope: At) => {
+        if (i.place === "south") throw new ToolFailure("denied", "closed");
+        return { ...scope, at: i.place };
+      },
+      observe: (_i: unknown, _r: unknown, scope: At) => {
+        o.seen?.push(["observe", scope.at]);
+        return { at: scope.at };
+      },
+      run: ({ place: _, ...i }: { place: string; text: string }, c) =>
+        base.run(i, c),
+    }) as Tool<At>;
+
+  test("a field added to a schema is printed first, checked with it, and never reaches it", () => {
+    const { input } = placed();
+    expect(input.json()).toEqual({
+      ...base.input.json(),
+      properties: {
+        place: { type: "string", enum: places },
+        text: { type: "string" },
+      },
+      required: ["place", "text"],
+    });
+    expect(input.check({ place: "north", text: "x" })).toEqual({
+      ok: true,
+      value: { place: "north", text: "x" },
+    });
+    // Both say what is wrong.
+    const bad = input.check({ place: "west", more: 1 });
+    expect(bad.ok ? [] : bad.issues.map((i) => i.path).sort()).toEqual([
+      "more",
+      "place",
+      "text",
+    ]);
+    expect(input.check("x").ok).toBe(false);
+    // Not printed now: the schema is as it was.
+    expect(placed({ json: false }).input.json()).toEqual(base.input.json());
+  });
+
+  test("the policies, the ask, the handler, the calls it makes and `observe` have it", async () => {
+    const seen: unknown[] = [];
+    const inner = defineTool({
+      name: "inner",
+      description: "Called by it.",
+      input: s.object({}),
+      effect: "read",
+      run: (_i, c: { scope: At }) => {
+        seen.push(["inner", c.scope.at]);
+        return ok(null);
+      },
+    });
+    const tool = placed({ seen });
+    const facts: unknown[] = [];
+    const out = await invoke<At>(
+      {
+        ...tool,
+        run: async (i, c) => {
+          await c.invoke(inner as Tool<At>, {});
+          return tool.run(i, c);
+        },
+      },
+      { place: "north", text: "x" },
+      {
+        scope: { agent: "a" },
+        policies: [
+          {
+            id: "p",
+            before: (call, _t, scope) => {
+              seen.push(["before", call.tool, scope.at]);
+              return call.tool === "put"
+                ? { hold: { reason: "sure?" } }
+                : { allow: true };
+            },
+            after: (call, _t, scope) => {
+              seen.push(["after", call.tool, scope.at]);
+            },
+          },
+        ],
+        ask: async (r) => {
+          seen.push(["ask", r.scope.at]);
+          return "allow";
+        },
+        onEvent: (e) => {
+          if (e.kind === "ended" && e.facts) facts.push(e.facts);
+        },
+      },
+    );
+    expect(out.result).toMatchObject({ value: { text: "x", at: "north" } });
+    expect(seen).toEqual([
+      ["before", "put", "north"],
+      ["ask", "north"],
+      ["before", "inner", "north"],
+      ["inner", "north"],
+      ["after", "inner", "north"],
+      ["after", "put", "north"],
+      ["observe", "north"],
+    ]);
+    expect(facts).toEqual([{ at: "north" }]);
+  });
+
+  test("one that cannot be found fails the call before anyone is asked", async () => {
+    let asked = 0;
+    const call = (tool: Tool<At>) =>
+      invoke<At>(
+        tool,
+        { place: "south", text: "x" },
+        {
+          scope: { agent: "a" },
+          policies: [
+            { id: "p", before: () => ({ hold: { reason: "sure?" } }) },
+          ],
+          ask: async () => {
+            asked++;
+            return "allow";
+          },
+        },
+      );
+    expect((await call(placed())).result).toMatchObject({
+      error: { code: "denied", message: "closed" },
+    });
+    expect(
+      (
+        await call({
+          ...placed(),
+          scopeFor: () => {
+            throw new Error("broke");
+          },
+        })
+      ).result,
+    ).toMatchObject({ error: { code: "internal" } });
+    expect(asked).toBe(0);
   });
 });

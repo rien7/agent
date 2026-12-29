@@ -72,6 +72,14 @@
    - Text is given as text, anything else as one line (what it is, how long).
    - **Reading asks nobody.** `resources: false` in the policy takes them away, and so does `ask: "always"`, which is of everything a server is asked.
 16. **A server's prompts are skills a person asks for** (decision 13), named as its tools are, and only for people. Their text comes from the server when a person asks, with the arguments they gave: an object by name, or a line, whose last argument has the rest of the words. One that is missing and required is said, and the turn goes on. They are neither in the model's catalog nor written for the runtime (`SkillSource.live`). A name another skill has stays that one's. In a policy's `skills` one is `<server>-<prompt>`.
+17. **Used by mount point** (`kit.md`, "Mount points"), **a server is started as each mount point has it.**
+   - The host gives the values: `loadPlugin(dir, { mountEnv: (mount) => ({ … }) })` goes over `env` for that mount point's `${VAR}`s; `mcpPlugin(name, servers, { mountSpec: (server, mount) => … })` gives the whole spec. Undefined: as the plugin has it.
+   - **The same start is one connection.** What is compared is what would run or be asked (command, arguments, environment, URL, headers, directory, login options), so values that are the same share, whoever gave them. They are read when the mount points change and at `agent.mountsChanged()`. A server that no mount point needs any more is closed.
+   - **Closed mount points have their servers ready too**, so opening one waits for nothing. Those that are not called go `idle` as any (decision 8).
+   - **One tool for all of them.** It is there if any has it, and its parameter names those whose own server has it. Where servers say different things of a tool, the agent sees the first's description and schema, and policies judge the strictest effect. The input is checked again against the schema of the server that is called.
+   - **Parts** say who they are for (`mounts`: ids). `server:<name>` is the server as the plugin has it, `server:<name>@<mount>` one of a mount point's own. A value that is missing at one mount point is that part's `needs_setup`; the others serve. With no mount point there is no part.
+   - **Instructions** are those of the open mount points' servers, each text once. **Resources** are at `mcp:<plugin>/<server>@<mount name>`, those of the open ones. **Prompts** take the mount point as their first argument where several open ones have it.
+   - **Logins are by URL** (decision 10), so mount points at one URL have one login. Different accounts there need different headers.
 
 ## States
 
@@ -90,7 +98,7 @@
 
 Reasons: `manifest_unreadable`, `name_invalid`, `path_outside`, `spec_invalid`, `transport_unsupported`, `missing_env`, `connect_failed`, `name_clash` (another server has a tool of that name; on a part that is not `failed`, only the tools in `message` are left out), `skill_invalid`, `untrusted`, `policy`, `unsupported`. Messages are masked of token-shaped strings.
 
-Part ids: `server:<name>`, `skill:<name>` (the plugin's own name for it), `instructions`, `mcp` (the servers file), `skills:<path>`, `manifest` (a folder that is not a plugin), and the component's kind for what is unsupported. A part's `since` is when it last changed. `reconnectable`: the host can have it connected to now (`agent.reconnect`; for a worker's part, with `{ agent }`). `loginable`: a person can log in to it (`agent.login`), whether or not someone has. `trustable`: what it runs needs a person's approval, given or not (`agent.trustSubject`). `fetchable`: a server over HTTP the host can send its own requests to, with its headers and login (`agent.serverFetch`).
+Part ids: `server:<name>` (and `server:<name>@<mount>`, decision 17), `skill:<name>` (the plugin's own name for it), `instructions`, `mcp` (the servers file), `skills:<path>`, `manifest` (a folder that is not a plugin), and the component's kind for what is unsupported. A part's `since` is when it last changed. `reconnectable`: the host can have it connected to now (`agent.reconnect`; for a worker's part, with `{ agent }`). `loginable`: a person can log in to it (`agent.login`), whether or not someone has. `trustable`: what it runs needs a person's approval, given or not (`agent.trustSubject`). `fetchable`: a server over HTTP the host can send its own requests to, with its headers and login (`agent.serverFetch`).
 
 ## Policy
 

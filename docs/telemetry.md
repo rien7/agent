@@ -145,7 +145,7 @@ An `error` or `aborted` span has status code 2 and `error.type` (the tool's outc
 | usage between turns | `usage`, on its own |
 | screenings, parked streams | `screened`, `parked` |
 
-**Tools tell their own facts.** `Tool.observe(input, result)` (`@rien7/agent/tools`) returns facts about a finished call: ids, keys, counts, versions, never the content. They arrive as `ToolEvent.facts` and are recorded as `facts.<key>`. The packages' tools give them:
+**Tools tell their own facts.** `Tool.observe(input, result, scope)` (`@rien7/agent/tools`) returns facts about a finished call: ids, keys, counts, versions, never the content. They arrive as `ToolEvent.facts` and are recorded as `facts.<key>`. The packages' tools give them:
 
 | Tools | Facts |
 | --- | --- |

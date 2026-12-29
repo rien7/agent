@@ -33,6 +33,13 @@ export const kitDefaults = {
     /** A done call's result is kept whole up to this size (as JSON); a bigger one keeps its text, cut to it. */
     resultChars: 4_000,
   },
+  /** `Mounts`: plugins used by mount point. */
+  mounts: {
+    /** The parameter that says which one a call is for. */
+    param: "mount",
+    /** What it says of itself. */
+    about: (param: string) => `Which ${param} the call is for.`,
+  },
   /** `ToolSet`. */
   toolSet: {
     /** Carried by every session (not found through the catalog). */

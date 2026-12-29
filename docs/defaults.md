@@ -363,6 +363,13 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `resultChars` | `4_000` | A done call's result is kept whole up to this size (as JSON); a bigger one keeps its text, cut to it. |
 
+### `mounts`: `Mounts`: plugins used by mount point.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `param` | `"mount"` | The parameter that says which one a call is for. |
+| `about` | `(param: string) => `Which ${param} the call is for.`` | What it says of itself. |
+
 ### `toolSet`: `ToolSet`.
 
 | Key | Default | What |
