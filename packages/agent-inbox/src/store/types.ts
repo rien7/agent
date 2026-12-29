@@ -30,6 +30,9 @@ export interface EntryQuery {
   desc?: boolean;
 }
 
+/** An entry that is no longer there: where it was, and what it was about. */
+export type Purged = Pick<Entry, "stream" | "seq" | "replyTo" | "target">;
+
 export interface InboxTx {
   stream(id: string): Promise<StreamState | null>;
   /** The stream, locked for writing until the transaction ends. */
@@ -67,9 +70,9 @@ export interface InboxTx {
   /**
    * Remove entries wiped before `wipedBefore`, with their outside ids and
    * deliveries, but those an entry that is not wiped changes (`target`).
-   * How many went. Seqs and revs are not given again.
+   * Which went. Seqs and revs are not given again.
    */
-  purge(wipedBefore: string): Promise<number>;
+  purge(wipedBefore: string): Promise<Purged[]>;
 
   entries(stream: string, query: EntryQuery): Promise<Entry[]>;
   entry(stream: string, seq: number): Promise<Entry | null>;
@@ -117,6 +120,8 @@ export interface InboxTx {
   /** Moves a position forward only: an older rev (a slower copy of the consumer) leaves it. */
   savePosition(name: string, rev: number): Promise<void>;
   removePosition(name: string): Promise<void>;
+  /** The names of positions that start with this. */
+  positions(prefix: string): Promise<string[]>;
 
   /** Put an entry in the set of this name (`Inbox.marked`), or take it out; as it is already: nothing. */
   mark(name: string, stream: string, seq: number, on: boolean): Promise<void>;

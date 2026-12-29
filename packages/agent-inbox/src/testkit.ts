@@ -390,6 +390,7 @@ export function storeContract(
           marks: await tx.marked("m"),
           position: await tx.position("c"),
           other: await tx.position("d"),
+          positions: await tx.positions("c"),
         });
       });
     const bind = (id: string, title: string): Stream => ({
@@ -434,7 +435,7 @@ export function storeContract(
       "a mark": (tx) => tx.mark("m", "s2", 1, true),
       "a mark gone": (tx) => tx.mark("m", "s1", 1, false),
       "a wipe": (tx) => tx.wipe("s1", 1, { at, hash: "h" }),
-      "a purge": async (tx) => ok((await tx.purge(later)) > 0, "purged"),
+      "a purge": async (tx) => ok((await tx.purge(later)).length > 0, "purged"),
       "a stream gone": (tx) => tx.removeStream("s1"),
     };
     const failing = (fns: ((tx: InboxTx) => Promise<unknown>)[]) =>
@@ -848,6 +849,12 @@ export function storeContract(
       );
       eq((await inbox.about("s1", 4))?.replies, [], "no replies");
       eq(await inbox.about("s1", 99), null, "no such entry");
+      eq(
+        await inbox.about("s1", 5),
+        null,
+        "an edit is part of what it changes",
+      );
+      eq(await inbox.about("s1", 8), null, "so is taking back");
       eq(await inbox.about("none", 1), null, "no such stream");
     },
   );
@@ -870,12 +877,15 @@ export function storeContract(
     const rule = {
       name: "open",
       may: (e: { body: { text: string } }) => e.body.text !== "never?",
-      has: (
-        { entry, replies }: { entry: { text: string }; replies: unknown[] },
-        _: Stream,
-      ) => {
+      has: ({
+        entry,
+        replies,
+      }: {
+        entry: { text: string };
+        replies: { text: string }[];
+      }) => {
         asked++;
-        return entry.text.endsWith("?") && replies.length === 0;
+        return entry.text.endsWith("?") && replies.every((r) => !r.text);
       },
     };
     const say = (stream: string, text: string, over: object = {}, by = inbox) =>
@@ -928,6 +938,28 @@ export function storeContract(
     await inbox.wipe("s2", 6);
     await inbox.purge({ wipedBefore: "9999" });
     eq(await open(), ["s1/2"], "purged before it was looked at");
+    // What answered or changed one says so no more, in no entry of the log either.
+    await say("s2", "really?"); // 7
+    await say("s2", "yes", { replyTo: 7 });
+    await say("s2", "asked?"); // 9
+    await say("s2", "told", { kind: "edit", target: 9 });
+    await say("s2", "so?"); // 11
+    await say("s2", "", { replyTo: 11 });
+    await say("s2", "yes", { kind: "edit", target: 12 });
+    eq(await open({ stream: "s2" }), [], "answered or changed");
+    await inbox.wipe("s2", 8);
+    eq(await open({ stream: "s2" }), ["s2/7"], "an answer wiped");
+    await inbox.wipe("s2", 13);
+    eq(await open({ stream: "s2" }), ["s2/7", "s2/11"], "an answer's change");
+    await inbox.wipe("s2", 10);
+    eq(await open({ stream: "s2" }), ["s2/7", "s2/11"], "a wiped change");
+    eq(await inbox.purge({ wipedBefore: "9999" }), 3, "and all purged");
+    eq(
+      await open({ stream: "s2" }),
+      ["s2/7", "s2/9", "s2/11"],
+      "a purged change",
+    );
+    await inbox.removeStream("s2");
     await inbox.removeStream("s1");
     eq(await open(), [], "removed");
     await inbox.saveStream(pair);

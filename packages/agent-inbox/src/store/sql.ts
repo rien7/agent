@@ -404,7 +404,7 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
     },
     async purge(wipedBefore) {
       const rows = await q(
-        `SELECT stream, seq FROM ${p}entry e WHERE wiped_at < ? AND NOT EXISTS (
+        `SELECT stream, seq, reply_to, target FROM ${p}entry e WHERE wiped_at < ? AND NOT EXISTS (
           SELECT 1 FROM ${p}entry x WHERE x.stream = e.stream AND x.target = e.seq AND x.wiped_at IS NULL)`,
         [wipedBefore],
       );
@@ -414,7 +414,12 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
             str(r.stream),
             num(r.seq),
           ]);
-      return rows.length;
+      return rows.map((r) => ({
+        stream: str(r.stream),
+        seq: num(r.seq),
+        ...(r.reply_to === null ? {} : { replyTo: num(r.reply_to) }),
+        ...(r.target === null ? {} : { target: num(r.target) }),
+      }));
     },
     async entries(stream, qy) {
       const params: SqlValue[] = [stream, qy.after ?? 0];
@@ -608,6 +613,13 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
     },
     async removePosition(name) {
       await q(`DELETE FROM ${p}consumer WHERE name = ?`, [name]);
+    },
+    async positions(prefix) {
+      const rows = await q(
+        `SELECT name FROM ${p}consumer WHERE substr(name, 1, ${prefix.length}) = ? ORDER BY name`,
+        [prefix],
+      );
+      return rows.map((r) => str(r.name));
     },
     async mark(name, stream, seq, on) {
       await q(

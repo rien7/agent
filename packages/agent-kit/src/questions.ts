@@ -83,17 +83,13 @@ export function questionAsks(inbox: Inbox): AskPeople {
     if (!st || !data) return null;
     // By this one reply: how the ask was shown to end since does not matter.
     const { done: _, answeredBy: __, ...open } = data;
-    const d = decisionOf(
-      { seq: ask.seq, data: { ask: open } },
-      [reply],
-      [...st.members],
-    );
+    const d = decisionOf({ seq: ask.seq, data: { ask: open } }, [reply]);
     // A file without a word is an answer in one's own way.
     const mute =
       data.text &&
       !reply.text.trim() &&
       !!reply.attachments?.length &&
-      mayAnswer(open, reply.author, st.members);
+      mayAnswer(open, reply.author, [reply.author]);
     if (d.state !== "answered" && !mute) return null;
     const choice = d.state === "answered" ? d.choice : undefined;
     const { id, name } = reply.author;

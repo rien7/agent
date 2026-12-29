@@ -165,7 +165,9 @@ export type Decision =
 
 /**
  * What was decided on an ask, from its stream: `ask` as seen now (edits
- * folded in), `after`: the entries after it, oldest first.
+ * folded in), `after`: the entries after it, oldest first. Only members
+ * write in a stream, so a reply's author was one when it was given: it
+ * stands when they leave.
  */
 export function decisionOf(
   ask: Pick<ViewEntry, "seq" | "data">,
@@ -173,7 +175,6 @@ export function decisionOf(
     ViewEntry,
     "seq" | "kind" | "text" | "replyTo" | "author" | "at"
   >[],
-  members: readonly Member[],
 ): Decision {
   const data = askOf(ask);
   if (!data) return { state: "closed" };
@@ -182,7 +183,7 @@ export function decisionOf(
     return { state: "closed" };
   for (const e of after) {
     if (e.replyTo !== ask.seq || e.kind !== "message") continue;
-    if (!mayAnswer(data, e.author, members)) continue;
+    if (!mayAnswer(data, e.author, [e.author])) continue;
     const c = readChoice(data, e.text);
     if (c)
       return { ...c, state: "answered", by: e.author.id, seq: e.seq, at: e.at };
@@ -198,30 +199,26 @@ export interface AskState {
   decision: Decision;
 }
 
-const stateOf = (
-  { entry, replies }: Exchange,
-  members: readonly Member[],
-): AskState | null => {
+const stateOf = ({ entry, replies }: Exchange): AskState | null => {
   const ask = askOf(entry);
   return ask
     ? {
         ask,
         seq: entry.seq,
         by: entry.author.id,
-        decision: decisionOf(entry, replies, members),
+        decision: decisionOf(entry, replies),
       }
     : null;
 };
 
-/** The ask at `seq` in `stream` and what was decided on it, however long after it; null: no ask there. */
+/** The ask at `seq` in `stream` and what was decided on it, however long after it; null: no ask there (an edit of one is none). */
 export async function askAt(
   inbox: Inbox,
   stream: string,
   seq: number,
 ): Promise<AskState | null> {
-  const st = await inbox.stream(stream);
-  const at = st && (await inbox.about(stream, seq));
-  return at ? stateOf(at, st.members) : null;
+  const at = await inbox.about(stream, seq);
+  return at && stateOf(at);
 }
 
 /** An ask nobody has answered, and who asked it has not ended. */
@@ -244,10 +241,10 @@ const wellFormed = (ask: unknown): boolean =>
 const OPEN: MarkRule = {
   name: "asks/open",
   may: (e) => wellFormed(e.body.data?.ask),
-  has(at, stream) {
+  has(at) {
     const { entry } = at;
     if (entry.retracted || !wellFormed(entry.data?.ask)) return false;
-    const s = stateOf(at, stream.members);
+    const s = stateOf(at);
     return s !== null && !s.ask.done && s.decision.state === "open";
   },
 };
@@ -263,7 +260,7 @@ export async function openAsks(
   of: { stream: string } | { member: string },
 ): Promise<OpenAsk[]> {
   return (await inbox.marked(OPEN, of)).flatMap((m) => {
-    const s = stateOf(m, m.stream.members);
+    const s = stateOf(m);
     return s ? [{ ...s, stream: m.stream.id, at: m.entry.at }] : [];
   });
 }
@@ -288,7 +285,7 @@ export async function asksIn(
         ask,
         seq: e.seq,
         by: e.author.id,
-        decision: decisionOf(e, entries.slice(i + 1), st.members),
+        decision: decisionOf(e, entries.slice(i + 1)),
       });
   });
   return out;

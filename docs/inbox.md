@@ -114,11 +114,12 @@ The inbox is the list derived from positions. The outbox is the pending deliveri
     - Databases from before get two columns when opened (SQLite and Postgres). Versions before this can still open them; they see a wiped entry as an empty one.
 
 14. **What stands open is found without reading the history.**
-    - A host asks "which entries still wait for something", and the newest page does not know: one can wait behind any number of others. What waits is a rule over the record, and the rule is not the inbox's: `marked(rule, of)` takes it, `{ name, may(entry), has({ entry, replies }, stream) }`.
+    - A host asks "which entries still wait for something", and the newest page does not know: one can wait behind any number of others. What waits is a rule over the record, and the rule is not the inbox's: `marked(rule, of)` takes it, `{ name, may(entry), has({ entry, replies }) }`.
     - The store keeps, under `name`, only which entries are in the set (stream and seq). Nothing of what they say is copied: each is read from the record when asked for, and by the rule again. So the set can be thrown away and made again, and a wiped entry is in none.
-    - It is brought up to date when asked for, from the change log and its place there (`mark:<name>`), in one transaction with that place. So it does not matter who wrote, in which process or version, and writing costs nothing more. An entry is looked at again when it is changed or answered, so a rule goes by the entry and its replies, and no clock.
+    - It is brought up to date when asked for, from the change log and its place there (`mark:<name>`), in one transaction with that place. So it does not matter who wrote, in which process or version, and writing costs nothing more. An entry is looked at again when it is changed or answered, so a rule goes by the entry and its replies: not by who is in the stream, and no clock.
+    - Forgetting writes nothing in the log. So `wipe` and `purge` put what the forgotten entry answered or changed back in every set, and whoever asks next takes out what is not of it.
     - The first call for a name goes through the whole record, a page a transaction. `may`, by the entry as it was written, passes over most of it without a query.
-    - `about(stream, seq)` is one entry with the replies to it, by an index: an answer that came a thousand entries later is found as one that came next.
+    - `about(stream, seq)` is one entry with the replies to it, by an index: an answer that came a thousand entries later is found as one that came next. An edit or a retraction is part of what it changes, and has none of its own (null).
 
 Notifying people (push, mutes, quiet hours, collapse) is not a bridge. A bridge keeps a conversation faithfully; a notifier interrupts as little as it can. People are readers with cursors too, so whether they have already seen an entry is a fact of the record.
 

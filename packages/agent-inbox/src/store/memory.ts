@@ -16,6 +16,7 @@ import type {
 import {
   type InboxStore,
   type InboxTx,
+  type Purged,
   revBefore,
   type StoreOptions,
 } from "./types.ts";
@@ -224,7 +225,7 @@ export function createMemoryStore({ firstRev }: StoreOptions = {}): InboxStore {
         e.wiped = copy(wiped);
       },
       async purge(wipedBefore) {
-        let n = 0;
+        const out: Purged[] = [];
         for (const [stream, list] of s.entries) {
           const changed = new Set(
             list.map((e) => (e.wiped ? undefined : e.target)),
@@ -238,9 +239,16 @@ export function createMemoryStore({ firstRev }: StoreOptions = {}): InboxStore {
               .map((e) => e.seq),
           );
           if (gone.size > 0) drop(stream, (seq) => gone.has(seq));
-          n += gone.size;
+          for (const { seq, replyTo, target } of list)
+            if (gone.has(seq))
+              out.push({
+                stream,
+                seq,
+                ...(replyTo === undefined ? {} : { replyTo }),
+                ...(target === undefined ? {} : { target }),
+              });
         }
-        return n;
+        return out;
       },
       async entries(stream, q) {
         const after = q.after ?? 0;
@@ -365,6 +373,11 @@ export function createMemoryStore({ firstRev }: StoreOptions = {}): InboxStore {
           "positions",
           without(s.positions, (_, k) => k === name),
         );
+      },
+      async positions(prefix) {
+        return [...s.positions.keys()]
+          .filter((name) => name.startsWith(prefix))
+          .sort();
       },
       async mark(name, stream, seq, on) {
         const key = JSON.stringify([name, stream, seq]);

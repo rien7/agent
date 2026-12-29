@@ -637,8 +637,9 @@ export function createRun(options: RunOptions): Run {
   const posted = new Set<string>();
   let posts: TurnEnd["posts"] = [];
   const notices = new Set<string>();
-  /** The turn that is being told of them. */
-  let telling: Turn | null = null;
+  /** The turn (its id) that is being told of them, and how often in a row that failed. */
+  let telling: string | null = null;
+  let notTold = 0;
   /** The chat's texts steered into this turn and the one before, by the id the driver was given. */
   const steers = new Map<
     string,
@@ -1440,19 +1441,29 @@ export function createRun(options: RunOptions): Run {
     };
   }
 
-  /** One at a time in a turn: what is being steered in is not marked read yet, and would be steered in again. */
+  /**
+   * One at a time in a turn, also when it is sent again meanwhile: what is
+   * being steered in is not marked read yet, and would be steered in again.
+   */
   async function notify() {
     const t = turn;
-    if (!t || t.state !== "active" || telling === t) return;
-    telling = t;
+    if (!t || t.state !== "active" || telling === t.id) return;
+    telling = t.id;
+    let failed = true;
     try {
       await tellNew(t);
+      failed = false;
     } finally {
-      if (telling === t) telling = null;
+      notTold = failed ? notTold + 1 : 0;
+      if (telling === t.id) telling = null;
+      // What came meanwhile, and what could not be told: later each time.
+      if (turn?.id === t.id && notices.size > 0 && !timers.notice)
+        arm(
+          "notice",
+          noticeMs * 2 ** Math.min(notTold, 5),
+          () => void notify().catch(report),
+        );
     }
-    // What came meanwhile.
-    if (turn === t && notices.size > 0 && !timers.notice)
-      arm("notice", noticeMs, () => void notify().catch(report));
   }
 
   async function tellNew(t: Turn) {
@@ -1464,9 +1475,14 @@ export function createRun(options: RunOptions): Run {
     );
     const streams = [...notices].filter((s) => !parked.has(s));
     notices.clear();
+    /** They could not be read, so nobody was told of them. */
+    const back = (e: unknown) => {
+      if (turn?.id === t.id) for (const s of streams) notices.add(s);
+      throw e;
+    };
     if (chat && streams.includes(chat)) {
+      const said = await heard(t).catch(back);
       streams.splice(streams.indexOf(chat), 1);
-      const said = await heard(t);
       if (said && turn?.id === t.id) {
         const read = [{ stream: chat, from: said.from, to: said.through }];
         const steered = await steerIn(t, said, {
@@ -1484,7 +1500,7 @@ export function createRun(options: RunOptions): Run {
       }
     }
     if (streams.length === 0) return;
-    const items = (await inbox.list(reader)).filter(
+    const items = (await inbox.list(reader).catch(back)).filter(
       (i) => streams.includes(i.stream) && i.untold > 0,
     );
     if (items.length === 0 || turn?.id !== t.id) return;

@@ -13,8 +13,10 @@ import {
   answerAsk,
   askAt,
   askBody,
+  asksIn,
   inboxApprove,
   openAsks,
+  servedAsks,
 } from "../src/index.ts";
 
 const until = async (
@@ -139,6 +141,89 @@ describe("openAsks", () => {
       { basis: null },
     );
     expect(await ids(inbox, CHAT)).toEqual([]);
+  });
+
+  test("what was forgotten counts no more: `openAsks` and `askAt` say the same", async () => {
+    const inbox = createInbox({ store: createMemoryStore() });
+    await inbox.saveStream(chat("chat"));
+    const answered = await ask(inbox, askFor("answered"));
+    const closed = await ask(inbox, askFor("closed"));
+    const reworded = await ask(inbox, askFor("reworded"));
+    await say(inbox, "yes", { replyTo: answered }); // 4
+    await edit(inbox, closed, askFor("closed", { done: "closed" })); // 5
+    await say(inbox, "well", { replyTo: reworded }); // 6
+    await inbox.append(
+      "chat",
+      { author: "p", kind: "edit", target: 6, body: { text: "yes" } },
+      { basis: null },
+    ); // 7
+    const same = async () => {
+      const open = await openAsks(inbox, CHAT);
+      for (const seq of [answered, closed, reworded]) {
+        const s = await askAt(inbox, "chat", seq);
+        expect(open.some((o) => o.seq === seq)).toBe(
+          s?.decision.state === "open" && !s.ask.done,
+        );
+      }
+      return open.map((o) => o.ask.id);
+    };
+    expect(await same()).toEqual([]);
+    await inbox.wipe("chat", 4);
+    expect(await same()).toEqual(["answered"]);
+    await inbox.wipe("chat", 7);
+    expect(await same()).toEqual(["answered", "reworded"]);
+    // An ask that says nothing is none; without the edit that ended it, it is one again.
+    await inbox.wipe("chat", 5);
+    expect(await same()).toEqual(["answered", "reworded"]);
+    await inbox.purge({ wipedBefore: "9999" });
+    expect(await same()).toEqual(["answered", "closed", "reworded"]);
+  });
+
+  test("an ask whose first words were forgotten is one by its edit", async () => {
+    for (const first of [true, false]) {
+      const inbox = createInbox({ store: createMemoryStore() });
+      await inbox.saveStream(chat("chat"));
+      const seq = await ask(inbox, askFor("x"));
+      await edit(inbox, seq, askFor("x", { title: "put better?" }));
+      if (first) await openAsks(inbox, CHAT);
+      await inbox.wipe("chat", seq);
+      expect((await askAt(inbox, "chat", seq))?.decision.state).toBe("open");
+      expect(await ids(inbox, CHAT)).toEqual(["x"]);
+    }
+  });
+
+  test("an answer stays one when who gave it has left", async () => {
+    for (const first of [true, false]) {
+      const inbox = createInbox({ store: createMemoryStore() });
+      const st = chat("chat");
+      await inbox.saveStream(st);
+      const seq = await ask(inbox, askFor("x"));
+      if (first) expect(await ids(inbox, CHAT)).toEqual(["x"]);
+      await say(inbox, "yes", { replyTo: seq });
+      if (first) expect(await ids(inbox, CHAT)).toEqual([]);
+      await inbox.saveStream({
+        ...st,
+        members: st.members.filter((m) => m.id !== "p"),
+      });
+      expect((await askAt(inbox, "chat", seq))?.decision).toMatchObject({
+        state: "answered",
+        by: "p",
+      });
+      expect((await asksIn(inbox, "chat"))[0]?.decision.state).toBe("answered");
+      expect(await ids(inbox, CHAT)).toEqual([]);
+    }
+  });
+
+  test("an edit of an ask, or its being taken back, is no ask", async () => {
+    const inbox = createInbox({ store: createMemoryStore() });
+    await inbox.saveStream(chat("chat"));
+    const seq = await ask(inbox, askFor("x"));
+    const r = await edit(inbox, seq, askFor("x", { title: "put better?" }));
+    if (r.status !== "added") throw new Error(r.status);
+    expect(await askAt(inbox, "chat", r.entry.seq)).toBeNull();
+    expect(await inbox.about("chat", r.entry.seq)).toBeNull();
+    expect(await servedAsks(inbox).open(r.entry)).toBe(false);
+    expect((await askAt(inbox, "chat", seq))?.ask.title).toBe("put better?");
   });
 
   test("a member's streams, oldest first; edits show; what is not an ask is none", async () => {
