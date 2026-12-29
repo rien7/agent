@@ -11,6 +11,7 @@
  */
 
 import type { TraceEvent } from "@rien7/agent-context/core";
+import type { BridgeLink } from "@rien7/agent-inbox/bridges";
 import type {
   Cancellable,
   CancelOptions,
@@ -121,8 +122,14 @@ export type PartsEvent =
   | WorkerActivity
   | PluginActivity;
 
+/** One of its bridges stands otherwise with its platform; `Agent.links()` has it already. */
+export interface LinkActivity {
+  kind: "bridge";
+  link: BridgeLink;
+}
+
 /** All an agent's listener hears: its run's events, and what goes on beside it. */
-export type AgentEvent = RunEvent | PartsEvent;
+export type AgentEvent = RunEvent | PartsEvent | LinkActivity;
 
 export interface PartsWatch {
   activity(): PartsActivity;

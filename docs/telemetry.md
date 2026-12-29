@@ -139,6 +139,7 @@ An `error` or `aborted` span has status code 2 and `error.type` (the tool's outc
 | --- | --- |
 | idle work (`ctx.background`) | a `background` span; what happens in it (a plugin's spans, model calls) goes there. Its end has the `state` (`ended`, `preempted`, `cancelled`), and `by` when someone cancelled it |
 | the tools a session carries, on assembly and whenever they change | `tools` point: `count`, `always`, `schemaChars` (schemas and descriptions carried), and per tool `name`, `from`, `exposure`, `effect`, `schemaChars`, `descriptionChars`, `idempotent`, `external`, `dispatches` |
+| a bridge that came up, went down, or has no account | `bridge.connected`, `bridge.down` (`error`), `bridge.idle` points: `bridge`. Not each try |
 | an idle decision on a tick that did something, a recycle by the host | `context.decided` (with `context.opened` or `context.open_failed`) |
 | recall syncs | `context.synced` (`upserted`, `removed`) in the last turn's trace; `context.sync_failed` |
 | usage between turns | `usage`, on its own |

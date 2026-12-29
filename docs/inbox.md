@@ -178,9 +178,12 @@ inbox.unattached(uris, use)                                   // use(free): no k
     - `ingest` is `inbox.ingest` with the bridge's id filled in. A bridge catches up from its own place (`kv`) after a restart, and reading back too far adds nothing.
     - `read(target, externalId, by)` moves the `seen` of the member `by` is (`identify`) to the message's entry; any part of a longer entry counts for the entry. Someone who is not a member moves nothing. A receipt that comes before the send has stored the message's id is kept in memory until it has.
     - `status(target, "working" | "idle" | "gone")` is a `status` event with the bound stream. It is never recorded.
-  - `runBridges({ inbox, bridges, kv, secrets?, identify?, route?, reconnectMs?, closeMs?, onError? })` gives `{ close }`. It keeps each bridge with `connect` connected, for anything that has an inbox: an agent (the kit does it), a relay, a host with only a record.
+  - `runBridges({ inbox, bridges, kv, secrets?, identify?, route?, reconnectMs?, closeMs?, onError?, onLink? })` gives `{ links, close }`. It keeps each bridge with `connect` connected, for anything that has an inbox: an agent (the kit does it), a relay, a host with only a record.
     - `kv(bridge)` is each bridge's own place, the caller's to keep. `secrets(bridge)` is where its tokens go, by the host's means for secrets; without it a bridge has them in memory only, and never in `kv`.
     - A bridge whose `connect` ended is connected again after 1 s, 5 s, 30 s, then every minute. A `status` it had reported is `idle` from then.
+    - **`links()` says how each stands**, so that "it cannot be reached" is told from "nobody wrote": `{ bridge, state, since }`, where `state` is `connecting`, `connected`, `down` or `idle` (it has no account). While it fails there are also `downSince` (the first failure, however often it was tried since), `failures`, `error` (token-masked), and `retryAt` when it is `down`. `onLink` hears each change.
+      - Only the bridge knows when the platform answered, so it says so on its port: `port.link("connected")`. One that never does is `connected` from the first thing it brings in.
+      - It is what is so now. Nothing of it is kept.
     - `identify` and `route` are asked before the inbox's own, for what comes through these bridges only; `null` leaves it to those.
     - It sends nothing: that is `inbox.sync`, when the host wants it.
   - `bridgeContract` in `/testkit`: a fixture drives the other side (`other.say`, `read?`, `wasRead?`, `status?`), and a bridge with `connect` must bring each message in once across a dropped connection.

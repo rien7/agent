@@ -10,6 +10,7 @@ import {
   type Bridge,
   BridgeError,
   type BridgeKv,
+  runBridges,
 } from "@rien7/agent-inbox/bridges";
 import { bridgeContract } from "@rien7/agent-inbox/testkit";
 import {
@@ -442,6 +443,22 @@ describe("serveBridge", () => {
 });
 
 describe("protocolBridge", () => {
+  test("is connected once the event stream is open, before anything is said", async () => {
+    const { served } = await serving();
+    const inbox = createInbox({ store: createMemoryStore() });
+    const running = runBridges({
+      inbox,
+      bridges: [await client(served)],
+      kv: () => ({ get: async () => undefined, set: async () => {} }),
+    });
+    for (let i = 0; i < 400 && running.links()[0]?.state !== "connected"; i++)
+      await new Promise((r) => setTimeout(r, 3));
+    expect(running.links()).toMatchObject([
+      { bridge: "there", state: "connected" },
+    ]);
+    await running.close();
+  });
+
   test("messages, replies, edits and retractions, both ways", async () => {
     const { served, inbox, texts } = await serving();
     const bridge = await client(served);

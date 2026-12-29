@@ -6,8 +6,9 @@ import {
   inboxDefaults,
   type Stream,
 } from "@rien7/agent-inbox";
-import { runBridges } from "@rien7/agent-inbox/bridges";
+import { type BridgePort, runBridges } from "@rien7/agent-inbox/bridges";
 import { BridgeError, scriptedBridge } from "@rien7/agent-inbox/testing";
+import { createTelemetry, memorySink } from "@rien7/agent-telemetry";
 import { createAgent, kitDefaults } from "../src/index.ts";
 import { type Contact, contacts } from "../src/plugins/contacts.ts";
 import { scriptedAdapter } from "../src/testing.ts";
@@ -444,6 +445,55 @@ describe("the kit's bridges and whom it writes to", () => {
     expect(r.store.data.get("kv/a/bridge/x/at")).toBe("1");
     await r.agent.close();
     expect(r.x.connected).toBe(false);
+  });
+
+  test("how each stands is known, and each change of it told", async () => {
+    let up = false;
+    const x = {
+      ...scriptedBridge({ id: "x" }),
+      connect: async (port: BridgePort, signal: AbortSignal) => {
+        if (!up) throw new Error("no route");
+        port.link?.("connected");
+        await new Promise((r) => signal.addEventListener("abort", r));
+      },
+    };
+    const sink = memorySink();
+    const agent = await createAgent({
+      id: "a",
+      inbox: hosted(),
+      runtime: scriptedAdapter(),
+      bridges: [x],
+      bridging: { reconnectMs: [1] },
+      telemetry: createTelemetry({ sinks: [sink] }),
+    });
+    const heard: string[] = [];
+    const found: unknown[] = [];
+    const told: unknown[] = [];
+    agent.on((e) => {
+      if (e.kind !== "bridge") return;
+      heard.push(e.link.state);
+      told.push([e.link]);
+      found.push(agent.links());
+    });
+    expect(agent.links()).toEqual([]);
+    await agent.start();
+    expect(agent.links()).toHaveLength(1);
+    await until(() => (agent.links()[0]?.failures ?? 0) >= 2, "tried again");
+    up = true;
+    await until(() => agent.links()[0]?.state === "connected", "connected");
+    expect(found).toEqual(told);
+    expect(heard.slice(0, 3)).toEqual(["down", "connecting", "down"]);
+    expect(heard.at(-1)).toBe("connected");
+    await agent.close();
+    expect(agent.links()).toEqual([]);
+    // Telemetry has what became of it, not each try.
+    const seen = (await sink.traces()).filter((t) =>
+      t.type.startsWith("bridge."),
+    );
+    expect(seen.map((t) => t.type).sort()).toEqual([
+      "bridge.connected",
+      "bridge.down",
+    ]);
   });
 
   test("how they are run is the host's; two with one id are refused", async () => {

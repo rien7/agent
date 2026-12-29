@@ -107,7 +107,7 @@ interface Noted {
 }
 
 /** Said often, or about nothing that is told here. */
-const IGNORED = new Set(["usage", "error", "background", "task"]);
+const IGNORED = new Set(["usage", "error", "background", "task", "bridge"]);
 
 const inSpan = (spans: readonly ReadSpan[], stream: string, seq: number) =>
   spans.some((s) => s.stream === stream && s.from <= seq && seq <= s.to);

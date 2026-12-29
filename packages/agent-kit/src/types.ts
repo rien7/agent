@@ -35,7 +35,7 @@ import type {
   ReadSpan,
   Stream,
 } from "@rien7/agent-inbox";
-import type { Bridge } from "@rien7/agent-inbox/bridges";
+import type { Bridge, BridgeLink } from "@rien7/agent-inbox/bridges";
 import type {
   CancelOptions,
   Driver,
@@ -739,6 +739,8 @@ export interface Assembled {
   observeRun(event: RunEvent): void;
   /** The run that drives these parts, for the kit's telemetry. */
   bindRun(run: Run): void;
+  /** One of its bridges stands otherwise with its platform. */
+  observeLink(link: BridgeLink): void;
   start(): Promise<void>;
   close(): Promise<void>;
 }

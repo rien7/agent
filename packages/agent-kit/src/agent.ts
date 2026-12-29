@@ -36,6 +36,7 @@ import {
 } from "@rien7/agent-inbox";
 import {
   type Bridge,
+  type BridgeLink,
   type RunBridgesOptions,
   type RunningBridges,
   runBridges,
@@ -945,6 +946,7 @@ export async function assemble(
       quiet(() => watch.run(e));
       for (const o of runObservers) quiet(() => o(e));
     },
+    observeLink: (l) => watch.link(l),
     bindRun: (r) => watch.bind(r),
     async start() {
       for (const p of parts) await p.start?.();
@@ -1134,6 +1136,8 @@ export interface Agent {
   close(options?: { forget?: boolean }): Promise<void>;
   /** What it is doing now, the agents it spawned included. Closed: nothing. */
   activity(): Activity;
+  /** How each of its bridges with an inbound side stands with its platform: connecting, connected, down since when and why (`bridge` events tell each change). Not started, or closed: none. */
+  links(): BridgeLink[];
   /** Its plugins and how each of their parts stands (`plugin` events tell each change). */
   plugins(): PluginStatus[];
   /**
@@ -1355,6 +1359,11 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
   });
   run = theRun;
   let bridging: RunningBridges | null = null;
+  const listeners = new Set<(e: AgentEvent) => void>();
+  const onLink = (link: BridgeLink) => {
+    quiet(() => a.observeLink(link));
+    for (const l of [...listeners]) l({ kind: "bridge", link });
+  };
   let closed = false;
   a.bindRun(theRun);
   for (const [name, task] of waiting.splice(0)) theRun.background(name, task);
@@ -1447,6 +1456,7 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
       if (!closed)
         bridging ??= runBridges({
           ...o.bridging,
+          onLink,
           inbox: o.inbox,
           bridges,
           kv: (id) => {
@@ -1469,6 +1479,7 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
       await theRun.close(options);
       await a.close();
     },
+    links: () => (closed ? [] : (bridging?.links() ?? [])),
     plugins: () => a.plugins(),
     skills: () => a.skills(),
     reconnect: async (part, { agent } = {}) =>
@@ -1541,7 +1552,12 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
             : theRun.cancel(work, how),
     on: (listener) => {
       const tell = (e: AgentEvent) => quiet(() => listener(e));
-      const offs = [theRun.on(tell), a.on(tell)];
+      listeners.add(tell);
+      const offs = [
+        theRun.on(tell),
+        a.on(tell),
+        () => void listeners.delete(tell),
+      ];
       return () => {
         for (const off of offs) off();
       };

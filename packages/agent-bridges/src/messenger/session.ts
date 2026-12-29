@@ -24,8 +24,18 @@ export type SessionState = "none" | "trying" | "open" | "expired";
 
 export interface SessionOptions<A> {
   account: A | null;
-  /** One poll, and what it brought into the port. How many came; none: the next poll may wait a little. */
-  poll(account: A, port: BridgePort, signal: AbortSignal): Promise<number>;
+  /**
+   * One poll, and what it brought into the port. How many came; none: the
+   * next poll may wait a little. `first`: nothing answered on this connection
+   * yet, so one that can answer at once should, instead of waiting for
+   * something to come: until then nobody knows whether it works.
+   */
+  poll(
+    account: A,
+    port: BridgePort,
+    signal: AbortSignal,
+    first: boolean,
+  ): Promise<number>;
   expiredPauseMs: number;
   emptyPollGapMs: number;
   onSession?:
@@ -54,6 +64,8 @@ export function session<A>(options: SessionOptions<A>): Session<A> {
   let kv: BridgeKv | null = null;
   let secrets: BridgeKv | null = null;
   const onSession = told(options.onSession);
+  /** The account the port was told of (`BridgePort.link`); undefined: none yet. */
+  let linked: A | null | undefined;
   /** Aborted when the account changes. */
   let turn = new AbortController();
 
@@ -86,23 +98,32 @@ export function session<A>(options: SessionOptions<A>): Session<A> {
     async connect(port, signal) {
       kv = port.kv;
       secrets = port.secrets ?? null;
+      let first = true;
       while (!signal.aborted) {
         const changed = turn.signal;
         const either = AbortSignal.any([signal, changed]);
         const used = account;
+        if (used !== linked) {
+          linked = used;
+          first = true;
+          if (used !== null) port.link?.("connecting");
+        }
         if (used === null) {
+          // Each connection begins as `connecting`: not without an account.
+          port.link?.("idle");
           await pause(null, either);
           continue;
         }
         const held = heldUntil - Date.now();
         if (held > 0) {
+          port.link?.("down", heldUntil);
           await pause(held, either);
           continue;
         }
         const asked = Date.now();
         let came: number;
         try {
-          came = await options.poll(used, port, either);
+          came = await options.poll(used, port, either, first);
         } catch (e) {
           if (signal.aborted) return;
           if (changed.aborted) continue;
@@ -116,6 +137,8 @@ export function session<A>(options: SessionOptions<A>): Session<A> {
         }
         if (changed.aborted) continue;
         become("open");
+        first = false;
+        port.link?.("connected");
         if (came === 0)
           await pause(options.emptyPollGapMs - (Date.now() - asked), either);
       }
