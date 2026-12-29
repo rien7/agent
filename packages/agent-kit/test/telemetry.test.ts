@@ -723,3 +723,30 @@ describe("kit telemetry", () => {
     expect(hostsName("Save", "save")).toBe(false);
   });
 });
+
+test("closing an agent in a turn ends what is open; what the runtime was given goes scrubbed", async () => {
+  const r = await rig("masked");
+  await r.inbox.append(
+    "chat",
+    { author: "p", body: { text: "hi" } },
+    { basis: null },
+  );
+  await until(() => r.agent.run.current()?.state === "active", "turn");
+  const c = r.conv();
+  const key = `sk-${"aB3".repeat(8)}`;
+  c?.host.sink(c.host.opens.at(-1)?.session as string).record({
+    kind: "tool_started",
+    at: new Date().toISOString(),
+    callId: "r9",
+    tool: "Bash",
+    input: `curl -H 'x-key: ${key}'`,
+  });
+  await r.agent.close();
+  await settle(r.sink, r.telemetry);
+  const { root } = await turnTree(r.sink);
+  expect(root).toMatchObject({ status: "aborted", attrs: { closed: true } });
+  expect(root).not.toHaveProperty("abandoned");
+  const cut = root.children.find((k) => k.name === "Bash");
+  expect(cut).toMatchObject({ status: "aborted", attrs: { closed: true } });
+  expect(cut?.attrs.input).toBe("curl -H 'x-key: •••'");
+});

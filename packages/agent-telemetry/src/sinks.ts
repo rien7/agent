@@ -37,6 +37,8 @@ export interface TraceSummary {
   at: string;
   /** When its first span ended. */
   end?: string;
+  /** Its first span has no end and will have none: the process that recorded it ended first. */
+  abandoned?: true;
   status?: SpanStatus;
   events: number;
   /** Events past `maxEvents`, not kept. */
@@ -48,6 +50,7 @@ export interface TraceStore extends TelemetrySink {
   /** Newest first. */
   traces(q?: { limit?: number; agent?: string }): Promise<TraceSummary[]>;
   events(trace: string): Promise<TelemetryEvent[]>;
+  /** With `abandoned` on the spans nobody will end. */
   tree(trace: string): Promise<Tree>;
   flush(): Promise<void>;
 }
@@ -65,6 +68,8 @@ export interface KvSinkOptions {
 interface Head {
   summary: TraceSummary;
   segments: number;
+  /** Its first span: a trace that is only a point has none. */
+  root?: string;
 }
 
 /** A trace being written: its last segment and the ones not stored yet. */
@@ -77,6 +82,8 @@ interface Live {
   dirty: Set<number>;
   /** Spans begun and kept that have not ended: their ends are kept past `maxEvents`. */
   open: Set<string>;
+  /** Those of them begun through this sink: whoever ends them is still there. */
+  here: Set<string>;
 }
 
 const summaryOf = (e: TelemetryEvent): TraceSummary => ({
@@ -94,6 +101,11 @@ const summaryOf = (e: TelemetryEvent): TraceSummary => ({
  * key). A write stores only the segments it changed, so a long trace costs
  * what it adds, not what it holds. Past `maxEvents` new spans and points are
  * counted as dropped; the ends of spans already kept are still kept.
+ *
+ * A span without an end that was not begun through this sink is `abandoned`:
+ * the process that began it is gone. So read traces through the sink the
+ * recorder writes to: another one over the same kv takes what is still
+ * running for abandoned.
  */
 export function kvSink(kv: KeyValue, o: KvSinkOptions = {}): TraceStore {
   const keep = o.keep ?? telemetryDefaults.kv.keep;
@@ -154,6 +166,7 @@ export function kvSink(kv: KeyValue, o: KvSinkOptions = {}): TraceStore {
       held: new Map(),
       dirty: new Set(),
       open: new Set(),
+      here: new Set(),
     };
     if (before) {
       before.segments.forEach((events, n) => {
@@ -196,6 +209,7 @@ export function kvSink(kv: KeyValue, o: KvSinkOptions = {}): TraceStore {
     s.summary.events = kept + 1;
     if (e.kind === "begin") {
       s.open.add(e.span);
+      s.here.add(e.span);
       if (s.root === undefined) {
         s.root = e.span;
         s.summary = { ...s.summary, type: e.type, name: e.name };
@@ -204,6 +218,7 @@ export function kvSink(kv: KeyValue, o: KvSinkOptions = {}): TraceStore {
     }
     if (e.kind === "end") {
       s.open.delete(e.span);
+      s.here.delete(e.span);
       if (e.span === s.root) {
         s.summary.end = e.at;
         s.summary.status = e.status;
@@ -220,6 +235,7 @@ export function kvSink(kv: KeyValue, o: KvSinkOptions = {}): TraceStore {
     await kv.put(headKey(id), {
       summary: s.summary,
       segments: s.segments,
+      ...(s.root === undefined ? {} : { root: s.root }),
     } satisfies Head);
   };
 
@@ -289,12 +305,14 @@ export function kvSink(kv: KeyValue, o: KvSinkOptions = {}): TraceStore {
       await sink.flush();
       const out: TraceSummary[] = [];
       for (const id of [...(await ids())].reverse()) {
-        const summary =
-          live.get(id)?.summary ??
-          ((await kv.get(headKey(id))) as Head | undefined)?.summary;
-        if (!summary) continue;
+        const s = live.get(id);
+        const head = s ?? ((await kv.get(headKey(id))) as Head | undefined);
+        if (!head) continue;
+        const { summary, root } = head;
         if (q.agent !== undefined && summary.agent !== q.agent) continue;
-        out.push({ ...summary });
+        const abandoned =
+          root !== undefined && summary.end === undefined && !s?.here.has(root);
+        out.push({ ...summary, ...(abandoned ? { abandoned } : {}) });
         if (out.length >= (q.limit ?? keep)) break;
       }
       return out;
@@ -304,7 +322,9 @@ export function kvSink(kv: KeyValue, o: KvSinkOptions = {}): TraceStore {
       return (await stored(trace))?.segments.flat() ?? [];
     },
     async tree(trace) {
-      return tree(await sink.events(trace));
+      const events = await sink.events(trace);
+      const here = live.get(trace)?.here;
+      return tree(events, { running: (span) => here?.has(span) ?? false });
     },
   };
   return sink;

@@ -14,6 +14,7 @@ import {
   type OtlpRequest,
   otlpSink,
   type TelemetryEvent,
+  type TelemetryOptions,
   tree,
 } from "../src/index.ts";
 import { traceStoreContract } from "../src/testkit.ts";
@@ -542,5 +543,120 @@ describe("otlp", () => {
     const late = spans.find((x) => x.name === "context.synced");
     expect(late?.parentSpanId).toBe(span.span);
     expect(late?.traceId).toBe(span.trace);
+  });
+});
+
+describe("what is taken out of what is recorded", () => {
+  const key = `sk-${"aB3".repeat(8)}`;
+  const record = (o: Partial<TelemetryOptions> = {}) => {
+    const got: TelemetryEvent[] = [];
+    const kv = new Map<string, unknown>();
+    const t = createTelemetry({
+      sinks: [{ write: (e) => void got.push(e) }],
+      content: "full",
+      blobs: {
+        put: async (id, text) => void kv.set(id, text),
+        get: async () => null,
+      },
+      ...o,
+    });
+    const s = t.begin({
+      type: "tool",
+      name: `n ${key}`,
+      attrs: { deep: [{ v: key }], text: t.blob(`says ${key}`) as never },
+    });
+    t.point({ type: "error", in: s, attrs: { error: `refused ${key}` } });
+    t.end(s, { status: "error", error: `after 12 ms: ${key}` });
+    return { got, kv, t };
+  };
+
+  test("no token gets to a sink or a blob, whoever recorded it", async () => {
+    const { got, kv, t } = record();
+    await t.flush();
+    expect(got).toHaveLength(3);
+    expect(JSON.stringify([got, [...kv]])).not.toContain(key);
+    expect([...kv.values()]).toEqual(["says •••"]);
+  });
+
+  test("the host's own secrets go too; a scrub that throws leaves nothing", () => {
+    const own = record({ scrub: (x) => x.replaceAll("refused", "***") });
+    expect(JSON.stringify(own.got)).not.toContain("refused");
+    expect(JSON.stringify(own.got)).not.toContain(key);
+    const broken = record({
+      scrub: () => {
+        throw new Error("no");
+      },
+    });
+    expect(broken.got[2]).toMatchObject({ kind: "end", error: "" });
+  });
+
+  test("an error has its shape; one given is kept", () => {
+    const { got, t } = record();
+    expect(got[1]?.kind !== "begin" && got[1]?.attrs["error.shape"]).toBe(
+      "refused <secret>",
+    );
+    expect(got[2]?.attrs["error.shape"]).toBe("after <n> ms: <secret>");
+    const s = t.begin({ type: "x", name: "x" });
+    t.end(s, { status: "error", error: "a 1", attrs: { "error.shape": "a" } });
+    expect(got.at(-1)?.attrs["error.shape"]).toBe("a");
+    t.end(t.begin({ type: "x", name: "x" }));
+    expect(got.at(-1)?.attrs).toEqual({});
+  });
+});
+
+describe("spans nobody will end", () => {
+  test("what an earlier process left open is abandoned; what runs here is not", async () => {
+    const data = new Map<string, unknown>();
+    const kv = {
+      get: async (k: string) => structuredClone(data.get(k)),
+      put: async (k: string, v: unknown) =>
+        void (v === undefined ? data.delete(k) : data.set(k, v)),
+    };
+    const before = kvSink(kv);
+    const t = createTelemetry({ sinks: [before] });
+    const turn = t.begin({ type: "turn", name: "one" });
+    t.end(t.begin({ type: "tool", name: "done", parent: turn }));
+    t.begin({ type: "tool", name: "cut", parent: turn });
+    t.point({ type: "alone" });
+    const [, running] = await before.traces();
+    expect(running).not.toHaveProperty("abandoned");
+    expect((await before.tree(turn.trace)).roots[0]).not.toHaveProperty(
+      "abandoned",
+    );
+
+    // Another process: it reads what is there, and goes on in the same trace.
+    const after = kvSink(kv);
+    const [point, dead] = await after.traces();
+    expect(point).not.toHaveProperty("abandoned");
+    expect(dead).toMatchObject({ trace: turn.trace, abandoned: true });
+    createTelemetry({ sinks: [after] }).begin({
+      type: "turn",
+      name: "two",
+      trace: turn.trace,
+    });
+    const { roots } = await after.tree(turn.trace);
+    expect(roots.map((r) => [r.name, r.abandoned])).toEqual([
+      ["one", true],
+      ["two", undefined],
+    ]);
+    expect(roots[0]?.children.map((r) => [r.name, r.abandoned])).toEqual([
+      ["done", undefined],
+      ["cut", true],
+    ]);
+  });
+
+  test("without knowing what runs, a tree calls nothing abandoned", () => {
+    const { roots } = tree([
+      {
+        kind: "begin",
+        trace: "t",
+        span: "s",
+        at: "2026-01-01T00:00:00.000Z",
+        type: "turn",
+        name: "x",
+        attrs: {},
+      },
+    ]);
+    expect(roots[0]).not.toHaveProperty("abandoned");
   });
 });

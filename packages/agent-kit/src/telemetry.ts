@@ -26,7 +26,8 @@
  * Content follows the recorder's level: `none` keeps facts; `masked` adds
  * masked inputs, one-line summaries and notes; `full` adds texts as blobs
  * (what was sent, each block, results, model output). Secrets masked by a
- * tool's schema, and token-shaped strings, stay masked at every level.
+ * tool's schema stay masked at every level; token-shaped strings are taken
+ * out by the recorder, of all that is given to it, and nowhere here.
  */
 
 import type { ContextEvent, PackFacts } from "@rien7/agent-context";
@@ -47,7 +48,12 @@ import {
   type Telemetry,
   type Value,
 } from "@rien7/agent-telemetry";
-import { type Facts, maskTokens, type ToolEvent } from "@rien7/agent-tools";
+import {
+  errorShape,
+  type Facts,
+  maskTokens,
+  type ToolEvent,
+} from "@rien7/agent-tools";
 import { kitDefaults } from "./defaults.ts";
 import type { PluginTelemetry, TurnScope } from "./types.ts";
 
@@ -81,6 +87,8 @@ export interface AgentWatch {
   driver(e: DriverEvent): void;
   surface(tools: readonly SurfaceTool[]): void;
   plugin(name: string): PluginTelemetry;
+  /** The agent is closed: what is still open ends here, as nobody will end it later. */
+  close(): void;
 }
 
 const tokens = (t: Tokens | undefined, prefix = "tokens"): Attrs =>
@@ -103,6 +111,19 @@ const tokens = (t: Tokens | undefined, prefix = "tokens"): Attrs =>
           : { [prefix === "tokens" ? "cost" : `${prefix}.cost`]: t.cost }),
       }
     : {};
+
+/** The identity of an input. Of the masked text, so it tells nothing of a secret in it. */
+const hashOf = (input: string) => blobId(maskTokens(input));
+
+/** What a turn that went wrong has in common with others that did: its failure's class and its reason's shape. */
+export const turnErrorShape = (end: {
+  outcome: string;
+  failure?: string;
+  reason?: string;
+}): string =>
+  [end.failure, end.reason ? errorShape(end.reason) : undefined]
+    .filter((x) => x)
+    .join(": ") || end.outcome;
 
 const agentStatus = (
   status: Extract<SubagentEvent, { kind: "ended" }>["status"],
@@ -155,6 +176,7 @@ const off: AgentWatch = {
   driver: () => undefined,
   surface: () => undefined,
   plugin: () => offPlugin,
+  close: () => undefined,
 };
 
 const offPlugin: PluginTelemetry = {
@@ -273,7 +295,7 @@ export function watchAgent(
       ? {
           failed: failed.map((f) => ({
             source: f.source,
-            error: maskTokens(f.error),
+            error: f.error,
           })),
         }
       : {};
@@ -287,7 +309,7 @@ export function watchAgent(
       "text",
       {
         chars: words.length,
-        ...(full ? blobAttr("text", maskTokens(words)) : {}),
+        ...(full ? blobAttr("text", words) : {}),
       },
       at,
     );
@@ -325,7 +347,7 @@ export function watchAgent(
           {
             reason: e.reason,
             ...(typeof e.failed === "string"
-              ? { error: maskTokens(e.failed) }
+              ? { error: e.failed }
               : failedAttr(e.failed)),
           },
           e.at,
@@ -376,7 +398,7 @@ export function watchAgent(
             ...(e.failed === undefined
               ? {}
               : typeof e.failed === "string"
-                ? { error: maskTokens(e.failed) }
+                ? { error: e.failed }
                 : failedAttr(e.failed)),
           },
           e.at,
@@ -404,12 +426,7 @@ export function watchAgent(
         );
         return;
       case "sync_failed":
-        point(
-          "context.sync_failed",
-          { error: maskTokens(e.error) },
-          e.at,
-          inSpan,
-        );
+        point("context.sync_failed", { error: e.error }, e.at, inSpan);
         return;
       case "recorded":
         return;
@@ -423,7 +440,7 @@ export function watchAgent(
       case "tool_started": {
         said(r.at);
         if (calls.has(r.callId)) return;
-        const input = r.input === undefined ? undefined : maskTokens(r.input);
+        const input = r.input;
         const ref = t.begin({
           type: spanTypes.tool,
           name: r.tool,
@@ -434,7 +451,7 @@ export function watchAgent(
             call: r.callId,
             origin: "runtime",
             session: e.session,
-            ...(input === undefined ? {} : { inputHash: blobId(input) }),
+            ...(input === undefined ? {} : { inputHash: hashOf(input) }),
             ...(masked && input !== undefined ? { input } : {}),
           },
         });
@@ -448,7 +465,7 @@ export function watchAgent(
       }
       case "tool_input": {
         const c = calls.get(r.callId);
-        if (c?.origin === "runtime") c.input = maskTokens(r.input);
+        if (c?.origin === "runtime") c.input = r.input;
         return;
       }
       case "tool_ended": {
@@ -460,7 +477,7 @@ export function watchAgent(
           at: r.at,
           attrs: {
             failed: r.failed,
-            ...(c.input === undefined ? {} : { inputHash: blobId(c.input) }),
+            ...(c.input === undefined ? {} : { inputHash: hashOf(c.input) }),
             ...(masked && c.input !== undefined ? { input: c.input } : {}),
           },
         });
@@ -482,7 +499,7 @@ export function watchAgent(
               ? {
                   items: r.steps.map((s) => ({
                     state: s.state,
-                    text: maskTokens(s.text),
+                    text: s.text,
                   })),
                 }
               : {}),
@@ -502,7 +519,7 @@ export function watchAgent(
       "text",
       {
         chars: words.length,
-        ...(full ? blobAttr("text", maskTokens(words)) : {}),
+        ...(full ? blobAttr("text", words) : {}),
       },
       at,
       a.ref,
@@ -539,7 +556,7 @@ export function watchAgent(
     const startedFacts = (s: Extract<SubagentEvent, { kind: "started" }>) => ({
       ...(s.type ? { type: s.type } : {}),
       ...(s.model ? { model: s.model } : {}),
-      ...(masked && s.title ? { title: maskTokens(s.title) } : {}),
+      ...(masked && s.title ? { title: s.title } : {}),
     });
     const open = (facts: Record<string, Value>, task: boolean) => {
       const parent =
@@ -599,7 +616,7 @@ export function watchAgent(
         agentStatus(ev.status),
         {
           state: ev.status,
-          ...(masked && ev.summary ? { summary: maskTokens(ev.summary) } : {}),
+          ...(masked && ev.summary ? { summary: ev.summary } : {}),
         },
         at,
       );
@@ -609,7 +626,7 @@ export function watchAgent(
     switch (ev.kind) {
       case "tool_started": {
         subSaid(a, at);
-        const input = ev.input === undefined ? undefined : maskTokens(ev.input);
+        const input = ev.input;
         const ref = t.begin({
           type: spanTypes.tool,
           name: ev.tool,
@@ -620,7 +637,7 @@ export function watchAgent(
             call: ev.callId,
             origin: "runtime",
             subagent: e.agent,
-            ...(input === undefined ? {} : { inputHash: blobId(input) }),
+            ...(input === undefined ? {} : { inputHash: hashOf(input) }),
             ...(masked && input !== undefined ? { input } : {}),
           },
         });
@@ -682,9 +699,7 @@ export function watchAgent(
               })),
             }
           : {}),
-        ...(masked && tn.note !== undefined
-          ? { note: maskTokens(tn.note) }
-          : {}),
+        ...(masked && tn.note !== undefined ? { note: tn.note } : {}),
       },
     });
     turn = { ref, id: tn.id, attempt: tn.attempt };
@@ -727,8 +742,11 @@ export function watchAgent(
               : { error: end.failure ?? end.reason ?? end.outcome }),
             attrs: {
               outcome: end.outcome,
+              ...(end.outcome === "completed"
+                ? {}
+                : { "error.shape": turnErrorShape(end) }),
               ...(end.failure ? { failure: end.failure } : {}),
-              ...(end.reason ? { why: maskTokens(end.reason) } : {}),
+              ...(end.reason ? { why: end.reason } : {}),
               ms: end.ms,
               ...(end.firstOutputMs === undefined
                 ? {}
@@ -775,9 +793,7 @@ export function watchAgent(
                 : { by: e.by }
               : {
                   ...(e.status ? { status: e.status } : {}),
-                  ...(masked && e.summary
-                    ? { summary: maskTokens(e.summary) }
-                    : {}),
+                  ...(masked && e.summary ? { summary: e.summary } : {}),
                 }),
           });
           return;
@@ -808,7 +824,7 @@ export function watchAgent(
                 verdict: r.verdict,
                 ...(r.from === undefined ? {} : { from: r.from }),
                 ...(r.to === undefined ? {} : { to: r.to }),
-                ...(r.error ? { error: maskTokens(r.error) } : {}),
+                ...(r.error ? { error: r.error } : {}),
               })),
             },
             undefined,
@@ -838,7 +854,7 @@ export function watchAgent(
           }
           return;
         case "error":
-          point("error", { error: maskTokens(e.error) });
+          point("error", { error: e.error });
           return;
       }
     },
@@ -859,7 +875,7 @@ export function watchAgent(
                     exposure: info.exposure,
                   }
                 : {}),
-              inputHash: blobId(json(e.input)),
+              inputHash: hashOf(json(e.input)),
               ...(masked ? { input: e.input as Value, detail: e.detail } : {}),
             };
           }
@@ -896,7 +912,7 @@ export function watchAgent(
                 }
               : {}),
             ...(e.title ? { title: e.title } : {}),
-            inputHash: blobId(input),
+            inputHash: hashOf(input),
             ...(masked ? { input: e.input as Value, detail: e.detail } : {}),
           },
         });
@@ -934,7 +950,7 @@ export function watchAgent(
       const finish = ending.get(callId) as ((a?: Attrs) => void) | undefined;
       if (!finish) return;
       ending.delete(callId);
-      finish(blobAttr("output", maskTokens(value)));
+      finish(blobAttr("output", value));
     },
     awaitsOutput: () => full,
     context(e) {
@@ -988,13 +1004,13 @@ export function watchAgent(
             : e.error || e.stop === "error"
               ? "error"
               : "ok",
-        ...(e.error ? { error: maskTokens(e.error) } : {}),
+        ...(e.error ? { error: e.error } : {}),
         attrs: {
           ...(e.stop ? { stop: e.stop } : {}),
           ...(e.ms === undefined ? {} : { ms: e.ms }),
           ...tokens(e.tokens),
           ...(e.output === undefined ? {} : { chars: e.output.length }),
-          ...(full && e.output ? blobAttr("output", maskTokens(e.output)) : {}),
+          ...(full && e.output ? blobAttr("output", e.output) : {}),
         },
       });
     },
@@ -1045,6 +1061,20 @@ export function watchAgent(
         },
         blob: (value) => t.blob(value),
       };
+    },
+    close() {
+      for (const finish of ending.values()) finish();
+      ending.clear();
+      const over = { status: "aborted" as const, attrs: { closed: true } };
+      for (const c of calls.values()) t.end(c.ref, over);
+      calls.clear();
+      said();
+      for (const name of agents.keys())
+        endAgent(name, "aborted", { closed: true });
+      if (turn) t.end(turn.ref, over);
+      turn = null;
+      if (background) t.end(background, over);
+      background = null;
     },
   };
   return watch;

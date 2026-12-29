@@ -162,6 +162,9 @@
     "packages/agent-telemetry": {
       "name": "@rien7/agent-telemetry",
       "version": "0.0.0",
+      "dependencies": {
+        "@rien7/agent-tools": "workspace:*",
+      },
     },
     "packages/agent-tools": {
       "name": "@rien7/agent-tools",

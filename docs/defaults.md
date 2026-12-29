@@ -837,6 +837,12 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `max` | `120` | Most characters of the one line. |
 
+### `errorShape`: `errorShape`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `max` | `160` | Most characters of the shape. |
+
 ### `fail`: `fail` and `ToolFailure`: `retry` by error code when the caller gives none.
 
 | Key | Default | What |
