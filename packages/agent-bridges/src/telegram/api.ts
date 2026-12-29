@@ -137,15 +137,13 @@ export function telegramApi(o: {
       },
       time,
     );
-    let reply: Reply;
-    try {
-      reply = (await res.json()) as Reply;
-    } catch {
+    // An empty body reads as null in some runtimes, instead of failing.
+    const reply = (await res.json().catch(() => null)) as Reply | null;
+    if (!reply)
       throw new MessengerError(
         res.status >= 400 && res.status < 500 ? "refused" : "unavailable",
         `Telegram answered ${method} with HTTP ${res.status} and no JSON`,
       );
-    }
     if (reply.ok) return reply.result as T;
     throw failure(
       method,

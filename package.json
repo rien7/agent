@@ -1,6 +1,6 @@
 {
   "name": "@rien7/agent",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "Reusable building blocks for long-lived LLM agents",
   "private": true,
   "license": "MIT",

@@ -343,6 +343,18 @@ describe("the account", () => {
     await until(async () => (await texts()).length === 1, "later");
   });
 
+  test("a gateway's answer, empty or a page, is told by its status", async () => {
+    for (const body of ["", "<html>Bad Gateway</html>"]) {
+      const bridge = make({
+        fetch: async () => new Response(body, { status: 502 }),
+      });
+      const e = await bridge
+        .send(CHAT, { text: "x" }, { key: "k" })
+        .catch(String);
+      expect(e).toContain("HTTP 502 and no JSON");
+    }
+  });
+
   test("errors never show the token, also when the server cannot be reached", async () => {
     const bridge = make({
       fetch: (r) => Promise.reject(new Error(`no route to ${r.url}`)),
