@@ -107,6 +107,13 @@ function rig(
     /** The workers' run store (one worker). */
     store?: RunStore;
     quote?: { max?: number; maxChars?: number };
+    /** Awaited before a worker starts. */
+    starting?: () => Promise<void> | undefined;
+    /** Awaited around a worker's own stop and close. */
+    ending?: (
+      at: "before stop" | "after stop" | "close",
+      w: Worker,
+    ) => Promise<void> | undefined;
   } = {},
 ) {
   const inbox = opts.inbox ?? createInbox({ store: createMemoryStore() });
@@ -125,6 +132,7 @@ function rig(
         scope: () => run?.scope() ?? null,
       };
       workers.set(request.task.id, w);
+      await opts.starting?.();
       const h = await startWorkerRun(request, {
         inbox,
         driver: w.driver,
@@ -134,8 +142,13 @@ function rig(
       });
       run = h.run;
       return {
-        stop: h.stop,
+        stop: async () => {
+          await opts.ending?.("before stop", w);
+          await h.stop();
+          await opts.ending?.("after stop", w);
+        },
         close: async (o) => {
+          await opts.ending?.("close", w);
           await h.close(o);
           w.closed = true;
         },
@@ -1062,6 +1075,150 @@ describe("a round of a task ends once", () => {
     await r.crew.send(r.t.id, "do y");
     expect(await r.status()).toBe("running");
     expect(await r.crew.stop(r.t.id)).toBe(true);
+    await r.crew.close();
+  });
+});
+
+describe("reopened while its worker is still being released", () => {
+  for (const at of ["before stop", "after stop", "close"] as const)
+    for (const end of at === "close"
+      ? (["stopped", "done"] as const)
+      : (["stopped"] as const))
+      test(`${end}, held at ${at}: a worker takes the new round once the old one is gone`, async () => {
+        const store = memoryRunStore();
+        let release = () => {};
+        const gate = new Promise<void>((go) => {
+          release = go;
+        });
+        let old: Worker | undefined;
+        let holding = false;
+        const r = rig({
+          store,
+          ending: (now, w) => {
+            if (now !== at || w !== old) return;
+            holding = true;
+            return gate;
+          },
+        });
+        await r.crew.start();
+        const t = await r.crew.create({ title: "x", brief: "do x" });
+        const first = r.workers.get(t.id) as Worker;
+        old = first;
+        await until(() => first.sends.length === 1, "turn 1");
+        await until(
+          async () => (await r.inbox.cursor(t.worker, t.id)).seen > 0,
+          "the brief read",
+        );
+        let stopped: Promise<boolean> | undefined;
+        if (end === "stopped") stopped = r.crew.stop(t.id, "moot", { by: "p" });
+        else {
+          await r.workerCall(first, { status: "done", text: "did x" });
+          first.driver.emit({ kind: "turn_ended", outcome: "completed" });
+        }
+        await until(() => holding, "being released");
+        await r.inbox.done("lead", t.id);
+        await r.crew.send(t.id, "do y");
+        // Time enough for the old one to take the message, where it still can.
+        await sleep(60);
+        // Never two at once on one task.
+        expect(r.workers.get(t.id)).toBe(first);
+        release();
+        if (stopped) expect(await stopped).toBe(true);
+        await until(() => r.workers.get(t.id) !== first, "a worker again");
+        expect(first.closed).toBe(true);
+        const again = r.workers.get(t.id) as Worker;
+        await until(() => again.sends.length === 1, "its turn");
+        expect(store.record?.turn?.attempt).toBe(1);
+        // Also when the old one had read it; what that was at does not come back.
+        expect(again.sends[0]).toContain("do y");
+        expect(again.sends[0]).not.toContain("do x");
+        await sleep(60);
+        expect(again.sends).toHaveLength(1);
+        expect(r.workers.get(t.id)).toBe(again);
+        expect((await r.crew.get(t.id))?.status).toBe("running");
+        expect(
+          (await r.workerCall(again, { status: "done", text: "did y" })).result,
+        ).toMatchObject({ ok: true });
+        again.driver.emit({ kind: "turn_ended", outcome: "completed" });
+        await until(() => again.closed, "released");
+        expect(await endsOf(r.inbox, t.id)).toEqual([
+          end === "stopped" ? "cancelled" : "done",
+          "done",
+        ]);
+        await r.crew.close();
+      });
+
+  test("stopped again while its next worker starts: that one goes too, and nothing waits on itself", async () => {
+    let started = 0;
+    let go = () => {};
+    const gate = new Promise<void>((x) => {
+      go = x;
+    });
+    let release = () => {};
+    const stopping = new Promise<void>((x) => {
+      release = x;
+    });
+    let holding = false;
+    const r = rig({
+      starting: () => (++started === 2 ? gate : undefined),
+      ending: (now) => {
+        if (now !== "after stop" || holding) return;
+        holding = true;
+        return stopping;
+      },
+    });
+    await r.crew.start();
+    const t = await r.crew.create({ title: "x", brief: "do x" });
+    const first = r.crew.stop(t.id, "one", { by: "p" });
+    await until(() => holding, "being stopped");
+    await r.crew.send(t.id, "do y");
+    release();
+    await until(() => started === 2, "the next one starts");
+    const second = r.crew.stop(t.id, "two", { by: "p" });
+    await until(
+      async () => (await endsOf(r.inbox, t.id)).length === 2,
+      "stopped again",
+    );
+    go();
+    const both = Promise.all([first, second]);
+    expect(await Promise.race([both, sleep(1_000)])).toEqual([true, true]);
+    expect(r.workers.get(t.id)?.closed).toBe(true);
+    expect((await r.crew.get(t.id))?.status).toBe("cancelled");
+    // Nothing is left behind that keeps it from being taken up again.
+    await r.crew.send(t.id, "do z");
+    expect(started).toBe(3);
+    await r.crew.close();
+  });
+
+  test("stopped and reopened while its worker fails to start: another one is started", async () => {
+    let started = 0;
+    let fail = () => {};
+    const broken = new Promise<void>((_, no) => {
+      fail = () => no(new Error("no room"));
+    });
+    const r = rig({
+      starting: () => (++started === 1 ? broken : undefined),
+    });
+    await r.crew.start();
+    const created = r.crew.create({ title: "x", brief: "do x" });
+    await until(() => started === 1, "it starts");
+    const [t] = await r.crew.list();
+    if (!t) throw new Error("no task");
+    const stop = r.crew.stop(t.id, "moot", { by: "p" });
+    await until(
+      async () => (await endsOf(r.inbox, t.id)).length === 1,
+      "stopped",
+    );
+    await r.crew.send(t.id, "do y");
+    fail();
+    expect(await stop).toBe(true);
+    await created;
+    const w = () => r.workers.get(t.id);
+    await until(() => w()?.sends.length === 1, "a worker again");
+    expect(w()?.sends[0]).toContain("do y");
+    // The old start's failure is not the new round's.
+    expect(await endsOf(r.inbox, t.id)).toEqual(["cancelled"]);
+    expect(started).toBe(2);
     await r.crew.close();
   });
 });

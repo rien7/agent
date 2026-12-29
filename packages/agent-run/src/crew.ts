@@ -531,8 +531,13 @@ export function createCrew(options: CrewOptions): Crew {
   const listeners = new Set<(e: CrewEvent) => void>();
   const live = new Map<string, WorkerHandle>();
   const queue: string[] = [];
+  /** Workers on their way out, and in: one at a time on a task. */
   const retiring = new Set<string>();
-  const halting = new Map<string, Promise<void>>();
+  const launching = new Set<string>();
+  const halting = new Map<
+    string,
+    { worker: WorkerHandle | undefined; over: Promise<void> }
+  >();
   let closed = false;
 
   const emit = (e: CrewEvent) => {
@@ -658,7 +663,24 @@ export function createCrew(options: CrewOptions): Crew {
 
   async function launch(id: string, resumed = false) {
     const at = await look(id);
-    if (!at || FINISHED.has(at.task.status) || live.has(id)) return;
+    if (!at || FINISHED.has(at.task.status)) return;
+    // Still there from before it was reopened: `retire` queues it again.
+    if (live.has(id) || retiring.has(id) || launching.has(id)) return;
+    launching.add(id);
+    try {
+      await begin(id, at, resumed);
+    } finally {
+      launching.delete(id);
+    }
+    // It failed to start, and was stopped and reopened meanwhile: a new round.
+    if (!live.has(id)) await requeue(id);
+  }
+
+  async function begin(
+    id: string,
+    at: { task: Task; upTo: number },
+    resumed: boolean,
+  ) {
     const { task } = at;
     let pendingStatus: TaskStatus = task.status;
     const policy: TurnPolicy = (end) =>
@@ -716,9 +738,11 @@ export function createCrew(options: CrewOptions): Crew {
       if (e.kind !== "turn_ended" || e.next) return;
       void (async () => {
         const now = await look(id);
-        if (!now) return;
+        // One being stopped is released by that; what it still says is not about the round now.
+        if (!now || live.get(id) !== handle) return;
+        if (halting.get(id)?.worker === handle) return;
         const t = now.task;
-        if (FINISHED.has(t.status)) return retire(id);
+        if (FINISHED.has(t.status)) return retire(id, handle);
         if (
           t.status === "running" &&
           (e.end.turn.reason === "follow_up" || e.end.outcome !== "completed")
@@ -733,7 +757,7 @@ export function createCrew(options: CrewOptions): Crew {
           );
           // Ended by someone else meanwhile, and perhaps reopened: then it goes on.
           const after = await get(id);
-          if (!after || FINISHED.has(after.status)) await retire(id);
+          if (!after || FINISHED.has(after.status)) await retire(id, handle);
         }
       })().catch((err) => report(id, err));
     };
@@ -745,13 +769,14 @@ export function createCrew(options: CrewOptions): Crew {
       observe,
     });
     pending.catch(() => undefined);
-    live.set(id, {
+    const handle: WorkerHandle = {
       stop: async () => (await pending).stop(),
       close: async (o) => {
         off();
         await (await pending).close(o);
       },
-    });
+    };
+    live.set(id, handle);
     try {
       await pending;
     } catch (e) {
@@ -779,36 +804,81 @@ export function createCrew(options: CrewOptions): Crew {
     await changed(id);
   }
 
-  /** Stop a task's live worker, after the record says it is stopped: once, for all who ask meanwhile. */
+  /** Stop a task's live worker, after the record says it is stopped: once per worker, for all who ask meanwhile. */
   function halt(id: string): Promise<void> {
-    const now =
-      halting.get(id) ?? release(id).finally(() => halting.delete(id));
-    halting.set(id, now);
-    return now;
+    const worker = live.get(id);
+    const now = halting.get(id);
+    // Another one's may still be under way: it waits for the reopened task's to start.
+    if (now && now.worker === worker) return now.over;
+    const mine = {
+      worker,
+      over: release(id, worker).finally(() => {
+        if (halting.get(id) === mine) halting.delete(id);
+      }),
+    };
+    halting.set(id, mine);
+    return mine.over;
   }
-  async function release(id: string) {
+  async function release(id: string, w: WorkerHandle | undefined) {
     const qi = queue.indexOf(id);
     if (qi >= 0) queue.splice(qi, 1);
-    const w = live.get(id);
     if (w) {
       await w.stop().catch((e) => report(id, e));
-      await retire(id);
+      await retire(id, w);
     } else await changed(id);
   }
 
-  async function retire(id: string) {
-    if (retiring.has(id)) return;
-    const w = live.get(id);
-    if (!w) return;
+  /** Release this worker of a task, unless it is no longer the one there. */
+  async function retire(id: string, w: WorkerHandle) {
+    if (retiring.has(id) || live.get(id) !== w) return;
     retiring.add(id);
     try {
       live.delete(id);
       await w.close({ forget: true }).catch((e) => report(id, e));
+      await handOn(id).catch((e) => report(id, e));
     } finally {
       retiring.delete(id);
     }
+    await requeue(id).catch((e) => report(id, e));
     await changed(id);
     await fill();
+  }
+
+  /** Queue a task that was reopened while nobody could be started on it. */
+  async function requeue(id: string) {
+    const t = await get(id);
+    if (!t || FINISHED.has(t.status) || closed) return;
+    if (!live.has(id) && !queue.includes(id)) queue.push(id);
+  }
+
+  /**
+   * What the lead said since it reopened a task, as far as the worker released
+   * just now had taken it: that went with its turn, so the next one is given
+   * it again.
+   */
+  async function handOn(id: string) {
+    const at = await look(id);
+    if (!at || FINISHED.has(at.task.status)) return;
+    const { seen } = await inbox.cursor(at.task.worker, id);
+    const began = await roundOf(inbox, id, at.upTo);
+    const taken = (
+      await inbox.history(id, { after: began - 1, limit: 200 })
+    ).filter(
+      (e) => e.seq <= seen && e.author.id === lead && e.kind === "message",
+    );
+    if (taken.length === 0) return;
+    const attachments = taken.flatMap((e) => e.attachments ?? []);
+    await inbox.append(
+      id,
+      {
+        author: CREW.id,
+        body: {
+          text: `${text.resume}\n\n${text.quoted(id, taken, 0)}`,
+          ...(attachments.length ? { attachments } : {}),
+        },
+      },
+      { basis: null },
+    );
   }
 
   /** The crew fails a round, unless it ended otherwise. */
@@ -971,7 +1041,7 @@ export function createCrew(options: CrewOptions): Crew {
         ).then((r) => r.how === "added"));
       if (did) await halt(id);
       // Someone else's stop: over once its worker is.
-      else await halting.get(id);
+      else await halting.get(id)?.over;
       return did;
     },
 
@@ -1010,7 +1080,7 @@ export function createCrew(options: CrewOptions): Crew {
         else if (resumeOf(e)) item("resumed");
         else if (e.author.id === lead && e.kind === "message")
           item(e.seq === 1 ? "brief" : "instruction");
-        else if (e.author.id === CREW.id && e.text === text.resume)
+        else if (e.author.id === CREW.id && e.text.startsWith(text.resume))
           item("restarted");
       }
       return out;
