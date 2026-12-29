@@ -2,7 +2,7 @@
  * How a server's resources are referred to: `mcp:<plugin>/<server>/<uri>`,
  * and `mcp:<plugin>/<server>` for the list of them.
  *
- * A reference's grammar (`core/refs` in `@rien7/agent-context`) has no `%`
+ * A reference's grammar (`core/refs` in `@rien7/agent/context`) has no `%`
  * and no `:` in an id, so a URI is written with `_` before the two hex
  * digits of a byte: `file:///docs/a.md` is `file_3A_2F_2F/docs/a.md`. One
  * URI is written in one way, and read back exactly.

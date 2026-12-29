@@ -18,7 +18,7 @@
    - `maxChars` on the text the model reads, default 24 000. Over it the call fails with `too_large` and is not truncated, so the model can ask for less.
    - `timeoutMs`, default 45 s, under the shortest common MCP client timeout.
 
-   Cancellation follows the call's `signal`.
+   Cancellation follows the call's `signal`. A call that waits for something that is not its own time (a person who fills in a form) stops its clock with `ctx.pause()`, and that of the call it was made in; what it returns starts them again.
 7. **Policies wrap calls.** A policy has an optional `before(call)` that returns allow, deny or hold, and an optional `after(call, result)`.
    - A hold goes to the binding's `ask`, which answers allow, deny or pending; pending is the `held` error.
    - The library includes `denyNames`, `onlyEffects`, `holdWhen` and `holdWidening({ reason?, apply? })`, which holds every call whose tool says it widens, each time (`everyTime`). A `leeway` that throws fails the call.

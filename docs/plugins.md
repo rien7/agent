@@ -56,13 +56,28 @@
    - **`allowed-tools` only narrows.** In a turn a person asked for the skill, and in those that follow it up, the kit's tools outside the list are denied. (A request the agent came upon by itself, with `inbox_read`, holds that turn alone.) With several such skills, a tool has to be on the list of one of them. The tools for the inbox (every set on `inboxScope`), `skill_read` and the context's are never taken away, so the agent can read what it was given and answer. Names are the kit's, `*` stands for anything, and what follows in brackets (`Bash(git *)`) is not looked at; `mcp__<server>__<tool>` of the plugin's own servers is read as the kit's name for it. The runtime's own tools are not the kit's to deny, and a skill the model reads by itself holds it to nothing.
    - **Where a runtime finds skills itself**, `writeSkills` keeps the frontmatter as written, so the runtime reads its own keys, but for `allowed-tools` and `hooks`: there the one approves tools beforehand and the other runs commands, and both are a person's to allow. A skill only for people is marked so in every form there is, because a runtime reads only its own. `paths` works there as far as the runtime knows the key.
    - `agent.skills()` lists them all, with who gave each, for a host to offer.
+14. **What a server asks during a call, a person answers.** MCP's elicitation, form mode.
+   - **It goes to `approve`** as a runtime's question does (`kind: "question"`): its fields are the `questions`, and `form` has the server's name, its message, the schema as it was given and the call it belongs to. `answer` sends it, `{ declined: true }` or `deny` declines. An answer that does not fit the schema is refused by field (`FormError`), and the form stays open.
+   - **Nothing accepts a form but an answer.** With no `approve`, one that fails, or one that says `allow` without an answer, it is declined. No default of the server's is filled in: a field left empty is not sent.
+   - **The time**: all the forms of one call together get `kitDefaults.mcp.formWaitMs` (5 min; `formWaitMs`), one shown at a time; then they are declined. So a server cannot hold a call, or a person, for longer. `approvals.waitMs` is another matter (how long a held call waits before it fails `held`), and is 0 unless set. While a form is open the call's own time stands still, and so does that of a catalog call around it (`ToolContext.pause`). A runtime with a limit of its own on tool calls may still give up sooner; the form ends with the call.
+   - **Whose it is.** The protocol does not say which call a form belongs to. With one of the agent's calls under way, that one; with several, the form names none and the time of all stands still. Over a shared connection (decision 8) with calls of two agents under way, it is declined, since it might be shown to the wrong person. So is one that comes outside a call.
+   - **What was entered goes to the server and nowhere else.** Events and telemetry have the fields' names and what came of the form, never an answer. Values of secret fields (`format: "password"`, `writeOnly`, `sensitive`, `secret`, or such a name) and token-shaped ones are also masked in whatever the server says after, from six characters on: results, errors, stderr.
+   - **`inboxApprove`** asks one field at a time, and again for what does not fit. A form with a secret field it declines: a reply stays in the record. A host that wants those shows them itself (`secret` on the question).
+   - **URL mode is declined.** The kit opens no page a server names, and offers none to a person.
+15. **A server's resources are read by reference.**
+   - `mcp:<plugin>/<server>` lists them, `mcp:<plugin>/<server>/<uri>` is one: a context `Resolver` (`context.md`), so `context_resolve` reads them page by page within its budget. The plugin's name is the kind, `-` as `_` (a name a kind cannot hold gets a hash). The URI is written with `_` and two hex digits for what an id cannot have, since the grammar has no `%`. A resource link in a tool's result comes with its reference, and the agent's instructions say where each server's list is.
+   - **The lists** (resources, templates, prompts; `listMax` of each) are read at every connection and when the server says they changed, and kept with its tools (decision 8). A server that is not approved has none (decision 11). Reading a resource connects as a call does.
+   - **A resource is read when its first page is asked for**, and the other pages are of what was read then. So nothing is kept that an update would make wrong, and the kit does not subscribe to any (`resources/updated`).
+   - Text is given as text, anything else as one line (what it is, how long).
+   - **Reading asks nobody.** `resources: false` in the policy takes them away, and so does `ask: "always"`, which is of everything a server is asked.
+16. **A server's prompts are skills a person asks for** (decision 13), named as its tools are, and only for people. Their text comes from the server when a person asks, with the arguments they gave: an object by name, or a line, whose last argument has the rest of the words. One that is missing and required is said, and the turn goes on. They are neither in the model's catalog nor written for the runtime (`SkillSource.live`). A name another skill has stays that one's. In a policy's `skills` one is `<server>-<prompt>`.
 
 ## States
 
 | State | What it means |
 | --- | --- |
 | `starting` | being started (a server connecting) |
-| `ready` | in use; a server says how many of its tools the agent has (`tools`) |
+| `ready` | in use; a server says how many of its tools the agent has (`tools`), how many resources it can read (`resources`) and how many prompts people can ask for (`prompts`) |
 | `idle` | known, not running: a server not needed yet, or closed for want of calls; the next call starts it |
 | `disconnected` | was ready, went away; the next call connects again |
 | `failed` | could not be started or read. A server whose tools are known keeps them, and calls fail at once until `retryAt`; one that is not has none |
@@ -97,13 +112,10 @@ loadPlugins(dir, {
 | `exposure` | `discover` if any says so |
 | `timeoutMs` | the least |
 | `auth: false` | no login, if any says so |
+| `resources: false` | not to be read, if any says so |
 
 `effects` and `timeoutMs` as options of `loadPlugin` and `mcpPlugin` are one more layer.
 
 ## Not yet
 
-In the order they build on each other:
-
-1. **Elicitation and resources.** A server's question during a call goes to `approve` (`kind: "question"`), its timeout paused while a person answers; resources as refs the context resolves.
-
-Hooks stay out until there is a way to run them that keeps "constraints in code": as tool and turn policies, under the same trust as any command a plugin runs (decision 11).
+**Hooks** stay out until there is a way to run them that keeps "constraints in code": as tool and turn policies, under the same trust as any command a plugin runs (decision 11).

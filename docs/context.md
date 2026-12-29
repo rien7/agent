@@ -147,6 +147,7 @@ A reference is `domain:noun/id`. In a link target the id may be a path (`[旅行
 | --- | --- | --- |
 | `conversationResolver({ archive, kinds })` | `/sources` | the host's message kind: text, `from`, `at`, conversation |
 | `memoryResolver(space)` | `@rien7/agent/memory` | `memory:note`: title, last change, text, links |
+| a plugin's MCP servers | `@rien7/agent/kit/external` | `mcp:<plugin>`: a resource's text, or the list of a server's (`plugins.md`, decision 15) |
 | `scriptedResolver` | `/testing` | fixed records |
 
 The host's `ConversationArchive { versions, messages, get, around?, find? }` (read-only, one agent's conversations) also feeds `conversationCorpus`: one search document per conversation, one chunk per message (`from`, `ref`), synced into a `SearchIndex` at every idle point.
@@ -157,7 +158,7 @@ With `resolvers` or `recall`, the engine has `tools` (absent otherwise); the hos
 | --- | --- |
 | `context_resolve(ref, cursor?)` | a full or short reference to its card, page by page |
 | `context_search(query, scope?, since?, until?, sort?, limit?)` | earlier messages by words (all must occur), in this conversation (default) or all; a ref and the matching part per hit |
-| `context_read(ref, before?, after?)` | the messages around one (default 3 each side) |
+| `context_read(ref, before?, after?)` | the messages around one (default 3 each side); given a reference to another record, it says that `context_resolve` reads it |
 
 Nothing announces them after a compaction or a recycle; their descriptions say what they reach.
 

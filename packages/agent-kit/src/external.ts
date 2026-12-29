@@ -9,6 +9,10 @@
  * (`readOnlyHint` → read, `destructiveHint` → destructive, else write); the
  * host's policy can say otherwise per tool. The server checks its own input.
  *
+ * What it asks during a call goes to a person (`mcp-ask.ts`); its resources
+ * are read by reference (`mcp-resources.ts`); its prompts are skills people
+ * ask for (`mcp-prompts.ts`).
+ *
  * A plugin directory (Agent Plugins; Claude's and Codex's are read too):
  *
  *     plugin.json                (or .claude-plugin/plugin.json, .codex-plugin/plugin.json)
