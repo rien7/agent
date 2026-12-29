@@ -82,6 +82,7 @@ import {
 } from "./activity.ts";
 import { routeApprove } from "./approvals.ts";
 import { kitDefaults } from "./defaults.ts";
+import type { PluginStatus } from "./plugin-status.ts";
 import {
   type AgentPeers,
   agentPeers,
@@ -345,6 +346,7 @@ export async function assemble(
   const givers: string[] = spec.own ? ["host"] : [];
   for (const p of plugins) {
     givers.push(p.name);
+    live.plugins.installed(p.name, p.about);
     const ctx: PluginContext = {
       agent: spec.agent,
       conversation: spec.conversation,
@@ -366,6 +368,7 @@ export async function assemble(
       signal: closing.signal,
       telemetry: watch.plugin(p.name),
       work: (id, facts, cancel) => live.work(p.name, id, facts, cancel),
+      status: (id, facts) => live.plugins.set(p.name, id, facts),
       ...(kit.approve ? { approve: kit.approve } : {}),
       spawn: async (s) =>
         live.spawned(await createAgent({ ...kitOf(kit), ...s })),
@@ -756,6 +759,7 @@ export async function assemble(
     cancel: live.cancel,
     cancelIn: live.cancelIn,
     on: live.on,
+    plugins: () => live.plugins.list(),
     mayWrite: (stream, to) => mayWrite(spec, parts, stream, to),
     observeRun: (e) => {
       // Its calls end after everyone heard that the turn does.
@@ -939,6 +943,8 @@ export interface Agent {
   close(options?: { forget?: boolean }): Promise<void>;
   /** What it is doing now, the agents it spawned included. Closed: nothing. */
   activity(): Activity;
+  /** Its plugins and how each of their parts stands (`plugin` events tell each change). */
+  plugins(): PluginStatus[];
   /**
    * Cancel work `activity()` lists: an item of `work`, `background` or
    * `tasks`, as it is listed. One of `tasks` is the runtime's: it is asked to
@@ -1190,6 +1196,7 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
       await theRun.close(options);
       await a.close();
     },
+    plugins: () => a.plugins(),
     activity: () => ({
       agent: o.id,
       conversation,

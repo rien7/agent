@@ -90,6 +90,15 @@ export const kitDefaults = {
     /** Steps kept per turn. */
     maxSteps: 200,
   },
+  /** MCP servers the kit serves (`mcpPlugin`, `loadPlugin`; `ServerPolicy`). */
+  mcp: {
+    /** A server with more tools than this is found through the catalog, unless its policy says how. */
+    discoverAbove: 16,
+    /** A server's own instructions, cut to this many characters. */
+    instructionsChars: 2_000,
+    /** Why a call is held when a plugin's policy asks before it (`ServerPolicy.ask`). */
+    askReason: "the host's policy for this plugin asks before this call",
+  },
   /** `skillsCatalogSource`. */
   skillsCatalog: {
     /** Characters of catalog lines in the opening; the rest are counted, not listed. */

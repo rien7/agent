@@ -51,7 +51,7 @@ This package is about **one tool and one call**: what a tool is, and how a call 
 
 `@rien7/agent/kit` decides **which tools an agent has in a turn, under which rules, and how they reach the runtime**: it collects the sets, derives each scope from the turn, composes the policies and approval, picks what is discoverable, checks names, and hands adapters bound calls. It runs nothing itself: every call is `invoke`.
 
-Tools a runtime has on its own (its shell, its file tools) and MCP servers a plugin brings are not `Tool`s and never pass through `invoke`, so these policies do not cover them; the kit only declares them, and the runtime's own permission requests cover them.
+Tools a runtime has on its own (its shell, its file tools) and MCP servers handed to the runtime (`mcp`) are not `Tool`s and never pass through `invoke`, so these policies do not cover them; the kit only declares them, and the runtime's own permission requests cover them. The MCP servers of plugins are served by the kit itself, as `Tool`s, so these policies do cover theirs (`kit.md`, "External plugins").
 
 ## Users in this repo
 

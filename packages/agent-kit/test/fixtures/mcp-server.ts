@@ -8,7 +8,12 @@ import {
 
 const server = new Server(
   { name: "fixture", version: "0" },
-  { capabilities: { tools: {} } },
+  {
+    capabilities: { tools: {} },
+    ...(process.env.INSTRUCTIONS
+      ? { instructions: process.env.INSTRUCTIONS }
+      : {}),
+  },
 );
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [

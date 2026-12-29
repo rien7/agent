@@ -412,6 +412,14 @@ Every value a package uses when an option is not given, by package. Each package
 | `keep` | `50` | Turns kept (and screenings; the page size of `list` and `screens`). |
 | `maxSteps` | `200` | Steps kept per turn. |
 
+### `mcp`: MCP servers the kit serves (`mcpPlugin`, `loadPlugin`; `ServerPolicy`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `discoverAbove` | `16` | A server with more tools than this is found through the catalog, unless its policy says how. |
+| `instructionsChars` | `2_000` | A server's own instructions, cut to this many characters. |
+| `askReason` | `"the host's policy for this plugin asks before this call"` | Why a call is held when a plugin's policy asks before it (`ServerPolicy.ask`). |
+
 ### `skillsCatalog`: `skillsCatalogSource`.
 
 | Key | Default | What |

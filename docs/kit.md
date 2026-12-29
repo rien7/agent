@@ -137,7 +137,7 @@ A capability is something an agent is given: instructions, skills, tools, MCP se
 A tool or a source needs no plugin. A plugin is a named bundle with code of its own: storage (`kv`), idle work, spawning, hooks, a lifecycle and an API on its object. Two capabilities with one name (tools, MCP servers) fail assembly.
 
 ```ts
-interface AgentPlugin { name: string; requires?: string[]; setup(ctx: PluginContext): PluginParts }
+interface AgentPlugin { name: string; about?: PluginAbout; requires?: string[]; setup(ctx: PluginContext): PluginParts }
 ```
 
 `PluginContext`:
@@ -153,6 +153,7 @@ interface AgentPlugin { name: string; requires?: string[]; setup(ctx: PluginCont
 | `signal` | aborts at close |
 | `telemetry` | facts about its own work for the kit's telemetry: `point(type, attrs)`, `span(type, name, attrs)` (`point`, `end`), `blob(text)`, `content`. Types get the plugin's name as a prefix. A record goes into the running turn, else the running idle work, else stands alone. Without `KitOptions.telemetry` it does nothing |
 | `work(id, facts, cancel?)` | work of its own under way beside turns, for whoever watches the agent (see "Activity"): what is the case now (`{ title?, status?, tool?, stream?, origin?, agent?, startedAt? }`; `origin`: the stream it was started from, when it has its own), said again when it changes, `null` once it is over. With `cancel({ by?, reason? })` the host can cancel it: stop the work, record its end with `by` the way its other ends are, and return true; false when it was over already; throw when it could not be done or recorded, and it may be tried again. Said again without `cancel`, it can no longer be. `asyncTool` and `crew` do it for theirs |
+| `status(id, facts)` | how one of its parts stands now (a server, a skill…), for whoever watches the agent (`agent.plugins()`, `plugins.md`): `{ kind, state, name?, reason?, message?, missing?, tools? }`, said again when it changes, `null` once it has no such part |
 | `spawn(options)` | another agent on the same kit (stores, runtime, kv, tool policies, `approve`), not started; `runtime` may be its own. A crew's workers are spawned agents |
 
 `PluginParts`, every part optional: the capabilities above, and
@@ -298,22 +299,27 @@ How they reach the runtime is the adapter's:
 
 ## External plugins
 
-Plugins come from two places: code (`AgentPlugin`, the kit's own `crew`, `memory`…) and directories. `@rien7/agent/kit/external` loads a directory in the common layout:
+Plugins come from two places: code (`AgentPlugin`, the kit's own `crew`, `memory`…) and directories. `@rien7/agent/kit/external` loads a directory in the common layout (Agent Plugins, and Claude's and Codex's). The design, the states and the policy are in `plugins.md`.
 
 ```
 plugin.json              (or .claude-plugin/plugin.json, .codex-plugin/plugin.json): { name, description?, version? }
 skills/<name>/SKILL.md   and the files beside it
-.mcp.json                { "mcpServers": { <server>: { command, args?, env? } | { url, headers? } } }
+mcp.json                 (or .mcp.json) { "mcpServers": { <server>: { type?, command, args?, env?, cwd? } | { type?, url, headers? } } }
 INSTRUCTIONS.md
 ```
 
-- `loadPlugin(dir, { env?, effects?, timeoutMs?, onSkip? })` gives an `AgentPlugin` named by the manifest. `loadPlugins(dir)` loads every folder with a manifest under `dir`. The manifest can point elsewhere: `skills` (a path or paths), `mcpServers` (a path or the servers themselves), `instructions` (a path). These paths stay inside the plugin.
-- Skills are named `<plugin>-<name>`, tools `<plugin>-<tool>`; with more than one server, `<plugin>-<server>-<tool>`. The skills and instructions are read when used, so an edit shows (a skill folder is read again only when its files changed). Manifest paths must stay inside the plugin, links followed.
-- A server that goes away is connected to again at the next call; the call that failed is not repeated, since it may have run. `onStderr` receives a stdio server's stderr; without it, stderr is dropped.
-- In server specs `${PLUGIN_ROOT}` (and `${CLAUDE_PLUGIN_ROOT}`) is the plugin's directory. `${VAR}` and `${VAR:-default}` come from `env` (default the process's). A missing value fails at load. Of the URL transports, only streamable HTTP is supported.
-- **The kit serves a plugin's MCP tools itself.** At assembly it connects to each server as a client and turns each tool into a kit tool, so policies, approvals, receipts and the journal apply to them. A tool's effect comes from the server's annotations: `readOnlyHint` → read, `destructiveHint` → destructive, anything else → write. `effects: { <server>: { <tool>: effect } }` overrides them. `idempotentHint` is kept, and a tool is `external` unless the server says `openWorldHint: false`. The server checks the input; the kit only checks that it is an object. A server's error result reaches the model as `internal` / `fix_input`; a broken connection is `unavailable`. A result with structured content and no text reads as that content's JSON. An embedded resource reads as its text; a binary one, a resource link and audio are one line each that says what is there, never the bytes. Each agent connects on its own, and the tools are listed once, at connection.
-- `mcpPlugin(name, servers)` does the same for servers given in code (tools named `<server>-<tool>`). `connectMcp(spec, { prefix?, effects?, only?, cwd?, onEvent? })` is the connection under both. `onEvent` gets the connection's facts (`McpEvent`): `connected` (its tools, how long it took), `closed`, `reconnected`, `reconnect_failed`, and `stderr` (how much). Both plugins record them as telemetry.
-- This needs `@modelcontextprotocol/sdk` (an optional peer). To hand a server to the runtime instead, outside the call path, use `mcp`.
+- `loadPlugin(dir, { env?, dataDir?, policy?, effects?, timeoutMs?, onSkip? })` gives an `AgentPlugin` named by the manifest, with `parts`: what is known before setup. Only a manifest that cannot be read, or a name that is not valid, fails it (`PluginLoadError`). Any other wrong part is left out and listed: a server whose spec is malformed or needs a value it does not have (`needs_setup`, with `missing`), a path outside the plugin, what the kit does not run (`unsupported`: hooks, commands, agents…). `loadPlugins(dir)` loads every folder with a manifest under `dir`; one that cannot be loaded is a plugin of the folder's name that gives nothing and lists its `manifest` as `failed`.
+- The manifest can point elsewhere: `skills` (a path or paths), `mcpServers` (a path or the servers themselves), `instructions` (a path). These paths stay inside the plugin, links followed.
+- Skills are named `<plugin>-<name>`, tools `<plugin>-<tool>`; with more than one server, `<plugin>-<server>-<tool>` (a dot in the plugin's name is a hyphen there). The skills and instructions are read when used, so an edit shows (a skill folder is read again only when its files changed).
+- In server specs `${PLUGIN_ROOT}` (and `${CLAUDE_PLUGIN_ROOT}`) is the plugin's directory, `${PLUGIN_DATA}` the host's `dataDir`. `${VAR}` and `${VAR:-default}` come from `env` (default the process's). Transports: stdio, and streamable HTTP (`type` absent, `http` or `streamable-http`). A stdio server runs in the plugin's directory, or its `cwd` inside it or the data directory.
+- **The kit serves a plugin's MCP tools itself.** At assembly it connects to every server at once, as a client, and turns each tool into a kit tool, so policies, approvals, receipts and the journal apply to them. A server that cannot connect is `failed` and the others serve. A tool's effect comes from the server's annotations: `readOnlyHint` → read, `destructiveHint` → destructive, anything else → write; the policy's `effects` override them. `idempotentHint` is kept, and a tool is `external` unless the server says `openWorldHint: false`. The server checks the input; the kit only checks that it is an object. A server's error result reaches the model as `internal` / `fix_input`; a broken connection is `unavailable`. A result with structured content and no text reads as that content's JSON. An embedded resource reads as its text; a binary one, a resource link and audio are one line each that says what is there, never the bytes. Each agent connects on its own, and the tools are listed once, at connection.
+- Each server's tools are a set of their own: carried by every session, or found through the catalog (`discover`) as the policy says, else when the server has more than `kitDefaults.mcp.discoverAbove`. The server's own instructions join the plugin's.
+- **The host's `policy`** says which servers, tools and skills the agent has, what calls do, when a person is asked (`ask`), the exposure and the timeouts, in layers that combine to the strictest (`PluginPolicy`, `plugins.md`). It is a function of the plugin's name, or the layers themselves.
+- A server that goes away is connected to again at the next call; the call that failed is not repeated, since it may have run. Its part is `disconnected` meanwhile. `onStderr` receives a stdio server's stderr; without it, stderr is dropped.
+- `mcpPlugin(name, servers, { policy?, … })` does the same for servers given in code (tools named `<server>-<tool>`). `connectMcp(spec, { prefix?, effects?, effectOf?, only?, has?, cwd?, onEvent? })` is the connection under both. `onEvent` gets the connection's facts (`McpEvent`): `connected` (its tools, how long it took), `closed`, `reconnected`, `reconnect_failed`, and `stderr` (how much). Both plugins record them as telemetry and as their parts' states.
+- This needs `@modelcontextprotocol/sdk` (an optional peer). To hand a server to the runtime instead, outside the call path, use `mcp`: an escape hatch, for what the kit cannot serve.
+
+**Every plugin's parts.** `agent.plugins()` lists the installed plugins, each with `about` (`description`, `version`, `dir`) and its parts as they stand now; each change comes through `agent.on` as `{ kind: "plugin", plugin, id, part }` (`part: null` once it is gone). A code plugin that says nothing is listed with no parts.
 
 ## Persistence
 
@@ -438,6 +444,7 @@ const agent = await createAgent({
 })
 agent.start() / close() / call(name, input) / tools() / answer(id, decision) / run / engine
 agent.activity() / on(listener)   // what it is doing now, and every change ("Activity")
+agent.plugins()                   // its plugins and how their parts stand ("External plugins", plugins.md)
 agent.cancel(item, { by?, reason?, agent? })   // stop work it lists: "cancelled" | "already_over" | "not_cancellable" | "not_found"
 
 assemble(kit, spec)   // the parts without a run: { engine, driver, source, tools(), classify, turnPolicies, call, answer?, activity, cancel, cancelIn, on, mayWrite, observeRun, bindRun, start, close }
