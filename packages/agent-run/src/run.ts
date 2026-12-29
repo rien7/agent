@@ -197,7 +197,7 @@ export function retryTransient(
 export type RunEvent =
   /** A turn is being sent: the session opens, the context is packed. A send that fails ends it (`turn_ended`) without `turn_started`; a run closed before the send says nothing more of it. */
   | { kind: "turn_starting"; turn: Turn }
-  /** The runtime took it. */
+  /** The runtime took it. `stopping`: it was stopped before that, and stays so. */
   | { kind: "turn_started"; turn: Turn }
   /** It is being aborted: by `stop`, or by the watchdog (`stalled` came first). */
   | { kind: "turn_stopping"; turn: Turn }
@@ -246,7 +246,7 @@ export type RunEvent =
     }
   | { kind: "recovered"; turn: Turn; action: "resend" | "dropped" | "gave_up" }
   | { kind: "approval"; turn: Turn | null; requestId: string; type: string }
-  /** The runtime no longer waits for it: answered, withdrawn, or its turn or process ended. */
+  /** The runtime no longer waits for it: answered, withdrawn, or the turn it was asked in, or its process, ended. */
   | { kind: "approval_ended"; turn: Turn | null; requestId: string }
   | {
       kind: "background";
@@ -280,10 +280,16 @@ export interface RunActivity {
     attempt: number;
     at: number;
   } | null;
-  /** Streams with something unread that wake nobody now, and the rule that holds each, as last decided. Empty during a turn: nothing is decided then. */
+  /** Streams with something unread that wake nobody now, and the rule that holds each, as last decided, by stream. Decided again when one of them is read. Empty during a turn: nothing is decided then. */
   held: Held[];
   /** The runtime's requests nobody answered yet. */
-  approvals: { requestId: string; type: string; since: number }[];
+  approvals: {
+    requestId: string;
+    type: string;
+    since: number;
+    /** The turn it was asked in; absent: between turns. */
+    turn?: string;
+  }[];
   /** The runtime's background work. */
   tasks: { taskId: string; startedAt: number; type?: string; title?: string }[];
   /** Idle work (`Run.background`) running now. */
@@ -413,6 +419,9 @@ const defaultImage = (a: Attachment): RunImage | null =>
     ? { path: a.uri, mediaType: a.mediaType }
     : null;
 
+/** By code unit: the same in any locale. */
+const order = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
 export function createRun(options: RunOptions): Run {
   const { reader, conversation, inbox, engine, driver } = options;
   const chat = options.chat;
@@ -471,7 +480,10 @@ export function createRun(options: RunOptions): Run {
   /** Requests that pause the watchdog in this turn. */
   const approvals = new Set<string>();
   /** Every request the runtime waits on, with a turn or without. */
-  const asked = new Map<string, { type: string; since: number }>();
+  const asked = new Map<
+    string,
+    { type: string; since: number; turn?: string }
+  >();
   let held: Held[] = [];
   /** What the watchdog last heard, and when. */
   let lastHeard: {
@@ -504,20 +516,27 @@ export function createRun(options: RunOptions): Run {
   const offs: (() => void)[] = [];
 
   const emit = (e: RunEvent) => {
-    for (const l of listeners) l(e);
+    for (const l of [...listeners])
+      try {
+        l(e);
+      } catch {
+        // A listener does not change what happens.
+      }
   };
   const report = (e: unknown) =>
     emit({ kind: "error", error: e instanceof Error ? e.message : String(e) });
   /** What a decision under way when the run closed would hold is not said: closed, nothing is. */
-  const holding = (now: Held[]) => {
+  const holding = (found: Held[]) => {
     if (closed) return;
+    // The inbox lists by what is newest; that order is no change.
+    const now = [...found].sort((a, b) => order(a.stream, b.stream));
     if (JSON.stringify(now) === JSON.stringify(held)) return;
     held = now;
     emit({ kind: "held", held: held.map((h) => ({ ...h })) });
   };
-  /** The runtime waits no more for `id` (absent: for anything). */
-  const unasked = (t: Turn | null, id?: string) => {
-    for (const requestId of id === undefined ? [...asked.keys()] : [id])
+  /** The runtime waits no more for these requests. */
+  const unasked = (t: Turn | null, ids: Iterable<string>) => {
+    for (const requestId of [...ids])
       if (asked.delete(requestId))
         emit({
           kind: "approval_ended",
@@ -872,7 +891,8 @@ export function createRun(options: RunOptions): Run {
       return;
     }
     if (turn?.id !== id) return;
-    turn.state = "active";
+    // Stopped before the runtime had it: it stays that way.
+    if (turn.state === "starting") turn.state = "active";
     try {
       const committed = await options.source?.commit(conversation);
       const shown = Array.isArray(committed)
@@ -981,28 +1001,32 @@ export function createRun(options: RunOptions): Run {
         } catch (e) {
           report(e);
         }
-        await finish({
-          kind: "turn_ended",
-          outcome: "aborted",
-          reason: "did not stop in time",
-        });
+        await finish(
+          {
+            kind: "turn_ended",
+            outcome: "aborted",
+            reason: "did not stop in time",
+          },
+          true,
+        );
       })();
     });
   }
 
-  async function finish(e: DriverEvent) {
+  /** `gone`: the runtime's process was closed for it. */
+  async function finish(e: DriverEvent, gone = false) {
     const t = turn;
     if (!t) return;
     turn = null;
     ending = t;
     try {
-      await settle(t, e);
+      await settle(t, e, gone || e.kind === "exited");
     } finally {
       if (ending === t) ending = null;
     }
   }
 
-  async function settle(t: Turn, e: DriverEvent) {
+  async function settle(t: Turn, e: DriverEvent, gone: boolean) {
     for (const k of ["watchdog", "notice", "grace"] as const) clear(k);
     notices.clear();
     let outcome: TurnOutcome;
@@ -1018,7 +1042,11 @@ export function createRun(options: RunOptions): Run {
       reason = e.reason;
     } else return;
     emit({ kind: "turn_ending", turn: { ...t } });
-    unasked(t);
+    // What was asked between turns waits on, unless its process is gone.
+    unasked(
+      t,
+      [...asked].flatMap(([id, a]) => (gone || a.turn === t.id ? [id] : [])),
+    );
     const unanswered: string[] = [];
     for (const s of atStart.waiting) {
       if (!t.focus.includes(s) || posted.has(s)) continue;
@@ -1189,7 +1217,10 @@ export function createRun(options: RunOptions): Run {
       }),
     ]);
     if (timer) clearTimeout(timer);
-    if (late) await driver.close().catch(report);
+    if (late) {
+      await driver.close().catch(report);
+      unasked(null, asked.keys());
+    }
     if (bg === job) bg = null;
   }
 
@@ -1262,7 +1293,11 @@ export function createRun(options: RunOptions): Run {
       }
       case "approval":
         approvals.add(e.requestId);
-        asked.set(e.requestId, { type: e.type, since: now() });
+        asked.set(e.requestId, {
+          type: e.type,
+          since: now(),
+          ...(turn ? { turn: turn.id } : {}),
+        });
         clear("watchdog");
         emit({
           kind: "approval",
@@ -1274,13 +1309,13 @@ export function createRun(options: RunOptions): Run {
         return;
       case "approval_answered":
         approvals.delete(e.requestId);
-        unasked(turn, e.requestId);
+        unasked(turn, [e.requestId]);
         watch(e.kind);
         return;
       case "turn_ended":
       case "exited":
         if (!turn) {
-          unasked(null);
+          unasked(null, asked.keys());
           if (e.kind === "exited") void driver.close().catch(report);
           return;
         }
@@ -1300,7 +1335,17 @@ export function createRun(options: RunOptions): Run {
       offs.push(driver.events(onDriver));
       offs.push(
         inbox.on((ev) => {
-          if (ev.kind !== "appended" || closed) return;
+          if (closed) return;
+          if (ev.kind === "seen") {
+            // Read elsewhere: it may be held no more.
+            if (
+              ev.reader === reader &&
+              held.some((h) => h.stream === ev.stream)
+            )
+              pump();
+            return;
+          }
+          if (ev.kind !== "appended") return;
           const s = ev.stream.id;
           if (ev.entry.author.id === reader) {
             if (ev.entry.kind === "message" && turn) posted.add(s);

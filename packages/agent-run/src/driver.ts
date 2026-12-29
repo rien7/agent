@@ -60,6 +60,7 @@ export type DriverEvent =
     }
   /** The runtime asks the application something (an approval, a question). */
   | { kind: "approval"; requestId: string; type: string }
+  /** Answered, or withdrawn; a driver that leaves a session says it for what that session still asked. */
   | { kind: "approval_answered"; requestId: string }
   /** The runtime process ended. */
   | { kind: "exited"; reason?: string }

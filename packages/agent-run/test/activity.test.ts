@@ -11,6 +11,7 @@ import {
   defaultClassify,
   defaultWakePolicy,
   emptyWakeState,
+  memoryRunStore,
   noteWake,
   park,
   type RunEvent,
@@ -299,9 +300,10 @@ describe("activity", () => {
     await r.active();
     r.driver.emit({ kind: "approval", requestId: "r1", type: "permission" });
     r.driver.emit({ kind: "approval", requestId: "r2", type: "question" });
+    const turn = r.run.current()?.id as string;
     expect(r.run.activity().approvals).toEqual([
-      { requestId: "r1", type: "permission", since: expect.any(Number) },
-      { requestId: "r2", type: "question", since: expect.any(Number) },
+      { requestId: "r1", type: "permission", since: expect.any(Number), turn },
+      { requestId: "r2", type: "question", since: expect.any(Number), turn },
     ]);
     r.driver.emit({ kind: "approval_answered", requestId: "r1" });
     r.driver.emit({ kind: "approval_answered", requestId: "unknown" });
@@ -317,6 +319,172 @@ describe("activity", () => {
       ["r1", true],
       ["r2", true],
     ]);
+    await r.run.close();
+  });
+
+  test("one asked between turns outlives a turn's end; answered, or once the idle runtime says it is done, it is over", async () => {
+    const r = await setup();
+    await r.run.start();
+    const open = () => r.run.activity().approvals.map((a) => a.requestId);
+    const ended = () => r.kinds().filter((k) => k === "turn_ended").length;
+    r.driver.emit({ kind: "approval", requestId: "idle", type: "permission" });
+    expect(r.run.activity().approvals[0]).not.toHaveProperty("turn");
+    await r.say();
+    await r.active();
+    r.driver.emit({ kind: "approval", requestId: "own", type: "permission" });
+    // Read, so that nothing wakes it again.
+    await r.inbox.seen("a", "s1", 1);
+    r.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => ended() === 1, "ended");
+    expect(open()).toEqual(["idle"]);
+    const over = () =>
+      r.events.flatMap((e) =>
+        e.kind === "approval_ended" ? [e.requestId] : [],
+      );
+    expect(over()).toEqual(["own"]);
+    r.driver.emit({ kind: "approval_answered", requestId: "idle" });
+    expect(open()).toEqual([]);
+    r.driver.emit({ kind: "approval", requestId: "more", type: "permission" });
+    r.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    expect(open()).toEqual([]);
+    expect(over()).toEqual(["own", "idle", "more"]);
+    await r.run.close();
+  });
+
+  test("one asked between turns is over when the runtime is replaced for a turn that would not stop", async () => {
+    const r = await setup();
+    r.driver.abortEnds = false;
+    await r.run.start();
+    r.driver.emit({ kind: "approval", requestId: "idle", type: "permission" });
+    await r.say();
+    await until(() => r.kinds().includes("turn_started"), "told");
+    await r.run.stop();
+    await until(() => r.kinds().includes("turn_ended"), "replaced");
+    expect(r.driver.closes).toBe(1);
+    expect(r.run.activity().approvals).toEqual([]);
+    await r.run.close();
+  });
+
+  test("stopped while it is starting: once the runtime takes it, it is told, and still stopping", async () => {
+    let send = () => {};
+    const sent = new Promise<void>((done) => {
+      send = done;
+    });
+    let sending = false;
+    const r = await setup({
+      graceMs: 60_000,
+      engine: {
+        send: async () => {
+          sending = true;
+          await sent;
+        },
+      },
+    });
+    r.driver.abortEnds = false;
+    const states: unknown[] = [];
+    r.run.on((e) => {
+      if ("turn" in e && e.turn)
+        states.push([e.kind, e.turn.state, r.run.activity().turn?.state]);
+    });
+    await r.run.start();
+    await r.say();
+    await until(() => sending, "being sent");
+    await r.run.stop();
+    send();
+    await until(() => r.kinds().includes("turn_started"), "told");
+    expect(states).toEqual([
+      ["turn_starting", "starting", "starting"],
+      ["turn_stopping", "stopping", "stopping"],
+      ["turn_started", "stopping", "stopping"],
+    ]);
+    expect(r.run.current()?.state).toBe("stopping");
+    r.driver.emit({ kind: "turn_ended", outcome: "aborted" });
+    await until(() => r.kinds().includes("turn_ended"), "ended");
+    await r.run.close();
+  });
+
+  test("a listener that throws changes nothing: the turn ends, is kept as ended, and the others hear it", async () => {
+    const store = memoryRunStore();
+    const inbox = createInbox({ store: createMemoryStore() });
+    await inbox.saveStream(S1);
+    const driver = scriptedDriver();
+    const run = createRun({
+      reader: "a",
+      conversation: "c",
+      inbox,
+      driver,
+      store,
+      engine: { send: async () => undefined },
+      policies: [],
+      tickMs: 0,
+      wake: { quietMs: 5, maxWaitMs: 20 },
+    });
+    const thrower: string[] = [];
+    run.on((e) => {
+      thrower.push(e.kind);
+      if (e.kind === "turn_ending") throw new Error("listener down");
+    });
+    const heard: string[] = [];
+    run.on((e) => heard.push(e.kind));
+    await run.start();
+    await inbox.append(
+      "s1",
+      { author: "p", body: { text: "hi" } },
+      { basis: null },
+    );
+    await until(() => run.current()?.state === "active", "a turn");
+    await inbox.seen("a", "s1", 1);
+    driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => run.activity().turn === null, "settled");
+    await until(() => heard.includes("turn_ended"), "told");
+    expect(thrower).toContain("turn_ended");
+    expect(heard).toContain("turn_ending");
+    expect(heard).not.toContain("error");
+    expect((await store.get())?.turn).toBeNull();
+    await run.close();
+  });
+
+  test("held: by stream, whatever the inbox lists first; read elsewhere, it is held no more", async () => {
+    const r = await setup({ wake: { classify: () => "parked" } });
+    // A group's talk waits on nobody, so the inbox lists what is newest first.
+    const talk: Stream = {
+      ...S1,
+      kind: "group",
+      members: [...S1.members, { id: "q", kind: "person" }],
+    };
+    await r.inbox.saveStream({ ...talk, id: "s1" });
+    await r.inbox.saveStream({ ...talk, id: "s2" });
+    const say = (stream: string) =>
+      r.inbox.append(
+        stream,
+        { author: "p", body: { text: "x" } },
+        { basis: null },
+      );
+    const first = async () => (await r.inbox.list("a"))[0]?.stream;
+    await r.run.start();
+    await say("s2");
+    await until(() => r.run.activity().held.length === 1, "one held");
+    await say("s1");
+    await until(() => r.run.activity().held.length === 2, "both held");
+    const before = await first();
+    const s1 = { stream: "s1", by: "parked" as const };
+    const s2 = { stream: "s2", by: "parked" as const };
+    expect(r.run.activity().held).toEqual([s1, s2]);
+    const n = r.events.length;
+    // The other one is listed first now.
+    await new Promise((done) => setTimeout(done, 5));
+    await say(before === "s1" ? "s2" : "s1");
+    expect(await first()).not.toBe(before);
+    await new Promise((done) => setTimeout(done, 20));
+    expect(r.events).toHaveLength(n);
+
+    // Someone else's reading is not its own.
+    await r.inbox.seen("p", "s1", 1);
+    const seq = (await r.inbox.stream("s1"))?.seq as number;
+    await r.inbox.seen("a", "s1", seq);
+    await until(() => r.run.activity().held.length === 1, "read");
+    expect(r.run.activity().held).toEqual([s2]);
+    expect(r.events.at(-1)).toEqual({ kind: "held", held: [s2] });
     await r.run.close();
   });
 

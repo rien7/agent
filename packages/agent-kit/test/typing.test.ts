@@ -95,6 +95,36 @@ describe("typing", () => {
     await r.agent.close();
   });
 
+  test("not for a turn stopped before the runtime took it", async () => {
+    const r = await rig({ bridge: { typing: { ms: 20 } } });
+    r.c.driver.abortEnds = false;
+    const states: string[] = [];
+    r.agent.on((e) => {
+      if (e.kind === "turn_starting") void r.agent.run.stop();
+      if (e.kind === "turn_started") states.push(e.turn.state);
+    });
+    await r.say("hi");
+    await until(() => states.length === 1, "taken");
+    await sleep(60);
+    expect(states).toEqual(["stopping"]);
+    expect(r.x.typings).toEqual([]);
+    await r.agent.close();
+  });
+
+  test("a request from between turns does not hide it", async () => {
+    const r = await rig({ bridge: { typing: { ms: 20 } } });
+    r.c.driver.emit({ kind: "approval", requestId: "q", type: "permission" });
+    for (const text of ["hi", "again"]) {
+      const n = r.x.typings.length;
+      await r.say(text);
+      await r.active();
+      await until(() => r.x.typings.length > n, `shown: ${text}`);
+      await r.end();
+    }
+    expect(r.agent.activity().approvals.map((a) => a.requestId)).toEqual(["q"]);
+    await r.agent.close();
+  });
+
   test("a stream in two chats shows it in each", async () => {
     const r = await rig({
       bridge: { typing: { ms: 1_000 } },

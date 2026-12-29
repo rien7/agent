@@ -185,7 +185,7 @@ createAgent({
 
 - While the agent runs, each bridge with `connect` is kept connected (`runBridges` of `@rien7/agent/inbox/bridges`), with its place in the kit's store under `kv/<agent>/bridge/<id>/`. `bridging` is `{ reconnectMs?, closeMs?, onError? }`.
 - `agent.sync({ limit? })` sends what is due through them, and tells the other sides what the agent read (`Bridge.read`). When is the host's choice: after a turn, or on a timer.
-- **Typing.** While a turn about a bound stream runs, the kit has its bridges show that a reply is being written (`Bridge.typing`), again before each showing goes away (at 0.8 of `Bridge.typingMs`; 5 s for a bridge that does not say). It is a courtesy: nothing waits for it, and one that fails changes nothing. It is not shown where `writesTo` does not let the agent write, nor while the runtime waits for a person's answer (nothing is being written then). It ends when the turn ends or is being stopped. A `writesTo` of the host's own is therefore also asked once per turn, for the stream's bindings.
+- **Typing.** While a turn about a bound stream runs, the kit has its bridges show that a reply is being written (`Bridge.typing`), again before each showing goes away (at 0.8 of `Bridge.typingMs`; 5 s for a bridge that does not say). It is a courtesy: nothing waits for it, and one that fails changes nothing. It is not shown where `writesTo` does not let the agent write, nor while the turn waits for a person's answer (nothing is being written then; a request from between turns does not count). It ends when the turn ends or is being stopped. A `writesTo` of the host's own is therefore also asked once per turn, for the stream's bindings.
 - What comes in is asked of the plugins' `identify` and `route` first, then of the inbox's own. A stranger's new chat therefore goes to the host's `route`, and is passed over without one.
 - **`writesTo`: whom the agent may write to in outside chats.**
   - `"contacts"` (the default with `bridges` or `contacts`): only where every chat an entry goes to is known to a plugin (`knows`). Anything else is refused (`denied`), whatever tool wrote it. Streams bound to nothing are not concerned. An agent with `bridges` and no `contacts` therefore writes to nobody outside: it hears what comes in, and its posts there are refused until the host sets `writesTo` or installs `contacts`.
@@ -322,7 +322,7 @@ Facts only: what is the case, and since when (epoch milliseconds). Nothing is sc
 | `turn` | the turn (`id`, `reason`, `focus`, `attempt`, `startedAt`…) and its `state`: `starting`, `active`, `stopping`, `ending`; null: none | `turn_starting`, `turn_started`, `turn_stopping`, `turn_ending`, `turn_ended` |
 | `next` | a turn due by itself, and when: a resend, a follow-up, one owed to background work | `turn_ended`, `recovered`, `task` |
 | `held` | streams with something unread that wake nobody now, the rule that holds each (`by`), and until when | `held` |
-| `approvals` | the runtime's requests nobody answered yet (`requestId`, `type`, `since`) | `approval`, `approval_ended` |
+| `approvals` | the runtime's requests nobody answered yet (`requestId`, `type`, `since`, and the `turn` it was asked in, if in one) | `approval`, `approval_ended` |
 | `tasks`, `background` | the runtime's background work; the idle work running | `task`, `background` |
 | `calls` | tool calls in flight: `id`, `tool`, `title?`, `origin` (`kit`, or `runtime` for the runtime's own), `startedAt`, `parent?`, and `askedAt` while `approve` is being asked about it | `tool`: `started`, `asked`, `answered`, `ended` with its `outcome` |
 | `work` | what plugins have under way beside turns: an async tool's job, a crew's task with its `status` and the `agent` that does it | `work`: `started`, `changed`, `ended` |
@@ -334,7 +334,7 @@ The part of the run is `Run.activity()` (`run.md`, "What it is doing now").
 - **A call the runtime makes to a kit tool** is seen from both sides. By one id it is one call (`started` is said again when the kit takes it over). Under a name and an id of the runtime's own (an MCP host tool), the kit's call has the runtime's as `parent`, but only when a single open call can be it; between two alike, nothing says which.
 - **A call of the runtime's still open when its turn ends** ends with it, with no `outcome`.
 - **An ask that outlives its call is in the record, not here.** A held call that fails `held`, or an `ask_person`, waits for nothing in this process: `asksIn(inbox, stream)` reads those that are open.
-- **Closed**, an agent does nothing: the snapshot is empty. What it goes on with at the next start is in the store.
+- **Closed**, an agent does nothing: the snapshot is empty, and the stream of events is over, the agents it spawned included. A turn that was running or starting is not told to end (`run.md`). What it goes on with at the next start is in the store.
 - It keeps nothing. What happened in past turns is the journal's and telemetry's, fed from the same events.
 - Not in it: what a runtime's own sub-agents call (telemetry has it), inputs and results (`calls.onEvent` gives them, masked), whether a runtime can be reached (nothing knows until a turn fails, and then `turn_ended` and `next` say so).
 

@@ -106,7 +106,8 @@ export function watchParts(now: () => number): PartsWatch {
   const listeners = new Set<(e: PartsEvent) => void>();
   const calls = new Map<string, ToolCall>();
   const works = new Map<string, Work>();
-  const workers = new Set<Agent>();
+  /** Each with how to stop listening to it. */
+  const workers = new Map<Agent, () => void>();
 
   const emit = (e: PartsEvent) => {
     for (const l of [...listeners])
@@ -160,7 +161,7 @@ export function watchParts(now: () => number): PartsWatch {
     activity: () => ({
       calls: [...calls.values()].map((c) => ({ ...c })),
       work: [...works.values()].map((w) => ({ ...w })),
-      workers: [...workers].map((w) => w.activity()),
+      workers: [...workers.keys()].map((w) => w.activity()),
     }),
 
     on(listener) {
@@ -250,9 +251,9 @@ export function watchParts(now: () => number): PartsWatch {
     spawned(agent) {
       const tell = (event: WorkerActivity["event"]) =>
         emit({ kind: "worker", agent: agent.id, event });
-      workers.add(agent);
-      tell({ kind: "opened" });
       const off = agent.on(tell);
+      workers.set(agent, off);
+      tell({ kind: "opened" });
       return {
         ...agent,
         async close() {
@@ -269,7 +270,9 @@ export function watchParts(now: () => number): PartsWatch {
     close() {
       calls.clear();
       works.clear();
+      for (const off of workers.values()) off();
       workers.clear();
+      listeners.clear();
     },
   };
 }

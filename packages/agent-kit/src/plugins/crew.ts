@@ -322,12 +322,14 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
         // Said again as its worker is released: it was over then.
         if (over && !told.delete(t.id)) return;
         if (!over) told.add(t.id);
+        // Without a time of its own it keeps the one it was first told at.
+        const startedAt = Date.parse(t.startedAt);
         ctx.work(t.id, {
           title: t.title,
           status: t.status,
           stream: t.id,
           agent: t.worker,
-          startedAt: Date.parse(t.startedAt) || ctx.now().getTime(),
+          ...(Number.isNaN(startedAt) ? {} : { startedAt }),
         });
         if (over) ctx.work(t.id, null);
       };

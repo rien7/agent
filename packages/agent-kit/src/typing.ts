@@ -5,7 +5,7 @@
  *
  * A courtesy: nothing waits for it, and a call that fails changes nothing.
  * It is not shown where the agent may not write (`writesTo`), nor while the
- * runtime waits for a person's answer: nothing is being written then.
+ * turn waits for a person's answer: nothing is being written then.
  */
 
 import type { Binding, Inbox, Stream } from "@rien7/agent-inbox";
@@ -67,10 +67,15 @@ export function showTyping(o: {
   ) {
     const d = kitDefaults.typing;
     const every = (bridge.typingMs ?? d.showsMs) * d.again;
+    // One asked between turns is not about this turn.
+    const asking = () => {
+      const { turn, approvals } = o.run.activity();
+      return approvals.some((a) => a.turn === turn?.id);
+    };
     while (!signal.aborted) {
       const began = Date.now();
       let wait = every;
-      if (o.run.activity().approvals.length === 0)
+      if (!asking())
         try {
           await bridge.typing?.(target);
         } catch (e) {
@@ -86,6 +91,8 @@ export function showTyping(o: {
   const off = o.run.on((e) => {
     if (e.kind === "turn_started") {
       over();
+      // Stopped before the runtime took it.
+      if (e.turn.state !== "active") return;
       const ctrl = new AbortController();
       shown = ctrl;
       begin(e.turn, ctrl.signal).catch(() => undefined);

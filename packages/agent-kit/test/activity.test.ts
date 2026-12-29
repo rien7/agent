@@ -8,12 +8,14 @@ import { createTelemetry, memorySink } from "@rien7/agent-telemetry";
 import { defineTool, holdWhen, ok, s } from "@rien7/agent-tools";
 import {
   type Activity,
+  type Agent,
   type AgentEvent,
   type AgentOptions,
   type ApprovalRequest,
   asyncTool,
   createAgent,
   memoryKv,
+  watchParts,
 } from "../src/index.ts";
 import { type CrewPluginOptions, crew } from "../src/plugins/crew.ts";
 import { journal } from "../src/plugins/journal.ts";
@@ -566,6 +568,95 @@ describe("activity: workers", () => {
       ["two", "queued"],
     ]);
     await again.close();
+  });
+
+  test("a task with no time of its own keeps the one it was first told at", async () => {
+    const store = createMemoryStore();
+    const real = createInbox({ store });
+    // A record that does not say when.
+    const inbox: typeof real = {
+      ...real,
+      history: async (...a) =>
+        (await real.history(...a)).map((e) => ({ ...e, at: "" })),
+    };
+    // No two readings are the same.
+    let read = 0;
+    const plugin = team();
+    const r = await rig({
+      inbox,
+      plugins: [plugin],
+      now: () => new Date(Date.now() + ++read),
+    });
+    await inbox.saveStream(CHAT);
+    const task = await plugin.crew().create({ title: "one", brief: "x" });
+    expect(task.startedAt).toBe("");
+    const report = (text: string) =>
+      r.runtime.conversations
+        .get(`task:${task.id}`)
+        ?.call("task_report", { status: "progress", text });
+    // The crew says the task again for each report; what it is stays the same.
+    let said = 0;
+    plugin.crew().on((e) => {
+      if (e.kind === "task") said++;
+    });
+    await until(
+      () => r.agent.activity().workers[0]?.turn?.state === "active",
+      "the worker's turn",
+    );
+    const n = said;
+    await report("one step");
+    await report("and another");
+    await until(() => said >= n + 2, "said again");
+    const work = r.events.flatMap((e) => (e.kind === "work" ? [e] : []));
+    expect(new Set(work.map((e) => e.work.startedAt)).size).toBe(1);
+    expect(work.map((e) => [e.state, e.work.status])).toEqual([
+      ["started", "running"],
+    ]);
+    await r.agent.close();
+  });
+
+  test("closed, it hears no more of an agent it spawned that goes on, and says nothing", async () => {
+    let worker: Agent | undefined;
+    const opened = gate();
+    opened.open();
+    const r = await rig({
+      plugins: [
+        {
+          name: "spawner",
+          setup: (ctx) => ({
+            start: async () => {
+              worker = await ctx.spawn({
+                id: "w",
+                conversation: "w",
+                tools: [slow(opened, "look")],
+              });
+              await worker.start();
+            },
+          }),
+        },
+      ],
+    });
+    expect(r.agent.activity().workers.map((w) => w.agent)).toEqual(["w"]);
+    await r.agent.close();
+    const n = r.events.length;
+    await worker?.call("look", {});
+    expect(r.events).toHaveLength(n);
+    await worker?.close();
+    expect(r.events).toHaveLength(n);
+
+    // Each is let go of, not only unheard.
+    let listening = 0;
+    const parts = watchParts(Date.now);
+    parts.spawned({
+      ...(worker as Agent),
+      on: () => {
+        listening++;
+        return () => listening--;
+      },
+    });
+    expect(listening).toBe(1);
+    parts.close();
+    expect(listening).toBe(0);
   });
 
   test("a worker that cannot start is no worker", async () => {
