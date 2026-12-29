@@ -18,7 +18,7 @@ import type { Attribution, LineMeta } from "../core/lineage.ts";
 
 export interface DocInfo {
   key: string;
-  /** Starts at 1 on creation and grows by 1 on every write, deletion included. 0 is "never existed". */
+  /** Starts at 1 on creation (after a `clear`, above every version there was) and grows by 1 on every write, deletion included. 0 is "never existed". */
   version: number;
   updatedAt: string;
   deleted: boolean;
@@ -123,6 +123,14 @@ export interface MemoryStore {
     opts: { limit: number },
     signal?: AbortSignal,
   ): Promise<Revision[]>;
+  /**
+   * Erase everything: documents, soft-deleted ones too, their revisions, line
+   * metadata and state. Nothing says what was there: `list` is empty, and
+   * `changes` names none of it. Keys are created anew, with base 0, but their
+   * versions go on above every one there was: a base, an index or a cursor
+   * from before never fits what is written after.
+   */
+  clear?(): Promise<void>;
   /** Docs changed after a cursor (null: from the beginning), oldest first. */
   changes?(
     cursor: string | null,

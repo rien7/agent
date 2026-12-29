@@ -15,7 +15,9 @@
  *   out of the note they wrote it in. Only a person's own write may (`by`),
  *   so an agent that wants one changed has to ask. What counts is who wrote
  *   the line, not where it is. Its place in the note, its list marker and
- *   its indentation may change; every other character stays.
+ *   its indentation may change; every other character stays. In notes the
+ *   policy names (`ownerLinesExempt`) a turn or a job may change them, and a
+ *   copy there does not stand for the line in a note that keeps it.
  * - `extension` / `quota`: files the notes space does not hold.
  *
  * Pure: no IO.
@@ -32,10 +34,15 @@ export interface GuardPolicy {
   massDeleteMinChars: number;
   /**
    * Keys of notes a write may replace or delete whole (a status page, say).
-   * Only `mass_delete` leaves them out: a person's lines stay in them too.
-   * Default: none.
+   * Only `mass_delete` leaves them out: a person's lines stay in them too,
+   * unless `ownerLinesExempt` names them as well. Default: none.
    */
   massDeleteExempt?: readonly string[];
+  /**
+   * Keys of notes in which a person's lines are not kept from turns and jobs:
+   * a note everyone writes. Only `owner_lines` leaves them out. Default: none.
+   */
+  ownerLinesExempt?: readonly string[];
   /** File extensions the notes space holds, with the dot. */
   extensions: readonly string[];
   maxFiles: number;
@@ -149,7 +156,12 @@ export function guard({
     });
   }
   if (mode === "job" || by === "turn" || by === "job") {
-    const lines = ownersChanged(beforeOcc, afterOcc, meta);
+    const lines = ownersChanged(
+      beforeOcc,
+      afterOcc,
+      meta,
+      policy.ownerLinesExempt ?? [],
+    );
     if (lines.length > 0)
       violations.push({
         kind: "owner_lines",
@@ -172,14 +184,18 @@ function ownersChanged(
   before: Occurrences,
   after: Occurrences,
   meta: ReadonlyMap<string, LineMeta>,
+  exempt: readonly string[],
 ) {
   const out: { lineId: string; path: string; text: string }[] = [];
   for (const [lineId, occ] of before) {
     const m = meta.get(lineId);
     if (!m || !ownersLine(m)) continue;
-    const now = after.get(lineId) ?? [];
+    const now = (after.get(lineId) ?? []).filter(
+      (o) => !exempt.includes(o.path),
+    );
     const told = new Set<string>();
     for (const o of occ) {
+      if (exempt.includes(o.path)) continue;
       if (m.notes && !m.notes.includes(o.path)) continue;
       const text = asWritten(o.line.raw);
       const stays = now.some(

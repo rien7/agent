@@ -38,6 +38,8 @@ export function createMemoryStore(
   let seq = 0;
   let meta: LineMeta[] = [];
   let moves = 0;
+  /** The highest version of what was cleared. */
+  let floor = 0;
   const state = new Map<string, unknown>();
 
   const check = (op: WriteOp): WriteResult | null => {
@@ -70,7 +72,7 @@ export function createMemoryStore(
     const at = writtenAt(op.at, clock()) as string;
     const info: DocInfo = {
       key: op.key,
-      version: (cur?.info.version ?? 0) + 1,
+      version: (cur?.info.version ?? floor) + 1,
       updatedAt: at,
       deleted: op.content === null,
       size: op.content?.length ?? 0,
@@ -141,6 +143,14 @@ export function createMemoryStore(
       const out = ops.map(apply);
       if (nextMeta) saveMeta(nextMeta);
       return { ok: true, docs: out };
+    },
+    async clear() {
+      floor = Math.max(floor, ...[...docs.values()].map((e) => e.info.version));
+      docs.clear();
+      log.length = 0;
+      seq++;
+      state.clear();
+      saveMeta([]);
     },
     async history(key, { limit }) {
       return [...(docs.get(key)?.revisions ?? [])].reverse().slice(0, limit);

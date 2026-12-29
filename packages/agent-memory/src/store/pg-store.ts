@@ -65,6 +65,7 @@ export async function createPgStore({
     seq: `${prefix}seq`,
     meta: `${prefix}line_meta`,
     state: `${prefix}state`,
+    cleared: `${prefix}cleared`,
   };
   await client.transaction(async (tx) => {
     await tx.query(`CREATE TABLE IF NOT EXISTS ${t.doc} (
@@ -87,6 +88,9 @@ export async function createPgStore({
     await tx.query(`CREATE TABLE IF NOT EXISTS ${t.state} (
       space TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL,
       PRIMARY KEY (space, name))`);
+    await tx.query(
+      `CREATE TABLE IF NOT EXISTS ${t.cleared} (space TEXT PRIMARY KEY, version INTEGER NOT NULL)`,
+    );
   });
 
   const rows = async <T>(db: PgQueryable, sql: string, params: unknown[]) =>
@@ -99,6 +103,18 @@ export async function createPgStore({
         [space, key],
       )
     )[0] ?? null;
+
+  /** The highest version of what was cleared. */
+  const floor = async (tx: PgQueryable) =>
+    Number(
+      (
+        await rows<{ version: number }>(
+          tx,
+          `SELECT version FROM ${t.cleared} WHERE space = $1`,
+          [space],
+        )
+      )[0]?.version ?? 0,
+    );
 
   /** Lock the space's writers and return the current sequence. */
   const lock = async (tx: PgQueryable) =>
@@ -150,7 +166,7 @@ export async function createPgStore({
     cur: DocRow | null,
     seq: number,
   ): Promise<DocInfo> => {
-    const version = (cur ? Number(cur.version) : 0) + 1;
+    const version = (cur ? Number(cur.version) : await floor(tx)) + 1;
     const at = writtenAt(op.at, clock()) as string;
     await tx.query(`UPDATE ${t.seq} SET seq = $2 WHERE space = $1`, [
       space,
@@ -257,6 +273,23 @@ export async function createPgStore({
           docs.push(await apply(tx, op, curs[i] ?? null, ++seq));
         if (meta) await saveMeta(tx, meta, ++seq);
         return { ok: true, docs };
+      });
+    },
+    async clear() {
+      await client.transaction(async (tx) => {
+        const seq = await lock(tx);
+        await tx.query(
+          `INSERT INTO ${t.cleared} (space, version)
+           SELECT $1::text, coalesce(max(version), 0) FROM ${t.doc} WHERE space = $1::text
+           ON CONFLICT (space) DO UPDATE SET version = greatest(${t.cleared}.version, excluded.version)`,
+          [space],
+        );
+        for (const table of [t.doc, t.rev, t.meta, t.state])
+          await tx.query(`DELETE FROM ${table} WHERE space = $1`, [space]);
+        await tx.query(`UPDATE ${t.seq} SET seq = $2 WHERE space = $1`, [
+          space,
+          seq + 1,
+        ]);
       });
     },
     async history(key, { limit }) {

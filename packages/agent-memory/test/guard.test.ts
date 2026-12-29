@@ -143,6 +143,58 @@ describe("guard", () => {
     });
   });
 
+  test("notes where a person's lines are not kept: any writer changes them there, and nowhere else", () => {
+    const shared = "notes/status.md";
+    const files = {
+      [shared]: "- 主人写的现状\n- 两处都有的一行",
+      "notes/a.md": "- 主人写的约定\n- 两处都有的一行",
+    };
+    const { meta } = lineage(new Map(), snap({}), snap(files), by("owner"));
+    const check = (
+      after: Record<string, string>,
+      more: { meta?: typeof meta; mode?: "job" } = {},
+    ) => {
+      const r = guard({
+        before: snap(files),
+        after: snap(after),
+        mode: "turn",
+        meta,
+        policy: { ...policy, ownerLinesExempt: [shared] },
+        ...more,
+      });
+      return r.ok ? [] : r.violations;
+    };
+    for (const mode of [undefined, "job"] as const)
+      expect(
+        check({ ...files, [shared]: "- 全新" }, { mode: mode as "job" }),
+      ).toEqual([]);
+    expect(check({ "notes/a.md": files["notes/a.md"] })).toEqual([]);
+    // The other note keeps its own, whatever the shared one has of them.
+    const moved = { ...files, "notes/a.md": "- 主人写的约定" };
+    const held = [
+      {
+        kind: "owner_lines",
+        lines: [{ path: "notes/a.md", text: "- 两处都有的一行" }],
+      },
+    ];
+    expect(check(moved)).toMatchObject(held);
+    // The same where it is not known which notes a line was written in.
+    const unknown = new Map(
+      [...meta].map(([id, { notes: _, ...m }]) => [id, m] as const),
+    );
+    expect(check(moved, { meta: unknown })).toMatchObject(held);
+    // Without the policy it is kept in both.
+    expect(
+      guard({
+        before: snap(files),
+        after: snap({ ...files, [shared]: "- 全新" }),
+        mode: "turn",
+        meta,
+        policy: { ...policy, massDeleteExempt: [shared] },
+      }),
+    ).toMatchObject({ ok: false, violations: [{ kind: "owner_lines" }] });
+  });
+
   test("a near-empty memory is not ratio-checked", () => {
     expect(
       guard({

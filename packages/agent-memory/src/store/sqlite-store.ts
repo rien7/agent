@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS memory_state (
   space TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL,
   PRIMARY KEY (space, name)
 );
+CREATE TABLE IF NOT EXISTS memory_cleared (space TEXT PRIMARY KEY, version INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS memory_doc_seq ON memory_doc (space, seq);
 `;
 
@@ -109,6 +110,16 @@ export function createSqliteStore({
     changes: db.prepare(
       "SELECT key, version, updated_at, deleted, content FROM memory_doc WHERE space = ? AND seq > ? ORDER BY seq",
     ),
+    /** The highest version of what was cleared. */
+    floorGet: db.prepare("SELECT version FROM memory_cleared WHERE space = ?"),
+    floorSet: db.prepare(
+      `INSERT INTO memory_cleared (space, version)
+       SELECT ?, coalesce(max(version), 0) FROM memory_doc WHERE space = ?
+       ON CONFLICT (space) DO UPDATE SET version = max(version, excluded.version)`,
+    ),
+    clear: ["doc", "revision", "line_meta", "state"].map((t) =>
+      db.prepare(`DELETE FROM memory_${t} WHERE space = ?`),
+    ),
     metaAll: db.prepare(
       "SELECT meta FROM memory_line_meta WHERE space = ? ORDER BY line_id",
     ),
@@ -128,6 +139,10 @@ export function createSqliteStore({
     (q.read.get(space, key) ?? null) as DocRow | null;
   const seqNow = () =>
     ((q.seqGet.get(space) ?? null) as { seq: number } | null)?.seq ?? 0;
+
+  const floor = () =>
+    ((q.floorGet.get(space) ?? null) as { version: number } | null)?.version ??
+    0;
 
   const check = (op: WriteOp): WriteResult | null => {
     const cur = row(op.key);
@@ -150,7 +165,7 @@ export function createSqliteStore({
   };
 
   const apply = (op: WriteOp): DocInfo => {
-    const version = (row(op.key)?.version ?? 0) + 1;
+    const version = (row(op.key)?.version ?? floor()) + 1;
     const at = writtenAt(op.at, clock()) as string;
     const seq = seqNow() + 1;
     q.seqSet.run(space, seq);
@@ -233,6 +248,13 @@ export function createSqliteStore({
         const docs = ops.map(apply);
         if (meta) saveMeta(meta);
         return { ok: true, docs };
+      });
+    },
+    async clear() {
+      await tx(() => {
+        q.floorSet.run(space, space);
+        for (const erase of q.clear) erase.run(space);
+        q.seqSet.run(space, seqNow() + 1);
       });
     },
     async history(key, { limit }) {

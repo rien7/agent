@@ -12,11 +12,21 @@
  * lets a program ask for that. A line of history that cannot be read is
  * skipped and told (`onProblem`); the rest stays readable.
  *
+ * `clear` is many deletions, not one: interrupted, it is to be called again.
+ *
  * Node / Bun only (node:fs).
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
+import {
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  rmdir,
+} from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
 import { validKey } from "../core/keys.ts";
 import type { Attribution, Author, LineMeta } from "../core/lineage.ts";
@@ -98,6 +108,8 @@ interface IndexEntry {
 }
 interface Index {
   docs: Record<string, IndexEntry>;
+  /** The highest version of what was cleared. */
+  floor?: number;
 }
 /** A line of a history file: with when it was recorded, where `at` is another time. */
 type StoredRevision = Revision & { savedAt?: string };
@@ -187,7 +199,14 @@ const isRevision = (v: unknown): v is StoredRevision => {
   );
 };
 
-async function walk(root: string, dir = root): Promise<string[]> {
+/** What `atomicWrite` names a file until it is whole; one is left only by a crash. */
+const LEFTOVER = /^\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/;
+
+async function walk(
+  root: string,
+  take = (name: string) => !name.endsWith(".tmp"),
+  dir = root,
+): Promise<string[]> {
   let entries: import("node:fs").Dirent[];
   try {
     entries = await readdir(dir, { withFileTypes: true });
@@ -198,8 +217,8 @@ async function walk(root: string, dir = root): Promise<string[]> {
   const out: string[] = [];
   for (const e of entries) {
     const full = join(dir, e.name);
-    if (e.isDirectory()) out.push(...(await walk(root, full)));
-    else if (e.isFile() && !e.name.endsWith(".tmp"))
+    if (e.isDirectory()) out.push(...(await walk(root, take, full)));
+    else if (e.isFile() && take(e.name))
       out.push(relative(root, full).split(sep).join("/"));
   }
   return out;
@@ -308,7 +327,7 @@ export function createFsStore(options: FsStoreOptions): MemoryStore {
     const cur = index.docs[key];
     const savedAt = clock().toISOString();
     const entry: IndexEntry = {
-      version: (cur?.version ?? 0) + 1,
+      version: (cur?.version ?? index.floor ?? 0) + 1,
       updatedAt: at,
       deleted: content === null,
       hash: content === null ? "" : hash(content),
@@ -455,6 +474,35 @@ export function createFsStore(options: FsStoreOptions): MemoryStore {
         await saveIndex(index);
         return { ok: true, doc: toInfo(op.key, entry) };
       }),
+    clear: () =>
+      serial(async () => {
+        const index = await loadIndex();
+        const files = [
+          ...(await walk(root)).filter((k) => validKey(k) && include(k)),
+          ...(await walk(root, (name) => LEFTOVER.test(name))),
+        ];
+        const left = new Set<string>();
+        for (const key of files) {
+          await rm(join(root, key), { force: true });
+          for (let d = dirname(key); d !== "."; d = dirname(d)) left.add(d);
+        }
+        // Directories named after notes go too, where nothing else is in them.
+        for (const d of [...left].sort((a, b) => b.length - a.length))
+          await rmdir(join(root, d)).catch(() => undefined);
+        await syncDir(root);
+        for (const name of ["history", "state", "line-meta.json"])
+          await rm(join(stateDir, name), { recursive: true, force: true });
+        for (const name of await walk(stateDir, (n) => LEFTOVER.test(n)))
+          await rm(join(stateDir, name), { force: true });
+        // Last: until then the documents are known, and found to be gone.
+        await saveIndex({
+          docs: {},
+          floor: Math.max(
+            index.floor ?? 0,
+            ...Object.values(index.docs).map((e) => e.version),
+          ),
+        });
+      }),
     history: (key, { limit }) =>
       serial(async () => {
         await reconcile();
@@ -468,15 +516,19 @@ export function createFsStore(options: FsStoreOptions): MemoryStore {
         const text = await readText(join(stateDir, "line-meta.json"));
         return text ? (JSON.parse(text) as LineMeta[]) : [];
       },
+      // In turn with the rest, or it could come back after a clear.
       save: (all) =>
-        atomicWrite(join(stateDir, "line-meta.json"), JSON.stringify(all)),
+        serial(() =>
+          atomicWrite(join(stateDir, "line-meta.json"), JSON.stringify(all)),
+        ),
     },
     state: {
       get: async (name) => {
         const text = await readText(statePath(name));
         return text ? JSON.parse(text) : undefined;
       },
-      set: (name, value) => atomicWrite(statePath(name), JSON.stringify(value)),
+      set: (name, value) =>
+        serial(() => atomicWrite(statePath(name), JSON.stringify(value))),
     },
   };
 }

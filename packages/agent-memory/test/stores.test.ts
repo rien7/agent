@@ -25,6 +25,35 @@ import { createPgStore } from "../src/store/pg-store.ts";
 import { createSqliteStore } from "../src/store/sqlite-store.ts";
 import { storeContract } from "../src/testkit/index.ts";
 
+const secret = {
+  key: "notes/a.md",
+  content: "- the secret",
+  base: 0,
+  attribution: { kind: "turn", id: "t", author: "agent", at: "x" },
+} as const;
+
+test("sqlite: a clear leaves no row of the space, and other spaces theirs", async () => {
+  const db = new Database(":memory:");
+  const [a, b] = ["a", "b"].map((space) => createSqliteStore({ db, space }));
+  for (const s of [a, b]) {
+    await s?.write(secret);
+    await s?.state?.set("cp", 1);
+  }
+  await a?.clear?.();
+  const left = (space: string) =>
+    ["doc", "revision", "line_meta", "state"].map(
+      (t) =>
+        db
+          .query(`SELECT count(*) AS n FROM memory_${t} WHERE space = ?`)
+          .get(space) as { n: number },
+    );
+  expect(left("a").map((r) => r.n)).toEqual([0, 0, 0, 0]);
+  expect(left("b").map((r) => r.n)).toEqual([1, 1, 0, 1]);
+  // Opened again, it still knows which versions are taken.
+  const again = createSqliteStore({ db, space: "a" });
+  expect(await again.write(secret)).toMatchObject({ doc: { version: 2 } });
+});
+
 describe("memory store", () => storeContract(test, () => createMemoryStore()));
 describe("sqlite store", () =>
   storeContract(test, () =>
@@ -55,6 +84,33 @@ describe("pg store", () => {
     });
     expect((await again.read("MEMORY.md"))?.content).toBe("x");
     expect((await again.changes?.(null))?.cursor).toBe("1");
+  });
+
+  test("a clear leaves no row of the space, and other spaces theirs", async () => {
+    const open = (space: string) =>
+      createPgStore({ client: pg, space, prefix: "clr_" });
+    for (const space of ["a", "b"]) {
+      const s = await open(space);
+      await s.write(secret);
+      await s.state?.set("cp", 1);
+    }
+    await (await open("a")).clear?.();
+    const left = async (space: string) => {
+      const out: number[] = [];
+      for (const t of ["doc", "revision", "line_meta", "state"]) {
+        const r = await pg.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM clr_${t} WHERE space = $1`,
+          [space],
+        );
+        out.push(r.rows[0]?.n ?? -1);
+      }
+      return out;
+    };
+    expect(await left("a")).toEqual([0, 0, 0, 0]);
+    expect(await left("b")).toEqual([1, 1, 0, 1]);
+    expect(await (await open("a")).write(secret)).toMatchObject({
+      doc: { version: 2 },
+    });
   });
 
   test("concurrent writes on one base: exactly one wins", async () => {
@@ -94,6 +150,44 @@ describe("fs store", () => {
       root: join(d, "notes"),
       stateDir: join(d, "state"),
     });
+  });
+
+  test("a clear leaves no file of its own with any of it, and touches no other", async () => {
+    const d = await tmp();
+    const [root, stateDir] = [join(d, "notes"), join(d, "state")];
+    const options = {
+      root,
+      stateDir,
+      include: (key: string) => key.endsWith(".md"),
+    };
+    const s = createFsStore(options);
+    await s.write(secret);
+    await s.write({ ...secret, key: "gone/b.md" });
+    await s.write({ ...secret, key: "gone/b.md", content: null, base: 1 });
+    await s.write({ ...secret, key: "gone/deep/c.md" });
+    await s.state?.set("cp", "the secret");
+    // Edited and made by hand, not seen by the store yet.
+    await writeFile(join(root, secret.key), "- the secret, longer");
+    await writeFile(join(root, "notes", "by-hand.md"), "the secret");
+    // Left by a crash while writing.
+    const leftover = ".01234567-89ab-cdef-0123-456789abcdef.tmp";
+    for (const dir of [root, stateDir, join(root, "notes")])
+      await writeFile(join(dir, leftover), "the secret");
+    // Not documents: somebody else's.
+    await writeFile(join(root, "notes", "photo.txt"), "other");
+    await writeFile(join(stateDir, "other.json"), "other");
+
+    await s.clear?.();
+    const files = async (dir: string) =>
+      (await readdir(dir, { recursive: true })).map(String).sort();
+    expect(await files(root)).toEqual(["notes", join("notes", "photo.txt")]);
+    expect(await files(stateDir)).toEqual(["index.json", "other.json"]);
+    expect(await readFile(join(stateDir, "index.json"), "utf8")).toBe(
+      '{"docs":{},"floor":2}',
+    );
+    const again = createFsStore(options);
+    expect(await again.list()).toEqual([]);
+    expect(await again.write(secret)).toMatchObject({ doc: { version: 3 } });
   });
 
   test("edits made outside the store become revisions", async () => {

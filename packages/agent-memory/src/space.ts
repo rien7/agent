@@ -139,6 +139,15 @@ export interface MemorySpace {
    * when the notes are next read. Returns the unsubscribe.
    */
   watch(changed: (change: SpaceChange) => void): () => void;
+  /**
+   * Erase the space: every note, its versions, who wrote each line, and the
+   * upkeep's state (`MemoryStore.clear`). There is no way back, and the guard
+   * is not asked: it is for the host to call, no tool does. What was read
+   * before it stays a conflict afterwards, and so does a job under way.
+   * Watchers hear of the notes that were there. Absent where the store has
+   * no `clear`.
+   */
+  clear?(attribution: Attribution): Promise<void>;
   blame(key: string): Promise<Array<{ line: Line; meta: LineMeta | null }>>;
   catalog(): Promise<Catalog>;
   findings(options?: { shared?: readonly string[] }): Promise<Finding[]>;
@@ -178,6 +187,14 @@ const writing = new WeakMap<
   MemoryStore,
   { count: number; last: Promise<unknown> }
 >();
+
+/** What only this file asks of a write. */
+interface OwnOptions extends ApplyOptions {
+  /** A last word on the metadata of each line: a change of its own, also where no document changes. */
+  amend?: (m: LineMeta) => LineMeta;
+  /** Every document in `bases` must still be known, changed here or not: gone without a trace, the space was cleared. */
+  standing?: boolean;
+}
 
 /** Runs `fn` once the writes asked for before it are over. */
 async function inTurn<T>(store: MemoryStore, fn: () => Promise<T>): Promise<T> {
@@ -271,12 +288,10 @@ export function openMemory(deps: {
     return [...live.values(), ...kept];
   };
 
-  /** `amend`: a last word on the metadata of each line, a change of its own even where no document changes. */
   const change = async (
     changes: ReadonlyMap<string, string | null>,
     attribution: Attribution,
-    options: ApplyOptions,
-    amend?: (m: LineMeta) => LineMeta,
+    options: OwnOptions,
   ): Promise<ApplyResult> => {
     for (const key of changes.keys()) {
       if (!validKey(key))
@@ -292,14 +307,7 @@ export function openMemory(deps: {
       based(new Map((await store.list()).map((d) => [d.key, d])));
     return inTurn(store, async () => {
       for (let n = 0; n < memoryDefaults.apply.attempts; n++) {
-        const r = await attempt(
-          changes,
-          attribution,
-          options,
-          bases,
-          based,
-          amend,
-        );
+        const r = await attempt(changes, attribution, options, bases, based);
         if (r) return r;
       }
       return {
@@ -314,14 +322,17 @@ export function openMemory(deps: {
   const attempt = async (
     changes: ReadonlyMap<string, string | null>,
     attribution: Attribution,
-    options: ApplyOptions,
+    { amend, ...options }: OwnOptions,
     bases: ReadonlyMap<string, number>,
     based: (docs: ReadonlyMap<string, DocInfo>) => void,
-    amend?: (m: LineMeta) => LineMeta,
   ): Promise<ApplyResult | null> => {
     // Read first: whatever is written while the rest is read makes it stale.
     const revision = await store.revision?.();
     const { snapshot: before, docs } = await load();
+    if (options.standing)
+      for (const [key, version] of bases)
+        if (version > 0 && !docs.has(key))
+          return { ok: false, reason: "conflict", key, current: null };
     based(docs);
     const after = new Map(before);
     for (const [key, content] of changes) {
@@ -484,6 +495,20 @@ export function openMemory(deps: {
       watchers.add(w);
       return () => void watchers.delete(w);
     },
+    ...(store.clear
+      ? {
+          clear: (attribution: Attribution) =>
+            inTurn(store, async () => {
+              const keys = (await store.list())
+                .filter((d) => !d.deleted)
+                .map((d) => d.key);
+              await store.clear?.();
+              localMeta = [];
+              localState = new Map();
+              if (keys.length > 0) landed({ keys, attribution });
+            }),
+        }
+      : {}),
     async blame(key) {
       const { snapshot } = await load();
       const { live } = await metaFor(snapshot);
@@ -551,8 +576,10 @@ export function openMemory(deps: {
           if (outcome === "applied") {
             const changes = new Map<string, string | null>();
             for (const key of new Set([...before.keys(), ...files.keys()])) {
-              if (before.get(key) !== files.get(key))
-                changes.set(key, files.get(key) ?? null);
+              if (before.get(key) === files.get(key)) continue;
+              changes.set(key, files.get(key) ?? null);
+              // New to the job: one somebody made since is not its to write over.
+              if (!bases.has(key)) bases.set(key, 0);
             }
             // Of the verdict, what it found of lines: the rest is worked out
             // from the notes as they are now, which others may have written in.
@@ -560,6 +587,17 @@ export function openMemory(deps: {
               ...verdict.report.confirmed,
               ...verdict.report.unsourced,
             ]);
+            const amend = (m: LineMeta): LineMeta => {
+              const v = judged.has(m.lineId)
+                ? verdict.meta.get(m.lineId)
+                : undefined;
+              if (!v) return m;
+              return {
+                ...m,
+                ...(v.confirmedAt ? { confirmedAt: v.confirmedAt } : {}),
+                ...(v.verdict ? { verdict: v.verdict } : {}),
+              };
+            };
             const r = await change(
               changes,
               {
@@ -567,20 +605,12 @@ export function openMemory(deps: {
                 evidence:
                   attribution.evidence ?? job.evidence.map((e) => e.ref),
               },
-              { mode: "job", bases },
-              judged.size === 0
-                ? undefined
-                : (m) => {
-                    const v = judged.has(m.lineId)
-                      ? verdict.meta.get(m.lineId)
-                      : undefined;
-                    if (!v) return m;
-                    return {
-                      ...m,
-                      ...(v.confirmedAt ? { confirmedAt: v.confirmedAt } : {}),
-                      ...(v.verdict ? { verdict: v.verdict } : {}),
-                    };
-                  },
+              {
+                mode: "job",
+                bases,
+                standing: true,
+                ...(judged.size > 0 ? { amend } : {}),
+              },
             );
             if (!r.ok) {
               outcome = "failed";

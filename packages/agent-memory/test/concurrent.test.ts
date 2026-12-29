@@ -8,10 +8,12 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
+import { createMemoryIndex } from "@rien7/agent-index";
 import { invoke } from "@rien7/agent-tools";
 import {
   type Attribution,
   defaultGuardPolicy,
+  type Job,
   lineId,
 } from "../src/core/index.ts";
 import { createFsStore } from "../src/fs.ts";
@@ -54,6 +56,17 @@ const origins = async (space: MemorySpace) =>
       .flat()
       .map((b) => [b.line.raw.replace(/^- /, ""), b.meta?.origin.id]),
   );
+
+const job = (id: string): Job => ({
+  id,
+  trigger: "daily",
+  createdAt: "2026-12-25T00:00:00.000Z",
+  findings: [],
+  evidence: [],
+  through: {},
+  verify: [],
+  deferred: 0,
+});
 
 /** The store as another process has it: nothing shared with the first but what is stored. */
 const elsewhere = (store: MemoryStore): MemoryStore => ({ ...store });
@@ -206,6 +219,69 @@ for (const [name, make] of backends) {
         expect(m).toMatchObject({ verdict: "verified", author: "agent" });
     });
 
+    test("a note somebody made while a job made one of that name is not written over", async () => {
+      const space = openMemory({ store: await make() });
+      const stage = await space.stage(job("j"));
+      stage.files.set("notes/new.md", "- the job's");
+      await space.write("notes/new.md", "- a person's", by("o", "owner"));
+      expect(await stage.finish({ attribution: by("j", "job") })).toMatchObject(
+        { outcome: "failed", conflict: "notes/new.md" },
+      );
+      expect(await origins(space)).toEqual({ "a person's": "o" });
+    });
+
+    test("cleared: nothing of it is left, and nothing under way brings any back", async () => {
+      const store = await make();
+      const space = openMemory({ store });
+      await space.write("MEMORY.md", "- old fact", by("o", "owner"));
+      await space.write("notes/a.md", "- old note", by("t0"));
+      const stage = await space.stage(job("j"));
+      stage.files.set("notes/new.md", "- from the old fact");
+      const heard: string[][] = [];
+      space.watch(({ keys }) => heard.push([...keys]));
+
+      // Through another object of the same store, as a host's own code has it.
+      await openMemory({ store }).clear?.(by("host", "system"));
+      expect(heard).toEqual([]);
+      const [, late] = await Promise.all([
+        space.clear?.(by("host", "system")),
+        space.write("notes/a.md", "- old note, longer", by("t1"), {
+          bases: new Map([["notes/a.md", 1]]),
+        }),
+      ]);
+      expect(late).toMatchObject({ reason: "conflict", current: null });
+      expect(await stage.finish({ attribution: by("j", "job") })).toMatchObject(
+        { outcome: "failed", conflict: "MEMORY.md" },
+      );
+      expect((await space.load()).docs.size).toBe(0);
+      expect((await space.meta()).size).toBe(0);
+
+      // The same text written again is its new writer's: nothing is remembered.
+      await space.write("MEMORY.md", "- old fact", by("t2"));
+      expect(await origins(space)).toEqual({ "old fact": "t2" });
+      await space.clear?.(by("host", "system"));
+      expect(heard).toEqual([["MEMORY.md"], ["MEMORY.md"]]);
+      expect((await space.checkpoint()).runs).toEqual({});
+    });
+
+    test("an index finds nothing of a cleared space, also under a name it had", async () => {
+      const space = openMemory({ store: await make() });
+      const search = memoryTools(space, { index: createMemoryIndex() }).find(
+        (t) => t.name === "memory_search",
+      );
+      const find = async (q: string) => {
+        const scope = { attribution: by("t") };
+        const r = (await invoke(search as never, { q }, { scope })).result;
+        return r.ok ? (r.value as { text: string }[]).map((h) => h.text) : r;
+      };
+      await space.write("notes/a.md", "- before", by("t"));
+      expect(await find("before")).toEqual(["- before"]);
+      await space.clear?.(by("host", "system"));
+      await space.write("notes/a.md", "- after", by("t"));
+      expect(await find("before")).toEqual([]);
+      expect(await find("after")).toEqual(["- after"]);
+    });
+
     test("the tools of two sessions on a shared space", async () => {
       const shared = openMemory({ store: await make() });
       const session = (who: string) => {
@@ -322,6 +398,40 @@ for (const [name, make] of backends.filter(([n]) => !n.startsWith("fs"))) {
     });
   });
 }
+
+test("a store that cannot be cleared: neither can its space", () => {
+  const { clear: _, ...store } = createMemoryStore();
+  expect(openMemory({ store }).clear).toBeUndefined();
+});
+
+test("a note everyone writes: named in both lists, an agent replaces what a person wrote there", async () => {
+  const status = "notes/status.md";
+  const space = openMemory({
+    store: createMemoryStore(),
+    policy: {
+      guard: {
+        ...defaultGuardPolicy,
+        massDeleteExempt: [status],
+        ownerLinesExempt: [status],
+      },
+    },
+  });
+  const long = (tag: string) =>
+    Array.from({ length: 20 }, (_, i) => `- ${tag} ${"x".repeat(30 + i)}`).join(
+      "\n",
+    );
+  await space.write(status, long("status"), by("o", "owner"));
+  await space.write("notes/a.md", long("fact"), by("o", "owner"));
+  expect((await space.write(status, "- done", by("t"))).ok).toBe(true);
+  expect((await space.write(status, "- not yet", by("o2", "owner"))).ok).toBe(
+    true,
+  );
+  expect((await space.write(status, "- done", by("t2"))).ok).toBe(true);
+  expect(await space.write("notes/a.md", "- gone", by("t"))).toMatchObject({
+    ok: false,
+    violations: [{ kind: "mass_delete" }, { kind: "owner_lines" }],
+  });
+});
 
 test("a store with commit and no revision still takes one process's writers in turn", async () => {
   const { revision: _, ...store } = createMemoryStore();
