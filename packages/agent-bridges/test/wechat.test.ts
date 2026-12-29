@@ -364,6 +364,7 @@ describe("out", () => {
 
   test("typing, until something is sent or nobody says so any more", async () => {
     const { bridge, say } = await greeted({ typingMs: 30 });
+    expect(bridge.typingMs).toBe(30);
     const states = () => wx.state.typing.map((t) => t.status);
     await bridge.typing?.(CHAT);
     await bridge.typing?.(CHAT);

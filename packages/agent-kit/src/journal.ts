@@ -26,7 +26,8 @@ export type JournalStep =
     }
   | { at: string; kind: "notice"; streams: string[]; steered: boolean }
   | { at: string; kind: "approval"; requestId: string; type: string }
-  | { at: string; kind: "stalled" }
+  /** `quietMs`, `last`: the run's (`RunEvent`). Absent in records from before they were kept. */
+  | { at: string; kind: "stalled"; quietMs?: number; last?: string }
   | {
       at: string;
       kind: "task";
@@ -194,7 +195,12 @@ export function createJournal(
           });
         }
         case "stalled":
-          return step(e.turn.id, { at, kind: "stalled" });
+          return step(e.turn.id, {
+            at,
+            kind: "stalled",
+            quietMs: e.quietMs,
+            last: e.last,
+          });
         case "recovered":
           return step(e.turn.id, { at, kind: "recovered", action: e.action });
         case "turn_ended": {

@@ -7,7 +7,7 @@ import {
   inboxSource,
   type Stream,
 } from "@rien7/agent-inbox";
-import { createRun, type RunEvent } from "@rien7/agent-run";
+import { createRun, type DriverEvent, type RunEvent } from "@rien7/agent-run";
 import { driverContract } from "@rien7/agent-run/testkit";
 import { oarHost } from "../src/context.ts";
 import {
@@ -77,6 +77,51 @@ describe("oar driver", () => {
       };
     },
   );
+});
+
+describe("oar driver: requests of a session that is left", () => {
+  test("those nobody answered are withdrawn, when the session changes and when it is closed", async () => {
+    const heard: DriverEvent[] = [];
+    let id = "one";
+    const sinks = new Map<string, (e: unknown) => void>();
+    const driver = oarDriver({
+      conversation: "c",
+      engine: { session: async () => id, recycle: async () => undefined },
+      live: (session: string) => ({
+        id: session,
+        events: (l: (e: unknown) => void) => {
+          sinks.set(session, l);
+          return () => sinks.delete(session);
+        },
+      }),
+    } as unknown as Parameters<typeof oarDriver>[0]);
+    driver.events((e) => heard.push(e));
+    const say = (kind: string, requestId: string) =>
+      sinks.get(id)?.({
+        kind,
+        requestId,
+        type: "approval",
+        sessionId: id,
+        agentPath: [],
+      });
+    await driver.bind();
+    say("app_request", "q1");
+    say("app_request", "q2");
+    say("app_answered", "q1");
+    // The same session: it still waits.
+    await driver.bind();
+    const over = () =>
+      heard.flatMap((e) =>
+        e.kind === "approval_answered" ? [e.requestId] : [],
+      );
+    expect(over()).toEqual(["q1"]);
+    id = "two";
+    await driver.bind();
+    expect(over()).toEqual(["q1", "q2"]);
+    say("app_request", "q3");
+    await driver.close();
+    expect(over()).toEqual(["q1", "q2", "q3"]);
+  });
 });
 
 describe("a run over a scripted runtime", () => {

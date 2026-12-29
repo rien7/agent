@@ -743,7 +743,7 @@ export function watchAgent(
           point("notice", { streams: e.streams, steered: e.steered });
           return;
         case "stalled":
-          point("stalled", {});
+          point("stalled", { quietMs: e.quietMs, last: e.last });
           return;
         case "recovered":
           point("recovered", { action: e.action, turn: e.turn.id });

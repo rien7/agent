@@ -49,6 +49,8 @@ export const bridgesDefaults = {
     photoBytes: 10_485_760,
     /** How long one poll waits for something to come. */
     pollSeconds: 30,
+    /** How long "typing" shows after one call (Telegram's own time). */
+    typingMs: 5_000,
   },
   /** `wechatBridge` (`WechatBridgeOptions`) and `wechatLogin`. */
   wechat: {

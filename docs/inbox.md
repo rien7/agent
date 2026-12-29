@@ -168,7 +168,7 @@ inbox.unattached(uris, use)                                   // use(free): no k
   - Farther back: `inbox_read({ before })` for one stream, recall (`context_search` / `context_read` over `inboxArchive`) across streams.
 - **Recall:** `inboxArchive(inbox, { reader, streams })` is a `ConversationArchive` over the record, with refs `inbox:entry/<id>`.
 - **Bridges** (`/bridges`; the design is in `bridges.md`):
-  - `Bridge { id, limits, send, edit?, retract?, read?, typing?, open?, connect? }`, `OutPart { text, attachments?, actions?, replyTo? }`, `BridgeError` and `splitText`. Every optional member is a capability: absent, the bridge does not have it.
+  - `Bridge { id, limits, send, edit?, retract?, read?, typing?, typingMs?, open?, connect? }`, `OutPart { text, attachments?, actions?, replyTo? }`, `BridgeError` and `splitText`. Every optional member is a capability: absent, the bridge does not have it. `typing` shows for a while and goes away by itself (`typingMs`: how long, if the bridge says); whoever says it says it again. The kit does, during turns.
   - `connect(port, signal)` runs the inbound side until `signal` aborts, on the port it is given (`inbox.port(bridge.id, { kv })`):
     - `ingest` is `inbox.ingest` with the bridge's id filled in. A bridge catches up from its own place (`kv`) after a restart, and reading back too far adds nothing.
     - `read(target, externalId, by)` moves the `seen` of the member `by` is (`identify`) to the message's entry; any part of a longer entry counts for the entry. Someone who is not a member moves nothing. A receipt that comes before the send has stored the message's id is kept in memory until it has.
@@ -179,7 +179,7 @@ inbox.unattached(uris, use)                                   // use(free): no k
     - `identify` and `route` are asked before the inbox's own, for what comes through these bridges only; `null` leaves it to those.
     - It sends nothing: that is `inbox.sync`, when the host wants it.
   - `bridgeContract` in `/testkit`: a fixture drives the other side (`other.say`, `read?`, `wasRead?`, `status?`), and a bridge with `connect` must bring each message in once across a dropped connection.
-  - `scriptedBridge` in `/testing`, with `open`, `connect` and `read` as options, and `say`, `receipt`, `status` to play the other side. `receipt` is the other side reading what we sent; the bridge's own `read` is us telling it what we read (`receipts` lists those).
+  - `scriptedBridge` in `/testing`, with `open`, `connect`, `read` and `typing` as options, and `say`, `receipt`, `status` to play the other side. `receipt` is the other side reading what we sent; the bridge's own `read` is us telling it what we read (`receipts` lists those).
   - A database from before (a `channel` column, or no `via`) is migrated in place when it is opened (SQLite and Postgres). What readers had read by then is marked done, so that old messages do not all come back as waiting. Versions before it cannot open it afterwards.
 
   Adapters for particular platforms are their own packages.

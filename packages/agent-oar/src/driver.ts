@@ -319,9 +319,16 @@ export function oarDriver(options: OarDriverOptions): Driver {
   const emit = (e: DriverEvent) => {
     for (const l of listeners) l(e);
   };
+  /** What the current session asked and nobody answered. */
+  const asked = new Set<string>();
   const detach = () => {
     current?.off();
     current = null;
+    // Nobody can answer a session that was left: its requests are withdrawn.
+    for (const requestId of [...asked]) {
+      asked.delete(requestId);
+      emit({ kind: "approval_answered", requestId });
+    }
   };
   return {
     async bind() {
@@ -345,6 +352,9 @@ export function oarDriver(options: OarDriverOptions): Driver {
           }
           const d = driverEvent(e, session.id);
           if (d?.kind === "turn_ended" || d?.kind === "exited") open = false;
+          if (d?.kind === "approval") asked.add(d.requestId);
+          else if (d?.kind === "approval_answered") asked.delete(d.requestId);
+          else if (d?.kind === "exited") asked.clear();
           // A child session's usage is counted under its own id: each grows on its own.
           if (d)
             emit(

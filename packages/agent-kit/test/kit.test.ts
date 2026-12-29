@@ -6,9 +6,9 @@ import {
   type Inbox,
   type Stream,
 } from "@rien7/agent-inbox";
-import type { RunEvent } from "@rien7/agent-run";
 import { defineTool, ok, s } from "@rien7/agent-tools";
 import {
+  type AgentEvent,
   type AgentOptions,
   type AgentPlugin,
   createAgent,
@@ -97,7 +97,7 @@ describe("kit", () => {
         ...fast,
         ...options,
       });
-      const events: RunEvent[] = [];
+      const events: AgentEvent[] = [];
       agent.on((e) => events.push(e));
       await agent.start();
       await say(inbox, "chat", "在吗");

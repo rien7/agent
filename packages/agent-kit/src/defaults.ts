@@ -21,6 +21,13 @@ export const kitDefaults = {
     /** How long closing an agent waits for its telemetry to be stored or sent. */
     flushMs: 5_000,
   },
+  /** "Typing" in the chats a turn is about (`Bridge.typing`). */
+  typing: {
+    /** How long one call is taken to show, for a bridge that does not say (`Bridge.typingMs`). */
+    showsMs: 5_000,
+    /** It is called again after this share of that. */
+    again: 0.8,
+  },
   /** `createReceipts`. */
   receipts: {
     /** A done call's result is kept whole up to this size (as JSON); a bigger one keeps its text, cut to it. */

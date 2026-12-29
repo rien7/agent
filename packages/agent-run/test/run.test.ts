@@ -1095,6 +1095,10 @@ describe("screen", () => {
       await run.start();
       await until(() => asked === 1, "screening");
       const before = structuredClone(await store.get());
+      // Only why it waited, until now; from the close on, nothing.
+      expect(
+        events.splice(0).map((e) => e.kind === "held" && e.held[0]?.by),
+      ).toEqual(["screen_window", "screening"]);
       await run.close();
       expect(aborted).toBe(true);
       await sleep(20);
@@ -1201,6 +1205,10 @@ describe("close while a turn is about to start", () => {
     };
     await r.say("hi");
     await until(() => g.held, "timer fired");
+    // Only why it waited, until now; from the close on, nothing.
+    expect(
+      r.events.splice(0).map((e) => e.kind === "held" && e.held[0]?.by),
+    ).toEqual(["burst"]);
     await r.run.close();
     // Long past the burst's quiet: it would wake.
     await sleep(20);

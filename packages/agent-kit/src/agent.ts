@@ -30,6 +30,7 @@ import {
   inboxSource,
   inboxText,
   inboxTools,
+  type Stream,
   type SyncResult,
   settleAnswered,
 } from "@rien7/agent-inbox";
@@ -46,7 +47,6 @@ import {
   defaultClassify,
   kvRunStore,
   type Run,
-  type RunEvent,
   type RunImage,
   type RunOptions,
   type RunStore,
@@ -58,6 +58,7 @@ import {
 import type { Telemetry } from "@rien7/agent-telemetry";
 import {
   type Ask,
+  type AskAnswer,
   type CallOutcome,
   type Catalog,
   type CatalogOptions,
@@ -69,6 +70,7 @@ import {
   type ToolPolicy,
   toolCatalog,
 } from "@rien7/agent-tools";
+import { type Activity, type AgentEvent, watchParts } from "./activity.ts";
 import { kitDefaults } from "./defaults.ts";
 import {
   type AgentPeers,
@@ -108,6 +110,7 @@ import type {
   TurnScope,
   WritesTo,
 } from "./types.ts";
+import { showTyping } from "./typing.ts";
 
 /** The call path of every kit tool. */
 export interface KitCalls {
@@ -214,6 +217,28 @@ const wordsOf = (o: {
   ...o.inboxText,
 });
 
+/** Whom the agent may write to: what it was given, else its default. */
+const writesToOf = (
+  spec: AssembleSpec,
+  parts: readonly PluginParts[],
+): WritesTo =>
+  spec.writesTo ??
+  (spec.bridges || parts.some((p) => p.knows) ? "contacts" : "anyone");
+
+/** Whether `writesTo` lets it write in `stream` to these chats. */
+async function mayWrite(
+  spec: AssembleSpec,
+  parts: readonly PluginParts[],
+  stream: Stream,
+  to: readonly Binding[],
+): Promise<boolean> {
+  const rule = writesToOf(spec, parts);
+  if (to.length === 0 || rule === "anyone") return true;
+  const known = (b: Binding) =>
+    parts.some((p) => p.knows?.(stream, b) ?? false);
+  return rule === "contacts" ? to.every(known) : rule({ stream, to, known });
+}
+
 /**
  * The inbox as the agent's own tools and plugins write to it: what `agent`
  * writes goes only where `writesTo` lets it, and passes every plugin's
@@ -228,23 +253,13 @@ const asAgent = (
   async append(id, input, options) {
     if (input.author !== spec.agent) return inbox.append(id, input, options);
     const guards = parts.flatMap((p) => (p.posting ? [p] : []));
-    const rule =
-      spec.writesTo ??
-      (spec.bridges || parts.some((p) => p.knows) ? "contacts" : "anyone");
-    if (guards.length === 0 && rule === "anyone")
+    if (guards.length === 0 && writesToOf(spec, parts) === "anyone")
       return inbox.append(id, input, options);
     const stream = await inbox.stream(id);
     if (!stream) return inbox.append(id, input, options);
     const to = options?.deliver ?? stream.bindings;
-    if (to.length > 0 && rule !== "anyone") {
-      const known = (b: Binding) =>
-        parts.some((p) => p.knows?.(stream, b) ?? false);
-      const may =
-        rule === "contacts"
-          ? to.every(known)
-          : await rule({ stream, to, known });
-      if (!may) throw new InboxError("denied", kitDefaults.agent.refused);
-    }
+    if (!(await mayWrite(spec, parts, stream, to)))
+      throw new InboxError("denied", kitDefaults.agent.refused);
     let given = input;
     for (const p of guards) {
       const r = await p.posting?.(stream, given);
@@ -295,6 +310,7 @@ export async function assemble(
     agent: spec.agent,
     conversation: spec.conversation,
   });
+  const live = watchParts(() => now().getTime());
   let refresh: () => Promise<void> = async () => undefined;
   const background =
     spec.background ??
@@ -325,8 +341,10 @@ export async function assemble(
       toolsChanged: () => refresh(),
       signal: closing.signal,
       telemetry: watch.plugin(p.name),
+      work: (id, facts) => live.work(p.name, id, facts),
       ...(kit.approve ? { approve: kit.approve } : {}),
-      spawn: (s) => createAgent({ ...kitOf(kit), ...s }),
+      spawn: async (s) =>
+        live.spawned(await createAgent({ ...kitOf(kit), ...s })),
     };
     try {
       parts.push(await p.setup(ctx));
@@ -426,6 +444,7 @@ export async function assemble(
       ? { recall: { index: kit.index?.() ?? createMemoryIndex(), archive } }
       : {}),
     ...(watch.on ? { observe: (e) => watch.context(e) } : {}),
+    onRecord: (e) => live.recorded(e),
   });
   engine = theEngine;
 
@@ -477,21 +496,30 @@ export async function assemble(
   );
   const approve = kit.approve;
   const ask: Ask<TurnScope> | undefined = approve
-    ? (r) =>
-        approve({
-          kind: "tool",
-          agent: spec.agent,
-          turn: r.scope,
-          tool: r.tool as Tool<unknown>,
-          call: r.call,
-          reason: r.reason,
-          ...(r.details === undefined ? {} : { details: r.details }),
-          ...(r.everyTime ? { everyTime: true as const } : {}),
-          signal: r.signal,
-        })
+    ? async (r) => {
+        const answered = live.asking(r.call.id);
+        let answer: AskAnswer | undefined;
+        try {
+          answer = await approve({
+            kind: "tool",
+            agent: spec.agent,
+            turn: r.scope,
+            tool: r.tool as Tool<unknown>,
+            call: r.call,
+            reason: r.reason,
+            ...(r.details === undefined ? {} : { details: r.details }),
+            ...(r.everyTime ? { everyTime: true as const } : {}),
+            signal: r.signal,
+          });
+          return answer;
+        } finally {
+          answered(answer);
+        }
+      }
     : undefined;
   const onEvent = (e: ToolEvent) => {
     const t = spec.turn();
+    live.tool(e);
     quiet(() => watch.tool(e, t));
     quiet(() => kit.calls?.onEvent?.(e, t));
     for (const o of toolObservers) quiet(() => o(e, t));
@@ -639,7 +667,12 @@ export async function assemble(
     ...(describe ? { describe } : {}),
     ...(answerQuestion ? { answerQuestion } : {}),
     ...(screens[0] ? { screen: screens[0] } : {}),
+    activity: live.activity,
+    on: live.on,
+    mayWrite: (stream, to) => mayWrite(spec, parts, stream, to),
     observeRun: (e) => {
+      // Its calls end after everyone heard that the turn does.
+      if (e.kind === "turn_ending") queueMicrotask(() => live.turnEnded());
       quiet(() => watch.run(e));
       for (const o of runObservers) quiet(() => o(e));
     },
@@ -654,6 +687,7 @@ export async function assemble(
       for (const p of [...parts].reverse())
         await p.close?.().catch(() => undefined);
       await attached.close();
+      live.close();
       // What it recorded is stored or sent, within a bound: a slow sink does not hold the close.
       if (kit.telemetry) await flushed(kit.telemetry);
     },
@@ -812,7 +846,14 @@ export interface Agent {
   sync(options?: { limit?: number }): Promise<SyncResult>;
   start(): Promise<void>;
   close(): Promise<void>;
-  on(listener: (e: RunEvent) => void): () => void;
+  /** What it is doing now, the agents it spawned included. Closed: nothing. */
+  activity(): Activity;
+  /**
+   * Every change to `activity()`, and its run's other events. What an agent
+   * it spawned does comes as `worker` events, so what is not one is its own.
+   * A throwing listener is ignored.
+   */
+  on(listener: (e: AgentEvent) => void): () => void;
 }
 
 /** An agent: a participant with its own run. */
@@ -940,6 +981,12 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
   a.bindRun(theRun);
   for (const [name, task] of waiting.splice(0)) theRun.background(name, task);
   const unobserve = theRun.on((e) => a.observeRun(e));
+  const untype = showTyping({
+    run: theRun,
+    inbox: o.inbox,
+    bridges,
+    mayWrite: a.mayWrite,
+  });
   const answer = async (requestId: string, decision: RuntimeDecision) => {
     if (!a.answer) throw new Error("the runtime cannot answer its requests");
     await a.answer(requestId, decision);
@@ -1035,6 +1082,7 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
     answer,
     async close() {
       closed = true;
+      untype();
       await bridging?.close();
       unobserve();
       offDriver();
@@ -1042,7 +1090,19 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
       await theRun.close();
       await a.close();
     },
-    on: (l) => theRun.on(l),
+    activity: () => ({
+      agent: o.id,
+      conversation,
+      ...theRun.activity(),
+      ...a.activity(),
+    }),
+    on: (listener) => {
+      const tell = (e: AgentEvent) => quiet(() => listener(e));
+      const offs = [theRun.on(tell), a.on(tell)];
+      return () => {
+        for (const off of offs) off();
+      };
+    },
   };
 }
 
