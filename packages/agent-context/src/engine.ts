@@ -381,6 +381,14 @@ export interface ContextOptions {
   separator?: string;
   /** Turn records kept per conversation (to replay a resend); older ones are removed. Default: contextDefaults.context.keepTurns. */
   keepTurns?: number;
+  /**
+   * The trace is stored at most this long after it changed, its changes
+   * together, and at once when a turn ends: what a crash may take of it.
+   * 0: every change is stored as it comes. Default: contextDefaults.context.traceMs.
+   */
+  traceMs?: number;
+  /** Call `fn` once in `ms`; returns what calls it off. Default: a timer that does not keep the process running. */
+  after?: (ms: number, fn: () => void) => () => void;
   /** What the engine did; a throwing observer is ignored. */
   observe?: (event: ContextEvent) => void;
   /** Only the runtime's events, as the trace records them (`observe`'s `recorded`): costs nothing else, so a host can always listen. A throwing listener is ignored. */
@@ -458,6 +466,8 @@ export interface ContextEngine {
   ): Promise<Resolved>;
   /** Bring the recall index up to date (also run at every idle point). Null without recall. */
   sync(): Promise<SyncResult | null>;
+  /** Store what was put off (`traceMs`): before the store is closed. */
+  flush(): Promise<void>;
   /** Present when there are resolvers or recall: register them with every session (through the runtime adapter, scope `{ conversation }`). */
   readonly tools?: readonly ContextTool[];
   session(conversation: string): Promise<string | null>;
@@ -510,8 +520,16 @@ export async function readTrace(
   );
 }
 
+const timer = (ms: number, fn: () => void) => {
+  const t = setTimeout(fn, ms);
+  (t as { unref?: () => void }).unref?.();
+  return () => clearTimeout(t);
+};
+
 export function createContext(options: ContextOptions): ContextEngine {
   const { host, store, sources } = options;
+  const after = options.after ?? timer;
+  const traceMs = options.traceMs ?? contextDefaults.context.traceMs;
   const owns = options.owns ?? {};
   const now = options.now ?? (() => new Date().toISOString());
   const sep = options.separator ?? contextDefaults.context.separator;
@@ -871,7 +889,31 @@ export function createContext(options: ContextOptions): ContextEngine {
   async function applyRecord(c: string, session: string, event: TraceEvent) {
     const next = applyTrace(await loadTrace(c, session), event);
     traces.set(c, next);
-    if (event.kind !== "text") await store.put(key.trace(c), next);
+    if (event.kind === "text") return;
+    unsaved.add(c);
+    if (event.kind === "turn_ended" || traceMs <= 0) await saveTrace(c);
+    // From the first change on: more of them do not put it off further.
+    else if (!saving.has(c))
+      saving.set(
+        c,
+        after(traceMs, () => {
+          saving.delete(c);
+          // One that fails is stored with the next change, or by `flush`.
+          void lock(`trace/${c}`, () => saveTrace(c)).catch(() => {});
+        }),
+      );
+  }
+
+  /** Conversations whose trace changed since it was stored, and when that is due. */
+  const unsaved = new Set<string>();
+  const saving = new Map<string, () => void>();
+  /** Store the trace as it is now, if it changed. Under the trace's lock. */
+  async function saveTrace(c: string) {
+    if (!unsaved.has(c)) return;
+    saving.get(c)?.();
+    saving.delete(c);
+    await store.put(key.trace(c), traces.get(c));
+    unsaved.delete(c);
   }
 
   /** Build an opening. `strict`: any failed source aborts (a recycle keeps the old session instead). */
@@ -1145,7 +1187,8 @@ export function createContext(options: ContextOptions): ContextEngine {
         const trace = await loadTrace(conversation, st.session);
         const renamed = { ...trace, session };
         traces.set(conversation, renamed);
-        await store.put(key.trace(conversation), renamed);
+        unsaved.add(conversation);
+        await saveTrace(conversation);
       });
     }
     tell(() => ({
@@ -1538,6 +1581,14 @@ export function createContext(options: ContextOptions): ContextEngine {
     },
 
     sync,
+    async flush() {
+      const of = "trace/";
+      // Also those with an event still on its way in.
+      const all = new Set(unsaved);
+      for (const name of queues.keys())
+        if (name.startsWith(of)) all.add(name.slice(of.length));
+      await Promise.all([...all].map((c) => lock(of + c, () => saveTrace(c))));
+    },
     ...(tools ? { tools } : {}),
 
     session: async (c) => (await load(c))?.session ?? null,

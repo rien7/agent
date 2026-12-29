@@ -108,9 +108,11 @@ A block may carry `standing` (`live` state read now, the agent's `own` earlier n
 
 The trace (`core/trace`) is recorded from the runtime's events as they happen: tool calls with a one-line detail and failure, the text after a turn's last tool call, and the todo list (`core/plan`: `TodoWrite`, `update_plan`, codex `turn/plan/updated`, ACP `plan`; each call replaces the list).
 
+**When it is stored.** The engine has the trace in memory, and what reads it through the engine (`engine.trace`, the opening of a recycled session) sees it as it is. In the store it is written at once when a turn ends (`turn_ended`), and otherwise at most `traceMs` (default 1 s) after its first change since the last write, with all the changes in between: a tool call is three events, and each used to write the whole trace. So of a process that dies within a turn, the trace loses at most the last `traceMs` of tool calls and todo list changes. The text of the turn that was running is stored only with a later event, so its last words may be missing, as before. Nothing else waits: the ledger, what a message carried and the turn records are stored before the host gets the message. `engine.flush()` stores what is due (the kit calls it as an agent closes). A write that fails is made with the next change. `traceMs: 0` stores every change as it comes.
+
 ## Engine
 
-`createContext({ host, sources, store, owns?, required?, openingBlocks?, policy?, shares?, limits?, renderer?, resolvable?, keepTurns?, observe?, onRecord? })`:
+`createContext({ host, sources, store, owns?, required?, openingBlocks?, policy?, shares?, limits?, renderer?, resolvable?, keepTurns?, traceMs?, after?, observe?, onRecord? })`:
 
 | Call | Does |
 | --- | --- |
@@ -122,6 +124,7 @@ The trace (`core/trace`) is recorded from the runtime's events as they happen: t
 | `idle(conversation, turn_end \| tick)` | `decide`; compacts, refreshes (resume with the current opening) or recycles. A recycle builds the new opening first and keeps the old session when any source fails or the open fails |
 | `recycle(conversation, switch \| restart)` | the host needs a new session now (model or runtime changed, cannot resume) |
 | `record` / `compacted` | the runtime's events; the oar host feeds them through the sink, and late events of a replaced session are ignored |
+| `flush()` | stores what was put off (the trace, "When it is stored"); before the store is closed |
 | `resolve(ref)` | the first source that has it, for the host's resolve tool |
 
 `observe(event)` sees what the engine did, as `ContextEvent`s: `opened` and `resumed` (with what the opening packed), `open_failed`, `committed` and `withdrawn`, `sent` (which blocks went out at which level, which were lowered or skipped, the drift, the budget, failed sources, the exact text), `decided` (an idle point's decision and outcome), `compacted`, `synced`, `sync_failed`, and `recorded` (each runtime event as the trace records it). It sees and does not steer; a throwing observer is ignored. Without one the engine builds no events (the packing facts hash every block). The kit turns these into telemetry (`telemetry.md`). `onRecord(event, { session })` hears only the runtime's events, as `recorded` has them, and costs nothing else: the kit always listens, to know the tool calls in flight.
