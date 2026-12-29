@@ -27,6 +27,7 @@ The inbox is the list derived from positions. The outbox is the pending deliveri
    - `told` is how far the reader was told that there is more.
    - `done` is where the reader marked the stream done, with why (`doneReason`: `no_reply` or `answered`) and the entry that answered (`doneAnswer`, in any stream) when it said so. A stream with `settle: "done"`, such as a reminder, stays in the inbox until marked done, and new activity brings it back.
    - Reading is contiguous (a page starts after `seen`), so one number per stream is enough. Fetching an entry by ref does not move it.
+   - Positions move forward. The one exception is `unseen(reader, stream, from)`: content counted as given never got to the reader (a runtime dropped it), so the entries from `from` on are unread and untold again. What was read after them comes again with them, and what was marked done stays done. A read receipt that went out is not recalled.
 4. **A wait lasts until it is answered or settled.**
    - `awaits(entry, stream, reader, replied?)` decides which entries expect the reader. It is replaceable. By default: a message that mentions you, one that replies to your own entry, or, mentioning nobody, one in a two-party stream (system members do not count). A reply to a system member's entry is for that member and whoever that entry mentions.
    - An entry waits while it is unread, and after that until the reader has posted a message in the stream after it, or marked the stream done up to it. Reading does not end a wait. A message taken back stops waiting.
@@ -127,6 +128,7 @@ inbox.list(reader)                                            // the inbox view
 inbox.read(reader, stream, { limit?, maxChars?, peek? })      // a page after `seen`
 inbox.earlier(reader, stream, { before?, limit?, maxChars? }) // a page back from `seen`; moves nothing
 inbox.seen / tell(reader, stream, upTo) / cursor(reader, stream)
+inbox.unseen(reader, stream, from)                            // take a `seen` back: that content never got there
 inbox.done(reader, stream, { through?, reason?, answer? })
 inbox.sync(bridges, { limit?, reader? })
 inbox.port(bridge, { kv, identify?, route? })                 // what a bridge's `connect` gets: { ingest, read, status, kv }

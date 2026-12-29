@@ -15,7 +15,7 @@ export const piDefaults = {
   },
   /** `piHost`. */
   host: {
-    /** Where a failure to save a transcript goes (the run goes on). */
+    /** Where a failure to save a transcript, or a repair of one, goes (the run goes on). */
     onError: (error: unknown): void => console.error(error),
   },
 } as const;

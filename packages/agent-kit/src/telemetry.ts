@@ -742,6 +742,12 @@ export function watchAgent(
         case "notice":
           point("notice", { streams: e.streams, steered: e.steered });
           return;
+        case "steer_dropped":
+          point("steer_dropped", {
+            turn: e.turn.id,
+            streams: e.read.map((r) => r.stream),
+          });
+          return;
         case "stalled":
           point("stalled", { quietMs: e.quietMs, last: e.last });
           return;
@@ -755,8 +761,16 @@ export function watchAgent(
           point("task", {
             state: e.state,
             task: e.taskId,
-            ...(e.status ? { status: e.status } : {}),
-            ...(masked && e.summary ? { summary: maskTokens(e.summary) } : {}),
+            ...(e.state === "cancelled"
+              ? e.by === undefined
+                ? {}
+                : { by: e.by }
+              : {
+                  ...(e.status ? { status: e.status } : {}),
+                  ...(masked && e.summary
+                    ? { summary: maskTokens(e.summary) }
+                    : {}),
+                }),
           });
           return;
         case "usage": {

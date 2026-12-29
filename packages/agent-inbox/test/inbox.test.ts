@@ -534,6 +534,29 @@ describe("a wait lasts until it is answered or settled", () => {
     await wrong({ answer: `inbox:entry/${secret.entry.id}` }, "no entry");
   });
 
+  test("unseen takes a reading back: unread and untold again, but not what was marked done", async () => {
+    const { inbox, tg } = await rig();
+    for (const n of ["1", "2", "3"]) await tg(n, `message ${n}`);
+    await inbox.read("a", "s1");
+    await inbox.done("a", "s1", { through: 1 });
+    await inbox.unseen("a", "s1", 3);
+    expect(await inbox.cursor("a", "s1")).toMatchObject({
+      seen: 2,
+      told: 2,
+      done: 1,
+    });
+    expect((await inbox.list("a"))[0]).toMatchObject({
+      unread: 1,
+      untold: 1,
+      waitingUnread: 1,
+    });
+    // It moves nothing forward.
+    await inbox.unseen("a", "s1", 9);
+    expect((await inbox.cursor("a", "s1")).seen).toBe(2);
+    await inbox.unseen("a", "s1", 1);
+    expect((await inbox.cursor("a", "s1")).seen).toBe(1);
+  });
+
   test("the tools: done with a reason; a post that answers elsewhere keeps what, and settles it only as the host says", async () => {
     const { inbox, tg, waits } = await rig();
     const call = async (

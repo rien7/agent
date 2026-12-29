@@ -311,7 +311,7 @@ INSTRUCTIONS.md
 - Skills are named `<plugin>-<name>`, tools `<plugin>-<tool>`; with more than one server, `<plugin>-<server>-<tool>`. The skills and instructions are read when used, so an edit shows (a skill folder is read again only when its files changed). Manifest paths must stay inside the plugin, links followed.
 - A server that goes away is connected to again at the next call; the call that failed is not repeated, since it may have run. `onStderr` receives a stdio server's stderr; without it, stderr is dropped.
 - In server specs `${PLUGIN_ROOT}` (and `${CLAUDE_PLUGIN_ROOT}`) is the plugin's directory. `${VAR}` and `${VAR:-default}` come from `env` (default the process's). A missing value fails at load. Of the URL transports, only streamable HTTP is supported.
-- **The kit serves a plugin's MCP tools itself.** At assembly it connects to each server as a client and turns each tool into a kit tool, so policies, approvals, receipts and the journal apply to them. A tool's effect comes from the server's annotations: `readOnlyHint` → read, `destructiveHint` → destructive, anything else → write. `effects: { <server>: { <tool>: effect } }` overrides them. `idempotentHint` is kept, and a tool is `external` unless the server says `openWorldHint: false`. The server checks the input; the kit only checks that it is an object. A server's error result reaches the model as `internal` / `fix_input`; a broken connection is `unavailable`. Each agent connects on its own, and the tools are listed once, at connection.
+- **The kit serves a plugin's MCP tools itself.** At assembly it connects to each server as a client and turns each tool into a kit tool, so policies, approvals, receipts and the journal apply to them. A tool's effect comes from the server's annotations: `readOnlyHint` → read, `destructiveHint` → destructive, anything else → write. `effects: { <server>: { <tool>: effect } }` overrides them. `idempotentHint` is kept, and a tool is `external` unless the server says `openWorldHint: false`. The server checks the input; the kit only checks that it is an object. A server's error result reaches the model as `internal` / `fix_input`; a broken connection is `unavailable`. A result with structured content and no text reads as that content's JSON. An embedded resource reads as its text; a binary one, a resource link and audio are one line each that says what is there, never the bytes. Each agent connects on its own, and the tools are listed once, at connection.
 - `mcpPlugin(name, servers)` does the same for servers given in code (tools named `<server>-<tool>`). `connectMcp(spec, { prefix?, effects?, only?, cwd?, onEvent? })` is the connection under both. `onEvent` gets the connection's facts (`McpEvent`): `connected` (its tools, how long it took), `closed`, `reconnected`, `reconnect_failed`, and `stderr` (how much). Both plugins record them as telemetry.
 - This needs `@modelcontextprotocol/sdk` (an optional peer). To hand a server to the runtime instead, outside the call path, use `mcp`.
 
@@ -365,7 +365,7 @@ Facts only: what is the case, and since when (epoch milliseconds). Nothing is sc
 | `next` | a turn due by itself, and when: a resend, a follow-up, one owed to background work | `turn_ended`, `recovered`, `task` |
 | `held` | streams with something unread that wake nobody now, the rule that holds each (`by`), and until when | `held` |
 | `approvals` | the runtime's requests nobody answered yet (`requestId`, `type`, `since`, and the `turn` it was asked in, if in one) | `approval`, `approval_ended` |
-| `tasks`, `background` | the runtime's background work; the idle work running, with `cancellable` or `stopping` | `task`, `background` |
+| `tasks`, `background` | the runtime's background work; the idle work running; each with `cancellable` or `stopping` | `task`, `background` |
 | `calls` | tool calls in flight: `id`, `tool`, `title?`, `origin` (`kit`, or `runtime` for the runtime's own), `stream?` (its scope's, for the kit's), `startedAt`, `parent?`, and `askedAt` while `approve` is being asked about it | `tool`: `started`, `asked`, `answered`, `ended` with its `outcome` |
 | `work` | what plugins have under way beside turns: an async tool's job, a crew's task with its `status` and the `agent` that does it; `cancellable`, or `stopping` once it was cancelled | `work`: `started`, `changed`, `ended` |
 | `workers` | the agents it spawned and did not close, each as its own `activity()` | `worker`: `{ agent, event }`, where `event` is `opened`, `closed`, or any event of that agent's |
@@ -383,7 +383,7 @@ The part of the run is `Run.activity()` (`run.md`, "What it is doing now"). A pe
 
 ### Cancelling
 
-`agent.cancel(item, { by?, reason?, agent? })` stops one thing the snapshot lists. `item` is the item as it is listed, or only what names it: `{ plugin, id }` for `work`, `{ name, startedAt? }` for `background`. For what a worker has under way, `agent` is that worker's id. What is `cancellable: true` can be; what does not say so cannot.
+`agent.cancel(item, { by?, reason?, agent? })` stops one thing the snapshot lists. `item` is the item as it is listed, or only what names it: `{ plugin, id }` for `work`, `{ name, startedAt? }` for `background`, `{ taskId }` for `tasks`. For what a worker has under way, `agent` is that worker's id. What is `cancellable: true` can be; what does not say so cannot.
 
 ```ts
 for (const w of agent.activity().work)
@@ -402,7 +402,7 @@ for (const w of agent.activity().work)
 | an `asyncTool` job | its `signal` aborts, and its outcome is written at once, as a finished job's is: an entry in the stream that wakes the agent, with `data: { job, tool, ok: false, error: "cancelled", by }` | the stream |
 | a crew's task, queued or running | `crew.stop(task, reason, { by })`: the crew writes `cancelled` in the task's stream, which wakes the lead as a failure does, and its worker is released | the task's stream; `crew.timeline`: `stopped`, by whom |
 | idle work | its `signal` aborts; the next idle work begins once it has stopped (`run.md`, decision 9) | the `background` event `cancelled` with `by` and `reason`; telemetry keeps `by` |
-| the runtime's `tasks` | nothing: `not_cancellable`. The driver port has no way to stop one | |
+| the runtime's `tasks` | the runtime is asked to stop it, where the driver has `stopTask` and the session can; otherwise nothing: `not_cancellable`. If the runtime does not agree to, the run says so (`error`), and the task is listed as `cancellable` again | the `task` event `cancelled` with `by` and `reason`, then `ended` once it stopped; the journal and telemetry keep `by` |
 
 - **It is `cancel`, not `stop`.** `run.stop()` is the turn, which goes on to policies and follow-ups; a cancel ends one piece of work for good. The outcome was already called `cancelled`, as a tool's error and as a task's status.
 - **Stopping is listed.** From the call on, the item says `stopping` instead of `cancellable`, and it leaves the snapshot when the work has in fact stopped: work that ignores its signal stays there. The agent is told of a cancelled job at once all the same, and what the job still returns is dropped. As with a timeout, what it had done by then is done.
@@ -463,7 +463,9 @@ Every adapter passes `runtimeAdapterContract` (`/testkit`). Its fixture gives th
 - `piAdapter({ session(conversation, meta) => ({ model, streamFn, thinkingLevel?, getApiKey? }), store? })` (`@rien7/agent/pi`). One pi `Agent` is one session.
   - The opening is the system prompt's `opening` section. A refresh appends a system message that replaces that section, so the transcript and the provider's cache of it stay.
   - pi keeps no transcript, so the adapter keeps one per session in `store` (pass the kit's kv, `prefixKv(kv, "pi/")`). A session recorded there resumes after a restart; with the default in-memory store a restart opens a new one. A session that a newer one replaced is forgotten when it is closed.
-  - pi has no compaction, so the engine recycles instead.
+  - A process that dies within a tool call leaves the call without its result. As the session resumes, `repairTranscript` gives it one marked as an error, which says that the outcome is unknown and to check first. The tool is not run again. A result without its call is dropped. `onError` is told what was repaired.
+  - pi has no compaction, so the engine recycles instead: at an idle point, once the context reaches `compactShare` of the window (reason `window`).
+  - A request the provider refuses as too large fails the turn as `input_too_large` and counts as a full window, so the session is recycled as that turn ends. The turn itself is not sent again.
   - It carries only `deny`, since pi has no tools of its own to disable. MCP servers go through the kit (`mcpPlugin`), and skills are listed in the opening with `skill_read`.
   - `meta.session` is laid over the session options, for example a profile's model. `adapter.host` gives the live pi sessions.
 

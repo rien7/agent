@@ -35,7 +35,7 @@ export const contextDefaults = {
     coldIdleShortCacheMs: 12 * 60_000,
     /** "Large": context tokens at least this share of the window. */
     coldShare: 0.5,
-    /** Ask for a compaction at an idle point past this share of the window. */
+    /** At an idle point past this share of the window, ask for a compaction, or recycle where the runtime cannot compact. */
     compactShare: 0.6,
     /** After a recycle failed, hold further recycles back this long. */
     retryMs: 6 * 60 * 60_000,

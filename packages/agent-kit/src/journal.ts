@@ -31,9 +31,11 @@ export type JournalStep =
   | {
       at: string;
       kind: "task";
-      state: "started" | "ended";
+      state: "started" | "ended" | "cancelled";
       taskId: string;
       status?: string;
+      /** `cancelled`: who did, when the host said. */
+      by?: string;
     }
   | {
       at: string;
@@ -191,7 +193,13 @@ export function createJournal(
             kind: "task",
             state: e.state,
             taskId: e.taskId,
-            ...(e.status ? { status: e.status } : {}),
+            ...(e.state === "cancelled"
+              ? e.by === undefined
+                ? {}
+                : { by: e.by }
+              : e.status
+                ? { status: e.status }
+                : {}),
           });
         }
         case "stalled":

@@ -893,6 +893,113 @@ describe("activity", () => {
     await r.run.close();
   });
 
+  test("the runtime's work is cancelled where the driver can stop it; one it does not stop goes on", async () => {
+    const r = await setup();
+    const answers = [true, false, new Error("no such process")];
+    Object.assign(r.driver, {
+      stopTask: async (id: string) => {
+        r.driver.stopped.push(id);
+        const answer = answers.shift();
+        if (answer instanceof Error) throw answer;
+        return answer;
+      },
+    });
+    await r.run.start();
+    const told = () => r.events.filter((e) => e.kind === "task");
+    r.driver.emit({ kind: "task_started", taskId: "t1", type: "shell" });
+    const [task] = r.run.activity().tasks;
+    if (!task) throw new Error("no task");
+    expect(task.cancellable).toBe(true);
+    expect(r.run.cancel(task, { by: "p", reason: "no need" })).toBe(
+      "cancelled",
+    );
+    expect(r.driver.stopped).toEqual(["t1"]);
+    // Asked, it runs until the runtime says that it ended.
+    const { cancellable: _, ...rest } = task;
+    expect(r.run.activity().tasks).toEqual([{ ...rest, stopping: true }]);
+    expect(r.run.cancel(task)).toBe("already_over");
+    r.driver.emit({ kind: "task_ended", taskId: "t1", status: "stopped" });
+    expect(r.run.activity().tasks).toEqual([]);
+    expect(r.run.cancel(task)).toBe("already_over");
+    expect(told()).toEqual([
+      { kind: "task", state: "started", taskId: "t1", type: "shell" },
+      {
+        kind: "task",
+        state: "cancelled",
+        taskId: "t1",
+        by: "p",
+        reason: "no need",
+      },
+      { kind: "task", state: "ended", taskId: "t1", status: "stopped" },
+    ]);
+
+    r.driver.emit({ kind: "task_started", taskId: "t2", title: "build" });
+    for (const why of ["did not agree", "no such process"]) {
+      r.events.length = 0;
+      expect(r.run.cancel({ taskId: "t2" })).toBe("cancelled");
+      await until(
+        () => told().some((e) => e.state === "started"),
+        "it goes on",
+      );
+      expect(told().at(-1)).toMatchObject({ taskId: "t2", title: "build" });
+      expect(r.events.find((e) => e.kind === "error")).toMatchObject({
+        error: expect.stringContaining(why),
+      });
+      expect(r.run.activity().tasks).toMatchObject([
+        { taskId: "t2", cancellable: true },
+      ]);
+    }
+    await r.run.close();
+  });
+
+  test("the runtime's work goes with its process, or with the session that is replaced", async () => {
+    const lost = (r: Awaited<ReturnType<typeof setup>>) =>
+      r.events.flatMap((e) =>
+        e.kind === "task" && e.state === "ended" ? [[e.taskId, e.status]] : [],
+      );
+    // Between turns: the agent is told in a turn of its own.
+    const sends: string[] = [];
+    const idle = await setup({
+      engine: { send: async (_c, m) => void sends.push(m.text) },
+    });
+    await idle.run.start();
+    for (const taskId of ["t1", "t2"])
+      idle.driver.emit({ kind: "task_started", taskId });
+    idle.driver.emit({ kind: "exited", reason: "crash" });
+    expect(idle.run.activity().tasks).toEqual([]);
+    expect(lost(idle)).toEqual([
+      ["t1", "lost"],
+      ["t2", "lost"],
+    ]);
+    await until(() => sends.length === 1, "a turn about it");
+    expect(sends[0]).toContain("t1: lost");
+    await idle.run.close();
+
+    // In a turn.
+    const turn = await setup();
+    await turn.run.start();
+    await turn.say();
+    await turn.active();
+    turn.driver.emit({ kind: "task_started", taskId: "t3" });
+    turn.driver.emit({ kind: "exited" });
+    expect(lost(turn)).toEqual([["t3", "lost"]]);
+    await turn.run.close();
+
+    // A turn that does not stop in time takes the session with it.
+    const stuck = await setup();
+    stuck.driver.abortEnds = false;
+    await stuck.run.start();
+    await stuck.say();
+    await stuck.active();
+    stuck.driver.emit({ kind: "task_started", taskId: "t4" });
+    await stuck.run.stop();
+    expect(lost(stuck)).toEqual([]);
+    await until(() => stuck.driver.closes === 1, "replaced");
+    await until(() => lost(stuck).length === 1, "lost with it");
+    expect(lost(stuck)).toEqual([["t4", "lost"]]);
+    await stuck.run.close();
+  });
+
   const nothing = {
     turn: null,
     next: null,

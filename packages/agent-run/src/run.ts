@@ -216,6 +216,12 @@ export type RunEvent =
       steered: boolean;
       read?: ReadSpan[];
     }
+  /**
+   * What was steered into `turn` (chat mode) never got to the model: these
+   * entries are unread again, and wake a turn of their own. It can come after
+   * the turn's end.
+   */
+  | { kind: "steer_dropped"; turn: Turn; read: ReadSpan[] }
   | { kind: "turn_ended"; end: TurnEnd; next: FollowUp | null }
   /**
    * The watchdog stops the turn: the runtime was not heard for `quietMs`
@@ -242,6 +248,14 @@ export type RunEvent =
       title?: string;
       status?: TaskEnd["status"];
       summary?: string;
+    }
+  /** Someone cancelled it (`Run.cancel`, `by` whom and why): the runtime is asked to stop it, and `ended` follows once it has. When the runtime does not agree to, `error` says so and `started` is said again: it goes on. */
+  | {
+      kind: "task";
+      state: "cancelled";
+      taskId: string;
+      by?: string;
+      reason?: string;
     }
   /** Tokens used since the last report: in a turn, or between turns (`turn` null: a compaction, a background job). */
   /**
@@ -319,8 +333,13 @@ export interface RunActivity {
     /** The turn it was asked in; absent: between turns. */
     turn?: string;
   }[];
-  /** The runtime's background work. The driver port cannot stop one, so none is `cancellable`. */
-  tasks: { taskId: string; startedAt: number; type?: string; title?: string }[];
+  /** The runtime's background work; `cancellable` where the driver can stop one. */
+  tasks: ({
+    taskId: string;
+    startedAt: number;
+    type?: string;
+    title?: string;
+  } & Cancellable)[];
   /** Idle work (`Run.background`) running now. */
   background: ({ name: string; startedAt: number } & Cancellable) | null;
 }
@@ -459,7 +478,7 @@ export interface Run {
   activity(): RunActivity;
   /** Run `task` while idle; it is aborted (and given `graceMs`) when a turn is due. */
   background(name: string, task: (signal: AbortSignal) => Promise<void>): void;
-  /** Cancel work `activity()` lists: idle work is aborted; the runtime's own cannot be. */
+  /** Cancel work `activity()` lists: idle work is aborted; the runtime is asked to stop its own, where the driver can. */
   cancel(work: RunWork, options?: CancelOptions): CancelOutcome;
   /** Decide again now (the host saw something the inbox did not report). */
   poke(): void;
@@ -528,6 +547,8 @@ export function createRun(options: RunOptions): Run {
   let ending: Turn | null = null;
   /** The turn of ours whose end is not in the record yet: the record keeps it until what follows is known. */
   let unsettled: Turn | null = null;
+  /** The last turn that began: by the time another does, the turn before it. */
+  let turnBefore: string | null = null;
   let follow: NextTurn | null = null;
   /** `follow` as the record has it: kept there until it is handed to the runtime. */
   let kept: NextTurn | null = null;
@@ -561,6 +582,24 @@ export function createRun(options: RunOptions): Run {
   } = { last: "turn_started", at: 0 };
   const posted = new Set<string>();
   const notices = new Set<string>();
+  /** The chat's texts steered into this turn and the one before, by the id the driver was given. */
+  const steers = new Map<
+    string,
+    {
+      turn: Turn;
+      read: ReadSpan;
+      /** They were marked read. */
+      seen: boolean;
+      dropped: boolean;
+      /** Resolved once it is known whether the runtime took it. */
+      settled: Promise<void>;
+    }
+  >();
+  let steered = 0;
+  /** What the turn was given before anything was steered in. */
+  let given: readonly ReadSpan[] | undefined;
+  /** Dropped steers being made unread; a turn's end waits for it. */
+  let undoing: Promise<void> = Promise.resolve();
   let atStart: { waiting: Set<string>; done: Map<string, number> } = {
     waiting: new Set(),
     done: new Map(),
@@ -639,6 +678,8 @@ export function createRun(options: RunOptions): Run {
   // The runtime's background work, and what ended since the last turn began.
   const tasks: NonNullable<RunRecord["tasks"]> = {};
   let owed: RunRecord["owed"];
+  /** Those the runtime was asked to stop. */
+  const stopping = new Set<string>();
   /** Closed for good: whatever is still being settled, no turn comes again. */
   let forgotten = false;
   /** The record is ahead of what is told: a restart must know that the runtime has it. */
@@ -891,7 +932,10 @@ export function createRun(options: RunOptions): Run {
     holding([]);
     // After what a listener did just now.
     if (closed) return;
+    keepSteersOf(turnBefore);
     turn = { ...t, state: "starting" };
+    turnBefore = t.id;
+    given = t.read;
     stalled = false;
     early = [];
     used = null;
@@ -1022,6 +1066,7 @@ export function createRun(options: RunOptions): Run {
       ];
       if (spans.length > 0 && turn?.id === id)
         turn.read = addRead(turn.read, spans);
+      if (turn?.id === id) given = turn.read;
     } catch (e) {
       report(e);
     }
@@ -1074,6 +1119,8 @@ export function createRun(options: RunOptions): Run {
     holding([]);
     if (closed) return;
     const t = now();
+    keepSteersOf(turnBefore);
+    given = undefined;
     turn = {
       id: newId(),
       focus: [],
@@ -1083,6 +1130,7 @@ export function createRun(options: RunOptions): Run {
       state: "active",
       native: true,
     };
+    turnBefore = turn.id;
     stalled = false;
     early = [];
     used = null;
@@ -1121,6 +1169,7 @@ export function createRun(options: RunOptions): Run {
         } catch (e) {
           report(e);
         }
+        loseTasks();
         await finish(
           {
             kind: "turn_ended",
@@ -1166,6 +1215,8 @@ export function createRun(options: RunOptions): Run {
       reason = e.reason;
     } else return;
     emit({ kind: "turn_ending", turn: { ...t } });
+    // A steer that was lost is unread before what comes next is decided.
+    await undoing;
     // What was asked between turns waits on, unless its process is gone.
     unasked(
       t,
@@ -1275,14 +1326,12 @@ export function createRun(options: RunOptions): Run {
       streams.splice(streams.indexOf(chat), 1);
       const said = await heard();
       if (said && turn?.id === t.id) {
-        const steered = await driver
-          .steer(said.text, said.images)
-          .catch(() => false);
         const read = [{ stream: chat, from: said.from, to: said.through }];
-        if (steered) {
-          await inbox.seen(reader, chat, said.through);
-          if (turn?.id === t.id) turn.read = addRead(turn.read, read);
-        }
+        const steered = await steerIn(t, said, {
+          stream: chat,
+          from: said.from,
+          to: said.through,
+        });
         emit({
           kind: "notice",
           turn: { ...t },
@@ -1310,6 +1359,76 @@ export function createRun(options: RunOptions): Run {
       streams: items.map((i) => i.stream),
       steered,
     });
+  }
+
+  /** Steer the chat's texts in and mark them read; false when the runtime did not take them. */
+  async function steerIn(
+    t: Turn,
+    said: { text: string; images: RunImage[] },
+    read: ReadSpan,
+  ): Promise<boolean> {
+    const id = `steer-${++steered}`;
+    let settle = () => {};
+    const s = {
+      turn: t,
+      read,
+      seen: false,
+      dropped: false,
+      settled: new Promise<void>((r) => {
+        settle = r;
+      }),
+    };
+    steers.set(id, s);
+    try {
+      const took = await driver
+        .steer(said.text, said.images, id)
+        .catch(() => false);
+      if (!took || s.dropped) {
+        steers.delete(id);
+        return false;
+      }
+      await inbox.seen(reader, read.stream, read.to);
+      s.seen = true;
+      if (turn?.id === t.id) turn.read = addRead(turn.read, [read]);
+      return true;
+    } finally {
+      settle();
+    }
+  }
+
+  /** A turn begins: a steer can still be reported lost for the one before it, not for older ones. */
+  function keepSteersOf(id: string | null) {
+    for (const [k, s] of steers) if (s.turn.id !== id) steers.delete(k);
+  }
+
+  /** The model never got a steer the runtime took: its entries are unread again. */
+  function lost(id: string) {
+    const s = steers.get(id);
+    if (!s || s.dropped) return;
+    s.dropped = true;
+    undoing = undoing
+      .then(async () => {
+        await s.settled;
+        steers.delete(id);
+        if (!s.seen) return;
+        await inbox.unseen(reader, s.read.stream, s.read.from);
+        const t = s.turn;
+        if (turn === t || ending === t) {
+          let read = given?.length ? addRead(given, []) : undefined;
+          for (const o of steers.values())
+            if (o.turn === t && o.seen && !o.dropped)
+              read = addRead(read, [o.read]);
+          if (read) t.read = read;
+          else delete t.read;
+        }
+        emit({
+          kind: "steer_dropped",
+          turn: { ...t },
+          read: [{ ...s.read }],
+        });
+        if (!turn) pump();
+      })
+      .catch(report);
   }
 
   function startBackground() {
@@ -1360,9 +1479,54 @@ export function createRun(options: RunOptions): Run {
     if (late) {
       await driver.close().catch(report);
       unasked(null, asked.keys());
+      loseTasks();
     }
     if (bg === job) bg = null;
     ended(`idle:${job.name}`);
+  }
+
+  /** Background work ended: a turn is owed for it. */
+  function endTask(end: TaskEnd) {
+    delete tasks[end.taskId];
+    stopping.delete(end.taskId);
+    ended(`task:${end.taskId}`);
+    owed = {
+      since: owed?.since ?? now(),
+      ended: [...(owed?.ended ?? []), end],
+    };
+    emit({ kind: "task", state: "ended", ...end });
+    void save().catch(report);
+    if (!turn) pump();
+  }
+
+  /** The runtime's process or session is gone, and its background work with it. */
+  function loseTasks() {
+    for (const taskId of Object.keys(tasks))
+      endTask({ taskId, status: "lost" });
+  }
+
+  function stopTask(taskId: string, how: CancelOptions) {
+    stopping.add(taskId);
+    emit({
+      kind: "task",
+      state: "cancelled",
+      taskId,
+      ...(how.by === undefined ? {} : { by: how.by }),
+      ...(how.reason === undefined ? {} : { reason: how.reason }),
+    });
+    void (async () => {
+      let why = "it did not agree to";
+      try {
+        if (await driver.stopTask?.(taskId)) return;
+      } catch (e) {
+        why = e instanceof Error ? e.message : String(e);
+      }
+      const task = tasks[taskId];
+      if (closed || !task || !stopping.delete(taskId)) return;
+      report(`the runtime did not stop ${taskId}: ${why}`);
+      const { startedAt: _, ...what } = task;
+      emit({ kind: "task", state: "started", taskId, ...what });
+    })();
   }
 
   function onDriver(e: DriverEvent) {
@@ -1375,6 +1539,9 @@ export function createRun(options: RunOptions): Run {
         return;
       case "runtime_turn":
         adopt();
+        return;
+      case "steer_dropped":
+        lost(e.id);
         return;
       case "task_started": {
         const had = tasks[e.taskId];
@@ -1389,20 +1556,11 @@ export function createRun(options: RunOptions): Run {
       case "task_ended": {
         // Only background work this run saw start (a foreground task ends inside its turn).
         if (!tasks[e.taskId]) return;
-        delete tasks[e.taskId];
-        ended(`task:${e.taskId}`);
-        const end: TaskEnd = {
+        endTask({
           taskId: e.taskId,
           status: e.status,
           ...(e.summary ? { summary: e.summary } : {}),
-        };
-        owed = {
-          since: owed?.since ?? now(),
-          ended: [...(owed?.ended ?? []), end],
-        };
-        emit({ kind: "task", state: "ended", ...end });
-        void save().catch(report);
-        if (!turn) pump();
+        });
         return;
       }
       case "usage": {
@@ -1456,6 +1614,7 @@ export function createRun(options: RunOptions): Run {
         return;
       case "turn_ended":
       case "exited":
+        if (e.kind === "exited") loseTasks();
         if (!turn) {
           unasked(null, asked.keys());
           if (e.kind === "exited") void driver.close().catch(report);
@@ -1609,7 +1768,15 @@ export function createRun(options: RunOptions): Run {
             : null,
         held,
         approvals: [...asked].map(([requestId, a]) => ({ requestId, ...a })),
-        tasks: Object.entries(tasks).map(([taskId, t]) => ({ taskId, ...t })),
+        tasks: Object.entries(tasks).map(([taskId, t]) => ({
+          taskId,
+          ...t,
+          ...(stopping.has(taskId)
+            ? { stopping: true as const }
+            : driver.stopTask
+              ? { cancellable: true as const }
+              : {}),
+        })),
         background: bg
           ? {
               name: bg.name,
@@ -1631,10 +1798,17 @@ export function createRun(options: RunOptions): Run {
       if (closed) return "not_found";
       const late = (key: string) =>
         over.has(key) ? "already_over" : "not_found";
-      if ("taskId" in work)
-        return Object.hasOwn(tasks, work.taskId)
-          ? "not_cancellable"
-          : late(`task:${work.taskId}`);
+      if ("taskId" in work) {
+        const { taskId } = work;
+        if (!Object.hasOwn(tasks, taskId)) return late(`task:${taskId}`);
+        if (stopping.has(taskId)) return "already_over";
+        if (!driver.stopTask) return "not_cancellable";
+        stopTask(taskId, {
+          ...(by === undefined ? {} : { by }),
+          ...(reason === undefined ? {} : { reason }),
+        });
+        return "cancelled";
+      }
       const job = bg;
       if (
         !job ||

@@ -940,8 +940,9 @@ export interface Agent {
   /** What it is doing now, the agents it spawned included. Closed: nothing. */
   activity(): Activity;
   /**
-   * Cancel work `activity()` lists: an item of `work` or `background`, as it
-   * is listed. One of `tasks` is the runtime's and cannot be. `by`: who does
+   * Cancel work `activity()` lists: an item of `work`, `background` or
+   * `tasks`, as it is listed. One of `tasks` is the runtime's: it is asked to
+   * stop it, where its driver can. `by`: who does
    * (a person, or the host itself). It is their act, not the agent's: no tool
    * policy sees it. Resolves once the cancel is recorded; the item is listed
    * as `stopping` until the work has stopped. Rejects when it could not be

@@ -94,7 +94,7 @@ Every value a package uses when an option is not given, by package. Each package
 | `coldIdleMs` | `60 * 60_000` | Idle this long with a large context: recycle instead of recomputing the cache. |
 | `coldIdleShortCacheMs` | `12 * 60_000` | The same, when the runtime reports a five-minute cache. |
 | `coldShare` | `0.5` | "Large": context tokens at least this share of the window. |
-| `compactShare` | `0.6` | Ask for a compaction at an idle point past this share of the window. |
+| `compactShare` | `0.6` | At an idle point past this share of the window, ask for a compaction, or recycle where the runtime cannot compact. |
 | `retryMs` | `6 * 60 * 60_000` | After a recycle failed, hold further recycles back this long. |
 
 ### `rates`: Token estimates (`TokenRates`, `ContextOptions.rates`).
@@ -625,6 +625,12 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `serverName` | `"agent"` | The MCP server's name in sessions (runtimes prefix tools with it). |
 
+### `driver`: `oarDriver` (`OarDriverOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `steerGraceMs` | `1_000` | After a turn that ended without a steer it was sent, how long the runtime has to begin a turn of its own for it before it counts as lost. |
+
 ### `surface`: `surfaceFromOar` (`SurfaceFromOarInput`), and `prefer` of `oarHost` and `oarAdapter`.
 
 | Key | Default | What |
@@ -650,7 +656,7 @@ Every value a package uses when an option is not given, by package. Each package
 
 | Key | Default | What |
 | --- | --- | --- |
-| `onError` | `(error: unknown): void => console.error(error)` | Where a failure to save a transcript goes (the run goes on). |
+| `onError` | `(error: unknown): void => console.error(error)` | Where a failure to save a transcript, or a repair of one, goes (the run goes on). |
 
 ## @rien7/agent/run: `runDefaults`
 

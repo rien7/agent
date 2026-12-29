@@ -67,7 +67,7 @@ export function driverContract(
         await f.driver.bind();
         await f.send("wait");
         await f.driver.bind();
-        const steered = await f.driver.steer("more");
+        const steered = await f.driver.steer("more", undefined, "s1");
         if (typeof steered !== "boolean")
           throw new Error("steer must answer a boolean");
         await f.driver.abort();
@@ -80,6 +80,24 @@ export function driverContract(
           throw new Error(`expected aborted, got ${JSON.stringify(end)}`);
       } finally {
         off();
+        await f.stop?.();
+      }
+    },
+  );
+
+  register(
+    "a driver that can stop tasks answers a boolean, for one that is not there too",
+    async () => {
+      const f = await make();
+      try {
+        await f.driver.bind();
+        await f.send("wait");
+        await f.driver.bind();
+        const stopped = await f.driver.stopTask?.("no-such-task");
+        if (f.driver.stopTask && typeof stopped !== "boolean")
+          throw new Error("stopTask must answer a boolean");
+        await f.driver.abort();
+      } finally {
         await f.stop?.();
       }
     },

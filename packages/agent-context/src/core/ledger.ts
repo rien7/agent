@@ -60,6 +60,8 @@ export type RecycleReason =
   | "turn_total"
   | "compactions"
   | "cold"
+  /** The context nears the window and the runtime cannot compact it. */
+  | "window"
   /** The host restarted and cannot resume the session. */
   | "restart"
   /** The host changed what the session runs on (model, runtime). */

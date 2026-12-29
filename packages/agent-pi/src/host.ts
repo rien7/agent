@@ -7,12 +7,16 @@
  * held while its `Agent` lives here, and one recorded in the store can be
  * resumed after a restart. With the default in-memory store a restart
  * loses them and the engine opens a new session instead. A session another
- * one replaced is forgotten when it is closed.
+ * one replaced is forgotten when it is closed. A transcript cut off between
+ * a tool call and its result is repaired as the session resumes
+ * (`repairTranscript`), and `onError` is told.
  *
  * The opening replaces the system prompt (pi has none of its own). A new
  * opening on resume is appended as a system message, which pi applies at
  * once, so the earlier transcript (and the provider's cache of it) stays.
- * pi has no compaction: the engine recycles a session that grows too big.
+ * pi has no compaction: at an idle point the engine recycles a session whose
+ * context nears the window (`window`), or that the provider refused as too
+ * large (`input_too_large`), which counts as a full window.
  *
  * Each session keeps the events since its last send, so a driver that
  * binds after a turn has ended still sees it end.
@@ -28,12 +32,13 @@ import {
   type StreamFn,
   type ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
-import type {
-  AssistantMessage,
-  ImageContent,
-  Model,
-  TextContent,
-  Usage,
+import {
+  type AssistantMessage,
+  type ImageContent,
+  isContextOverflow,
+  type Model,
+  type TextContent,
+  type Usage,
 } from "@earendil-works/pi-ai";
 import type { ContextHost, OpenRequest } from "@rien7/agent-context";
 import type {
@@ -44,6 +49,7 @@ import type {
 } from "@rien7/agent-context/core";
 import type { DriverEvent, Tokens } from "@rien7/agent-run";
 import { piDefaults } from "./defaults.ts";
+import { repairTranscript } from "./transcript.ts";
 
 /** What a session runs on: the model and how pi reaches it. */
 export interface PiSessionOptions {
@@ -71,7 +77,7 @@ export interface PiHostOptions {
   tools(conversation: string): AgentTool[];
   store?: PiStore;
   now?: () => number;
-  /** A transcript that could not be saved (the run goes on). Default: piDefaults.host.onError. */
+  /** A transcript that could not be saved, or that was repaired as its session resumed (the run goes on). Default: piDefaults.host.onError. */
   onError?: (error: unknown) => void;
 }
 
@@ -167,7 +173,7 @@ export function openingIn(messages: readonly AgentMessage[]): string | null {
   return null;
 }
 
-/** How a pi run ended, from its last answer. */
+/** How a pi run ended, from its last answer. A request the provider refused as larger than the context window fails as `input_too_large`. */
 export function endOf(messages: readonly AgentMessage[]): DriverEvent {
   const last = [...messages].reverse().find(isAssistant);
   if (last?.stopReason === "aborted")
@@ -176,6 +182,7 @@ export function endOf(messages: readonly AgentMessage[]): DriverEvent {
     return {
       kind: "turn_ended",
       outcome: "failed",
+      ...(isContextOverflow(last) ? { failure: "input_too_large" } : {}),
       ...(last.errorMessage ? { reason: last.errorMessage } : {}),
     };
   return { kind: "turn_ended", outcome: "completed" };
@@ -299,9 +306,19 @@ export function piHost(input: PiHostOptions): ContextHost & {
   async function start(
     request: OpenRequest,
     id: string,
-    messages: AgentMessage[],
+    recorded: AgentMessage[],
   ): Promise<void> {
     const o = input.options(request.conversation);
+    const { messages, answered, dropped } = repairTranscript(recorded);
+    if (answered.length > 0 || dropped.length > 0) {
+      const names = (xs: typeof answered) =>
+        xs.map((x) => `${x.tool} (${x.callId})`).join(", ") || "none";
+      onError(
+        new Error(
+          `the transcript of session ${id} was repaired: calls without a result: ${names(answered)}; results without a call: ${names(dropped)}`,
+        ),
+      );
+    }
     const text =
       request.opening.kind === "option"
         ? request.opening.text
@@ -358,7 +375,20 @@ export function piHost(input: PiHostOptions): ContextHost & {
         if (isAssistant(e.message)) {
           const used = tokensOf(e.message.usage);
           s.usage = s.usage ? add(s.usage, used) : used;
-          s.tokens = used.input + used.output;
+          // A call that failed says nothing of the context's size: it mostly reports no usage.
+          const size = used.input + used.output;
+          if (
+            size > 0 &&
+            e.message.stopReason !== "error" &&
+            e.message.stopReason !== "aborted"
+          )
+            s.tokens = size;
+          // Refused as too large: whatever was counted last, the window is full.
+          else if (isContextOverflow(e.message))
+            s.tokens = Math.max(
+              s.tokens ?? 0,
+              agent.state.model.contextWindow || 0,
+            );
           emit(modelCall(e.message, callStart, now()));
           callStart = null;
           emit({ kind: "usage", tokens: s.usage, session: id });
