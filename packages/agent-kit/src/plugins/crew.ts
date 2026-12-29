@@ -219,6 +219,7 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
         ...(options.worker?.member ? { worker: options.worker.member } : {}),
         ...(options.prefix ? { prefix: options.prefix } : {}),
         ...(options.text ? { text: options.text } : {}),
+        ...(ctx.mounts ? { mountName: ctx.mounts.name } : {}),
         ...(options.quote ? { quote: options.quote } : {}),
         ...(options.choose ? { choose: options.choose } : {}),
         ...(Object.keys(profiles).length
@@ -273,7 +274,11 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
             ],
             meta: {
               ...profile?.meta,
-              task: { id: task.id, title: task.title },
+              task: {
+                id: task.id,
+                title: task.title,
+                ...(task.mount === undefined ? {} : { mount: task.mount }),
+              },
               ...(task.profile === undefined ? {} : { profile: task.profile }),
             },
             ...mergeCapabilities(
@@ -360,6 +365,7 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
             status: t.status,
             stream: t.id,
             ...(t.origin === undefined ? {} : { origin: t.origin }),
+            ...(t.mount === undefined ? {} : { mount: t.mount }),
             agent: t.worker,
             ...(Number.isNaN(startedAt) ? {} : { startedAt }),
           },
@@ -370,6 +376,8 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
       c.on((e) => {
         if (e.kind === "task") tell(e.task);
       });
+      const names = crewToolNames(options.prefix);
+      const lead = c.leadTools();
       const wakes = taskClassify(() => "never", options.wakeOn);
       const wakeOn = new Set<unknown>(
         options.wakeOn ?? runDefaults.taskClassify.on,
@@ -395,17 +403,22 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
               ],
             }),
         sources: [c.leadSource()],
-        tools: [
-          {
-            tools: c.leadTools(),
-            scope: (t) => ({
-              reader: t.agent,
-              turn: t.turn,
-              ...(t.stream === undefined ? {} : { stream: t.stream }),
-              ...(t.read ? { read: t.read } : {}),
-            }),
-          },
-        ],
+        // Used by mount point, a task is filed under one, and stays the lead's to steer whatever is open.
+        tools: (["label", "none"] as const).map((as) => ({
+          tools: lead.filter(
+            (t) =>
+              (t.name === names.start || t.name === names.list) ===
+              (as === "label"),
+          ),
+          mounts: { as },
+          scope: (t: TurnScope) => ({
+            reader: t.agent,
+            turn: t.turn,
+            ...(t.stream === undefined ? {} : { stream: t.stream }),
+            ...(t.read ? { read: t.read } : {}),
+            ...(t.mount === undefined ? {} : { mount: t.mount }),
+          }),
+        })),
         observe: {
           inbox: (e) => {
             if (e.kind === "seen") {

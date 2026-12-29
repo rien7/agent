@@ -34,12 +34,15 @@ import {
   type ToolResult,
 } from "@rien7/agent-tools";
 import { kitDefaults } from "./defaults.ts";
+import { keySegment } from "./keys.ts";
 import { dictOf, isObject, isString } from "./shape.ts";
 import { checkKv } from "./stores.ts";
 import type { KeyValue, TurnScope } from "./types.ts";
 
 export interface Receipt {
   tool: string;
+  /** The mount point it was for (`TurnScope.mount`). */
+  mount?: string;
   /** The masked input, one line. */
   input: string;
   /** `unknown`: started and never finished (a restart, a timeout); `told`: the model was told so. */
@@ -60,6 +63,7 @@ const isReceipt = (v: unknown): v is Receipt =>
   isObject(v) &&
   [v.tool, v.input, v.at, v.by].every(isString) &&
   ["started", "done", "unknown", "told"].includes(v.state as string) &&
+  (v.mount === undefined || isString(v.mount)) &&
   (v.result === undefined ||
     (isObject(v.result) && typeof v.result.ok === "boolean"));
 
@@ -123,6 +127,8 @@ export function createReceipts(
     agent: string;
     now?: () => Date;
     instance?: string;
+    /** What the model calls a mount point. Default: its id. */
+    mountName?: (id: string) => string;
     /** Default: kitDefaults.receipts.resultChars. */
     resultChars?: number;
     /**
@@ -188,7 +194,12 @@ export function createReceipts(
       const own = tool.callKey
         ? tool.callKey(input, ctx.scope)
         : hash(stable(input));
-      const id = `${tool.name}|${own}`;
+      const { mount } = turn;
+      // The same call for two mount points is two.
+      const id =
+        mount === undefined
+          ? `${tool.name}|${own}`
+          : `${tool.name}@${keySegment(mount)}|${own}`;
       const key = `${options.agent}:${turn.turn}:${id}`;
       const run = () => tool.run(input, { ...ctx, call: { ...ctx.call, key } });
       type Seen = { go: true } | { go: false; result: ToolResult };
@@ -198,6 +209,7 @@ export function createReceipts(
         const start = (): Seen => {
           calls[id] = {
             tool: tool.name,
+            ...(mount === undefined ? {} : { mount }),
             input: summary(redact(tool.input, input), 120),
             state: "started",
             at,
@@ -275,10 +287,14 @@ export function createReceipts(
           const t = turn()?.turn ?? scope.opening.resend;
           const r = asReceipts(await kv.get(KEY));
           if (!t || !r || r.turn !== t) return [];
+          const called = (c: Receipt) =>
+            c.mount === undefined
+              ? c.tool
+              : `${c.tool} (${options.mountName?.(c.mount) ?? c.mount})`;
           const lines = Object.values(r.calls).map((c) =>
             c.state === "done"
-              ? `✓ ${c.tool} ${c.input} → ${summary(c.result ? resultText(c.result) : "", 160)}`
-              : `? ${c.tool} ${c.input} → started at ${c.at}, outcome never recorded: it may have taken effect`,
+              ? `✓ ${called(c)} ${c.input} → ${summary(c.result ? resultText(c.result) : "", 160)}`
+              : `? ${called(c)} ${c.input} → started at ${c.at}, outcome never recorded: it may have taken effect`,
           );
           if (lines.length === 0) return [];
           return [

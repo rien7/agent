@@ -16,17 +16,24 @@ export interface PromptServer {
   /** Before each prompt's name, as before its tools'. */
   prefix: string;
   prompts: readonly McpPrompt[];
+  /** The first argument is one word of a line, also where it is the only one. */
+  leads?: true;
+  /** These are of one mount point alone, and named by its id. `called`: what a person is told of it. */
+  mount?: { id: string; called: string };
   get(
     name: string,
     args: Record<string, string>,
   ): Promise<readonly { role: string; content: McpContent }[]>;
-  refOf?(uri: string): string | undefined;
+  /** The reference a resource in it can be read by; `args`: those it was asked with. */
+  refOf?(uri: string, args: Record<string, string>): string | undefined;
 }
 
 /** The arguments a prompt declares, out of what a person gave: a line is its words in order, and the last argument has the rest of them. */
 export function promptArgs(
   p: McpPrompt,
   given: SkillArgs | undefined,
+  /** The first is one word, whatever follows. */
+  leads = false,
 ): Record<string, string> {
   const names = (p.arguments ?? []).map((a) => a.name);
   let values: (string | undefined)[];
@@ -34,7 +41,7 @@ export function promptArgs(
     const words = argWords(given);
     const last = names.length - 1;
     values = names.map((_, i) =>
-      i < last ? words[i] : words.slice(i).join(" "),
+      i < last || (leads && i === 0) ? words[i] : words.slice(i).join(" "),
     );
   } else
     values = names.map((n) =>
@@ -52,17 +59,26 @@ export function promptArgs(
   );
 }
 
-const metaOf = (name: string, p: McpPrompt): SkillMeta => ({
-  name,
-  description:
-    oneLine(p.description || p.title || p.name).slice(
-      0,
-      skillLimits.description,
-    ) || name,
-  invocation: "user",
-  ...(p.arguments?.length ? { arguments: p.arguments } : {}),
-  hash: hashKey(JSON.stringify(p)),
-});
+const metaOf = (
+  name: string,
+  p: McpPrompt,
+  mount: PromptServer["mount"],
+): SkillMeta => {
+  const of = mount ? ` (${oneLine(mount.called)})` : "";
+  return {
+    name,
+    description: `${
+      oneLine(p.description || p.title || p.name).slice(
+        0,
+        Math.max(0, skillLimits.description - of.length),
+      ) || name
+    }${of}`,
+    ...(mount ? { mount: mount.id } : {}),
+    invocation: "user",
+    ...(p.arguments?.length ? { arguments: p.arguments } : {}),
+    hash: hashKey(JSON.stringify(mount ? [p, mount] : p)),
+  };
+};
 
 export function promptSkills(
   /** As they are now. */
@@ -73,22 +89,24 @@ export function promptSkills(
     for (const server of servers())
       for (const prompt of server.prompts) {
         const own = prompt.name.replace(/[^A-Za-z0-9_-]/g, "_");
-        const name = `${server.prefix}-${own}`;
+        const name = `${server.prefix}-${own}${server.mount ? `@${server.mount.id}` : ""}`;
         if (!out.has(name)) out.set(name, { server, prompt });
       }
     return out;
   };
   return {
     live: true,
-    list: async () => [...all()].map(([name, x]) => metaOf(name, x.prompt)),
+    list: async () =>
+      [...all()].map(([name, x]) => metaOf(name, x.prompt, x.server.mount)),
     async read(name, args) {
       const hit = all().get(name);
       if (!hit) return null;
       const { server, prompt } = hit;
-      const messages = await server.get(prompt.name, promptArgs(prompt, args));
+      const given = promptArgs(prompt, args, server.leads);
+      const messages = await server.get(prompt.name, given);
       return {
-        ...metaOf(name, prompt),
-        body: promptText(messages, server.refOf),
+        ...metaOf(name, prompt, server.mount),
+        body: promptText(messages, (uri) => server.refOf?.(uri, given)),
       };
     },
   };

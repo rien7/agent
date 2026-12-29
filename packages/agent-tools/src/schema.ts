@@ -270,6 +270,73 @@ export const s = {
   unknown,
 };
 
+/** A field added to an object schema that is not its own (`withField`). Read at every use, so it may change. */
+export interface AddedField {
+  name: string;
+  /** How it is printed; undefined: it is not, now. */
+  json(): JsonSchema | undefined;
+  /** Whether it is printed as required. What is refused is `check`'s to say. */
+  required(): boolean;
+  /** Of what was given, also `undefined` for nothing; a value of `undefined` leaves the field out. */
+  check(value: unknown): Checked<unknown>;
+}
+
+/**
+ * An object schema with one more field, printed first. The schema itself
+ * never sees it: it checks the rest, so it may refuse unknown fields. It
+ * must not have a field of that name.
+ */
+export function withField<T>(
+  input: ObjectSchema<T>,
+  field: AddedField,
+): ObjectSchema<T> {
+  const { name } = field;
+  const base = make<T>({
+    json: () => {
+      const own = input.json();
+      const json = field.json();
+      if (!json) return own;
+      const required = [
+        ...(field.required() ? [name] : []),
+        ...((own.required as readonly string[] | undefined) ?? []),
+      ];
+      return {
+        ...own,
+        properties: { [name]: json, ...(own.properties as object | undefined) },
+        ...(required.length ? { required } : {}),
+      };
+    },
+    check: (v, p) => {
+      if (v === null || typeof v !== "object" || Array.isArray(v))
+        return input.check(v, p);
+      const { [name]: given, ...rest } = v as Record<string, unknown>;
+      const mine = field.check(given);
+      const others = input.check(rest, p);
+      if (mine.ok && others.ok)
+        return {
+          ok: true,
+          value: (mine.value === undefined
+            ? others.value
+            : { [name]: mine.value, ...others.value }) as T,
+        };
+      return {
+        ok: false,
+        issues: [
+          ...(mine.ok
+            ? []
+            : mine.issues.map((i) => ({
+                ...i,
+                path: at(p, i.path ? `${name}.${i.path}` : name),
+              }))),
+          ...(others.ok ? [] : others.issues),
+        ],
+      };
+    },
+    secrets: () => input.secrets(),
+  });
+  return { ...base, shape: input.shape };
+}
+
 /** The parts of Standard Schema (+ Standard JSON Schema) this package reads. */
 export interface StandardSchemaLike<T> {
   readonly "~standard": {

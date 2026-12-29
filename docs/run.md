@@ -106,6 +106,7 @@ Entries not addressed to the agent (outside events, a group's other talk) can be
 - **Its lead is an agent, and not optional to answer.** What waits on a worker wakes it as a person's message would (`workerClassify`), and it is not told that a reply is optional (`workerText`).
 - **One level.** Workers do not start workers: only the lead has the task tools.
 - **Origin.** `task_start` records the stream the lead started the task from (`Task.origin`, in the brief's data). People are asked there on the worker's behalf: its approvals, and its questions.
+- **Filed under.** `Task.mount` is an id of the host's that a task was started under: the lead's scope has it (`LeadScope.mount`), or `create({ mount })`. It is in the brief's data, so it lasts as long as the task's record. The lead's list shows it (`mountName` words it) and is of one where the scope of the call has one. The crew does nothing else with it.
 - **Reports** (`task_report`):
 
   | Report | Entry | Wakes the lead |

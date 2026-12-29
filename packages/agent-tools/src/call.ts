@@ -132,6 +132,8 @@ export async function invoke<S>(
   /** The policy that denied or held it. */
   let by: string | undefined;
   const maxChars = tool.maxChars ?? DEFAULT_MAX_CHARS;
+  /** The call's own, once its input is checked. */
+  let scope = o.scope;
   const result = await run();
   const text = resultText(result);
   const final =
@@ -151,7 +153,7 @@ export async function invoke<S>(
   };
   for (const p of o.policies ?? []) {
     try {
-      await p.after?.(call, tool, o.scope, final);
+      await p.after?.(call, tool, scope, final);
     } catch {
       // A failing observer does not change the outcome.
     }
@@ -159,7 +161,7 @@ export async function invoke<S>(
   if (o.onEvent) {
     let facts: Facts | undefined;
     try {
-      facts = tool.observe?.(masked, final);
+      facts = tool.observe?.(masked, final, scope);
     } catch {
       // A failing observe gives no facts.
     }
@@ -205,6 +207,14 @@ export async function invoke<S>(
       ...(o.parent ? { parent: o.parent } : {}),
       input: checked.value,
     };
+    if (tool.scopeFor)
+      try {
+        scope = tool.scopeFor(checked.value, scope) as S;
+      } catch (e) {
+        return e instanceof ToolFailure
+          ? { ok: false, error: e.error }
+          : fail("internal", message(e));
+      }
 
     const timeout = new AbortController();
     const signal = o.signal
@@ -215,7 +225,7 @@ export async function invoke<S>(
     for (const p of tool.dispatches ? [] : (o.policies ?? [])) {
       let v: Awaited<ReturnType<NonNullable<ToolPolicy<S>["before"]>>>;
       try {
-        v = p.before ? await p.before(call, tool, o.scope) : { allow: true };
+        v = p.before ? await p.before(call, tool, scope) : { allow: true };
       } catch (e) {
         return fail("internal", `policy ${p.id} failed: ${message(e)}`);
       }
@@ -234,7 +244,7 @@ export async function invoke<S>(
           call,
           raw,
           tool,
-          scope: o.scope,
+          scope,
           reason: hold.reason,
           ...(hold.details === undefined ? {} : { details: hold.details }),
           ...(hold.everyTime ? { everyTime: true as const } : {}),
@@ -267,13 +277,14 @@ export async function invoke<S>(
     };
     const ctx: ToolContext<S> = {
       call: { id, tool: tool.name, ...(o.parent ? { parent: o.parent } : {}) },
-      scope: o.scope,
+      scope,
       signal,
       pause,
       invoke: async (inner, input) =>
         (
           await invoke(inner, input, {
             ...o,
+            scope,
             signal,
             pause,
             parent: id,

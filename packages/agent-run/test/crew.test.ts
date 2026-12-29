@@ -108,6 +108,7 @@ function rig(
     /** The workers' run store (one worker). */
     store?: RunStore;
     quote?: { max?: number; maxChars?: number };
+    mountName?: (mount: string) => string;
     /** Awaited before a worker starts. */
     starting?: () => Promise<void> | undefined;
     /** Awaited around a worker's own stop and close. */
@@ -124,6 +125,7 @@ function rig(
     lead: "lead",
     ...(opts.max ? { max: opts.max } : {}),
     ...(opts.quote ? { quote: opts.quote } : {}),
+    ...(opts.mountName ? { mountName: opts.mountName } : {}),
     start: async (request) => {
       let run: Run | null = null;
       const w: Worker = {
@@ -1435,5 +1437,51 @@ describe("someone else tells a worker something (send with `by`)", () => {
     expect(
       taskClassify(never, ["answered"])(item({ ...told, answers: ["q"] })),
     ).toBe("person");
+  });
+});
+
+describe("what a task is filed under", () => {
+  test("it is kept in the task's record, shown in the list, and a list can be of one", async () => {
+    const r = rig({ mountName: (m) => (m === "m1" ? "north" : m) });
+    await r.inbox.saveStream(CHAT);
+    await r.crew.start();
+    const events: (string | undefined)[] = [];
+    r.crew.on((e) => {
+      if (e.kind === "task") events.push(e.task.mount);
+    });
+    const as = (tool: InboxTool | undefined, args: object, mount?: string) =>
+      invoke(tool as InboxTool, args, {
+        scope: { reader: "lead", ...(mount ? { mount } : {}) } as {
+          reader: string;
+        },
+      });
+    const a = await as(r.tools.start, { title: "a", brief: "do a" }, "m1");
+    expect(a.result).toMatchObject({ value: { mount: "m1" } });
+    const b = await r.crew.create({ title: "b", brief: "do b", mount: "m2" });
+    const c = await r.crew.create({ title: "c", brief: "do c" });
+    expect(b.mount).toBe("m2");
+    expect(c.mount).toBeUndefined();
+    expect(events).toContain("m1");
+    expect(events).toContain("m2");
+
+    const all = await as(r.tools.list, {});
+    expect(all.text).toMatch(/\] \(north\) a/);
+    expect(all.text).toMatch(/\] \(m2\) b/);
+    expect(all.text).toMatch(/\] c/);
+    const one = await as(r.tools.list, {}, "m2");
+    expect(one.result).toMatchObject({ value: [{ title: "b" }] });
+
+    // A crew that starts on the same inbox reads it.
+    const again = rig({ inbox: r.inbox });
+    expect(
+      (await again.crew.list({ all: true })).map((t) => [t.title, t.mount]),
+    ).toEqual(
+      expect.arrayContaining([
+        ["a", "m1"],
+        ["b", "m2"],
+        ["c", undefined],
+      ]),
+    );
+    await r.crew.close();
   });
 });

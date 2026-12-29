@@ -1056,3 +1056,46 @@ describe("workers' approvals go to people", () => {
     r.approvals.close();
   });
 });
+
+test("a call without an input, made in one for a mount point, is asked about", async () => {
+  const inbox = createInbox({ store: createMemoryStore() });
+  await inbox.saveStream({
+    id: "chat",
+    kind: "chat",
+    members: [
+      { id: "p", kind: "person" },
+      { id: "a", kind: "agent" },
+    ],
+    bindings: [],
+  });
+  const approvals = inboxApprove({ inbox });
+  const child = (input: unknown, mount: string, mountParam?: string) =>
+    approvals.approve({
+      kind: "tool" as const,
+      agent: "a",
+      turn: {
+        agent: "a",
+        conversation: "agent:a",
+        turn: "t",
+        stream: "chat",
+        mount,
+      },
+      tool: defineTool({
+        name: "child",
+        description: "Takes nothing.",
+        input: s.object({}),
+        effect: "write",
+        run: () => ok(null),
+      }) as never,
+      call: { id: "c", tool: "child", input } as never,
+      ...(mountParam ? { mountParam } : {}),
+      reason: "it writes",
+      signal: new AbortController().signal,
+    });
+  for (const input of [undefined, null, "x", ["x"]])
+    for (const param of [undefined, "mount"])
+      expect(await child(input, "1", param)).toMatchObject({
+        pending: expect.any(String),
+      });
+  approvals.close();
+});

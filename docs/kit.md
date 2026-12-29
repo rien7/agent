@@ -18,7 +18,7 @@ An agent is **a member of inbox streams with one run**. It is woken by entries, 
 
 The kit owns the call path; `@rien7/agent/tools` owns the call (see "The boundary with the kit" in `tools.md`). Every kit tool, whoever calls it, goes through `invoke` with:
 
-1. the scope: `TurnScope { agent, conversation, turn, stream?, read? }` from the run (`read`: the entries the turn was given, per stream), then the set's own scope derived from it (null between turns or when a set refuses: `denied`);
+1. the scope: `TurnScope { agent, conversation, turn, stream?, read?, mount? }` from the run (`read`: the entries the turn was given, per stream; `mount`: what this call is for, see "Mount points"), then the set's own scope derived from it (null between turns or when a set refuses: `denied`);
 2. tool policies, in order: the kit's own hold on calls that widen what the agent may do (see "Widening needs a person"), the host's (`calls.policies`), the participant's (`toolPolicies`, a profile's for workers), the plugins' (`toolPolicies`). All of them see `TurnScope`;
 3. a hold goes to `approve({ kind: "tool", … })`; without `approve` it fails `held`;
 4. events to `calls.onEvent(event, turn)` and plugins' `observe.tool`.
@@ -32,10 +32,40 @@ A `BoundTool` is `{ tool, call(input, { signal?, callId? }) }` with all of that 
 | Tools that change | a set's `tools` may be a function; the plugin calls `ctx.toolsChanged()`. Discoverable ones change at once; carried ones go to `setTools` (a runtime may only see them in its next session) |
 | Work longer than a call | `asyncTool(ctx, spec)`: a receipt at once; the result is written into the turn's stream by a `system` member and wakes the agent. Aborted at close, past `jobTimeoutMs` (30 min), or when someone cancels it (`agent.cancel`, see "Activity"). The work does not survive a restart; the record of it does, and the next start writes that it was interrupted |
 | Images in a result | `ok(value, text, [{ kind: "image", data, mediaType }])` |
-| Two plugins with the same names | `withPrefix(plugin, "gh_")`; a plugin's own `prefix` option is better when it has one (its texts name its tools) |
+| One plugin used at several places | `mounts` (see "Mount points") |
+| Two plugins with the same names | `withPrefix(plugin, "gh_")`; a plugin's own `prefix` option is better when it has one (its texts name its tools). Its tool policies go on seeing its tools by its own names, and another's of such a name as `other:<name>` |
 | Names | unique across the agent; a clash throws at assembly |
 
 **Outside the call path.** MCP servers handed to the runtime (`mcp`) and the runtime's own tools (`deny` disables them by name) are the runtime's: kit policies do not see their calls. The adapter must say it `carries` them, or assembly throws. The runtime's permission requests go to the same `approve` (`kind: "runtime"`), and so do its questions (`kind: "question"`). The adapter `describe`s what a request asks, or returns null when it serves the request itself, and it answers through `answer` / `answerQuestion`. A question may also come from an MCP server during a call (`form`: `plugins.md`, decision 14). A runtime or question request carries `answer(...)` and a `signal`, which aborts when the runtime (or the call) stops waiting. `pending` leaves a request open for later, including `agent.answer(requestId, decision)`. With an `approve`, oar sessions open with `approvals` and `userQuestions` set to `"host"`, unless the session options set them or the runtime refuses them.
+
+## Mount points
+
+A plugin may be used at several places of the host's: each with its own data, or its own server. `mounts` says which places there are, what is at each and which are open. The kit knows an id and a name, no more.
+
+```ts
+createAgent({
+  mounts: {
+    plugins: ["notes", "reminders"],   // used by mount point; "host": the host's own tools
+    points: () => [                    // read at every turn and every call
+      { id: "1", name: "north", open: true, plugins: ["notes", "reminders"] },
+      { id: "2", name: "south", open: false, plugins: ["notes"] },
+    ],
+    param: "place",                    // default kitDefaults.mounts.param; `about(param)` words its description
+  },
+});
+```
+
+- **One tool, one more parameter.** The model sees each tool once, with `place`: the names (`name`, else the id) of the open mount points that have the plugin. Where there is one, it may be left out. Where there are several, a call without it is `invalid_input` and lists them. The tool itself never sees the parameter.
+- **The parameter is always called that.** A tool that has a field of that name itself cannot be used by mount point. It is left out, its plugin has a part `tool:<name>` that is `failed` (`field_clash`), and the others go on. A tool of the host's own fails assembly instead, for no part would say it. Give `param` a name that no tool uses.
+- **Names are for the model and people; the kit goes by ids.** Mount points may be renamed, and one may get the name another had. A turn's receipts, a call that waits for an answer, that answer, reminders, tasks and references to resources all stay with the mount point they were of (`request.mountParam` is the field of a call's input that has the name).
+- **`TurnScope.mount` is the id the call is for.** The set's `scope(turn)` finds the data or the instance by it. The policies, `approve` (`request.turn.mount`), the calls it makes and the `ended` event (`facts.mount`) have it too, so a rule about one mount point is a policy on `scope.mount`. The input that people are asked about has the parameter, also where the model left it out.
+- **None open, not usable.** A discoverable tool is then not in its domain or the search, and a domain without tools is not listed. A tool that every session carries stays in its list, and a call is `denied` before anyone is asked. The same goes for a plugin in `mounts.plugins` that no mount point has. A plugin that is not in `mounts.plugins` is used as ever. A name in it that is no installed plugin's fails assembly. Two mount points with one id or name, or a `points` that throws, do not: every call fails and says why until they can be read, and an agent that starts so has none until then. Its turns go on, with the domains as they were last read.
+- **What the model is shown.** The domains are listed with the open mount points they can be used at (`agent.domains()`: `mounts`, by name); a list of the host's own (`calls.catalog.list`) is given the parameter's name as its second argument. A discoverable tool's schema lists the names as an enum, as they are when it is looked at. A carried tool's takes a string and is checked at the call, since a session's tools stay as they are.
+- **Which of a set's tools** (`ToolSet.mounts`): `as: "one"` (the default) for one mount point each call; `"label"` for tools that may name one and go on without; `"none"` for those it does not concern, such as a cancel by id. `has(tool, mount)` says that a tool is not at every mount point its plugin is at.
+- **Approvals stay the tool's.** A lasting grant covers the tool at every mount point: where one needs asking each time, hold it with `everyTime` in a policy. A call run on its answer runs for the mount point it was held for, whatever that is called by then and open or not; where there is no such mount point any more, it is not run.
+- **`agent.mountsChanged()`** takes what changed at once and waits for it: servers of new mount points are started, those nobody needs are closed after the calls in flight on them (which it does not wait for). Without it, a turn or a call that finds other mount points begins the same and does not wait. Call it when only a mount point's values changed: the kit cannot see that.
+- **Plugins** read them at `ctx.mounts` (`param`, `points()`, `name(id)`, `onChange(fn)`; absent when the plugin is not used by mount point). MCP servers: `plugins.md`, decision 17. `reminders` and `crew` keep the mount point with what they start: `Reminder.mount` and `Task.mount`, given where the call names one.
+- **What is not by mount point:** a crew's workers (their plugins are as without `mounts`; a worker's `meta.task.mount` says what its task is filed under), a plugin's skills, sources and hooks, and `context_resolve`, which reads what a reference names: a rule about one mount point's resources looks at the reference.
 
 ## Receipts
 
@@ -50,7 +80,7 @@ A turn resent after a restart may do its writes again: the model may not see wha
 
 - The same call is the same tool with the same input, or the tool's `callKey(input, scope)`. Reads, `idempotent` tools, dispatchers and `callKey: false` keep none (`inbox_read` reads on; `message_post` is already keyed by the inbox).
 - Only the current turn's are kept: the next turn's first write starts afresh. Telling the same work apart across turns is the tool's (its own key, its system's).
-- `ctx.call.key` is the call's key: `<agent>:<turn>:<tool>|<key>`, the same when it is done again. Pass it to a system that takes idempotency keys; that is what covers a crash in the middle of a call.
+- `ctx.call.key` is the call's key: `<agent>:<turn>:<tool>|<key>` (`<tool>@<mount>` for a mount point), the same when it is done again. Pass it to a system that takes idempotency keys; that is what covers a crash in the middle of a call.
 - When the turn has to go on in a new session, its opening lists what the turn already did (`✓` done, `?` may have happened).
 - A held call run on its answer has a receipt of its own, beside the held call and not among the turn's (see "Run on the answer"). It is kept whatever the tool says of receipts, and keeps a failure too.
 - **A turn that outgrew the context** goes on in a new session (`run.md`, `resendOverflow`) with its id, so its receipts hold there. The opening lists them with what they came to, beside the trace's list of all the turn's calls. What keeps a call from happening twice differs:
@@ -168,6 +198,7 @@ interface AgentPlugin { name: string; about?: PluginAbout; requires?: string[]; 
 | `background(name, task)` | idle-time work: the run gives way to a turn (`task(signal)` is aborted) |
 | `toolsChanged()` | read the tool sets again |
 | `bridges` | the agent's bridges; the kit runs their inbound side |
+| `trace(conversation)` | what the agent did: its own as it is now, with the running turn's calls so far; another's as it is stored; null: none |
 | `poke()` | decide again whether to wake: something `classify` reads changed |
 | `signal` | aborts at close |
 | `telemetry` | facts about its own work for the kit's telemetry: `point(type, attrs)`, `span(type, name, attrs)` (`point`, `end`), `blob(text)`, `content`. Types get the plugin's name as a prefix. A record goes into the running turn, else the running idle work, else stands alone. Without `KitOptions.telemetry` it does nothing |
@@ -216,7 +247,7 @@ Ours, each its own entry point (`@rien7/agent/kit/<name>`), so a host pulls in o
   | `prefix`, `text` | tool names; the reminder, resume, reopened, worker and quoted texts, and those of questions, answers and what others say (`CrewText`) |
   | `quote` | how much of what people said goes with a brief or an instruction as written (`run.md`, "People's words go as written") |
   | `run` | worker run options (`wake`, watchdog…); their `policies` come after the crew's report reminder (default transient retries; no answer reminder: a worker answers by reporting) |
-- `reminders({ store?, stream?, clock? })` adds `remind`, `reminder_list` and `reminder_cancel`. A due reminder is written into the stream the turn was about, as a `system` clock, which wakes the agent. Reminders are kept in the plugin's `kv` by default (or a `ReminderStore`), so they survive restarts when the host's `kv` does; overdue ones fire at start.
+- `reminders({ store?, stream?, clock? })` adds `remind`, `reminder_list` and `reminder_cancel`. A due reminder is written into the stream the turn was about, as a `system` clock, which wakes the agent. Reminders are kept in the plugin's `kv` by default (or a `ReminderStore`), so they survive restarts when the host's `kv` does; overdue ones fire at start. Used by mount point, `remind` takes one (or none), `reminder_list` lists all or one's, and the entry of a due one says which it is for: under its text (`text(reminder, mountName)` words it) and in its data (`mount`).
 - `asks({ prefix? })` adds `ask_person` (see "Approvals through the inbox").
 - `journal({ keep?, maxSteps?, flushMs? })` keeps the agent's recent turns (see "Journal"); read it through the value.
 - `screen({ judge, instructions, when?, threshold?, perHour?, perDay?, … })` puts streams where nothing waits on the agent to a judge before they cost a turn (`judgeScreen`, "Screening" in `run.md`). `when(item)` picks which of them (default all). Its budget counts in the plugin's kv, so a restart does not reset it.
@@ -521,13 +552,15 @@ const agent = await createAgent({
   id, inbox, runtime, conversation?, plugins?, chat?,
   instructions?, skills?, tools?, mcp?, deny?, sources?, resolvers?,  // capabilities, before the plugins'
   inboxTools?, inboxText?, answered?, files?, recall?, trace?, context?, store?, contextStore?, index?, kv?, runStore?,
-  calls?: { policies?, widening?, onEvent?, catalog? }, toolPolicies?, approve?, telemetry?,
+  calls?: { policies?, widening?, onEvent?, catalog? }, toolPolicies?, approve?, telemetry?, mounts?,
   meta?, wake?, turnPolicies?, run?, now?,
 })
 agent.start() / close() / call(name, input) / tools() / answer(id, decision) / run / engine
 agent.activity() / on(listener)   // what it is doing now, and every change ("Activity")
 agent.links() / retryBridge(id)   // how its bridges stand with their platforms ("Bridges, contacts and other agents")
 agent.plugins()                   // its plugins and how their parts stand ("External plugins", plugins.md)
+agent.domains()                   // the discoverable tools' domains, with the mount points they can be used at
+agent.mountsChanged()             // the mount points or their values changed ("Mount points"); resolves once servers follow
 agent.skills()                    // its skills: who gave each, who may use it, what it takes ("Instructions and skills")
 agent.reconnect({ plugin, id })   // connect to a `reconnectable` part now: "ready" | "failed" | "not_found"
 agent.login({ plugin, id }, { redirectUrl?, agent? })   // begin a person's login to a `loginable` part: { url, state, expiresAt }
@@ -539,7 +572,7 @@ agent.trust({ plugin, id }, { hash, by })   // a person's approval of what they 
 agent.untrust({ plugin, id })     // revoke it, and stop what runs
 agent.cancel(item, { by?, reason?, agent? })   // stop work it lists: "cancelled" | "already_over" | "not_cancellable" | "not_found"
 
-assemble(kit, spec)   // the parts without a run: { engine, driver, source, tools(), classify, turnPolicies, call, answer?, activity, cancel, cancelIn, on, skills, carry?, mayWrite, observeRun, bindRun, start, close }
+assemble(kit, spec)   // the parts without a run: { engine, driver, source, tools(), classify, turnPolicies, call, answer?, activity, cancel, cancelIn, on, skills, mountsChanged, carry?, mayWrite, observeRun, bindRun, start, close }
 ```
 
 `answered(post, answers)` is what follows when a post answers entries of other streams (`message_post({ answers })`). The default marks those streams done up to them, so they get no reminder and no longer wait; a host may replace it.

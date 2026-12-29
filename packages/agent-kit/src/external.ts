@@ -84,9 +84,10 @@ import {
 } from "./mcp-connection.ts";
 import { blockText, type McpContent } from "./mcp-content.ts";
 import { mcpInput } from "./mcp-input.ts";
-import { promptSkills } from "./mcp-prompts.ts";
+import { type PromptServer, promptSkills } from "./mcp-prompts.ts";
 import { resourceKind, resourceRef } from "./mcp-refs.ts";
 import { resourceResolver } from "./mcp-resources.ts";
+import { hasField } from "./mounts.ts";
 import {
   type PluginPolicy,
   type PluginTerms,
@@ -110,6 +111,7 @@ import type {
   McpServerSpec,
   OAuthClient,
   PluginContext,
+  PluginMounts,
   PluginParts,
   TurnScope,
 } from "./types.ts";
@@ -253,7 +255,10 @@ const TOOL_NAME = /[^A-Za-z0-9_-]/g;
 const effectOf = (a: McpAnnotations | undefined): Effect =>
   a?.readOnlyHint ? "read" : a?.destructiveHint ? "destructive" : "write";
 
-const resultOf = (r: Record<string, unknown>, refOf: Gated["refOf"]) => {
+const resultOf = (
+  r: Record<string, unknown>,
+  refOf: ((uri: string) => string | undefined) | undefined,
+) => {
   const content = (Array.isArray(r.content) ? r.content : []) as McpContent[];
   const texts: string[] = [];
   const parts: ToolPart[] = [];
@@ -455,6 +460,8 @@ interface McpServer extends McpTools {
   /** A call is on its way from now until `release`: held for a person, say. */
   hold(call: string): void;
   release(call: string): void;
+  /** Close it once no call is in flight: at once, when none is. Resolves when it is closed. */
+  retire(): Promise<void>;
   /** Absent: it has no login, or there is no store for one. */
   login?: PartActions["login"];
   logout?: PartActions["logout"];
@@ -468,8 +475,8 @@ interface McpServer extends McpTools {
 interface Gated {
   trust?: TrustStore | undefined;
   root?: string | undefined;
-  /** The reference one of its resources can be read by, where the agent can. */
-  refOf?: ((uri: string) => string) | undefined;
+  /** The reference one of its resources can be read by, where the agent can. `mount`: what the call was for. */
+  refOf?: ((uri: string, mount?: string) => string | undefined) | undefined;
 }
 
 const hasHeader = (
@@ -687,9 +694,18 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
     holds.add(call);
     lease?.hold(call);
   };
+  /** Set once it is to close after its calls. */
+  let retired: (() => void) | undefined;
   const release = (call: unknown) => {
     holds.delete(call);
     lease?.release(call);
+    if (holds.size === 0) retired?.();
+  };
+  const close = async () => {
+    closed = true;
+    unwatch?.();
+    await saving;
+    await lease?.leave();
   };
   let closed = false;
   /** Counts what people approved and revoked: what was found out before that is of the past. */
@@ -860,7 +876,8 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
             },
           });
           const r = await l.call(name, input, { signal, ended: late.signal });
-          return resultOf(veil(r), o.refOf);
+          const { refOf } = o;
+          return resultOf(veil(r), refOf && ((uri) => refOf(uri, scope.mount)));
         } catch (e) {
           out.leave?.();
           if (!(e instanceof McpCallError)) throw e;
@@ -1058,12 +1075,14 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
       if (!started) await start();
       await connect(true);
     },
-    async close() {
-      closed = true;
-      unwatch?.();
-      await saving;
-      await lease?.leave();
+    async retire() {
+      if (holds.size > 0)
+        await new Promise<void>((done) => {
+          retired = done;
+        });
+      await close();
     },
+    close,
   };
 }
 
@@ -1121,6 +1140,16 @@ export interface McpPluginOptions extends McpConnectionOptions {
   trust?: TrustStore;
   /** A stdio server's stderr, as it comes; without it, stderr is dropped. */
   onStderr?: (server: string, text: string) => void;
+  /**
+   * Of a plugin used by mount point (`Mounts`): a server as it is started
+   * for one (its name stays); undefined: as in `servers`. Mount points whose
+   * server is started the same way have one connection between them. Read
+   * when the mount points change, and at `Agent.mountsChanged`.
+   */
+  mountSpec?: (
+    server: McpServerSpec,
+    mount: string,
+  ) => McpServerSpec | undefined;
 }
 
 /** A plugin's policy layers, or a function of the plugin's name giving them. */
@@ -1161,7 +1190,18 @@ export function mcpPlugin(
         return {};
       }
       return served(
-        servers.map((s) => ({ spec: s, prefix: s.name })),
+        servers.map((spec) => {
+          const own = { spec };
+          return {
+            name: spec.name,
+            prefix: spec.name,
+            at: async (mount?: string) => {
+              const its =
+                mount === undefined ? undefined : o.mountSpec?.(spec, mount);
+              return its ? { spec: { ...its, name: spec.name } } : own;
+            },
+          };
+        }),
         terms,
         o,
         ctx,
@@ -1202,41 +1242,76 @@ const sayOf =
     }
   };
 
-/** A server among a plugin's, and what the agent has of it. */
-interface Served {
+/** How a server is started (for one mount point), or why it cannot be. */
+type Place =
+  | { spec: McpServerSpec; cwd?: string }
+  | { problem: Omit<PartFacts, "kind" | "name"> };
+
+/** A plugin's server, before it is started. */
+interface ServerGiven {
+  name: string;
+  prefix: string;
+  /** The plugin's directory. */
+  root?: string;
+  /** As it is started for a mount point; without one, as the plugin has it. */
+  at(mount?: string): Promise<Place>;
+}
+
+/** A plugin's server, as the agent has it: started once, or as often as its mount points differ. */
+interface ServerGroup {
   name: string;
   /** Before its tools' names, and its prompts'. */
   prefix: string;
+  terms: ServerTerms;
+  given: ServerGiven;
+  /** Its tools the agent has. */
+  mine: readonly Tool<TurnScope>[];
+  /** Every name it ever had: a call may still come by one it no longer has. */
+  ever: Set<string>;
+}
+
+/** One start of a server, and what the agent has of it. */
+interface Served {
+  name: string;
+  group: ServerGroup;
   mcp: McpServer;
   terms: ServerTerms;
+  /** What it is started with: where that is the same, it is the same. */
+  key: string;
+  /** The parts it is told as, and the mount points each is for (none: the plugin is not used by them). */
+  ids: ReadonlyMap<string, readonly string[]>;
+  /** No mount point has it any more. */
+  gone?: true;
   /** How it stands, but for its tools. */
   part: Omit<PartFacts, "kind" | "name" | "tools">;
   /** Its tools the agent has. */
   mine: readonly Tool<TurnScope>[];
   /** Those it has not, for their names are taken. */
   left: readonly string[];
-  /** Every name it ever had: a call may still come by one it no longer has. */
-  ever: Set<string>;
   /** Being connected to, because someone asked. */
   reconnecting?: Promise<void> | undefined;
   /** Approved before the agent was assembled. */
   approved?: boolean;
 }
 
+const keyOf = (p: { spec: McpServerSpec; cwd?: string }) =>
+  JSON.stringify([
+    launchHash(p),
+    "url" in p.spec ? [p.spec.auth ?? null, p.spec.oauth ?? null] : null,
+  ]);
+
 /**
  * Take every server's tools at once, connecting where they are not known;
  * one that fails, or whose tools' names are taken, is told and left out. Each
  * server's tools are a set of their own, with the exposure its policy (or its
  * size) gives, and follow what the server says it has.
+ *
+ * Used by mount point, a server is started once for all that start it the
+ * same way. Its tools are those of any of them, each to be called for the
+ * mount points whose own server has it.
  */
 async function served(
-  servers: readonly {
-    spec: McpServerSpec;
-    prefix: string;
-    cwd?: string;
-    /** The plugin's directory. */
-    root?: string;
-  }[],
+  servers: readonly ServerGiven[],
   terms: PluginTerms,
   o: McpPluginOptions,
   ctx: Partial<PluginContext>,
@@ -1245,7 +1320,25 @@ async function served(
   const { onStderr } = o;
   const cache = o.cache ?? ctx.kv?.("mcp");
   const now = ctx.now;
+  const { mounts } = ctx;
+  const groups: ServerGroup[] = [];
   const list: Served[] = [];
+  const of = (g: ServerGroup) => list.filter((s) => s.group === g);
+  const toolsOf = (s: Served) => (s.mcp.started() ? s.mcp.tools : []);
+  /** What serves a mount point. */
+  const serving = (g: ServerGroup, mount: string | undefined) =>
+    of(g).find((s) =>
+      [...s.ids.values()].some((at) => at.includes(mount ?? "")),
+    );
+  /** What references have for a server at a mount point: its id, for a name may be another's later. */
+  const shelfAt = (g: ServerGroup, mount: string) => `${g.name}@${mount}`;
+  const openNow = () => mounts?.points().filter((p) => p.open) ?? [];
+  /** Those the agent can use now. */
+  const inUse = (g: ServerGroup) => {
+    if (!mounts) return of(g);
+    const used = new Set(openNow().map((p) => serving(g, p.id)));
+    return of(g).filter((s) => used.has(s));
+  };
   let ready = false;
   let closed = false;
 
@@ -1253,16 +1346,53 @@ async function served(
   /** How many resources of a server the agent can read. */
   const resourcesOf = (s: Served) =>
     s.terms.resources ? s.mcp.resources.length + s.mcp.templates.length : 0;
+  /** What cannot be used by mount point: a tool, or a prompt, with a field called as the parameter for them at any of its servers. */
+  const clashes = (g: ServerGroup) => {
+    const { param } = mounts ?? {};
+    const all = param === undefined ? [] : of(g);
+    return {
+      tools: new Set(
+        all.flatMap((s) =>
+          toolsOf(s)
+            .filter((t) => hasField(t, param as string))
+            .map((t) => t.name),
+        ),
+      ),
+      prompts: new Set(
+        all.flatMap((s) =>
+          s.mcp.prompts
+            .filter((p) => p.arguments?.some((a) => a.name === param))
+            .map((p) => p.name),
+        ),
+      ),
+    };
+  };
   /** The prompts of a server that people can ask for. */
-  const promptsOf = (s: Served) =>
-    s.mcp.prompts.filter((p) => terms.hasSkill(`${s.name}-${p.name}`));
+  const promptsOf = (s: Served) => {
+    const { prompts } = clashes(s.group);
+    return s.mcp.prompts.filter(
+      (p) => !prompts.has(p.name) && terms.hasSkill(`${s.name}-${p.name}`),
+    );
+  };
 
   const tellPart = (s: Served) => {
+    if (s.gone) return;
     const clash = s.left.length > 0 && !s.part.reason;
+    const out = clashes(s.group);
+    const unusable = [
+      ...toolsOf(s).filter((t) => out.tools.has(t.name)),
+      ...s.mcp.prompts.filter((p) => out.prompts.has(p.name)),
+    ].map((x) => x.name);
+    const field = unusable.length > 0 && !s.part.reason;
     const loose = s.mine
       .map((t) => t.name)
       .filter((n) => s.mcp.unchecked.includes(n));
     const notes = [
+      ...(field
+        ? [
+            `left out, for they have a field named ${mounts?.param}, as the parameter for mount points is: ${unusable.join(", ")}`,
+          ]
+        : []),
       ...(clash
         ? [`left out, for their names are taken: ${s.left.join(", ")}`]
         : []),
@@ -1272,55 +1402,131 @@ async function served(
           ]
         : []),
     ];
-    say(
-      `server:${s.name}`,
-      {
-        kind: "mcp",
-        name: s.name,
-        ...s.part,
-        ...(clash ? { reason: "name_clash" as const } : {}),
-        // Why it stands as it does is not hidden by a note on its schemas.
-        ...(clash || (notes.length && !s.part.message)
-          ? { message: notes.join("; ") }
-          : {}),
-        ...(s.mcp.started() ? { tools: s.mine.length } : {}),
-        ...(resourcesOf(s) ? { resources: resourcesOf(s) } : {}),
-        ...(promptsOf(s).length ? { prompts: promptsOf(s).length } : {}),
-      },
-      {
-        reconnect: () => reconnect(s),
-        ...(s.mcp.login ? { login: (o) => login(s, o) } : {}),
-        ...(s.mcp.logout ? { logout: s.mcp.logout } : {}),
-        ...(s.mcp.fetch ? { fetch: s.mcp.fetch } : {}),
-        ...(s.mcp.trust ? { trust: s.mcp.trust } : {}),
-      },
-    );
+    for (const [id, at] of s.ids)
+      say(
+        id,
+        {
+          kind: "mcp",
+          name: s.name,
+          ...(mounts ? { mounts: at } : {}),
+          ...s.part,
+          ...(field
+            ? { reason: "field_clash" as const }
+            : clash
+              ? { reason: "name_clash" as const }
+              : {}),
+          // Why it stands as it does is not hidden by a note on its schemas.
+          ...(field || clash || (notes.length && !s.part.message)
+            ? { message: notes.join("; ") }
+            : {}),
+          ...(s.mcp.started() ? { tools: s.mine.length } : {}),
+          ...(resourcesOf(s) ? { resources: resourcesOf(s) } : {}),
+          ...(promptsOf(s).length ? { prompts: promptsOf(s).length } : {}),
+        },
+        {
+          reconnect: () => reconnect(s),
+          ...(s.mcp.login ? { login: (o) => login(s, o) } : {}),
+          ...(s.mcp.logout ? { logout: s.mcp.logout } : {}),
+          ...(s.mcp.fetch ? { fetch: s.mcp.fetch } : {}),
+          ...(s.mcp.trust ? { trust: s.mcp.trust } : {}),
+        },
+      );
   };
 
   /** Whose each name is. Who has one keeps it while it has the tool. */
-  const owner = new Map<string, Served>();
+  const owner = new Map<string, ServerGroup>();
   /** Names the agent has elsewhere, among its other tools. */
   const barred = new Set<string>();
   const arrange = () => {
-    for (const [name, s] of owner)
-      if (barred.has(name) || !s.mcp.tools.some((t) => t.name === name))
+    for (const [name, g] of owner)
+      if (
+        barred.has(name) ||
+        !of(g).some((s) => s.mcp.tools.some((t) => t.name === name))
+      )
         owner.delete(name);
-    for (const s of list) {
-      const mine: Tool<TurnScope>[] = [];
-      const left: string[] = [];
-      for (const t of s.mcp.started() ? s.mcp.tools : []) {
-        const has = barred.has(t.name) ? null : (owner.get(t.name) ?? s);
-        if (has !== s) {
-          left.push(t.name);
-          continue;
+    for (const g of groups) {
+      const all = new Map<string, Tool<TurnScope>[]>();
+      const out = clashes(g).tools;
+      for (const name of out) if (owner.get(name) === g) owner.delete(name);
+      for (const s of of(g)) {
+        const mine: Tool<TurnScope>[] = [];
+        const left: string[] = [];
+        for (const t of toolsOf(s)) {
+          if (out.has(t.name)) continue;
+          const has = barred.has(t.name) ? null : (owner.get(t.name) ?? g);
+          if (has !== g) {
+            left.push(t.name);
+            continue;
+          }
+          owner.set(t.name, g);
+          g.ever.add(t.name);
+          mine.push(t);
+          all.set(t.name, [...(all.get(t.name) ?? []), t]);
         }
-        owner.set(t.name, s);
-        s.ever.add(t.name);
-        mine.push(t);
+        s.mine = mine;
+        s.left = left;
       }
-      s.mine = mine;
-      s.left = left;
+      g.mine = [...all.values()].map((same) =>
+        mounts ? routed(g, same) : (same[0] as Tool<TurnScope>),
+      );
     }
+  };
+  /**
+   * One tool for what may be several servers': judged as the one that does
+   * most, and run by the server of the call's mount point.
+   */
+  const routed = (
+    g: ServerGroup,
+    same: readonly Tool<TurnScope>[],
+  ): Tool<TurnScope> => {
+    const [first] = same as [Tool<TurnScope>];
+    const { external: _, idempotent: __, ...rest } = first;
+    const external = same.some((t) => t.external);
+    const effect = same.reduce<Effect>(
+      (e, t) => (SEVERITY[t.effect] > SEVERITY[e] ? t.effect : e),
+      first.effect,
+    );
+    return {
+      ...rest,
+      // Taken when any of them would: its own server's schema decides below.
+      input: {
+        ...first.input,
+        check: (v, path) => {
+          const all = same.map((t) => t.input.check(v, path));
+          return all.find((x) => x.ok) ?? (all[0] as (typeof all)[number]);
+        },
+      },
+      effect,
+      ...(external ? { external: true } : {}),
+      ...(same.every((t) => t.idempotent) ? { idempotent: true } : {}),
+      run: (input, c) => {
+        const own = serving(g, c.scope.mount)?.mine.find(
+          (t) => t.name === first.name,
+        );
+        const notSent = (why: string) =>
+          fail("unavailable", `${g.name}: ${why}`, {
+            details: { delivery: "not_sent" },
+          });
+        if (!own) return notSent("it does not have this tool now");
+        if (
+          SEVERITY[own.effect] > SEVERITY[effect] ||
+          (own.external && !external)
+        )
+          return notSent(
+            "the tool does more than it said before; call it again to have it judged as it is now",
+          );
+        const checked = own.input.check(input);
+        return checked.ok
+          ? own.run(checked.value, c)
+          : fail(
+              "invalid_input",
+              "the input does not match the tool's schema",
+              {
+                issues: checked.issues,
+              },
+            );
+      },
+    };
   };
 
   /** The names the agent took last: a new one it will not take is what is in the way. */
@@ -1345,6 +1551,7 @@ async function served(
   };
 
   const heard = (s: Served, e: McpEvent) => {
+    if (s.gone) return;
     const { kind, ...attrs } = e;
     ctx.telemetry?.point(`mcp.${kind}`, {
       ...attrs,
@@ -1352,8 +1559,12 @@ async function served(
     });
     if (kind === "stderr" || kind === "form_asked" || kind === "form_answered")
       return;
-    if (kind === "resources_changed" || kind === "prompts_changed")
-      return ready ? tellPart(s) : undefined;
+    if (kind === "resources_changed") return ready ? tellPart(s) : undefined;
+    if (kind === "prompts_changed") {
+      // Which of them can be used hangs on all its servers.
+      if (ready) for (const x of of(s.group)) tellPart(x);
+      return;
+    }
     if (kind === "tools_changed") return changed();
     if (kind === "needs_approval" || kind === "revoked") {
       s.part = NEEDS_APPROVAL;
@@ -1430,29 +1641,53 @@ async function served(
     if (!known) changed();
   }
 
-  for (const { spec, prefix, cwd, root } of servers) {
-    const t = terms.server(spec.name);
-    if (!t.enabled) {
-      say(`server:${spec.name}`, {
+  for (const given of servers) {
+    const { name, prefix } = given;
+    const t = terms.server(name);
+    if (t.enabled)
+      groups.push({
+        name,
+        prefix,
+        terms: t,
+        given,
+        mine: [],
+        ever: new Set(),
+      });
+    else
+      say(`server:${name}`, {
         kind: "mcp",
-        name: spec.name,
+        name,
         state: "off",
         reason: "policy",
       });
-      continue;
-    }
+  }
+  const make = (
+    group: ServerGroup,
+    { spec, cwd }: { spec: McpServerSpec; cwd?: string },
+    ids: Served["ids"],
+  ): Served => {
+    const { name, prefix, terms: t } = group;
+    const { root } = group.given;
     const s: Served = {
-      name: spec.name,
+      name,
+      group,
       terms: t,
+      key: keyOf({ spec, ...(cwd ? { cwd } : {}) }),
+      ids,
       part: { state: "starting" },
       mine: [],
       left: [],
-      ever: new Set(),
-      prefix,
       mcp: mcpServer(spec, {
         prefix,
         ...(t.resources
-          ? { refOf: (uri: string) => resourceRef(kind, spec.name, uri) }
+          ? {
+              refOf: (uri: string, mount?: string) =>
+                !mounts
+                  ? resourceRef(kind, name, uri)
+                  : mount === undefined
+                    ? undefined
+                    : resourceRef(kind, shelfAt(group, mount), uri),
+            }
           : {}),
         ...(ctx.approve ? { approve: ctx.approve } : {}),
         ...(o.formWaitMs === undefined ? {} : { formWaitMs: o.formWaitMs }),
@@ -1466,7 +1701,7 @@ async function served(
         root,
         ...(t.timeoutMs ? { timeoutMs: t.timeoutMs } : {}),
         ...(onStderr
-          ? { onStderr: (text: string) => onStderr(spec.name, text) }
+          ? { onStderr: (text: string) => onStderr(name, text) }
           : {}),
         ...(cache ? { cache } : {}),
         ...(o.pool ? { pool: o.pool } : {}),
@@ -1476,10 +1711,134 @@ async function served(
         onEvent: (e) => heard(s, e),
       }),
     };
-    list.push(s);
-    tellPart(s);
-  }
-  const results = await Promise.allSettled(list.map((s) => s.mcp.start()));
+    return s;
+  };
+
+  /** Calls on their way, by id, and what they are for: held for a person, say. */
+  const waiting = new Map<
+    string,
+    { group: ServerGroup; mount: string | undefined }
+  >();
+  /** Those nobody needs any more, which may have calls in flight. */
+  const leaving = new Set<Served>();
+  /** The parts told of last that no server is behind. */
+  let problems = new Set<string>();
+  /**
+   * Have a server for every mount point, as it is to be started for it now:
+   * those started the same way share one, and one nobody needs is closed
+   * after the calls in flight on it, which nothing here waits for. A
+   * mount point is its new server's at once, whether that starts or not.
+   */
+  const follow = async (points: () => readonly { id: string }[]) => {
+    type Need = {
+      group: ServerGroup;
+      place: Exclude<Place, { problem: unknown }>;
+      ids: Map<string, string[]>;
+    };
+    const needs = new Map<string, Need>();
+    const wrong = new Map<string, PartFacts>();
+    const at = points();
+    for (const group of groups) {
+      const { name, given } = group;
+      const own = await given.at();
+      for (const { id: mount } of at) {
+        let place: Place;
+        try {
+          place = await given.at(mount);
+        } catch (e) {
+          place = {
+            problem: {
+              state: "failed",
+              reason: "spec_invalid",
+              message: messageOf(e),
+            },
+          };
+        }
+        const same =
+          place === own ||
+          (!("problem" in place) &&
+            !("problem" in own) &&
+            keyOf(place) === keyOf(own));
+        const id = same ? `server:${name}` : `server:${name}@${mount}`;
+        if ("problem" in place) {
+          const had = wrong.get(id)?.mounts ?? [];
+          wrong.set(id, {
+            kind: "mcp",
+            name,
+            mounts: [...had, mount],
+            ...place.problem,
+          });
+          continue;
+        }
+        const key = `${name}\n${keyOf(place)}`;
+        const need = needs.get(key) ?? { group, place, ids: new Map() };
+        needs.set(key, need);
+        need.ids.set(id, [...(need.ids.get(id) ?? []), mount]);
+      }
+    }
+    if (closed) return;
+    const old = [...list];
+    const told = new Set([
+      ...problems,
+      ...old.flatMap((s) => [...s.ids.keys()]),
+    ]);
+    const fresh: Served[] = [];
+    list.length = 0;
+    for (const { group, place, ids } of needs.values()) {
+      const key = keyOf(place);
+      const had = old.find((s) => s.group === group && s.key === key);
+      const s = had ?? make(group, place, ids);
+      s.ids = ids;
+      list.push(s);
+      if (!had) fresh.push(s);
+    }
+    const over = old.filter((s) => !list.includes(s));
+    // What waits, waits for the server its mount point has now.
+    for (const [call, w] of waiting) {
+      for (const s of old) s.mcp.release(call);
+      serving(w.group, w.mount)?.mcp.hold(call);
+    }
+    for (const s of over) {
+      s.gone = true;
+      leaving.add(s);
+      void s.mcp
+        .retire()
+        .catch(() => undefined)
+        .finally(() => leaving.delete(s));
+    }
+    for (const s of list) for (const id of s.ids.keys()) told.delete(id);
+    for (const [id, facts] of wrong) {
+      told.delete(id);
+      say(id, facts);
+    }
+    for (const id of told) say(id, null);
+    problems = new Set(wrong.keys());
+    if (ready) changed();
+    else for (const s of list) tellPart(s);
+    await Promise.allSettled([...fresh.map((s) => reconnect(s, "start"))]);
+    if (ready) await taking;
+  };
+  let following: Promise<void> = Promise.resolve();
+  if (mounts) {
+    await follow(mounts.points);
+    mounts.onChange(() => {
+      // One that failed does not keep the next from being followed.
+      following = following
+        .catch(() => undefined)
+        .then(() => (closed ? undefined : follow(mounts.points)));
+      return following;
+    });
+  } else
+    for (const g of groups) {
+      const place = await g.given.at();
+      if ("problem" in place) continue;
+      const s = make(g, place, new Map([[`server:${g.name}`, []]]));
+      list.push(s);
+      tellPart(s);
+    }
+  const results = mounts
+    ? []
+    : await Promise.allSettled(list.map((s) => s.mcp.start()));
   const names = new Set<string>();
   for (const [i, r] of results.entries()) {
     const s = list[i] as Served;
@@ -1506,7 +1865,10 @@ async function served(
   }
   // One whose names were taken is out for good; one that did not start may still.
   for (const [i, r] of [...results.entries()].reverse())
-    if (r.status === "rejected" && r.reason === null) list.splice(i, 1);
+    if (r.status === "rejected" && r.reason === null) {
+      groups.splice(groups.indexOf((list[i] as Served).group), 1);
+      list.splice(i, 1);
+    }
   arrange();
   taken = new Set(owner.keys());
   ready = true;
@@ -1516,9 +1878,110 @@ async function served(
   }
 
   // Settled here: whether there is a tool for references may hang on it. One that has not started may have some yet.
-  const readable = list.some(
-    (s) => s.terms.resources && (!s.mcp.started() || resourcesOf(s) > 0),
-  );
+  const readable = mounts
+    ? groups.some((g) => g.terms.resources)
+    : list.some(
+        (s) => s.terms.resources && (!s.mcp.started() || resourcesOf(s) > 0),
+      );
+  /** Each server whose resources can be read: one for each open mount point. `name` is what its references have, `label` what it is called. */
+  const shelves = () =>
+    groups.flatMap((g) =>
+      !g.terms.resources
+        ? []
+        : mounts
+          ? openNow().flatMap((p) => {
+              const s = serving(g, p.id);
+              return s
+                ? [
+                    {
+                      name: shelfAt(g, p.id),
+                      label: `${g.name} (${mounts.param}: ${mounts.name(p.id)})`,
+                      s,
+                    },
+                  ]
+                : [];
+            })
+          : of(g).map((s) => ({ name: g.name, label: g.name, s })),
+    );
+  /**
+   * A server's prompts at the open mount points. One that takes the same
+   * arguments at all of them is one, with the mount point as its first
+   * argument where there are several. One that does not is one for each.
+   */
+  const promptsAt = (g: ServerGroup, m: PluginMounts): PromptServer[] => {
+    const all = new Map<
+      string,
+      { id: string; s: Served; prompt: McpPrompt }[]
+    >();
+    for (const { id } of openNow()) {
+      const s = serving(g, id);
+      for (const prompt of s ? promptsOf(s) : [])
+        all.set(prompt.name, [
+          ...(all.get(prompt.name) ?? []),
+          { id, s: s as Served, prompt },
+        ]);
+    }
+    const refAt = (id: string, uri: string) =>
+      resourceRef(kind, shelfAt(g, id), uri);
+    return [...all.values()].flatMap((at): PromptServer[] => {
+      const takes = at.map(({ prompt }) =>
+        JSON.stringify(
+          (prompt.arguments ?? []).map((a) => [a.name, a.required === true]),
+        ),
+      );
+      const differ = new Set(takes).size > 1;
+      if (at.length === 1 || differ)
+        return at.map(({ id, s, prompt }) => ({
+          prefix: g.prefix,
+          prompts: [prompt],
+          ...(differ
+            ? { mount: { id, called: `${m.param}: ${m.name(id)}` } }
+            : {}),
+          get: s.mcp.prompt,
+          ...(g.terms.resources
+            ? { refOf: (uri: string) => refAt(id, uri) }
+            : {}),
+        }));
+      const { param } = m;
+      const names = at.map(({ id }) => m.name(id)).join(", ");
+      const which = (given: Record<string, string>) =>
+        at.find(({ id }) => m.name(id) === given[param]);
+      const [{ prompt }] = at as [(typeof at)[number]];
+      return [
+        {
+          prefix: g.prefix,
+          prompts: [
+            {
+              ...prompt,
+              arguments: [
+                {
+                  name: param,
+                  description: `${m.about} One of ${names}.`,
+                  required: true,
+                },
+                ...(prompt.arguments ?? []),
+              ],
+            },
+          ],
+          leads: true,
+          get: async (name, given) => {
+            const { [param]: _, ...rest } = given;
+            const one = which(given);
+            if (!one) throw new Error(`${param} is one of ${names}`);
+            return one.s.mcp.prompt(name, rest);
+          },
+          ...(g.terms.resources
+            ? {
+                refOf: (uri: string, given: Record<string, string>) => {
+                  const one = which(given);
+                  return one && refAt(one.id, uri);
+                },
+              }
+            : {}),
+        },
+      ];
+    });
+  };
   /** A resource, for the tool that resolves its reference; a failure as that tool's. */
   const readFor = async (s: Served, uri: string) => {
     try {
@@ -1532,48 +1995,70 @@ async function served(
     }
   };
 
-  const policies = list.flatMap((s): ToolPolicy<TurnScope>[] => [
-    // From here to its end a call is on its way: while a person is asked, too.
+  const policies = groups.flatMap((g): ToolPolicy<TurnScope>[] => [
+    // A server a call waits for is not closed as idle, while a person is asked, say. The call itself holds the one that runs it.
     {
       id: "mcp-in-flight",
-      before: (call, tool) => {
-        if (s.ever.has(tool.name)) s.mcp.hold(call.id);
+      before: (call, tool, turn) => {
+        if (!g.ever.has(tool.name)) return { allow: true };
+        if (mounts) {
+          waiting.set(call.id, { group: g, mount: turn.mount });
+          serving(g, turn.mount)?.mcp.hold(call.id);
+        } else for (const s of of(g)) s.mcp.hold(call.id);
         return { allow: true };
       },
-      after: (call) => s.mcp.release(call.id),
+      after: (call) => {
+        waiting.delete(call.id);
+        for (const s of of(g)) s.mcp.release(call.id);
+      },
     },
-    ...(s.terms.ask === "never"
+    ...(g.terms.ask === "never"
       ? []
       : [
           holdWhen<TurnScope>({
             match: (tool) =>
-              s.ever.has(tool.name) &&
-              (s.terms.ask === "always" || tool.effect !== "read"),
+              g.ever.has(tool.name) &&
+              (g.terms.ask === "always" || tool.effect !== "read"),
             reason: kitDefaults.mcp.askReason,
           }),
         ]),
   ]);
-  const exposureOf = (s: (typeof list)[number]) =>
-    s.terms.exposure ??
-    (s.mine.length > kitDefaults.mcp.discoverAbove ? "discover" : "always");
-  const howTo = (s: (typeof list)[number]) =>
-    s.mcp.instructions
-      ? cut(s.mcp.instructions, kitDefaults.mcp.instructionsChars)
-      : undefined;
+  const exposureOf = (g: ServerGroup) =>
+    g.terms.exposure ??
+    (g.mine.length > kitDefaults.mcp.discoverAbove ? "discover" : "always");
+  /** What its servers say of how to use them, each once. */
+  const howTo = (g: ServerGroup) =>
+    [
+      ...new Set(
+        inUse(g).flatMap((s) =>
+          s.mcp.instructions
+            ? [cut(s.mcp.instructions, kitDefaults.mcp.instructionsChars)]
+            : [],
+        ),
+      ),
+    ].join("\n\n") || undefined;
   /** They come with its domain, which a server without tools has none of. */
-  const onOpening = (s: (typeof list)[number]) =>
-    exposureOf(s) === "discover" && s.mine.length > 0;
+  const onOpening = (g: ServerGroup) =>
+    exposureOf(g) === "discover" && inUse(g).some((s) => s.mine.length > 0);
   return {
-    tools: list.map((s) => ({
-      tools: () => s.mine,
+    tools: groups.map((g) => ({
+      tools: () => g.mine,
       scope: (turn: TurnScope) => turn,
       // One server is the plugin's domain; of several, each is one.
-      ...(list.length > 1 && ctx.plugin
-        ? { domain: { name: `${ctx.plugin}/${s.name}` } }
+      ...(groups.length > 1 && ctx.plugin
+        ? { domain: { name: `${ctx.plugin}/${g.name}` } }
         : {}),
-      instructions: () => howTo(s),
+      instructions: () => howTo(g),
+      ...(mounts
+        ? {
+            mounts: {
+              has: (tool: string, mount: string) =>
+                serving(g, mount)?.mine.some((t) => t.name === tool) ?? false,
+            },
+          }
+        : {}),
       get exposure() {
-        return exposureOf(s);
+        return exposureOf(g);
       },
     })),
     ...(policies.length ? { toolPolicies: policies } : {}),
@@ -1583,56 +2068,61 @@ async function served(
             resourceResolver({
               kind,
               servers: () =>
-                list.flatMap((s) =>
-                  s.terms.resources
-                    ? [
-                        {
-                          name: s.name,
-                          resources: s.mcp.resources,
-                          templates: s.mcp.templates,
-                          read: (uri: string) => readFor(s, uri),
-                        },
-                      ]
-                    : [],
-                ),
+                shelves().map(({ name, label, s }) => ({
+                  name,
+                  label,
+                  resources: s.mcp.resources,
+                  templates: s.mcp.templates,
+                  read: (uri: string) => readFor(s, uri),
+                })),
             }),
           ],
         }
       : {}),
-    ...(list.length
+    ...(groups.length
       ? {
           skills: [
             promptSkills(() =>
-              list.map((s) => ({
-                prefix: s.prefix,
-                prompts: promptsOf(s),
-                get: s.mcp.prompt,
-                ...(s.terms.resources
-                  ? { refOf: (uri: string) => resourceRef(kind, s.name, uri) }
-                  : {}),
-              })),
+              groups.flatMap((g) =>
+                mounts
+                  ? promptsAt(g, mounts)
+                  : of(g).map((s) => ({
+                      prefix: g.prefix,
+                      prompts: promptsOf(s),
+                      get: s.mcp.prompt,
+                      ...(g.terms.resources
+                        ? {
+                            refOf: (uri: string) =>
+                              resourceRef(kind, g.name, uri),
+                          }
+                        : {}),
+                    })),
+              ),
             ),
           ],
         }
       : {}),
-    ...(list.length
+    ...(groups.length
       ? {
-          instructions: () =>
-            list
-              .flatMap((s) => [
-                (onOpening(s) ? undefined : howTo(s)) ?? [],
-                ...(readable && resourcesOf(s)
-                  ? [
-                      `Resources of ${oneLine(s.name)}: the reference ${resourceRef(kind, s.name)} lists them, each with a reference of its own.`,
-                    ]
-                  : []),
+          instructions: () => {
+            const shelved = readable ? shelves() : [];
+            return groups
+              .flatMap((g) => [
+                (onOpening(g) ? undefined : howTo(g)) ?? [],
+                ...shelved
+                  .filter(({ s }) => s.group === g && resourcesOf(s) > 0)
+                  .map(
+                    ({ name, label }) =>
+                      `Resources of ${oneLine(label)}: the reference ${resourceRef(kind, name)} lists them, each with a reference of its own.`,
+                  ),
               ])
-              .join("\n\n"),
+              .join("\n\n");
+          },
         }
       : {}),
     async close() {
       closed = true;
-      await Promise.allSettled(list.map((s) => s.mcp.close()));
+      await Promise.allSettled([...list, ...leaving].map((s) => s.mcp.close()));
     },
   };
 }
@@ -1697,6 +2187,15 @@ export interface LoadPluginOptions extends McpConnectionOptions {
   onStderr?: (server: string, text: string) => void;
   /** A skill folder that was not loaded, and why. */
   onSkip?: (folder: string, reason: string) => void;
+  /**
+   * Of a plugin used by mount point (`Mounts`): values of one's own for the
+   * `${VAR}` in server specs, over `env`; undefined: none. Mount points whose
+   * server is started the same way have one connection between them. Read
+   * when the mount points change, and at `Agent.mountsChanged`.
+   */
+  mountEnv?: (
+    mount: string,
+  ) => Readonly<Record<string, string | undefined>> | undefined;
 }
 
 /** A plugin loaded from a directory: what it gives, before it is set up. */
@@ -2091,27 +2590,26 @@ export async function loadPlugin(
 
   // Servers: each its own part; the file they are in, one more.
   let outcomes: ServerOutcome[] = [];
+  /** The servers as they are written, and where. */
+  let written: { raw: unknown; where: string } | null = null;
+  const take = async (from: { raw: unknown; where: string }) => {
+    outcomes = await serversOf(from.raw, root, o, from.where);
+    written = from;
+  };
   try {
     if (isRecord(raw.mcpServers))
-      outcomes = await serversOf(raw.mcpServers, root, o, manifestPath);
+      await take({ raw: raw.mcpServers, where: manifestPath });
     else if (typeof raw.mcpServers === "string") {
       const path = await inside(root, raw.mcpServers);
-      outcomes = await serversOf(
-        await readJson(path, "spec_invalid"),
-        root,
-        o,
-        path,
-      );
+      await take({ raw: await readJson(path, "spec_invalid"), where: path });
     } else
       for (const f of MCP_FILES)
         if (await exists(join(root, f))) {
           const path = join(root, f);
-          outcomes = await serversOf(
-            await readJson(path, "spec_invalid"),
-            root,
-            o,
-            path,
-          );
+          await take({
+            raw: await readJson(path, "spec_invalid"),
+            where: path,
+          });
           break;
         }
   } catch (e) {
@@ -2191,7 +2689,11 @@ export async function loadPlugin(
     parts: known,
     async setup(ctx) {
       const say = sayOf(ctx);
-      for (const { id, ...facts } of known) say(id, facts);
+      // By mount point, a server that wants a value may have it at one.
+      const byMount = ctx.mounts !== undefined && terms.enabled;
+      const asked = new Set(outcomes.map((x) => `server:${x.name}`));
+      for (const { id, ...facts } of known)
+        if (!byMount || !asked.has(id)) say(id, facts);
       if (!terms.enabled) {
         for (const s of ready)
           say(`server:${s.spec.name}`, {
@@ -2262,17 +2764,49 @@ export async function loadPlugin(
           message: s.reason,
         });
 
+      const names = (byMount ? outcomes : ready.map((s) => s.spec)).map(
+        (s) => s.name,
+      );
       const toolPrefix = (server: string) =>
-        ready.length > 1
+        names.length > 1
           ? `${prefix}-${server.replace(TOOL_NAME, "_")}`
           : prefix;
       const parts = await served(
-        ready.map((s) => ({
-          spec: s.spec,
-          prefix: toolPrefix(s.spec.name),
-          cwd: s.cwd ?? root,
-          root,
-        })),
+        names.map((server) => {
+          const placeOf = (all: readonly ServerOutcome[]): Place => {
+            const x = all.find((one) => one.name === server);
+            if (!x) throw new Error(`no server ${server}`);
+            if ("problem" in x) {
+              const {
+                id: _,
+                kind: __,
+                name: ___,
+                ...problem
+              } = problemPart("", "mcp", x.problem);
+              return { problem };
+            }
+            return { spec: x.spec, cwd: x.cwd ?? root };
+          };
+          const own = placeOf(outcomes);
+          return {
+            name: server,
+            prefix: toolPrefix(server),
+            root,
+            at: async (mount?: string) => {
+              const env = mount === undefined ? undefined : o.mountEnv?.(mount);
+              if (!env || !written) return own;
+              const all = { ...(o.env ?? process.env), ...env };
+              return placeOf(
+                await serversOf(
+                  written.raw,
+                  root,
+                  { ...o, env: all },
+                  written.where,
+                ),
+              );
+            },
+          };
+        }),
         terms,
         o,
         ctx,
@@ -2286,11 +2820,11 @@ export async function loadPlugin(
           ...(parts.skills ?? []),
           toolsNamed(
             skills,
-            ready.map((s) => {
-              const n = s.spec.name.replace(TOOL_NAME, "_");
+            names.map((server) => {
+              const n = server.replace(TOOL_NAME, "_");
               return {
                 names: [n, `plugin_${name.replace(TOOL_NAME, "_")}_${n}`],
-                prefix: toolPrefix(s.spec.name),
+                prefix: toolPrefix(server),
               };
             }),
           ),

@@ -71,8 +71,8 @@ import {
   redact,
   resultText,
   type Tool,
-  type ToolDomainInfo,
   type ToolEvent,
+  ToolFailure,
   type ToolPolicy,
   toolCatalog,
   toolDefaults,
@@ -87,6 +87,14 @@ import {
 import { routeApprove } from "./approvals.ts";
 import { kitDefaults } from "./defaults.ts";
 import { keySegment } from "./keys.ts";
+import {
+  hasField,
+  mountedTool,
+  mountName,
+  mountPolicy,
+  mountState,
+  mountsOf,
+} from "./mounts.ts";
 import {
   LoginError,
   type LoginOptions,
@@ -126,8 +134,10 @@ import type {
   BoundTool,
   Capabilities,
   ContextTuning,
+  DomainInfo,
   Instructions,
   KeyValue,
+  Mounts,
   PluginContext,
   PluginParts,
   QuestionAnswer,
@@ -164,9 +174,10 @@ export interface KitCalls {
      * The list of domains every session has in its context; its changes
      * reach a running one as any stable context's. Default:
      * `domainsText(prefix)`. False: none, as the host tells of them itself
-     * (`Agent.domains`).
+     * (`Agent.domains`). `param`: what the tools' parameter for a mount point
+     * is called, but for a tool that has a field of that name.
      */
-    list?: false | ((domains: readonly ToolDomainInfo[]) => string);
+    list?: false | ((domains: readonly DomainInfo[], param: string) => string);
   };
 }
 
@@ -270,19 +281,22 @@ async function refuseOldKeys(kit: KitOptions, spec: AssembleSpec) {
 /** What sessions are told of the domains (`KitCalls.catalog.list`), naming the tools. */
 export const domainsText =
   (prefix: string = toolDefaults.catalog.prefix) =>
-  (domains: readonly ToolDomainInfo[]): string =>
+  (
+    domains: readonly DomainInfo[],
+    param: string = kitDefaults.mounts.param,
+  ): string =>
     [
       `Tools that are not loaded, by domain. ${prefix}domain_open gives all the tools of one with their schemas; ${prefix}tool_call runs one.`,
       ...domains.map(
         (d) =>
-          `- ${d.name} (${d.tools} ${d.tools === 1 ? "tool" : "tools"})${d.about ? `: ${d.about}` : ""}`,
+          `- ${d.name} (${d.tools} ${d.tools === 1 ? "tool" : "tools"}${d.mounts ? `; ${param}: ${d.mounts.join(", ")}` : ""})${d.about ? `: ${d.about}` : ""}`,
       ),
     ].join("\n");
 
 /** The domains there are, one line each. */
 function domainsSource(
-  domains: () => readonly ToolDomainInfo[],
-  text: (domains: readonly ToolDomainInfo[]) => string,
+  domains: () => readonly DomainInfo[],
+  text: (domains: readonly DomainInfo[]) => string,
 ): ContextSource {
   return {
     id: "domains",
@@ -444,6 +458,13 @@ export async function assemble(
     for (const r of p.requires ?? [])
       if (!installed.has(r))
         throw new Error(`plugin ${p.name} requires plugin ${r}`);
+  const mounts = spec.mounts ? mountState(spec.mounts, installed) : null;
+  // Until they can be read there are none, and the turns and calls that read them say why.
+  quiet(() => mounts?.read());
+  /** Set at the end; a plugin may ask for its trace before. */
+  let engine: ContextEngine | null = null;
+  /** Plugins with something to do when the mount points change. */
+  const following = new Set<() => void | Promise<void>>();
 
   const closing = new AbortController();
   const watch = watchAgent(kit.telemetry, {
@@ -488,6 +509,7 @@ export async function assemble(
       bridges: spec.bridges ?? [],
       poke: () => spec.poke?.(),
       trace: async (c) => {
+        if (engine && c === spec.conversation) return engine.trace(c);
         const store = contextStoreOf(kit, c);
         return store ? readTrace(store, c) : null;
       },
@@ -499,6 +521,20 @@ export async function assemble(
       status: (id, facts, actions) =>
         live.plugins.set(p.name, id, facts, actions),
       ...(asks ? { approve: asks } : {}),
+      ...(mounts?.by(p.name)
+        ? {
+            mounts: {
+              param: mounts.param,
+              about: mounts.about,
+              points: () => mounts.of(p.name),
+              name: mounts.name,
+              onChange: (fn) => {
+                following.add(fn);
+                return () => void following.delete(fn);
+              },
+            },
+          }
+        : {}),
       spawn: async (s) =>
         live.spawned(await createAgent({ ...kitOf(kit), ...s })),
     };
@@ -584,13 +620,13 @@ export async function assemble(
 
   const { list: listDomains, ...catalogOptions } = kit.calls?.catalog ?? {};
   let catalog: Catalog<TurnScope> | null = null;
-  let engine: ContextEngine | null = null;
   // Writes done in a turn are not done again when it is resumed.
   const receipts = !(spec.receipts ?? kitDefaults.agent.receipts)
     ? undefined
     : createReceipts(kvOf(kit, `${keySegment(spec.agent)}/receipts`), {
         agent: spec.agent,
         now,
+        ...(mounts ? { mountName: mounts.name } : {}),
       });
   const said = parts.flatMap((p, i) =>
     p.instructions === undefined
@@ -598,7 +634,7 @@ export async function assemble(
       : [{ by: givers[i] ?? "plugin", text: p.instructions }],
   );
   const sources: ContextSource[] = [
-    ...(said.length ? [instructionsSource(said)] : []),
+    ...(said.length ? [instructionsSource(said, () => sync())] : []),
     inboxCtx,
     ...(skills && !nativeSkills
       ? [
@@ -611,8 +647,12 @@ export async function assemble(
       ? []
       : [
           domainsSource(
-            () => catalog?.domains() ?? [],
-            listDomains ?? domainsText(catalogOptions.prefix),
+            () => domainsNow(),
+            (all) =>
+              (listDomains ?? domainsText(catalogOptions.prefix))(
+                all,
+                mounts?.param ?? kitDefaults.mounts.param,
+              ),
           ),
         ]),
     ...parts.flatMap((p) => p.sources ?? []),
@@ -722,6 +762,7 @@ export async function assemble(
     },
   };
   const policies: ToolPolicy<TurnScope>[] = [
+    ...(mounts ? [mountPolicy(mounts.param, (tool) => forOne.has(tool))] : []),
     holdWidening(kit.calls?.widening),
     ...(use ? [asSkillsAllow] : []),
     ...(kit.calls?.policies ?? []),
@@ -734,7 +775,17 @@ export async function assemble(
   const approve = kit.approve;
   /** Tools it carries by name: a call held in another tool's own is not one to run by itself. */
   const carried = new WeakSet<Tool<TurnScope>>();
-  let given = new Map<string, { tool: Tool<unknown>; set: ToolSet }>();
+  let given = new Map<
+    string,
+    {
+      tool: Tool<unknown>;
+      set: ToolSet;
+      /** Of a tool used by mount point: it with the parameter, for closed ones too. */
+      at?: (tool: Tool<TurnScope>) => Tool<TurnScope>;
+    }
+  >();
+  /** Tools each call of which is for one mount point. */
+  let forOne = new Set<string>();
   /** Set while its allowed calls can be run (from its start). */
   let unapply: (() => void) | undefined;
   const ask: Ask<TurnScope> | undefined = approve
@@ -748,6 +799,9 @@ export async function assemble(
             turn: r.scope,
             tool: r.tool as Tool<unknown>,
             call: r.call,
+            ...(mounts && carried.has(r.tool) && given.get(r.tool.name)?.at
+              ? { mountParam: mounts.param }
+              : {}),
             reason: r.reason,
             ...(r.details === undefined ? {} : { details: r.details }),
             ...(r.everyTime ? { everyTime: true as const } : {}),
@@ -791,6 +845,12 @@ export async function assemble(
       const result = fail("denied", "no turn is running for this call");
       return Promise.resolve({ result, text: resultText(result) });
     }
+    try {
+      sync();
+    } catch (e) {
+      const result = fail("internal", e instanceof Error ? e.message : `${e}`);
+      return Promise.resolve({ result, text: resultText(result) });
+    }
     // The text the runtime reads for this call, for telemetry that keeps it.
     let outer: string | undefined;
     const out = invoke(tool, input, {
@@ -822,6 +882,26 @@ export async function assemble(
       : out;
   };
 
+  /** An allowed call's tool, which runs for the mount point it was allowed for and for no other. */
+  const allowedFor = (
+    tool: Tool<TurnScope>,
+    mount: string | undefined,
+  ): Tool<TurnScope> => {
+    const { scopeFor } = tool;
+    return {
+      ...tool,
+      scopeFor: (input, scope) => {
+        const own = scopeFor?.(input, scope) as TurnScope;
+        if (own.mount !== mount)
+          throw new ToolFailure(
+            "denied",
+            `the ${mounts?.param} it was allowed for is not there now`,
+          );
+        return own;
+      },
+    };
+  };
+
   /** Run a held call a person allowed, once, in the scope it was made in. */
   const applyHeld: ApplyHeld = async (held, { store, tell }) => {
     const receipt = createReceipts(store, {
@@ -829,15 +909,23 @@ export async function assemble(
       now,
       once: true,
     });
+    // The tools and the mount points' names are as they are now. When they cannot be read, the call says so.
+    quiet(sync);
     const t = given.get(held.tool);
+    const { mount } = held.turn;
+    // The mount point it was held for, by its name now: whether it was named then, or is open now, is all the same.
+    let input = held.input;
+    if (t?.at && mounts && mount !== undefined)
+      input = { ...(input as object), [mounts.param]: mounts.name(mount) };
     let out: CallOutcome;
-    if (t)
-      out = await run(scoped(t.tool, t.set, receipt, true), held.input, {
+    if (t) {
+      const tool = scoped(t.tool, t.set, receipt, true);
+      out = await run(t.at ? allowedFor(t.at(tool), mount) : tool, input, {
         signal: closing.signal,
         callId: `${held.id}.applied`,
         allowed: held.turn,
       });
-    else {
+    } else {
       const result = fail("not_found", `there is no tool ${held.tool} now`);
       out = { result, text: resultText(result) };
     }
@@ -859,7 +947,10 @@ export async function assemble(
     about?: string;
     instructions?: string;
     tools: Tool<TurnScope>[];
+    /** The mount points its tools can be called for, when they are used by them. */
+    mounts?: Set<string>;
   };
+  let domainMounts = new Map<string, readonly string[]>();
   /** The domain a discoverable set is of: its own, else its giver's. */
   const domainIn = (domains: Map<string, Domain>, set: ToolSet): Domain => {
     const by = setFrom.get(set) ?? "host";
@@ -873,35 +964,82 @@ export async function assemble(
     domains.set(name, d);
     return d;
   };
+  /** Parts told of tools left out, for a field of theirs is called as the parameter: plugin and part. */
+  let leftOut = new Map<string, readonly [string, string]>();
   const build = () => {
     const always: Tool<TurnScope>[] = [];
     const domains = new Map<string, Domain>();
     const all = new Map<string, Tool<TurnScope>>();
-    const from = new Map<string, { tool: Tool<unknown>; set: ToolSet }>();
+    const from: typeof given = new Map();
+    const one = new Set<string>();
+    /** A session needs the catalog for tools that no open mount point has, too. */
+    let found = false;
+    const out: typeof leftOut = new Map();
     const surface: SurfaceTool[] = [];
     for (const set of sets) {
-      const before = all.size;
-      for (const tool of typeof set.tools === "function"
+      const giver = setFrom.get(set) ?? "host";
+      const exposure = set.exposure ?? kitDefaults.toolSet.exposure;
+      const at = mountsOf(mounts, set, giver);
+      let listed = 0;
+      for (const own of typeof set.tools === "function"
         ? set.tools()
         : set.tools) {
-        if (all.has(tool.name))
-          throw new Error(`two tools are named ${tool.name}`);
-        const t = scoped(tool, set, receipts);
-        all.set(tool.name, t);
+        if (all.has(own.name))
+          throw new Error(`two tools are named ${own.name}`);
+        if (at && mounts && hasField(own, mounts.param)) {
+          const why = `its input has a field named ${mounts.param}, as the parameter for mount points is`;
+          if (giver === "host") throw new Error(`tool ${own.name}: ${why}`);
+          const id = `tool:${own.name}`;
+          out.set(JSON.stringify([giver, id]), [giver, id]);
+          live.plugins.set(giver, id, {
+            kind: "tool",
+            name: own.name,
+            state: "failed",
+            reason: "field_clash",
+            message: `left out: ${why}`,
+          });
+          continue;
+        }
+        const wrap = (tool: Tool<TurnScope>, closed: boolean) =>
+          at && mounts
+            ? mountedTool(tool, {
+                param: mounts.param,
+                about: mounts.about,
+                as: at.as,
+                choices: () => at.choices(own.name, closed),
+                carried: exposure === "always",
+              })
+            : tool;
+        const t = wrap(scoped(own, set, receipts), false);
+        all.set(own.name, t);
         carried.add(t);
-        from.set(tool.name, { tool, set });
-        const exposure = set.exposure ?? kitDefaults.toolSet.exposure;
-        if (exposure === "always") always.push(t);
-        else domainIn(domains, set).tools.push(t);
-        if (watch.on)
-          surface.push(surfaceOf(tool, setFrom.get(set) ?? "host", exposure));
+        from.set(own.name, {
+          tool: own as Tool<unknown>,
+          set,
+          // What a person allowed may be run for a mount point that was closed since.
+          ...(at ? { at: (tool) => wrap(tool, true) } : {}),
+        });
+        if (at?.as === "one") one.add(own.name);
+        if (watch.on) surface.push(surfaceOf(t, giver, exposure));
+        if (exposure === "always") {
+          always.push(t);
+          continue;
+        }
+        found = true;
+        const open = at?.choices(own.name);
+        // One that cannot be called for any is not there to be found.
+        if (at?.as === "one" && open?.length === 0) continue;
+        listed++;
+        const d = domainIn(domains, set);
+        d.tools.push(t);
+        if (at?.as === "one")
+          for (const p of open ?? []) {
+            d.mounts ??= new Set();
+            d.mounts.add(mountName(p));
+          }
       }
       // A set without tools makes no domain.
-      if (
-        all.size === before ||
-        (set.exposure ?? kitDefaults.toolSet.exposure) !== "discover"
-      )
-        continue;
+      if (listed === 0) continue;
       const how =
         typeof set.instructions === "function"
           ? set.instructions()
@@ -912,7 +1050,7 @@ export async function assemble(
         .filter(Boolean)
         .join("\n\n");
     }
-    if (domains.size && !catalog)
+    if (found && !catalog)
       catalog = toolCatalog({
         ...catalogOptions,
         domains: [...domains.values()],
@@ -927,10 +1065,44 @@ export async function assemble(
     if (watch.on) quiet(() => watch.surface(surface));
     every = all;
     given = from;
+    for (const [key, [plugin, id]] of leftOut)
+      if (!out.has(key)) live.plugins.set(plugin, id, null);
+    leftOut = out;
+    forOne = one;
+    domainMounts = new Map(
+      [...domains.values()].flatMap((d) =>
+        d.mounts ? [[d.name, [...d.mounts]] as const] : [],
+      ),
+    );
     bound = exposed.map((tool) => ({
       tool: tool as Tool<unknown>,
       call: (input, o) => run(tool, input, o),
     }));
+  };
+  /** The tools, and who follows, are not of the mount points as last read: until a build is done. */
+  let stale = false;
+  /**
+   * Take the mount points as they are now. The tools a session carries stay:
+   * they are checked at the call.
+   */
+  const sync = () => {
+    if (!mounts) return;
+    if (mounts.read()) stale = true;
+    if (!stale) return;
+    build();
+    stale = false;
+    for (const fn of following)
+      void Promise.resolve()
+        .then(fn)
+        .catch(() => undefined);
+  };
+  const domainsNow = (): DomainInfo[] => {
+    // When they cannot be read, the calls say so.
+    quiet(sync);
+    return (catalog?.domains() ?? []).map((d) => {
+      const at = domainMounts.get(d.name);
+      return at ? { ...d, mounts: at } : d;
+    });
   };
   build();
   await attached.setTools(bound);
@@ -969,7 +1141,16 @@ export async function assemble(
     driver,
     source: inboxCtx,
     tools: () => bound,
-    domains: () => catalog?.domains() ?? [],
+    domains: domainsNow,
+    async mountsChanged() {
+      if (!mounts) return;
+      // One that fails is made up for by the next turn or call.
+      stale = true;
+      mounts.read();
+      build();
+      stale = false;
+      await Promise.allSettled([...following].map(async (fn) => fn()));
+    },
     hooks: {
       identify: async (who) => {
         for (const p of parts) {
@@ -1113,10 +1294,14 @@ function skillsOf(entries: readonly SkillEntry[]): SkillSource {
 /** The givers' instructions, first in every session's opening, one block each. */
 function instructionsSource(
   said: readonly { by: string; text: Instructions }[],
+  /** What they are of is read first. */
+  sync: () => void,
 ): ContextSource {
   return {
     id: "instructions",
     async blocks() {
+      // What is said of others is said all the same; the calls tell what is wrong.
+      quiet(sync);
       const out = [];
       for (const [i, s] of said.entries()) {
         const text = typeof s.text === "string" ? s.text : await s.text();
@@ -1151,6 +1336,8 @@ export interface AgentOptions extends KitOptions, Capabilities {
   /** Its context conversation. Default: kitDefaults.agent.conversation(id). */
   conversation?: string;
   plugins?: readonly AgentPlugin[];
+  /** Places some of its plugins are used at, each with what is its own there: their tools say which one a call is for. */
+  mounts?: Mounts;
   /** A stream it is texted in (chat mode); absent: every stream through the inbox view. */
   chat?: string;
   /** The inbox tools; false: none. */
@@ -1226,7 +1413,14 @@ export interface Agent {
   /** The tools its sessions carry now. */
   tools(): readonly BoundTool[];
   /** The tools its sessions do not carry, by domain (`ToolSet.domain`): what they are told of them. */
-  domains(): ToolDomainInfo[];
+  domains(): DomainInfo[];
+  /**
+   * The mount points (`AgentOptions.mounts`), or what a plugin has at one,
+   * are not what they were: resolves once they are taken, an MCP server
+   * started for a new one included (or told as failed: `plugins()`). Not
+   * needed for what opens and closes: that is read at every turn and call.
+   */
+  mountsChanged(): Promise<void>;
   /** Call any of its tools as the current turn (tests, or another binding): the same path as the runtime's. */
   call(name: string, input: unknown): Promise<CallOutcome>;
   /** Answer a runtime permission request `approve` left pending (when the runtime can). */
@@ -1383,6 +1577,7 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
     conversation,
     plugins,
     own: capabilitiesOf(o),
+    ...(o.mounts ? { mounts: o.mounts } : {}),
     turn,
     background: (name, task) => {
       if (run) run.background(name, task);
@@ -1553,6 +1748,7 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
     peers,
     tools: a.tools,
     domains: a.domains,
+    mountsChanged: a.mountsChanged,
     call: a.call,
     async start() {
       await a.start();

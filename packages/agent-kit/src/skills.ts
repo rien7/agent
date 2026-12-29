@@ -92,6 +92,8 @@ export interface SkillTerms {
 export interface SkillMeta extends SkillTerms {
   name: string;
   description: string;
+  /** The one mount point it is of, by id (an MCP prompt that takes other arguments at each). */
+  mount?: string;
   /** Changes when anything in the skill does. */
   hash: string;
 }
