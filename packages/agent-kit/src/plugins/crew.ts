@@ -23,11 +23,12 @@ import {
   type CrewToolNames,
   createCrew,
   crewToolNames,
-  type Report,
   TASK_KIND,
   type Task,
+  type TaskNews,
   taskClassify,
   taskEndKey,
+  taskNews,
   taskResumed,
   taskStopped,
   taskWaiting,
@@ -38,6 +39,7 @@ import type { ToolPolicy } from "@rien7/agent-tools";
 import { capabilitiesOf, mergeCapabilities } from "../agent.ts";
 import { routeApprove } from "../approvals.ts";
 import { kitDefaults } from "../defaults.ts";
+import { questionAsks } from "../questions.ts";
 import type { SkillInput } from "../skills.ts";
 import type {
   AgentPlugin,
@@ -73,6 +75,13 @@ export interface WorkerProfile extends Capabilities {
  */
 export type WorkerApprovals = "owner" | "deny";
 
+/**
+ * Who is asked what a worker asks: `origin`, the people of the stream its
+ * task came from (an ask there, in the worker's words; the lead where nobody
+ * can be asked), or always the `lead`.
+ */
+export type WorkerQuestions = "origin" | "lead";
+
 export interface CrewPluginOptions {
   /** Workers at once. Default: runDefaults.crew.max (`@rien7/agent/run`). */
   max?: number;
@@ -92,8 +101,10 @@ export interface CrewPluginOptions {
   profiles?: Readonly<Record<string, WorkerProfile>>;
   /** The profile when the lead names none. */
   choose?: (input: { title: string; brief: string }) => string | undefined;
-  /** Reports that wake the lead (`cancelled`: someone else stopped the task). Default: runDefaults.taskClassify.on (`@rien7/agent/run`). */
-  wakeOn?: readonly (Report | "cancelled")[];
+  /** Default: kitDefaults.crew.questions. */
+  questions?: WorkerQuestions;
+  /** What wakes the lead: reports, and what others did (`TaskNews`). Default: runDefaults.taskClassify.on (`@rien7/agent/run`). */
+  wakeOn?: readonly TaskNews[];
   /** Tool name prefix. Default: runDefaults.crew.prefix (`@rien7/agent/run`). */
   prefix?: string;
   text?: Partial<CrewText>;
@@ -195,9 +206,13 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
         throw new Error(
           `workers do not start workers: the ${nested[0]} plugins include crew`,
         );
+      const questions = options.questions ?? kitDefaults.crew.questions;
       const c: Crew = createCrew({
         inbox: ctx.inbox,
         lead: ctx.agent,
+        ...(questions === "origin"
+          ? { questions: questionAsks(ctx.inbox) }
+          : {}),
         ...(options.max === undefined ? {} : { max: options.max }),
         ...(options.id ? { id: options.id } : {}),
         ...(options.worker?.member ? { worker: options.worker.member } : {}),
@@ -368,13 +383,14 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
           : {
               instructions:
                 options.instructions ??
-                crewInstructions(crewToolNames(options.prefix)),
+                crewInstructions(crewToolNames(options.prefix), questions),
             }),
         ...(options.skill === false
           ? {}
           : {
               skills: [
-                options.skill ?? crewSkill(crewToolNames(options.prefix)),
+                options.skill ??
+                  crewSkill(crewToolNames(options.prefix), questions),
               ],
             }),
         sources: [c.leadSource()],
@@ -402,7 +418,7 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
               e.stream.kind === TASK_KIND &&
               e.entry.author.id !== ctx.agent &&
               e.stream.members.some((m) => m.id === ctx.agent) &&
-              wakeOn.has(e.entry.body.data?.task)
+              wakeOn.has(taskNews(e.entry.body.data))
             )
               news.set(e.stream.id, e.entry.seq);
           },
@@ -421,11 +437,21 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
 }
 
 /** What the lead's sessions are told about tasks, naming the tools. */
-export const crewInstructions = (n: CrewToolNames) =>
-  `Work that takes long or many steps can go to a task: ${n.start} gives it to a worker with a brief. The worker reports in the task's stream; done, failed and question reports wake you. ${n.send} adds to a task or reopens a finished one, ${n.stop} ends one, ${n.list} lists them. Workers reach nobody but you: what people should know, you tell them. How to hand work off well: the skill crew-delegation.`;
+export const crewInstructions = (
+  n: CrewToolNames,
+  questions: WorkerQuestions = kitDefaults.crew.questions,
+) =>
+  `Work that takes long or many steps can go to a task: ${n.start} gives it to a worker with a brief. The worker reports in the task's stream; done, failed and question reports wake you. ${n.send} adds to a task or reopens a finished one, ${n.stop} ends one, ${n.list} lists them. ${
+    questions === "origin"
+      ? "What a worker asks goes, in its own words, to the people in the stream the task came from, and their answer to the worker: you need not pass on either, and only a question nobody there can be asked wakes you. Results reach nobody but you: what people should know of them, you tell them."
+      : "Workers reach nobody but you: what people should know, you tell them."
+  } How to hand work off well: the skill crew-delegation.`;
 
 /** How to hand work off: read before starting or steering tasks. */
-export const crewSkill = (n: CrewToolNames): SkillInput => ({
+export const crewSkill = (
+  n: CrewToolNames,
+  questions: WorkerQuestions = kitDefaults.crew.questions,
+): SkillInput => ({
   name: "crew-delegation",
   description:
     "Handing work to tasks: when to, how to write the brief, and what to do with reports and results.",
@@ -450,7 +476,13 @@ Choose a profile when the work fits one.
 
 ## While it runs
 
-- A question report waits for you: answer it with ${n.send}.
+${
+  questions === "origin"
+    ? `- A worker's question is asked where the task came from, as it wrote it, and people's answer goes to it as they wrote it. ${n.list} shows both. If you know the answer already, ${n.send} gives it, and nobody is asked any more. When someone answers in a message of their own, not in reply to the question, pass that on with ${n.send}.
+- A question report that wakes you is one only you can be asked: answer it with ${n.send}.`
+    : `- A question report waits for you: answer it with ${n.send}.`
+}
+- People can write to a worker themselves; ${n.list} shows what they said. It acts on that as on yours.
 - Progress reports need no answer.
 - Add what you learn that changes the work with ${n.send}; stop what is no longer needed with ${n.stop}.
 

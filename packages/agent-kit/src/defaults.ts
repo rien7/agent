@@ -140,6 +140,8 @@ export const kitDefaults = {
   crew: {
     /** Workers' approvals (`worker.approvals`). */
     approvals: "owner",
+    /** Who is asked what a worker asks (`questions`): the people of the task's origin, or the lead. */
+    questions: "origin",
     /** Recall over a worker's task (`worker.recall`). */
     recall: false,
     /** Last actions in `activity`. */

@@ -12,6 +12,7 @@ export * from "./defaults.ts";
 export * from "./files.ts";
 export * from "./post.ts";
 export * from "./prefix.ts";
+export * from "./questions.ts";
 export * from "./receipts.ts";
 export * from "./skills.ts";
 export * from "./skills-context.ts";

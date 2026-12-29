@@ -461,6 +461,7 @@ Every value a package uses when an option is not given, by package. Each package
 | Key | Default | What |
 | --- | --- | --- |
 | `approvals` | `"owner"` | Workers' approvals (`worker.approvals`). |
+| `questions` | `"origin"` | Who is asked what a worker asks (`questions`): the people of the task's origin, or the lead. |
 | `recall` | `false` | Recall over a worker's task (`worker.recall`). |
 | `actions` | `30` | Last actions in `activity`. |
 
@@ -717,7 +718,7 @@ Every value a package uses when an option is not given, by package. Each package
 
 | Key | Default | What |
 | --- | --- | --- |
-| `on` | `["question", "done", "failed", "cancelled"]` | Task reports that wake the lead now; `cancelled`: someone else stopped it. |
+| `on` | `["question", "done", "failed", "cancelled"]` | What of a task wakes the lead now (`TaskNews`): its worker's reports; `cancelled`: someone else stopped it. Not here: `asked` and `answered` (a question people were asked), `instruction` (someone else told the worker something). |
 
 ## @rien7/agent/telemetry: `telemetryDefaults`
 

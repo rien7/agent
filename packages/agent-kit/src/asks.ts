@@ -37,8 +37,8 @@ export interface AskData {
   id: string;
   /** The member it is asked for (whose work waits on it). */
   for: string;
-  /** `tool`: a held tool call; `approval`: a runtime's permission request; `question`: a runtime's question; `agent`: the agent's own (`ask_person`), posted by it. */
-  kind: "tool" | "approval" | "question" | "agent";
+  /** `tool`: a held tool call; `approval`: a runtime's permission request; `question`: a runtime's question; `agent`: the agent's own (`ask_person`), posted by it; `worker`: a question of a crew's worker (`home` is its task). */
+  kind: "tool" | "approval" | "question" | "agent" | "worker";
   title: string;
   options: AskOption[];
   /**
@@ -53,6 +53,8 @@ export interface AskData {
   who?: string[];
   /** Set by the asker's edit: `closed` (nobody waits for it now), `answered` (shown). */
   done?: "answered" | "closed";
+  /** With `done: "answered"`: who answered it elsewhere, not by a reply to it. */
+  answeredBy?: string;
   /** The held tool, for `kind: "tool"`. */
   tool?: string;
   /** The held call is run on an allowing answer; the agent need not call again. */
@@ -171,6 +173,9 @@ export function decisionOf(
 ): Decision {
   const data = askOf(ask);
   if (!data) return { state: "closed" };
+  // Which answer counts is settled in its task: one that came here second, or too late, is none.
+  if (data.kind === "worker" && (data.answeredBy || data.done === "closed"))
+    return { state: "closed" };
   for (const e of after) {
     if (e.replyTo !== ask.seq || e.kind !== "message") continue;
     if (!mayAnswer(data, e.author, members)) continue;

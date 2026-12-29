@@ -100,7 +100,7 @@ export interface WireAnswer extends BridgeTarget {
  * same, options included, for whoever does not read this.
  */
 export interface WireAsk {
-  /** What is asked, as that side names it: whether a tool call or a runtime's request may go ahead, a runtime's question, an agent's own. */
+  /** What is asked, as that side names it: whether a tool call or a runtime's request may go ahead, a runtime's question, an agent's own, a question of a worker of its. */
   kind: string;
   title: string;
   options: {
