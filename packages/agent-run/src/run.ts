@@ -531,7 +531,10 @@ export function createRun(options: RunOptions): Run {
   let follow: NextTurn | null = null;
   /** `follow` as the record has it: kept there until it is handed to the runtime. */
   let kept: NextTurn | null = null;
-  let pendingEnd: DriverEvent | null = null;
+  /** Ends the runtime told of before `turn_started` was: settled after it, in order. */
+  let early: DriverEvent[] = [];
+  /** The turn the runtime has whose `turn_started` is not told yet; until it is, its state stays `starting`. */
+  let taken: string | null = null;
   let stalled = false;
   let sentAt = 0;
   let used: Tokens | null = null;
@@ -638,9 +641,14 @@ export function createRun(options: RunOptions): Run {
   let owed: RunRecord["owed"];
   /** Closed for good: whatever is still being settled, no turn comes again. */
   let forgotten = false;
+  /** The record is ahead of what is told: a restart must know that the runtime has it. */
+  const asTaken = (t: Turn | null): Turn | null =>
+    t && t.id === taken && t.state === "starting"
+      ? { ...t, state: "active" }
+      : t;
   const record = (): RunRecord => ({
     // One the runtime began meanwhile is dropped by a restart anyway.
-    turn: forgotten ? null : (unsettled ?? turn),
+    turn: forgotten ? null : asTaken(unsettled ?? turn),
     ...(kept && !forgotten ? { next: kept } : {}),
     wake,
     ...(Object.keys(tasks).length > 0 ? { tasks } : {}),
@@ -885,7 +893,7 @@ export function createRun(options: RunOptions): Run {
     if (closed) return;
     turn = { ...t, state: "starting" };
     stalled = false;
-    pendingEnd = null;
+    early = [];
     used = null;
     posted.clear();
     approvals.clear();
@@ -999,7 +1007,7 @@ export function createRun(options: RunOptions): Run {
     if (turn?.id !== id) return;
     // Stopped before the runtime had it: it stays that way.
     const stopped = turn.state === "stopping";
-    if (!stopped) turn.state = "active";
+    taken = id;
     try {
       const committed = await options.source?.commit(conversation);
       const shown = Array.isArray(committed)
@@ -1017,22 +1025,27 @@ export function createRun(options: RunOptions): Run {
     } catch (e) {
       report(e);
     }
-    // Messages that came while the turn was starting are steered in like later ones.
-    if (chat) {
-      notices.add(chat);
-      if (!timers.notice)
-        arm("notice", noticeMs, () => void notify().catch(report));
-    }
-    await save();
+    await save().catch(report);
+    taken = null;
+    // Given up on meanwhile (it did not stop in time): its end is told already.
+    if (turn?.id !== id) return;
+    // In one step: whoever hears of anything finds the turn as it was last told.
+    if (turn.state === "starting") turn.state = "active";
     emit({ kind: "turn_started", turn: { ...turn } });
     watch("turn_started");
+    // Messages that came while the turn was starting are steered in like later ones.
+    if (chat) notices.add(chat);
+    if (notices.size > 0 && !timers.notice)
+      arm("notice", noticeMs, () => void notify().catch(report));
     // `halt` aborted before the runtime had it; closed, that was done above.
     if (stopped && !closed && turn?.id === id)
       void driver.abort().catch(report);
-    if (pendingEnd) {
-      const e = pendingEnd;
-      pendingEnd = null;
-      await finish(e);
+    const [end, ...more] = early;
+    early = [];
+    if (end) {
+      const settled = finish(end);
+      for (const e of more) onDriver(e);
+      await settled;
     }
   }
 
@@ -1071,7 +1084,7 @@ export function createRun(options: RunOptions): Run {
       native: true,
     };
     stalled = false;
-    pendingEnd = null;
+    early = [];
     used = null;
     sentAt = t;
     posted.clear();
@@ -1448,8 +1461,8 @@ export function createRun(options: RunOptions): Run {
           if (e.kind === "exited") void driver.close().catch(report);
           return;
         }
-        if (turn.state === "starting") {
-          pendingEnd = e;
+        if (turn.state === "starting" || turn.id === taken) {
+          early.push(e);
           return;
         }
         void finish(e).catch(report);
@@ -1481,7 +1494,7 @@ export function createRun(options: RunOptions): Run {
             return;
           }
           if (!ev.behind.includes(reader)) return;
-          if (turn?.state === "active") {
+          if (turn && (turn.state === "active" || turn.id === taken)) {
             notices.add(s);
             if (!timers.notice)
               arm("notice", noticeMs, () => void notify().catch(report));

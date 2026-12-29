@@ -447,6 +447,167 @@ describe("activity", () => {
     await r.run.close();
   });
 
+  describe("between the runtime taking a turn and that being told", () => {
+    /** A run whose turn the runtime has, held while what it was given is being committed. */
+    async function taken(options: Partial<RunOptions> = {}) {
+      let commit = () => {};
+      const committed = new Promise<void>((done) => {
+        commit = done;
+      });
+      let held = false;
+      const store = memoryRunStore();
+      const r = await setup({
+        store,
+        source: {
+          commit: async () => {
+            if (held) return [];
+            held = true;
+            await committed;
+            return [{ stream: "s1", from: 1, to: 1 }];
+          },
+        },
+        ...options,
+      });
+      const turns: unknown[] = [];
+      r.run.on((e) => {
+        if (!e.kind.startsWith("turn_") && e.kind !== "notice") return;
+        const said = "end" in e ? e.end.turn : "turn" in e ? e.turn : null;
+        turns.push([
+          e.kind,
+          said?.id === id ? "it" : said?.id,
+          r.run.activity().turn?.state ?? null,
+        ]);
+      });
+      let id: string | undefined;
+      r.run.on((e) => {
+        if (e.kind === "turn_starting") id ??= e.turn.id;
+      });
+      await r.run.start();
+      await r.say();
+      await until(() => held, "being committed");
+      // Nothing more wakes it: only this turn is looked at.
+      await r.inbox.seen("a", "s1", 1);
+      turns.length = 0;
+      id = r.run.current()?.id;
+      return { ...r, store, commit, turns };
+    }
+    const over = (r: { kinds(): string[] }) =>
+      until(() => r.kinds().includes("turn_ended"), "ended");
+
+    test("the snapshot says active when the event does, not before; the record does at once", async () => {
+      const r = await taken();
+      expect(r.kinds()).not.toContain("turn_started");
+      expect(r.run.activity().turn?.state).toBe("starting");
+      expect(r.run.current()?.state).toBe("starting");
+      // Saved for something else meanwhile: a restart must know the runtime has it.
+      r.driver.emit({ kind: "task_started", taskId: "t" });
+      await until(() => r.store.record?.tasks?.t !== undefined, "saved");
+      expect(r.store.record?.turn?.state).toBe("active");
+      r.commit();
+      await until(() => r.kinds().includes("turn_started"), "told");
+      expect(r.turns).toEqual([["turn_started", "it", "active"]]);
+      const e = r.events.find((x) => x.kind === "turn_started");
+      expect(e?.kind === "turn_started" && e.turn).toMatchObject({
+        state: "active",
+        read: [{ stream: "s1", from: 1, to: 1 }],
+      });
+      await r.run.close();
+    });
+
+    test("ended by the runtime: started is told first, then the end", async () => {
+      const r = await taken();
+      r.driver.emit({ kind: "turn_ended", outcome: "completed" });
+      // Its process goes with the turn: that is no other end.
+      r.driver.emit({ kind: "exited" });
+      r.commit();
+      await over(r);
+      expect(r.turns).toEqual([
+        ["turn_started", "it", "active"],
+        ["turn_ending", "it", "ending"],
+        ["turn_ended", "it", null],
+      ]);
+      const e = r.events.find((x) => x.kind === "turn_ended");
+      expect(e?.kind === "turn_ended" && e.end.outcome).toBe("completed");
+      await until(() => r.driver.closes === 1, "let go of the process");
+      await r.run.close();
+    });
+
+    test("stopped: started is told as stopping, and it is aborted once", async () => {
+      const r = await taken({ graceMs: 60_000 });
+      await r.run.stop();
+      r.commit();
+      await over(r);
+      expect(r.turns).toEqual([
+        ["turn_stopping", "it", "stopping"],
+        ["turn_started", "it", "stopping"],
+        ["turn_ending", "it", "ending"],
+        ["turn_ended", "it", null],
+      ]);
+      expect(r.driver.aborts).toBe(1);
+      await r.run.close();
+    });
+
+    test("stopped and given up on: its end is told, and no start after it", async () => {
+      const r = await taken({ graceMs: 5 });
+      r.driver.abortEnds = false;
+      await r.run.stop();
+      await over(r);
+      const { length } = r.events;
+      r.commit();
+      // What comes next is told after all that was left of it.
+      await r.say("more");
+      await until(() => r.events.length > length, "the next");
+      expect(r.turns.slice(0, 3)).toEqual([
+        ["turn_stopping", "it", "stopping"],
+        ["turn_ending", "it", "ending"],
+        ["turn_ended", "it", null],
+      ]);
+      expect(
+        r.events.some(
+          (e) => e.kind === "turn_started" && e.turn.id === undefined,
+        ),
+      ).toBe(false);
+      expect(r.events.slice(length).map((e) => e.kind)).not.toContain(
+        "turn_started",
+      );
+      await r.run.close();
+    });
+
+    test("what comes in is noticed, after the start is told", async () => {
+      const r = await taken({ noticeMs: 1 });
+      await r.say("more");
+      // Past the notice's time: it waits for the start all the same.
+      await new Promise((done) => setTimeout(done, 20));
+      expect(r.kinds()).not.toContain("notice");
+      r.commit();
+      await until(() => r.kinds().includes("notice"), "noticed");
+      expect(r.turns).toEqual([
+        ["turn_started", "it", "active"],
+        ["notice", "it", "active"],
+      ]);
+      await r.run.close();
+    });
+
+    test("a record that cannot be saved is reported, and the turn goes on to its end", async () => {
+      const store = memoryRunStore();
+      const put = store.put;
+      let fails = false;
+      store.put = async (x) => {
+        if (fails) throw new Error("disk full");
+        await put(x);
+      };
+      const r = await taken({ store });
+      fails = true;
+      r.commit();
+      await until(() => r.kinds().includes("turn_started"), "told");
+      fails = false;
+      expect(r.events).toContainEqual({ kind: "error", error: "disk full" });
+      r.driver.emit({ kind: "turn_ended", outcome: "completed" });
+      await over(r);
+      await r.run.close();
+    });
+  });
+
   test("a listener that throws changes nothing: the turn ends, is kept as ended, and the others hear it", async () => {
     const store = memoryRunStore();
     const inbox = createInbox({ store: createMemoryStore() });
