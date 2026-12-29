@@ -9,6 +9,9 @@
  * connection and a timeout (`-32000`, `-32001`). So each `tools/call` is
  * followed from the send to its answer.
  *
+ * A server that wants a login is told as such (`needs_login`), not as one
+ * that failed; making it is a person's (`mcp-auth.ts`).
+ *
  * Needs `@modelcontextprotocol/sdk`.
  */
 
@@ -26,7 +29,19 @@ import {
   McpError,
   ToolListChangedNotificationSchema,
 } from "@modelcontextprotocol/sdk/types.js";
+import { maskTokens } from "@rien7/agent-tools";
 import { kitDefaults } from "./defaults.ts";
+import {
+  type Access,
+  authFetch,
+  canonicalUrl,
+  freshen,
+  LoginNeeded,
+  LoginUnsettled,
+  maskAll,
+  seenOf,
+  type Vault,
+} from "./mcp-auth.ts";
 import type { McpServerSpec } from "./types.ts";
 
 export interface McpAnnotations {
@@ -57,6 +72,8 @@ export interface McpLaunch {
   spec: McpServerSpec;
   /** A stdio server's working directory. Default: the process's. */
   cwd?: string;
+  /** A server over HTTP that people may log in to, and where the logins are; no vault: the host gave none. Absent: a 401 is a failure like any other. */
+  login?: { vault: Vault | null };
 }
 
 const sorted = (m: Readonly<Record<string, string>> | undefined) =>
@@ -77,10 +94,17 @@ export function launchHash({ spec, cwd }: McpLaunch): string {
   return createHash("sha256").update(JSON.stringify(launch)).digest("hex");
 }
 
+/** Names one connection: the launch, and whose logins it uses. */
+const connectionKey = (launch: McpLaunch) =>
+  `${launchHash(launch)} ${launch.login ? (launch.login.vault?.id ?? "none") : "off"}`;
+
+/** Headers whose values are secrets. */
+const SECRET_HEADER = /auth|token|key|secret|cookie/i;
+
 /**
  * Whether a failed call may have run.
  * - `not_sent`: the request never went out, or the server refused it unread
- *   (its session is over).
+ *   (its session is over, it wants a login).
  * - `may_have_run`: it went out, and no answer says what became of it.
  * - `server_error`: the server answered with a protocol error.
  */
@@ -100,6 +124,8 @@ export class McpCallError extends Error {
       code?: number;
       /** When a connection is tried again (epoch milliseconds). */
       retryAt?: number;
+      /** The server wants a login. */
+      login?: boolean;
     } = {},
   ) {
     super(message);
@@ -107,6 +133,10 @@ export class McpCallError extends Error {
 }
 
 const said = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** The login stands in the way, not the server. */
+const aboutLogin = (e: unknown): e is LoginNeeded | LoginUnsettled =>
+  e instanceof LoginNeeded || e instanceof LoginUnsettled;
 
 /** One `tools/call`, from its send to its answer. */
 interface Followed {
@@ -214,7 +244,8 @@ function failureOf(e: unknown, call: Followed, conn: Conn): McpCallError {
       // The session is over: the server says so instead of reading the request.
       if (status === 404 && conn.transport.sessionId !== undefined)
         return new McpCallError(said(e), "not_sent", { lost: true });
-      if (status >= 400 && status < 500 && status !== 408)
+      // A redirect that is not followed is a refusal too.
+      if (status >= 300 && status < 500 && status !== 408)
         return new McpCallError(said(e), "server_error", { code: status });
     }
     return new McpCallError(said(e), "may_have_run");
@@ -230,7 +261,11 @@ export type LinkEvent =
   | { kind: "closed" }
   /** Closed after nothing used it for a while. */
   | { kind: "idle" }
-  | { kind: "connect_failed"; error: string; retryAt: number };
+  | { kind: "connect_failed"; error: string; retryAt: number }
+  /** It wants a login, or a call needs more than the login there is allows (it is connected still). */
+  | { kind: "needs_login"; message: string }
+  /** A person logged in to it, or out. */
+  | { kind: "logged_in" | "logged_out" };
 
 /** An agent's side of a connection. */
 export interface LinkUser {
@@ -281,7 +316,15 @@ class Link {
   private connecting: Promise<void> | null = null;
   /** The one being connected: closing ends it too. */
   private opening: Conn | null = null;
-  private failed: { error: string; retryAt: number } | null = null;
+  /** `seen`: it was for want of a login, and which token it would not take. */
+  private failed: { error: string; retryAt: number; seen?: string } | null =
+    null;
+  /** Null: over stdio. */
+  private readonly access: Access | null;
+  private readonly secrets: readonly string[];
+  private readonly unwatch: () => void = () => undefined;
+  /** Another login than the connection was made with is there: it is closed once no call is in flight. */
+  private stale = false;
   private listed: McpListing | undefined;
   private connectedBefore = false;
   private closed = false;
@@ -299,6 +342,71 @@ class Link {
     this.now = o.now ?? Date.now;
     this.idleMs = o.idleMs ?? kitDefaults.mcp.idleMs;
     this.failFastMs = o.failFastMs ?? kitDefaults.mcp.failFastMs;
+    const { spec, login } = launch;
+    const headers = "url" in spec ? (spec.headers ?? {}) : {};
+    this.secrets = Object.entries(headers).flatMap(([k, v]) =>
+      SECRET_HEADER.test(k) ? [v, ...v.split(/\s+/).slice(1)] : [],
+    );
+    this.access =
+      "url" in spec
+        ? {
+            url: canonicalUrl(spec.url),
+            headers,
+            vault: login?.vault ?? null,
+            now: this.now,
+          }
+        : null;
+    if (this.access?.vault)
+      this.unwatch = this.access.vault.watch(this.access.url, (what) => {
+        this.failed = null;
+        // Its token is read at each request: calls in flight may end on a new login, not on none.
+        if (what === "logout") this.letGo();
+        else {
+          this.stale = this.current !== null;
+          this.replaced();
+        }
+        const kind = what === "login" ? "logged_in" : "logged_out";
+        this.tell((u) => u.event({ kind }));
+      });
+  }
+
+  /** An error's text, without the secrets this connection knows. */
+  private text(e: unknown): string {
+    const known = maskAll(said(e), this.secrets);
+    return maskTokens(this.access?.vault?.mask(known) ?? known);
+  }
+
+  /** Close it, and say nothing. */
+  private letGo() {
+    const conn = this.current;
+    this.current = null;
+    this.stale = false;
+    void conn?.client.close().catch(() => undefined);
+  }
+
+  /** Let go of one made with another login, once nothing is in flight on it. */
+  private replaced(): boolean {
+    if (!this.stale || this.busy()) return false;
+    this.letGo();
+    return true;
+  }
+
+  /** It cannot be used for now: say why, and until when calls fail at once. */
+  private refuse(e: unknown): McpCallError {
+    const error = this.text(e);
+    const retryAt = this.now() + this.failFastMs;
+    const login = e instanceof LoginNeeded;
+    if (!this.closed) {
+      this.failed = { error, retryAt, ...(login ? { seen: e.seen } : {}) };
+      this.tell((u) =>
+        u.event(
+          login
+            ? { kind: "needs_login", message: error }
+            : { kind: "connect_failed", error, retryAt },
+        ),
+      );
+    }
+    return new McpCallError(error, "not_sent", login ? { login } : { retryAt });
   }
 
   join(user: LinkUser): McpLease {
@@ -352,6 +460,9 @@ class Link {
     } else
       transport = new StreamableHTTPClientTransport(new URL(spec.url), {
         requestInit: { headers: { ...(spec.headers ?? {}) } },
+        ...(this.access
+          ? { fetch: authFetch(this.access, this.launch.login !== undefined) }
+          : {}),
       }) as Transport;
     const calls = follow(transport);
     const client = new Client({ name: "agent-kit", version: "0" });
@@ -400,50 +511,71 @@ class Link {
       return Promise.reject(
         new McpCallError("the connection is closed", "not_sent"),
       );
-    if (this.current) return Promise.resolve();
-    if (this.connecting) return this.connecting;
-    const failed = this.failed;
-    if (!force && failed && this.now() < failed.retryAt)
-      return Promise.reject(
-        new McpCallError(failed.error, "not_sent", {
-          retryAt: failed.retryAt,
-        }),
-      );
-    const began = Date.now();
-    this.connecting = (async () => {
-      let conn: Conn | undefined;
-      try {
-        conn = this.open();
-        this.opening = conn;
-        await conn.client.connect(conn.transport);
-        // Read each time: what changed while nothing was connected was told to nobody.
-        await this.list(conn);
-        // Gone again already, or nobody wants it any more.
-        if (this.closed || !conn.client.transport)
-          throw new Error("the connection is closed");
-      } catch (e) {
-        void conn?.client.close().catch(() => undefined);
-        const error = said(e);
-        const retryAt = this.now() + this.failFastMs;
-        if (!this.closed) {
-          this.failed = { error, retryAt };
-          this.tell((u) => u.event({ kind: "connect_failed", error, retryAt }));
-        }
-        throw new McpCallError(error, "not_sent", { retryAt });
-      } finally {
-        this.connecting = null;
-        this.opening = null;
-      }
-      this.current = conn;
-      this.failed = null;
-      const again = this.connectedBefore;
-      this.connectedBefore = true;
-      this.used();
-      this.tell((u) =>
-        u.event({ kind: "connected", again, ms: Date.now() - began }),
-      );
-    })();
+    if (this.current) return this.fresh(this.current);
+    this.connecting ??= this.connectNow(force).finally(() => {
+      this.connecting = null;
+    });
     return this.connecting;
+  }
+
+  /** A token that is over is refreshed before a call goes out: what fails then was not sent. */
+  private async fresh(conn: Conn): Promise<void> {
+    const at = this.access;
+    if (!at?.vault?.due(at.url, this.now())) return;
+    try {
+      await freshen(at);
+    } catch (e) {
+      if (this.current !== conn)
+        throw new McpCallError(this.text(e), "not_sent", { lost: true });
+      this.letGo();
+      throw this.refuse(e);
+    }
+  }
+
+  /** Whether there is another login than the one it would not take: made in another process, say. */
+  private async otherLogin(seen: string): Promise<boolean> {
+    const c = await this.access?.vault
+      ?.get(this.access.url)
+      .catch(() => undefined);
+    return c !== undefined && seenOf(c) !== seen;
+  }
+
+  private async connectNow(force: boolean): Promise<void> {
+    const failed = this.failed;
+    if (!force && failed && this.now() < failed.retryAt) {
+      if (failed.seen === undefined)
+        throw new McpCallError(failed.error, "not_sent", {
+          retryAt: failed.retryAt,
+        });
+      if (!(await this.otherLogin(failed.seen)))
+        throw new McpCallError(failed.error, "not_sent", { login: true });
+    }
+    const began = Date.now();
+    let conn: Conn | undefined;
+    try {
+      conn = this.open();
+      this.opening = conn;
+      await conn.client.connect(conn.transport);
+      // Read each time: what changed while nothing was connected was told to nobody.
+      await this.list(conn);
+      // Gone again already, or nobody wants it any more.
+      if (this.closed || !conn.client.transport)
+        throw new Error("the connection is closed");
+    } catch (e) {
+      void conn?.client.close().catch(() => undefined);
+      throw this.refuse(e);
+    } finally {
+      this.opening = null;
+    }
+    this.current = conn;
+    this.stale = false;
+    this.failed = null;
+    const again = this.connectedBefore;
+    this.connectedBefore = true;
+    this.used();
+    this.tell((u) =>
+      u.event({ kind: "connected", again, ms: Date.now() - began }),
+    );
   }
 
   /** A connection that is of no use any more. */
@@ -470,14 +602,31 @@ class Link {
         timeout: Math.min(Math.max(1, o.timeoutMs), MAX_TIMER),
       });
     } catch (e) {
+      const why = call.refused?.error;
+      if (aboutLogin(why)) {
+        // Refused unread, or never sent.
+        if (why instanceof LoginNeeded && why.more) {
+          const message = this.text(why);
+          this.tell((u) => u.event({ kind: "needs_login", message }));
+          throw new McpCallError(message, "not_sent", { login: true });
+        }
+        // Another call has said so already.
+        if (this.current !== conn)
+          throw new McpCallError(this.text(why), "not_sent", {
+            login: why instanceof LoginNeeded,
+          });
+        this.letGo();
+        throw this.refuse(why);
+      }
       const failure = failureOf(e, call, conn);
       if (failure.how.lost) this.drop(conn);
-      throw failure;
+      throw new McpCallError(this.text(e), failure.delivery, failure.how);
     }
   }
 
   /** Something used it, or stopped to: it is idle from now, unless a call is in flight. */
   private used() {
+    if (this.replaced()) this.tell((u) => u.event({ kind: "idle" }));
     this.usedAt = this.now();
     this.watch();
   }
@@ -507,6 +656,7 @@ class Link {
 
   private async close() {
     this.closed = true;
+    this.unwatch();
     if (this.idle) clearTimeout(this.idle);
     if (this.relist) clearTimeout(this.relist);
     const conn = this.current ?? this.opening;
@@ -525,7 +675,8 @@ export const ownLink = (
 /**
  * Connections several agents share: those whose servers are started the same
  * way (command, arguments, environment and working directory, or URL and
- * headers) have one between them. It is closed when the last of them closes,
+ * headers), and that have the same credential store, have one between them:
+ * no login serves whoever has another store, or none. It is closed when the last of them closes,
  * or while no agent calls it. A host makes one and gives it to `loadPlugin(s)`
  * and `mcpPlugin`; what each agent may do with the tools stays its own.
  */
@@ -538,7 +689,7 @@ export function mcpPool(o: LinkOptions = {}): McpPool {
   const links = new Map<string, Link>();
   return {
     join(launch, user) {
-      const key = launchHash(launch);
+      const key = connectionKey(launch);
       let link = links.get(key);
       if (!link) {
         const made: Link = new Link(

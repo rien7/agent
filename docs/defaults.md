@@ -423,6 +423,10 @@ Every value a package uses when an option is not given, by package. Each package
 | `idleMs` | `10 * 60_000` | A server with no call in flight for this long is closed (`idleMs`); the next call connects again. |
 | `relistMs` | `100` | How long after a server said its tools changed they are read again, so that several changes are one. |
 | `timeoutGraceMs` | `1_000` | What the call path allows a call over its own limit (`timeoutMs`), so that the failure says whether it was sent. |
+| `loginMs` | `10 * 60_000` | How long a person has to complete a login (`McpLoginOptions.loginMs`). |
+| `redirectUrl` | `"http://127.0.0.1/callback"` | Where a login leads back to when the host does not say (`McpLoginOptions.redirectUrl`): nothing need listen there, the person copies the address. |
+| `clientName` | `"agent-kit"` | What the kit registers as with an authorization server (`McpLoginOptions.clientName`). |
+| `authTimeoutMs` | `30_000` | Most one request to an authorization server may take. |
 
 ### `skillsCatalog`: `skillsCatalogSource`.
 

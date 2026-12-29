@@ -36,6 +36,8 @@ export interface ServerPolicy {
   exposure?: "always" | "discover";
   /** Most a call may take. */
   timeoutMs?: number;
+  /** False: no login (OAuth) for it; a 401 is a failure like any other. */
+  auth?: false;
 }
 
 export interface PluginPolicy {
@@ -59,6 +61,8 @@ export interface ServerTerms {
   ask: AskMode;
   exposure?: "always" | "discover";
   timeoutMs?: number;
+  /** Whether a person may log in to it. */
+  auth: boolean;
 }
 
 /** A plugin's policy, the layers combined. */
@@ -115,6 +119,7 @@ export function pluginTerms(
           return e;
         },
         ask,
+        auth: s.every((x) => x.auth !== false),
         ...(exposures.length
           ? {
               exposure: exposures.includes("discover")

@@ -63,7 +63,12 @@ import type {
 } from "@rien7/agent-tools";
 import type { PartsActivity, PartsEvent, PartsWatch } from "./activity.ts";
 import type { Agent, AgentOptions, KitOptions } from "./agent.ts";
-import type { PartFacts, PluginAbout, PluginStatus } from "./plugin-status.ts";
+import type {
+  PartActions,
+  PartFacts,
+  PluginAbout,
+  PluginStatus,
+} from "./plugin-status.ts";
 import type { SkillInput, SkillSource } from "./skills.ts";
 
 /** The one scope every plugin's tools are derived from: the turn running now. */
@@ -131,7 +136,20 @@ export type McpServerSpec =
       name: string;
       url: string;
       headers?: Readonly<Record<string, string>>;
+      /** False: it has no login (OAuth); a 401 is a failure like any other. */
+      auth?: false;
+      /** The client to log in as. Default: one registered as a person logs in. */
+      oauth?: OAuthClient;
     };
+
+/** A client registered with a server's authorization server beforehand. */
+export interface OAuthClient {
+  /** Absent: one is registered at each login, with these `scopes`. */
+  clientId?: string;
+  clientSecret?: string;
+  /** What to ask for. Default: what the server says it needs. */
+  scopes?: readonly string[];
+}
 
 /** What plugins want of the runtime itself, beyond the kit's tools. */
 export interface RuntimeWants {
@@ -426,13 +444,14 @@ export interface PluginContext {
    * How one of its parts stands now (an MCP server, a skill…), for whoever
    * watches the agent (`Agent.plugins`): said again when it changes; null:
    * the plugin no longer has it. With `reconnect` the host can have it
-   * connected to now (`Agent.reconnect`): it rejects when it cannot be. Said
+   * connected to now (`Agent.reconnect`): it rejects when it cannot be; with
+   * `login` and `logout`, have a person log in to it (`Agent.login`). Said
    * again without, it no longer can.
    */
   status(
     id: string,
     facts: PartFacts | null,
-    reconnect?: () => Promise<void>,
+    actions?: PartActions | PartActions["reconnect"],
   ): void;
   /** The kit's approve, if any (to route a spawned agent's). */
   approve?: Approve;
@@ -629,6 +648,14 @@ export interface Assembled {
   reconnect: PartsWatch["plugins"]["reconnect"];
   /** The same for a part of an agent it spawned. */
   reconnectIn: PartsWatch["reconnectIn"];
+  /** Begin a person's login to a plugin's part, end it, and undo it. */
+  login: PartsWatch["plugins"]["login"];
+  completeLogin: PartsWatch["plugins"]["completeLogin"];
+  logout: PartsWatch["plugins"]["logout"];
+  /** The same for a part of an agent it spawned. */
+  loginIn: PartsWatch["loginIn"];
+  completeLoginIn: PartsWatch["completeLoginIn"];
+  logoutIn: PartsWatch["logoutIn"];
   /** Every change to that, and to the plugins' parts. */
   on(listener: (event: PartsEvent) => void): () => void;
   /** The installed plugins and how their parts stand. */

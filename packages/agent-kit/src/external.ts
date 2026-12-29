@@ -13,7 +13,7 @@
  *
  *     plugin.json                (or .claude-plugin/plugin.json, .codex-plugin/plugin.json)
  *     skills/<name>/SKILL.md     (and files beside it)
- *     mcp.json                   (or .mcp.json: { "mcpServers": { <server>: { command, args, env } | { url, headers } } })
+ *     mcp.json                   (or .mcp.json: { "mcpServers": { <server>: { command, args, env } | { url, headers, auth, oauth } } })
  *     INSTRUCTIONS.md
  *
  * Its skills are named `<plugin>-<name>`, its tools `<plugin>-<tool>` (with
@@ -47,7 +47,9 @@ import {
   type ToolPolicy,
   type ToolResult,
 } from "@rien7/agent-tools";
+import type { CredentialStore } from "./credentials.ts";
 import { kitDefaults } from "./defaults.ts";
+import { beginLogin, canonicalUrl, vaultOf } from "./mcp-auth.ts";
 import {
   type LinkOptions,
   type LinkUser,
@@ -66,13 +68,19 @@ import {
   pluginTerms,
   type ServerTerms,
 } from "./plugin-policy.ts";
-import type { PartFacts, PartReason } from "./plugin-status.ts";
+import type {
+  LoginOptions,
+  PartActions,
+  PartFacts,
+  PartReason,
+} from "./plugin-status.ts";
 import { combineSkills, type SkillSource } from "./skills.ts";
 import { dirSkills } from "./skills-fs.ts";
 import type {
   AgentPlugin,
   KeyValue,
   McpServerSpec,
+  OAuthClient,
   PluginContext,
   PluginParts,
   TurnScope,
@@ -100,6 +108,26 @@ export interface McpConnectionOptions
    * hold then, not those here. Default: a connection of its own.
    */
   pool?: McpPool;
+  /**
+   * Where people's logins (OAuth) to servers over HTTP are, by the server's
+   * URL: one serves every agent with this store. Tokens are written nowhere
+   * else. Without it nobody can log in; a server that wants it is
+   * `needs_login` all the same.
+   */
+  credentials?: CredentialStore;
+  /** How a person logs in (`Agent.login`). */
+  login?: McpLoginOptions;
+}
+
+export interface McpLoginOptions {
+  /** Where the person's browser is sent back to: the host's own address, which gives what it gets to `Agent.completeLogin`. Default: kitDefaults.mcp.redirectUrl, for the person to paste. */
+  redirectUrl?: string;
+  /** What to register as, where no client is given. Default: kitDefaults.mcp.clientName. */
+  clientName?: string;
+  /** A client registered beforehand, over the one in the server's own spec (`oauth`). */
+  client?: (server: { name: string; url: string }) => OAuthClient | undefined;
+  /** How long a login may take. Default: kitDefaults.mcp.loginMs. */
+  loginMs?: number;
 }
 
 export interface McpToolsOptions extends McpConnectionOptions {
@@ -115,6 +143,8 @@ export interface McpToolsOptions extends McpConnectionOptions {
   effectOf?: (tool: string) => Effect | undefined;
   /** A stdio server's working directory. */
   cwd?: string;
+  /** False: no login for it, as in its spec. */
+  auth?: false;
   timeoutMs?: number;
   /** A stdio server's stderr, as it comes; without it, stderr is dropped. */
   onStderr?: (text: string) => void;
@@ -139,6 +169,10 @@ export type McpEvent =
       error: string;
       retryAt: number;
     }
+  /** It wants a login, or a call needs more than the login there is allows: a person's to make (`Agent.login`). */
+  | { kind: "needs_auth"; server: string; message: string }
+  /** A person logged in to it, or out; the next call connects again. */
+  | { kind: "logged_in" | "logged_out"; server: string }
   /** The server's tools are not what they were: their names now. */
   | { kind: "tools_changed"; server: string; tools: string[] }
   /** A stdio server wrote to stderr: how much. */
@@ -268,9 +302,16 @@ function failedCall(
     delivery: McpDelivery;
     code?: number;
     retryAt?: string;
+    reason?: "needs_login";
   } = { delivery };
   if (how.code !== undefined) details.code = how.code;
   let text = `${server}: ${messageOf(e)}`;
+  if (how.login)
+    return fail(
+      "unavailable",
+      `${text}. A person has to log in through the host; until then calls fail`,
+      { details: { ...details, reason: "needs_login" }, retry: "later" },
+    );
   if (delivery === "server_error")
     return fail("unavailable", text, {
       details,
@@ -348,12 +389,47 @@ interface McpServer extends McpTools {
   /** A call is on its way from now until `release`: held for a person, say. */
   hold(call: string): void;
   release(call: string): void;
+  /** Absent: it has no login, or there is no store for one. */
+  login?: PartActions["login"];
+  logout?: PartActions["logout"];
 }
+
+const hasHeader = (
+  headers: Readonly<Record<string, string>> | undefined,
+  name: string,
+) => Object.keys(headers ?? {}).some((k) => k.toLowerCase() === name);
+
+/** The host's client over the spec's: whole, never one's id with the other's secret. */
+const clientFor = (
+  spec: OAuthClient | undefined,
+  host: OAuthClient | undefined,
+): OAuthClient => {
+  const scopes = host?.scopes ?? spec?.scopes;
+  const { clientId, clientSecret } = (host?.clientId ? host : spec) ?? {};
+  return {
+    ...(clientId ? { clientId } : {}),
+    ...(clientId && clientSecret ? { clientSecret } : {}),
+    ...(scopes ? { scopes } : {}),
+  };
+};
 
 function mcpServer(spec: McpServerSpec, o: McpToolsOptions): McpServer {
   const tell = tellOf(o);
   const server = spec.name;
-  const launch = { spec, ...(o.cwd ? { cwd: o.cwd } : {}) };
+  const vault = o.credentials ? vaultOf(o.credentials) : null;
+  // One that is given its authorization has no use for another.
+  const http =
+    "url" in spec &&
+    spec.auth !== false &&
+    o.auth !== false &&
+    !hasHeader(spec.headers, "authorization")
+      ? spec
+      : null;
+  const launch = {
+    spec,
+    ...(o.cwd ? { cwd: o.cwd } : {}),
+    ...(http ? { login: { vault } } : {}),
+  };
   const key = launchHash(launch);
   const { cache } = o;
   let started = false;
@@ -433,7 +509,11 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions): McpServer {
         if (!started) first = { ms: e.ms };
         else if (e.again) tell({ kind: "reconnected", server, ms: e.ms });
         else tell({ kind: "connected", server, tools: names(), ms: e.ms });
-      } else if (!started) return;
+      } else if (e.kind === "needs_login")
+        tell({ kind: "needs_auth", server, message: e.message });
+      else if (e.kind === "logged_in" || e.kind === "logged_out")
+        tell({ kind: e.kind, server });
+      else if (!started) return;
       else if (e.kind === "connect_failed")
         tell({
           kind: "reconnect_failed",
@@ -548,7 +628,33 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions): McpServer {
       });
   }
 
+  const { login: how } = o;
+  const at =
+    http && vault
+      ? {
+          url: canonicalUrl(http.url),
+          headers: http.headers ?? {},
+          vault,
+          now: o.now ?? Date.now,
+        }
+      : null;
   return {
+    ...(http && at
+      ? {
+          login: ({ redirectUrl }) =>
+            beginLogin(at, {
+              client: clientFor(
+                http.oauth,
+                how?.client?.({ name: http.name, url: http.url }),
+              ),
+              redirectUrl:
+                redirectUrl ?? how?.redirectUrl ?? kitDefaults.mcp.redirectUrl,
+              clientName: how?.clientName ?? kitDefaults.mcp.clientName,
+              loginMs: how?.loginMs ?? kitDefaults.mcp.loginMs,
+            }),
+          logout: () => at.vault.forget(at.url),
+        }
+      : {}),
     server,
     get tools() {
       return tools;
@@ -688,13 +794,9 @@ function termsOf(plugin: string, o: McpPluginOptions): PluginTerms {
 /** `ctx.status`, also where a setup is called without a kit (`{}`). */
 const sayOf =
   (ctx: Partial<PluginContext>) =>
-  (
-    id: string,
-    facts: PartFacts | null,
-    reconnect?: () => Promise<void>,
-  ): void => {
+  (id: string, facts: PartFacts | null, actions?: PartActions): void => {
     try {
-      ctx.status?.(id, facts, reconnect);
+      ctx.status?.(id, facts, actions);
     } catch {
       // Telling does not change what happens.
     }
@@ -713,6 +815,8 @@ interface Served {
   left: readonly string[];
   /** Every name it ever had: a call may still come by one it no longer has. */
   ever: Set<string>;
+  /** Being connected to, because someone asked. */
+  reconnecting?: Promise<void> | undefined;
 }
 
 /**
@@ -751,7 +855,11 @@ async function served(
           : {}),
         ...(s.mcp.started() ? { tools: s.mine.length } : {}),
       },
-      () => reconnect(s),
+      {
+        reconnect: () => reconnect(s),
+        ...(s.mcp.login ? { login: (o) => login(s, o) } : {}),
+        ...(s.mcp.logout ? { logout: s.mcp.logout } : {}),
+      },
     );
   };
 
@@ -810,15 +918,45 @@ async function served(
     });
     if (kind === "stderr") return;
     if (kind === "tools_changed") return changed();
-    if (kind === "connected" || kind === "reconnected")
-      s.part = { state: "ready" };
+    if (kind === "logged_in") {
+      s.part = { state: s.mcp.connected() ? "ready" : "idle" };
+      // Without a tool list there is no call to connect at.
+      if (ready && !s.mcp.started())
+        return void reconnect(s).catch(() => undefined);
+    } else if (kind === "logged_out")
+      s.part = { state: "needs_login", message: "logged out" };
+    else if (kind === "needs_auth")
+      s.part = { state: "needs_login", message: e.message };
+    else if (kind === "reconnect_failed")
+      s.part = connectFailed(e.error, e.retryAt);
     else if (kind === "closed") s.part = { state: "disconnected" };
     else if (kind === "idle") s.part = { state: "idle" };
-    else s.part = connectFailed(e.error, e.retryAt);
+    else s.part = { state: "ready" };
     if (ready) tellPart(s);
   };
 
-  async function reconnect(s: Served) {
+  const reconnect = (s: Served): Promise<void> => {
+    s.reconnecting ??= connectTo(s).finally(() => {
+      s.reconnecting = undefined;
+    });
+    return s.reconnecting;
+  };
+
+  /** A person's login, begun. Once it is made, a server whose tools are not known is connected to for them. */
+  async function login(s: Served, options: LoginOptions) {
+    if (!s.mcp.login) throw new Error("it has no login");
+    const begun = await s.mcp.login(options);
+    return {
+      ...begun,
+      async complete(given: string) {
+        await begun.complete(given);
+        // How that went is the part's to say: the login is made.
+        await s.reconnecting?.catch(() => undefined);
+      },
+    };
+  }
+
+  async function connectTo(s: Served) {
     if (closed) throw new Error("the agent is closed");
     const known = s.mcp.started();
     if (known && s.mcp.connected()) return;
@@ -829,7 +967,7 @@ async function served(
     } catch (e) {
       // A server that has been started tells its failures itself.
       if (!s.mcp.started()) {
-        s.part = connectFailed(e);
+        s.part = failedPart(e);
         tellPart(s);
       }
       throw e;
@@ -859,6 +997,9 @@ async function served(
         prefix,
         has: t.hasTool,
         effectOf: t.effect,
+        ...(t.auth ? {} : { auth: false }),
+        ...(o.credentials ? { credentials: o.credentials } : {}),
+        ...(o.login ? { login: o.login } : {}),
         ...(cwd ? { cwd } : {}),
         ...(t.timeoutMs ? { timeoutMs: t.timeoutMs } : {}),
         ...(onStderr
@@ -880,7 +1021,7 @@ async function served(
   for (const [i, r] of results.entries()) {
     const s = list[i] as Served;
     if (r.status === "rejected") {
-      s.part = connectFailed(r.reason);
+      s.part = failedPart(r.reason);
       continue;
     }
     const clash = s.mcp.tools.find((t) => names.has(t.name));
@@ -968,6 +1109,12 @@ const connectFailed = (e: unknown, retryAt?: number): Served["part"] => ({
   message: messageOf(e),
   ...(retryAt === undefined ? {} : { retryAt }),
 });
+
+/** A server that did not start: for want of a login, or it failed. */
+const failedPart = (e: unknown): Served["part"] =>
+  e instanceof McpCallError && e.how.login
+    ? { state: "needs_login", message: messageOf(e) }
+    : connectFailed(e);
 
 const cut = (text: string, max: number) =>
   text.length > max ? `${text.slice(0, max - 1)}…` : text;
@@ -1129,6 +1276,32 @@ const stringMap = (v: unknown, where: string): Record<string, string> => {
   return v as Record<string, string>;
 };
 
+/** A server's `oauth`: `{ clientId?, clientSecret?, scopes? }`, scopes as a list or a string. */
+const clientOf = (
+  v: unknown,
+  where: string,
+  x: (v: string) => string,
+): OAuthClient => {
+  if (!isRecord(v))
+    throw new PartProblem("spec_invalid", `${where} must be an object`);
+  const { clientId, clientSecret, scopes } = v;
+  for (const s of [clientId, clientSecret])
+    if (s !== undefined && typeof s !== "string")
+      throw new PartProblem(
+        "spec_invalid",
+        `${where} clientId and clientSecret must be strings`,
+      );
+  const all =
+    typeof scopes === "string"
+      ? scopes.split(/\s+/).filter(Boolean)
+      : strings(scopes, `${where} scopes`);
+  return {
+    ...(clientId ? { clientId: x(clientId as string) } : {}),
+    ...(clientSecret ? { clientSecret: x(clientSecret as string) } : {}),
+    ...(all.length ? { scopes: all.map(x) } : {}),
+  };
+};
+
 /** One server of a servers file: its spec, or why it has none. */
 type ServerOutcome =
   | { name: string; spec: McpServerSpec; cwd?: string }
@@ -1189,12 +1362,23 @@ async function serversOf(
                 `${at}: transport ${String(s.type)} is not supported`,
               );
             const headers = xs(stringMap(s.headers, `${at} headers`));
+            if (s.auth !== undefined && s.auth !== false)
+              throw new PartProblem(
+                "spec_invalid",
+                `${at} auth can only be false`,
+              );
+            const oauth =
+              s.oauth === undefined
+                ? null
+                : clientOf(s.oauth, `${at} oauth`, x);
             out = {
               name,
               spec: {
                 name,
                 url: x(s.url),
                 ...(Object.keys(headers).length ? { headers } : {}),
+                ...(s.auth === false ? { auth: false } : {}),
+                ...(oauth ? { oauth } : {}),
               },
             };
           } else

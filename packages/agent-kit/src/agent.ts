@@ -82,10 +82,13 @@ import {
 } from "./activity.ts";
 import { routeApprove } from "./approvals.ts";
 import { kitDefaults } from "./defaults.ts";
-import type {
-  PartRef,
-  PluginStatus,
-  ReconnectOutcome,
+import {
+  LoginError,
+  type LoginOptions,
+  type LoginStart,
+  type PartRef,
+  type PluginStatus,
+  type ReconnectOutcome,
 } from "./plugin-status.ts";
 import {
   type AgentPeers,
@@ -372,8 +375,8 @@ export async function assemble(
       signal: closing.signal,
       telemetry: watch.plugin(p.name),
       work: (id, facts, cancel) => live.work(p.name, id, facts, cancel),
-      status: (id, facts, reconnect) =>
-        live.plugins.set(p.name, id, facts, reconnect),
+      status: (id, facts, actions) =>
+        live.plugins.set(p.name, id, facts, actions),
       ...(kit.approve ? { approve: kit.approve } : {}),
       spawn: async (s) =>
         live.spawned(await createAgent({ ...kitOf(kit), ...s })),
@@ -765,6 +768,12 @@ export async function assemble(
     cancelIn: live.cancelIn,
     reconnect: live.plugins.reconnect,
     reconnectIn: live.reconnectIn,
+    login: live.plugins.login,
+    completeLogin: live.plugins.completeLogin,
+    logout: live.plugins.logout,
+    loginIn: live.loginIn,
+    completeLoginIn: live.completeLoginIn,
+    logoutIn: live.logoutIn,
     on: live.on,
     plugins: () => live.plugins.list(),
     mayWrite: (stream, to) => mayWrite(spec, parts, stream, to),
@@ -962,6 +971,27 @@ export interface Agent {
     part: PartRef,
     options?: { agent?: string },
   ): Promise<ReconnectOutcome>;
+  /**
+   * Begin a person's login to a part `plugins()` lists as `loginable` (an
+   * MCP server that `needs_login`): they open `url`, and what it leads them
+   * back to goes to `completeLogin`. For the host to call, because a person
+   * asked: signing in widens what the agent may do. No tool can, nor a plugin
+   * through an agent it spawned. Rejects with a `LoginError`. `agent`: as for
+   * `reconnect`.
+   */
+  login(
+    part: PartRef,
+    options?: LoginOptions & { agent?: string },
+  ): Promise<LoginStart>;
+  /**
+   * Complete a login of this `state`: `callback` is the address the browser
+   * was sent back to, as the host received it or a person pasted it, or the
+   * code alone. Resolves once the login is stored. Rejects with a
+   * `LoginError`; after `mismatch` and `failed` it can be tried again.
+   */
+  completeLogin(state: string, callback: string): Promise<void>;
+  /** Delete a part's stored login, for everyone with that store. It is not revoked at its provider. */
+  logout(part: PartRef, options?: { agent?: string }): Promise<void>;
   /**
    * Cancel work `activity()` lists: an item of `work`, `background` or
    * `tasks`, as it is listed. One of `tasks` is the runtime's: it is asked to
@@ -1220,6 +1250,27 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
         : agent !== undefined && agent !== o.id
           ? a.reconnectIn(agent, part)
           : a.reconnect(part),
+    login: async (part, { agent, ...options } = {}) => {
+      if (closed) throw new LoginError("not_found", "the agent is closed");
+      return agent !== undefined && agent !== o.id
+        ? a.loginIn(agent, part, options)
+        : a.login(part, options);
+    },
+    completeLogin: async (state, callback) => {
+      if (closed) throw new LoginError("not_found", "the agent is closed");
+      try {
+        await a.completeLogin(state, callback);
+      } catch (e) {
+        if (!(e instanceof LoginError) || e.reason !== "not_found") throw e;
+        await a.completeLoginIn(state, callback);
+      }
+    },
+    logout: async (part, { agent } = {}) => {
+      if (closed) throw new LoginError("not_found", "the agent is closed");
+      await (agent !== undefined && agent !== o.id
+        ? a.logoutIn(agent, part)
+        : a.logout(part));
+    },
     activity: () => ({
       agent: o.id,
       conversation,

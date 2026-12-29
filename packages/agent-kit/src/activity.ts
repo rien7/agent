@@ -22,6 +22,9 @@ import type {
 import type { AskAnswer, ErrorCode, ToolEvent } from "@rien7/agent-tools";
 import type { Agent } from "./agent.ts";
 import {
+  LoginError,
+  type LoginOptions,
+  type LoginStart,
   type PartRef,
   type PluginActivity,
   type PluginWatch,
@@ -145,6 +148,14 @@ export interface PartsWatch {
   ): Promise<CancelOutcome>;
   /** Have a part of an agent it spawned, or one that agent spawned, connected to now. */
   reconnectIn(agent: string, part: PartRef): Promise<ReconnectOutcome>;
+  /** A login to a part of such an agent: begun, completed (by its `state`), undone. */
+  loginIn(
+    agent: string,
+    part: PartRef,
+    options?: LoginOptions,
+  ): Promise<LoginStart>;
+  completeLoginIn(state: string, given: string): Promise<void>;
+  logoutIn(agent: string, part: PartRef): Promise<void>;
   /** An agent was spawned; what is returned is it, and its closing is noticed. */
   spawned(agent: Agent): Agent;
   /** The installed plugins and their parts. */
@@ -170,6 +181,23 @@ export function watchParts(now: () => number): PartsWatch {
   const over = new Set<string>();
   /** Each with how to stop listening to it. */
   const workers = new Map<Agent, () => void>();
+
+  /** What the first of them that has it says. */
+  const found = async <A>(f: (w: Agent) => Promise<A>): Promise<A> => {
+    for (const w of [...workers.keys()])
+      try {
+        return await f(w);
+      } catch (e) {
+        if (!(e instanceof LoginError) || e.reason !== "not_found") throw e;
+      }
+    throw new LoginError("not_found", "no agent has it");
+  };
+  const hostOnly = async (): Promise<never> => {
+    throw new LoginError(
+      "host_only",
+      "a login is a person's, through the host: use the agent that spawned this one",
+    );
+  };
 
   const emit = (e: PartsEvent) => {
     for (const l of [...listeners])
@@ -374,6 +402,12 @@ export function watchParts(now: () => number): PartsWatch {
       return "not_found";
     },
 
+    loginIn: (agent, part, options) =>
+      found((w) => w.login(part, { ...options, agent })),
+    completeLoginIn: (state, given) =>
+      found((w) => w.completeLogin(state, given)),
+    logoutIn: (agent, part) => found((w) => w.logout(part, { agent })),
+
     spawned(agent) {
       const tell = (event: WorkerActivity["event"]) =>
         emit({ kind: "worker", agent: agent.id, event });
@@ -382,6 +416,10 @@ export function watchParts(now: () => number): PartsWatch {
       tell({ kind: "opened" });
       return {
         ...agent,
+        // What spawned it is a plugin, which its tools may drive.
+        login: hostOnly,
+        completeLogin: hostOnly,
+        logout: hostOnly,
         async close(options) {
           try {
             await agent.close(options);
