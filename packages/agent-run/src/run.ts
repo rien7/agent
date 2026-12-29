@@ -48,6 +48,7 @@ import {
 import {
   defaultWakePolicy,
   emptyWakeState,
+  forget,
   type Held,
   noteScreen,
   noteScreening,
@@ -736,6 +737,8 @@ export function createRun(options: RunOptions): Run {
       return;
     }
     const items = await inbox.list(reader);
+    // Stored with the next save; until then a restart finds and drops it again.
+    wake = forget(wake, items);
     const d = weigh(items, wake, t, policy);
     // The turn it wakes is why the rest waits.
     if (!d.wake) holding(d.held);
@@ -893,7 +896,7 @@ export function createRun(options: RunOptions): Run {
         results.push({ stream, verdict: "later", ...extra });
       }
     }
-    wake = noteScreen(wake, notes);
+    wake = noteScreen(wake, notes, now());
     await save();
     emit({ kind: "screened", results });
     return woke.length > 0 ? woke.slice(0, policy.focus) : null;
