@@ -694,6 +694,9 @@ export interface Assembled {
   loginIn: PartsWatch["loginIn"];
   completeLoginIn: PartsWatch["completeLoginIn"];
   logoutIn: PartsWatch["logoutIn"];
+  /** A request of the host's to a plugin's part's server, and to one of an agent it spawned. */
+  fetch: PartsWatch["plugins"]["fetch"];
+  fetchIn: PartsWatch["fetchIn"];
   /** What a plugin's part would run, and a person's approval of it. */
   trustSubject: PartsWatch["plugins"]["trustSubject"];
   trust: PartsWatch["plugins"]["trust"];

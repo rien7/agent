@@ -126,6 +126,8 @@ export function oauthServer(o: OAuthServerOptions = {}) {
   /** What the MCP endpoint was asked: the method, and the token it came with. */
   const asked: { method: string; token: string | null; headers: Headers }[] =
     [];
+  /** What the rest of the server (`/api/…`) was asked, and with which token. */
+  const api: { path: string; token: string | null; headers: Headers }[] = [];
   const waiting = Promise.withResolvers<void>();
   /** Where the MCP endpoint sends everyone instead. */
   let moved: { to: string; status: number } | null = null;
@@ -140,6 +142,19 @@ export function oauthServer(o: OAuthServerOptions = {}) {
           authorization_servers: [issuer],
           scopes_supported: ["use"],
         });
+      if (url.pathname.startsWith("/api/")) {
+        const token =
+          req.headers.get("authorization")?.replace(/^Bearer /, "") ?? null;
+        api.push({ path: url.pathname, token, headers: req.headers });
+        if (!access.get(token ?? ""))
+          return new Response("no", {
+            status: 401,
+            headers: {
+              "www-authenticate": `Bearer realm="mcp", resource_metadata="${metadata}"`,
+            },
+          });
+        return json({ path: url.pathname, method: req.method });
+      }
       if (url.pathname !== "/mcp") return new Response(null, { status: 404 });
       if (moved)
         return new Response(null, {
@@ -208,6 +223,7 @@ export function oauthServer(o: OAuthServerOptions = {}) {
     issuer,
     secrets,
     asked,
+    api,
     log,
     registrations: () => registered,
     refreshes: () => tokenRequests("refresh_token").length,
