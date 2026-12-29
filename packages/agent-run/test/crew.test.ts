@@ -18,7 +18,12 @@ import {
   taskResumed,
   taskWaiting,
 } from "../src/crew.ts";
-import { createRun, type Run } from "../src/index.ts";
+import {
+  createRun,
+  memoryRunStore,
+  type Run,
+  type RunStore,
+} from "../src/index.ts";
 import { type ScriptedDriver, scriptedDriver } from "../src/testing.ts";
 
 const until = async (
@@ -56,6 +61,8 @@ function rig(
     max?: number;
     inbox?: Inbox;
     workers?: Map<string, Worker>;
+    /** The workers' run store (one worker). */
+    store?: RunStore;
     quote?: { max?: number; maxChars?: number };
   } = {},
 ) {
@@ -79,6 +86,7 @@ function rig(
         inbox,
         driver: w.driver,
         engine: { send: async (_c, m) => void w.sends.push(m.text) },
+        ...(opts.store ? { store: opts.store } : {}),
         run: { wake: { quietMs: 5, maxWaitMs: 20 }, noticeMs: 5, tickMs: 0 },
       });
       run = h.run;
@@ -343,6 +351,36 @@ describe("crew", () => {
     const w = second.workers.get(t.id) as Worker;
     await until(() => w.sends.length === 1, "resumed");
     expect(w.sends[0]).toContain("interrupted");
+    await second.crew.close();
+  });
+
+  test("after a restart a worker whose resend is still to come is not told it was interrupted", async () => {
+    const inbox = createInbox({ store: createMemoryStore() });
+    const store = memoryRunStore();
+    const first = rig({ inbox, store });
+    await first.crew.start();
+    const t = await first.crew.create({ title: "x", brief: "do x" });
+    const w = first.workers.get(t.id) as Worker;
+    await until(
+      async () => (await inbox.cursor(t.worker, t.id)).seen > 0,
+      "x runs",
+    );
+    w.driver.emit({
+      kind: "turn_ended",
+      outcome: "failed",
+      failure: "overloaded",
+    });
+    await until(() => store.record?.turn === null, "its end kept");
+    await first.crew.close();
+
+    const second = rig({ inbox, store });
+    await second.crew.start();
+    expect([...second.workers.keys()]).toEqual([t.id]);
+    // It goes on by itself, so the record has only the brief.
+    expect((await second.crew.timeline(t.id)).map((i) => i.kind)).toEqual([
+      "brief",
+    ]);
+    expect(store.record?.next?.turn).toMatchObject({ attempt: 2 });
     await second.crew.close();
   });
 

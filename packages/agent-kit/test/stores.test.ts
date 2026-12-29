@@ -313,3 +313,62 @@ test("a restart over the same database: the turn is resumed, reminders fire, job
   second.approvals.close();
   await second.agent.close();
 });
+
+test("a restart while a failed turn waits to be resent: it is still next, and goes when due", async () => {
+  const file = join(mkdtempSync(join(tmpdir(), "kit-")), "agent.db");
+  const boot = async (skew = 0) => {
+    const db = new Database(file);
+    const inbox = createInbox({ store: createSqliteStore({ db }) });
+    const runtime = scriptedAdapter();
+    const agent = await createAgent({
+      id: "a",
+      inbox,
+      runtime,
+      chat: "chat",
+      store: sqliteKv({ db }),
+      wake: fast.wake,
+      run: { ...fast.run, now: () => Date.now() + skew },
+    });
+    const sent = () => runtime.conversations.get("agent:a")?.sent().length ?? 0;
+    const end = async () => {
+      await agent.close();
+      db.close(true);
+    };
+    return { inbox, runtime, agent, sent, end };
+  };
+
+  const first = await boot();
+  await first.inbox.saveStream(chat);
+  await first.agent.start();
+  await first.inbox.append(
+    "chat",
+    { author: "p", body: { text: "hello" } },
+    { basis: null },
+  );
+  await until(() => first.agent.run.current()?.state === "active", "turn");
+  first.runtime.conversations.get("agent:a")?.driver.emit({
+    kind: "turn_ended",
+    outcome: "failed",
+    failure: "overloaded",
+  });
+  await until(() => first.agent.activity().turn === null, "failed");
+  const next = first.agent.activity().next;
+  expect(next).toMatchObject({ reason: "person", attempt: 2 });
+  await first.end();
+
+  const second = await boot();
+  await second.agent.start();
+  expect(second.agent.activity().next).toEqual(next);
+  expect(second.sent()).toBe(0);
+  await second.end();
+
+  const third = await boot(30_000);
+  await third.agent.start();
+  await until(() => third.agent.run.current()?.state === "active", "resent");
+  expect(third.agent.run.current()).toMatchObject({
+    id: next?.id,
+    attempt: 2,
+  });
+  expect(third.sent()).toBe(1);
+  await third.end();
+});
