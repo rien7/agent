@@ -14,15 +14,26 @@ export const telemetryDefaults = {
     /** Events per stored key: a write stores only the keys it changed. */
     segment: 50,
   },
-  /** `otlpSink` (`OtlpSinkOptions`). */
+  /** `otlpSink` (`OtlpSinkOptions`), and `otlpExport` where it says so. */
   otlp: {
-    /** `service.name` of the resource. */
+    /** `service.name` of the resource (`otlpExport` too). */
     service: "agent",
-    /** Spans per request. */
+    /** Spans per request (`otlpExport` too). */
     batch: 128,
-    /** Milliseconds a span waits for its batch at most. */
+    /** Milliseconds a span waits for its batch at most; for `otlpExport`, from an event to the look at the store. */
     intervalMs: 5000,
     /** Spans begun and not ended that are held; past it the oldest are let go. */
     openSpans: 10_000,
+  },
+  /** `otlpExport` (`OtlpExportOptions`): what it does not share with `otlpSink`. */
+  otlpExport: {
+    /** Its cursor is kept under `otlp/<name>`. */
+    name: "default",
+    /** Milliseconds a request may take before it counts as failed. */
+    timeoutMs: 30_000,
+    /** Milliseconds before a failed request is sent again; doubled with each failure in a row. */
+    retryMs: 1000,
+    /** The longest wait between two tries, whatever the collector asks for. */
+    retryMaxMs: 300_000,
   },
 } as const;
