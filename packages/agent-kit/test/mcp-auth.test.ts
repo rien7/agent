@@ -28,6 +28,7 @@ import {
   memoryCredentials,
   memoryKv,
   type ServerCredentials,
+  ServerFetchError,
 } from "../src/index.ts";
 import { journal } from "../src/plugins/journal.ts";
 import { scriptedAdapter } from "../src/testing.ts";
@@ -124,7 +125,8 @@ const problem = async (p: Promise<unknown>) => {
   try {
     await p;
   } catch (e) {
-    if (e instanceof LoginError) return e.reason;
+    if (e instanceof LoginError || e instanceof ServerFetchError)
+      return e.reason;
     throw e;
   }
   return null;
@@ -450,14 +452,21 @@ describe("a login", () => {
     expect(await problem(w.login(REF))).toBe("host_only");
     expect(await problem(w.completeLogin("s", "c"))).toBe("host_only");
     expect(await problem(w.logout(REF))).toBe("host_only");
+    expect(await problem(w.serverFetch(REF)("/api/me"))).toBe("host_only");
     expect(f.registrations()).toBe(0);
 
     expect(await problem(lead.login(REF))).toBe("not_found");
     const { url, state } = await lead.login(REF, { agent: "w" });
     await lead.completeLogin(state, f.approve(url));
     expect(part(w)).toMatchObject({ state: "ready", tools: 4 });
+    const res = await lead.serverFetch(REF, { agent: "w" })("/api/me");
+    expect(res.status).toBe(200);
+    expect(f.api.at(-1)?.token).not.toBeNull();
     await lead.logout(REF, { agent: "w" });
     expect(credentials.data.size).toBe(0);
+    expect(
+      await problem(lead.serverFetch(REF, { agent: "w" })("/api/me")),
+    ).toBe("needs_login");
   });
 
   test("is undone by a logout: the token is gone, and nothing is sent with it", async () => {
@@ -499,6 +508,102 @@ describe("a login", () => {
     expect(f.asked.at(-1)?.token).toBe(
       (await stored(credentials, f.url)).accessToken,
     );
+  });
+});
+
+describe("the host's own requests to a server", () => {
+  test("go with its headers and login, to its origin alone", async () => {
+    const f = oauth();
+    const seen: Request[] = [];
+    const elsewhere = Bun.serve({
+      port: 0,
+      fetch(req) {
+        seen.push(req);
+        return new Response("{}");
+      },
+    });
+    opened.push(() => elsewhere.stop(true));
+    const credentials = memoryCredentials();
+    const agent = await agentWith(
+      { url: f.url, headers: { "x-api-key": "configured-key" } },
+      { credentials },
+    );
+    expect(part(agent)).toMatchObject({ fetchable: true, loginable: true });
+    const send = agent.serverFetch(REF);
+    expect(await problem(send("/api/me"))).toBe("needs_login");
+    expect(f.api.map((a) => a.token)).toEqual([null]);
+
+    await logIn(agent, f);
+    const res = await send("/api/me", {
+      headers: { "x-api-key": "the host's", "x-more": "1" },
+    });
+    expect(await res.json()).toEqual({ path: "/api/me", method: "GET" });
+    const at = f.api.at(-1);
+    const token = (await stored(credentials, f.url)).accessToken;
+    expect(at?.token).toBe(token);
+    // What was configured goes over the host's; the rest of the host's goes as it is.
+    expect(at?.headers.get("x-api-key")).toBe("configured-key");
+    expect(at?.headers.get("x-more")).toBe("1");
+    // A URL of its own origin, whole, is as good as a path.
+    const whole = new URL("/api/whole", f.url);
+    expect((await send(whole, { method: "POST" })).status).toBe(200);
+    expect(f.api.at(-1)?.path).toBe("/api/whole");
+
+    for (const to of [
+      `http://127.0.0.1:${elsewhere.port}/api/me`,
+      `http://localhost:${new URL(f.url).port}/api/me`,
+      "//example.invalid/api",
+    ])
+      expect(await problem(send(to))).toBe("elsewhere");
+    expect(seen).toEqual([]);
+    expect(
+      await problem(agent.serverFetch({ ...REF, id: "server:x" })("/")),
+    ).toBe("not_found");
+  });
+
+  test("a token it does not take is refreshed, and the request sent again; one that cannot be is a login to make", async () => {
+    const f = oauth();
+    const credentials = memoryCredentials();
+    const agent = await agentWith({ url: f.url }, { credentials });
+    await logIn(agent, f);
+    const send = agent.serverFetch(REF);
+    f.endAccess();
+    const before = f.api.length;
+    expect((await send("/api/me")).status).toBe(200);
+    expect(f.refreshes()).toBe(1);
+    expect(f.api.slice(before).map((a) => a.token !== null)).toEqual([
+      true,
+      true,
+    ]);
+    f.endAll();
+    expect(await problem(send("/api/me"))).toBe("needs_login");
+    expect(part(agent)).toMatchObject({ loginable: true });
+  });
+
+  test("without a login to have, its headers alone; a 401 is the server's answer", async () => {
+    const f = oauth();
+    const agent = await agentWith({
+      url: f.url,
+      headers: { "x-api-key": "configured-key" },
+    });
+    expect(part(agent)).toMatchObject({ fetchable: true });
+    expect(part(agent)?.loginable).toBeUndefined();
+    const res = await agent.serverFetch(REF)("/api/me");
+    expect(res.status).toBe(401);
+    expect(f.api.at(-1)?.headers.get("x-api-key")).toBe("configured-key");
+    expect(f.api.at(-1)?.token).toBeNull();
+  });
+
+  test("end with the agent", async () => {
+    const f = oauth();
+    const agent = await agentWith(
+      { url: f.url },
+      { credentials: memoryCredentials() },
+    );
+    const send = agent.serverFetch(REF);
+    await agent.close();
+    expect(await problem(send("/api/me"))).toBe("not_found");
+    expect(f.api).toEqual([]);
   });
 });
 

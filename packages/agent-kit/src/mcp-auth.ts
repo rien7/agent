@@ -42,7 +42,12 @@ import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { MASK } from "@rien7/agent-tools";
 import type { CredentialStore, ServerCredentials } from "./credentials.ts";
 import { kitDefaults } from "./defaults.ts";
-import { LoginError, type LoginStart } from "./plugin-status.ts";
+import {
+  LoginError,
+  type LoginStart,
+  type ServerFetch,
+  ServerFetchError,
+} from "./plugin-status.ts";
 import type { OAuthClient } from "./types.ts";
 
 /** What a server's logins are kept under. */
@@ -532,6 +537,36 @@ export function authFetch(at: Access, login: boolean): FetchLike {
       seenOf(used),
       more,
     );
+  };
+}
+
+/**
+ * The host's own requests to a server (`Agent.serverFetch`): to its origin
+ * alone, with its configured headers over the host's, and with its token as
+ * a connection sends it when `login`. What the server answers is the answer;
+ * a login that is needed, or cannot be had for now, is a `ServerFetchError`.
+ */
+export function hostFetch(at: Access, login: boolean): ServerFetch {
+  const send = authFetch(at, login);
+  const own = new URL(at.url).origin;
+  return async (url, init) => {
+    const to = new URL(url, at.url);
+    if (to.origin !== own)
+      throw new ServerFetchError(
+        "elsewhere",
+        `${to.origin} is not the server's origin: its headers and login go to ${own} alone`,
+      );
+    const headers = new Headers(init?.headers);
+    for (const [k, v] of Object.entries(at.headers)) headers.set(k, v);
+    try {
+      return await send(to.href, { ...init, headers });
+    } catch (e) {
+      if (e instanceof LoginNeeded)
+        throw new ServerFetchError("needs_login", e.message);
+      if (e instanceof LoginUnsettled)
+        throw new ServerFetchError("unsettled", e.message);
+      throw e;
+    }
   };
 }
 
