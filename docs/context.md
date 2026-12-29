@@ -97,13 +97,14 @@ No runtime declares `compactionEvents` yet (unmeasured); refresh at compaction i
 
 ## Sources
 
-`ContextSource { id, blocks(scope), resolve?, watch? }`: capabilities by presence. `scope.opening` is present only while a new session's opening is built (`reason: new | recycle`, `warm`, the `previous` session, the `trigger` message, the message to `resend`); sources return `opening` blocks only then. Every source passes `sourceContract` (`/testkit`): well-formed blocks naming the source, opening blocks only in an opening, the same scope gives the same blocks, every ref it gives resolves.
+`ContextSource { id, blocks(scope), resolve?, watch? }`: capabilities by presence. `scope.opening` is present only while a new session's opening is built (`reason: new | recycle`, `warm`, the `previous` session, the `trigger` message, the message to `resend`); sources return `opening` blocks only then. `scope.session` is the session the blocks go to, by the id it was opened with, absent in an opening: what a source remembers of a session holds while it is the same. An opening alone does not say that the context is a new one: it may not come about (a recycle that fails keeps the old session). A compaction gives no opening and leaves the session's id. Every source passes `sourceContract` (`/testkit`): well-formed blocks naming the source, opening blocks only in an opening, the same scope gives the same blocks, every ref it gives resolves.
 
 A block may carry `standing` (`live` state read now, the agent's `own` earlier notes, a `record` of what happened) and neutral `attrs`; the default renderer writes both as attributes, so the model weighs an old note against live state without being told how.
 
 | Source | Package | Gives |
 | --- | --- | --- |
-| `memorySource(space)` | `@rien7/agent/memory` | stable: the entry note (ref `memory:doc/<key>`), the notes catalog (`- key: title`, no times so edits elsewhere are not drift); every note resolves |
+| `memorySource(space)` | `@rien7/agent/memory` | stable: the entry note (ref `memory:note/<key>`), the notes catalog (`- key: title — excerpt`, no times so edits elsewhere are not drift); every note resolves |
+| `memorySpaces({ spaces }).source` | `@rien7/agent/memory` | stable: a line per further space of notes; what others changed in notes the session read there (`memory.md`, "More spaces") |
 | `inboxSource({ inbox, reader, focus })` | `@rien7/agent/inbox` | turn: each focused stream's unread entries (`record`), one line per other inbox item; once per session (so again after a compaction): the focused stream's last read entries |
 | `traceSource({ read })` | `/sources` | opening, on a recycle: the replaced session's last actions (`record`, failed ones `!`); when warm, the open steps of its todo list if written within 2 h (`own`) and its last words of its last turns (`own`). For a turn that goes on in the new session: all its calls (`trace.turn`), and the actions are then those before it |
 | the host's own | the host | e.g. its work items, open questions, running workers, as `live` blocks |

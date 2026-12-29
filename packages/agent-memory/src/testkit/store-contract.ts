@@ -260,6 +260,133 @@ export function storeContract(
       );
   });
 
+  register("a commit at a revision the store has left is stale", async () => {
+    const s = await make();
+    if (!s.revision || !s.commit) return;
+    const meta: LineMeta[] = [
+      { lineId: "x", origin: attr("j"), author: "agent", anchors: [] },
+    ];
+    const op = (key: string) => ({
+      key,
+      content: key,
+      base: 0,
+      attribution: attr("j"),
+    });
+    const seen = new Set([await s.revision()]);
+    const moved = async (what: string) => {
+      const now = (await s.revision?.()) as string;
+      ok(!seen.has(now), `${what} moves the revision`);
+      seen.add(now);
+      return now;
+    };
+    const start = [...seen][0] as string;
+    eq(await s.revision(), start, "reading does not move it");
+    await s.write(op("a.md"));
+    const afterWrite = await moved("a write");
+    eq(
+      await s.commit([op("b.md")], meta, { revision: start }),
+      { ok: false, reason: "stale" },
+      "a commit from before the write",
+    );
+    // Stale comes first: what the ops were worked out from is gone.
+    eq(
+      await s.commit([op("a.md")], meta, { revision: start }),
+      { ok: false, reason: "stale" },
+      "also when it would conflict",
+    );
+    eq(await s.read("b.md"), null, "no document of it applied");
+    if (s.meta) eq(await s.meta.load(), [], "nor its metadata");
+    ok(
+      (await s.commit([op("b.md")], meta, { revision: afterWrite })).ok,
+      "at the current revision it applies",
+    );
+    const afterCommit = await moved("a commit");
+    ok(
+      (await s.commit([], [], { revision: afterCommit })).ok,
+      "metadata alone can be committed",
+    );
+    await moved("a commit of metadata alone");
+    if (!s.meta) return;
+    eq(await s.meta.load(), [], "which replaces what was there");
+    await s.meta.save(meta);
+    await moved("saving metadata");
+  });
+
+  register(
+    "clear erases everything, and what was read before never fits what comes after",
+    async () => {
+      const s = await make();
+      if (!s.clear) return;
+      await s.clear();
+      const op = (key: string, content: string | null, base: number) => ({
+        key,
+        content,
+        base,
+        attribution: attr("t1"),
+      });
+      await s.write(op("notes/a.md", "a1", 0));
+      await s.write(op("notes/a.md", "a2", 1));
+      await s.write(op("notes/a.md", "a3", 2));
+      await s.write(op("b.md", "b1", 0));
+      await s.write(op("b.md", null, 1));
+      await s.meta?.save([
+        { lineId: "x", origin: attr("j"), author: "agent", anchors: [] },
+      ]);
+      await s.state?.set("cp", { a: 1 });
+      const cursor = (await s.changes?.(null))?.cursor;
+      const revision = await s.revision?.();
+      await s.clear();
+
+      eq(await s.list(), [], "nothing is listed, deleted ones neither");
+      eq(await s.read("notes/a.md"), null, "a document as if it never was");
+      if (s.history)
+        for (const key of ["notes/a.md", "b.md"])
+          eq(await s.history(key, { limit: 10 }), [], `no revision of ${key}`);
+      if (s.search) eq(await s.search("a", { limit: 10 }), [], "no hits");
+      if (s.meta) eq(await s.meta.load(), [], "no line metadata");
+      if (s.state) eq(await s.state.get("cp"), undefined, "no state");
+      if (s.changes) {
+        eq(
+          (await s.changes(null)).changes,
+          [],
+          "no changes from the beginning",
+        );
+        eq((await s.changes(cursor ?? null)).changes, [], "nor since a cursor");
+      }
+      if (s.revision)
+        ok((await s.revision()) !== revision, "it moves the revision");
+
+      const stale = await s.write(op("notes/a.md", "late", 3));
+      ok(
+        !stale.ok && stale.reason === "conflict" && stale.current === null,
+        "a base from before conflicts",
+      );
+      const versions: number[] = [];
+      for (const key of ["notes/a.md", "c.md"]) {
+        const r = await s.write(op(key, "new", 0));
+        ok(r.ok, `${key} is created with base 0`);
+        if (r.ok) versions.push(r.doc.version);
+      }
+      eq(versions, [4, 4], "versions go on above all there were");
+      if (s.changes)
+        eq(
+          (await s.changes(cursor ?? null)).changes.map((d) => d.key),
+          ["notes/a.md", "c.md"],
+          "an old cursor finds what came after",
+        );
+      if (s.history)
+        eq(
+          (await s.history("notes/a.md", { limit: 10 })).map((r) => r.version),
+          [4],
+          "its history starts there",
+        );
+      await s.clear();
+      await s.clear();
+      const again = await s.write(op("c.md", "c", 0));
+      ok(again.ok && again.doc.version === 5, "a second clear forgets none");
+    },
+  );
+
   register("changes since a cursor", async () => {
     const s = await make();
     if (!s.changes) return;

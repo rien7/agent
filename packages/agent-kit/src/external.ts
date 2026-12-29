@@ -1557,6 +1557,10 @@ async function served(
     tools: list.map((s) => ({
       tools: () => s.mine,
       scope: (turn: TurnScope) => turn,
+      // One server is the plugin's domain; of several, each is one.
+      ...(list.length > 1 && ctx.plugin
+        ? { domain: { name: `${ctx.plugin}/${s.name}` } }
+        : {}),
       get exposure() {
         return (
           s.terms.exposure ??

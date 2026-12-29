@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { parseRef } from "@rien7/agent-context/core";
 import { resolverContract, sourceContract } from "@rien7/agent-context/testkit";
-import type { Attribution } from "../src/core/index.ts";
+import { type Attribution, deriveBudget } from "../src/core/index.ts";
 import {
   createMemoryStore,
   memoryResolver,
@@ -41,7 +41,7 @@ describe("memory source", () => {
     const blocks = await source.blocks(scopes[0] as never);
     expect(blocks.map((b) => [b.id, b.text])).toEqual([
       ["memory.entry", "- 喜欢喝茶"],
-      ["memory.catalog", "- notes/trips.md: 旅行"],
+      ["memory.catalog", "- notes/trips.md: 旅行 — 去过海边"],
     ]);
     expect(blocks[0]?.ref).toBe("memory:note/MEMORY.md");
     const resolver = memoryResolver(await filled());
@@ -57,6 +57,44 @@ describe("memory source", () => {
       text: "# 旅行\n- 去过海边\n[海边](chat:message/m1)",
       refs: ["chat:message/m1"],
     });
+  });
+
+  test("excerpts take what the catalog budget leaves, by key; every title stays", async () => {
+    const space = openMemory({
+      store: createMemoryStore(),
+      policy: { budget: { ...deriveBudget(), catalog: 26 } },
+    });
+    for (const n of ["c", "b", "a"])
+      await space.write(`notes/${n}.md`, `# ${n}\n${n}说的话有十个字。`, turn);
+    const text = async () =>
+      (await memorySource(space).blocks(scopes[0] as never))[0]?.text
+        .split("\n")
+        .sort();
+    expect(await text()).toEqual([
+      "- notes/a.md: a — a说的话有十个字。",
+      "- notes/b.md: b",
+      "- notes/c.md: c",
+    ]);
+    // Whichever changed last, the same ones have theirs.
+    await space.write("notes/c.md", "# c\n换了一句别的话。", turn);
+    expect(await text()).toEqual([
+      "- notes/a.md: a — a说的话有十个字。",
+      "- notes/b.md: b",
+      "- notes/c.md: c",
+    ]);
+  });
+
+  test("watch tells of every change through the space, until it is let go", async () => {
+    const space = await filled();
+    let n = 0;
+    const off = memorySource(space).watch?.("c", () => n++);
+    await space.write("MEMORY.md", "- 喜欢喝咖啡", turn);
+    // Nothing changed, nothing is told.
+    await space.write("MEMORY.md", "- 喜欢喝咖啡", turn);
+    expect(n).toBe(1);
+    off?.();
+    await space.write("MEMORY.md", "- 喜欢喝水", turn);
+    expect(n).toBe(1);
   });
 
   test("an empty memory gives no blocks", async () => {

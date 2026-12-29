@@ -503,6 +503,8 @@ export interface ContextEngine {
 
 interface State {
   session: string;
+  /** The id it was opened with, where a resume gave it another (`ContextScope.session`). */
+  openedAs?: string;
   ledger: LedgerJson;
   /** The opening went with the first message: it goes again after a compaction. */
   first: Block | null;
@@ -515,6 +517,8 @@ interface State {
   /** The session was opened for this message's turn to go on in, and it was not sent yet. */
   resend?: string;
 }
+
+const openedAs = (st: State) => st.openedAs ?? st.session;
 
 /** A turn's context as stored: with what the ledger needs to record it again. */
 type StoredTurn = TurnRecord & {
@@ -984,6 +988,8 @@ export function createContext(options: ContextOptions): ContextEngine {
     opening: ContextScope["opening"] | undefined,
     observed: Observed,
     strict: boolean,
+    /** The session it is for, when there is one already. */
+    session?: string,
     /** What the turn that goes on did has to be in it. */
     listed = false,
   ) {
@@ -992,6 +998,7 @@ export function createContext(options: ContextOptions): ContextEngine {
       conversation,
       now: now(),
       window: budget.window,
+      ...(session === undefined ? {} : { session }),
       ...(opening ? { opening } : {}),
     };
     const g = await gather(sources, scope);
@@ -1085,6 +1092,7 @@ export function createContext(options: ContextOptions): ContextEngine {
       opening,
       extra.observed ?? {},
       reason === "recycle",
+      undefined,
       did !== undefined && did.calls.length > 0,
     );
     if (!built.ok) {
@@ -1235,7 +1243,13 @@ export function createContext(options: ContextOptions): ContextEngine {
     observed: ReturnType<ContextHost["observed"]>,
   ): Promise<{ ok: true } | ({ ok: false; keep: boolean } & Failure)> {
     if (!host.resume) return { ok: false, keep: false, failed: "no resume" };
-    const built = await buildOpening(conversation, undefined, observed, true);
+    const built = await buildOpening(
+      conversation,
+      undefined,
+      observed,
+      true,
+      openedAs(st),
+    );
     if (!built.ok) return { ...built, keep: true };
     const of = { session: st.session };
     let session: string;
@@ -1267,6 +1281,7 @@ export function createContext(options: ContextOptions): ContextEngine {
     await save(conversation, {
       ...st,
       session,
+      ...(session === openedAs(st) ? {} : { openedAs: openedAs(st) }),
       ledger: ledgerToJson({
         ...ledger,
         session,
@@ -1443,6 +1458,7 @@ export function createContext(options: ContextOptions): ContextEngine {
           conversation,
           now: at,
           window: budget.window,
+          session: openedAs(st),
         });
 
         // The current stable context; a failed source keeps what the session opened with.
@@ -1604,7 +1620,13 @@ export function createContext(options: ContextOptions): ContextEngine {
     adopt: (conversation, session, o) =>
       lock(conversation, async () => {
         if (await load(conversation)) return false;
-        const built = await buildOpening(conversation, undefined, {}, true);
+        const built = await buildOpening(
+          conversation,
+          undefined,
+          {},
+          true,
+          session,
+        );
         if (!built.ok)
           throw failure(`could not take over session ${session}`, built);
         await save(conversation, {

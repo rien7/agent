@@ -65,6 +65,7 @@ export async function createPgStore({
     seq: `${prefix}seq`,
     meta: `${prefix}line_meta`,
     state: `${prefix}state`,
+    cleared: `${prefix}cleared`,
   };
   await client.transaction(async (tx) => {
     await tx.query(`CREATE TABLE IF NOT EXISTS ${t.doc} (
@@ -87,6 +88,9 @@ export async function createPgStore({
     await tx.query(`CREATE TABLE IF NOT EXISTS ${t.state} (
       space TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL,
       PRIMARY KEY (space, name))`);
+    await tx.query(
+      `CREATE TABLE IF NOT EXISTS ${t.cleared} (space TEXT PRIMARY KEY, version INTEGER NOT NULL)`,
+    );
   });
 
   const rows = async <T>(db: PgQueryable, sql: string, params: unknown[]) =>
@@ -99,6 +103,18 @@ export async function createPgStore({
         [space, key],
       )
     )[0] ?? null;
+
+  /** The highest version of what was cleared. */
+  const floor = async (tx: PgQueryable) =>
+    Number(
+      (
+        await rows<{ version: number }>(
+          tx,
+          `SELECT version FROM ${t.cleared} WHERE space = $1`,
+          [space],
+        )
+      )[0]?.version ?? 0,
+    );
 
   /** Lock the space's writers and return the current sequence. */
   const lock = async (tx: PgQueryable) =>
@@ -150,7 +166,7 @@ export async function createPgStore({
     cur: DocRow | null,
     seq: number,
   ): Promise<DocInfo> => {
-    const version = (cur ? Number(cur.version) : 0) + 1;
+    const version = (cur ? Number(cur.version) : await floor(tx)) + 1;
     const at = writtenAt(op.at, clock()) as string;
     await tx.query(`UPDATE ${t.seq} SET seq = $2 WHERE space = $1`, [
       space,
@@ -175,7 +191,16 @@ export async function createPgStore({
     };
   };
 
-  const saveMeta = async (tx: PgQueryable, all: readonly LineMeta[]) => {
+  /** `seq`: the sequence it moves to, for metadata alone moves the revision too. */
+  const saveMeta = async (
+    tx: PgQueryable,
+    all: readonly LineMeta[],
+    seq: number,
+  ) => {
+    await tx.query(`UPDATE ${t.seq} SET seq = $2 WHERE space = $1`, [
+      space,
+      seq,
+    ]);
     await tx.query(`DELETE FROM ${t.meta} WHERE space = $1`, [space]);
     if (all.length === 0) return;
     await tx.query(
@@ -212,12 +237,22 @@ export async function createPgStore({
         return bad ?? { ok: true, doc: await apply(tx, op, cur, seq + 1) };
       });
     },
-    async commit(ops, meta): Promise<CommitResult> {
+    async revision() {
+      const r = await rows<{ seq: number }>(
+        client,
+        `SELECT seq FROM ${t.seq} WHERE space = $1`,
+        [space],
+      );
+      return String(Number(r[0]?.seq ?? 0));
+    },
+    async commit(ops, meta, options): Promise<CommitResult> {
       const keys = new Set(ops.map((o) => o.key));
       if (keys.size !== ops.length)
         return { ok: false, reason: "rejected", detail: "duplicate key" };
       return client.transaction(async (tx): Promise<CommitResult> => {
         let seq = await lock(tx);
+        if (options?.revision !== undefined && options.revision !== String(seq))
+          return { ok: false, reason: "stale" };
         const curs: (DocRow | null)[] = [];
         for (const op of ops) {
           const { bad, cur } = await check(tx, op);
@@ -236,8 +271,25 @@ export async function createPgStore({
         const docs: DocInfo[] = [];
         for (const [i, op] of ops.entries())
           docs.push(await apply(tx, op, curs[i] ?? null, ++seq));
-        if (meta) await saveMeta(tx, meta);
+        if (meta) await saveMeta(tx, meta, ++seq);
         return { ok: true, docs };
+      });
+    },
+    async clear() {
+      await client.transaction(async (tx) => {
+        const seq = await lock(tx);
+        await tx.query(
+          `INSERT INTO ${t.cleared} (space, version)
+           SELECT $1::text, coalesce(max(version), 0) FROM ${t.doc} WHERE space = $1::text
+           ON CONFLICT (space) DO UPDATE SET version = greatest(${t.cleared}.version, excluded.version)`,
+          [space],
+        );
+        for (const table of [t.doc, t.rev, t.meta, t.state])
+          await tx.query(`DELETE FROM ${table} WHERE space = $1`, [space]);
+        await tx.query(`UPDATE ${t.seq} SET seq = $2 WHERE space = $1`, [
+          space,
+          seq + 1,
+        ]);
       });
     },
     async history(key, { limit }) {
@@ -307,7 +359,9 @@ export async function createPgStore({
         ).map((r) => JSON.parse(r.meta) as LineMeta);
       },
       async save(all) {
-        await client.transaction((tx) => saveMeta(tx, all));
+        await client.transaction(async (tx) =>
+          saveMeta(tx, all, (await lock(tx)) + 1),
+        );
       },
     },
     state: {

@@ -8,18 +8,46 @@
  * - `tool_call({ name, input })`: run it, through the same validation,
  *   policies and reporting as a direct call.
  *
+ * With `domains` (tools that belong together: a server's, a plugin's) there
+ * is a fourth, `domain_open({ name })`: all of a domain's tools at once, with
+ * their schemas as far as they fit. Which domains there are is for the host
+ * to say where the model always sees it (`domains()`). A domain groups what
+ * is shown and nothing else: every tool is called, allowed and held by itself.
+ *
  * Ranking is by words (name, title, description; CJK by characters); hosts
  * may bring their own.
  */
 
 import { toolDefaults } from "./defaults.ts";
 import { fail, ok } from "./result.ts";
-import { s } from "./schema.ts";
-import { defineTool, type Tool } from "./tool.ts";
+import { type JsonSchema, s } from "./schema.ts";
+import { defineTool, type Effect, type Tool } from "./tool.ts";
+
+/** Tools that belong together. Names are unique among a catalog's domains. */
+export interface ToolDomain<S> {
+  name: string;
+  /** What it is for. */
+  about?: string;
+  tools: readonly Tool<S>[];
+}
+
+/** A domain as it is listed. */
+export interface ToolDomainInfo {
+  name: string;
+  /** The first sentence of `ToolDomain.about`. */
+  about?: string;
+  /** How many tools it has. */
+  tools: number;
+}
 
 export interface CatalogOptions<S> {
   always?: readonly Tool<S>[];
-  discover: readonly Tool<S>[];
+  /** Tools of no domain: found by search alone. */
+  discover?: readonly Tool<S>[];
+  /** Tools that belong together. Given, also empty: the session gets `domain_open`. */
+  domains?: readonly ToolDomain<S>[];
+  /** Characters of what `domain_open` returns. Default: toolDefaults.catalog.domainBudget. */
+  domainBudget?: number;
   /** Characters of full schemas a search returns. Default: toolDefaults.catalog.schemaBudget. */
   schemaBudget?: number;
   /** Most hits. Default: toolDefaults.catalog.hits. Schemas for at most `schemas` of them (default: toolDefaults.catalog.schemas). */
@@ -32,12 +60,40 @@ export interface CatalogOptions<S> {
 }
 
 export interface Catalog<S> {
-  /** What a session gets: the always-loaded tools and the three catalog tools. */
+  /** What a session gets: the always-loaded tools and the catalog's own. */
   tools(): Tool<S>[];
-  /** Replace the discoverable tools (a scope was granted, a domain changed). */
+  /** Replace the discoverable tools of no domain (a scope was granted). */
   setDiscoverable(tools: readonly Tool<S>[]): void;
+  /** Replace the domains (one came, went or changed). Only with `domains` in the options. */
+  setDomains(domains: readonly ToolDomain<S>[]): void;
+  /** The domains that have tools, in the order given. */
+  domains(): ToolDomainInfo[];
   find(name: string): Tool<S> | undefined;
 }
+
+interface OpenedDomain {
+  domain: string;
+  about?: string;
+  tools: {
+    name: string;
+    title?: string;
+    effect?: Effect;
+    summary?: string;
+    description?: string;
+    inputSchema?: JsonSchema;
+  }[];
+  /** Tools of it not listed for want of room: search finds them. */
+  more?: number;
+}
+
+const distinct = <S>(domains: readonly ToolDomain<S>[]) => {
+  const names = new Set<string>();
+  for (const d of domains) {
+    if (names.has(d.name)) throw new Error(`two domains are named ${d.name}`);
+    names.add(d.name);
+  }
+  return [...domains];
+};
 
 const firstSentence = (text: string) => {
   const t = text.trim().split("\n")[0] ?? "";
@@ -71,7 +127,18 @@ export function lexicalRank<S>(tool: Tool<S>, query: string): number {
 export function toolCatalog<S>(options: CatalogOptions<S>): Catalog<S> {
   const prefix = options.prefix ?? toolDefaults.catalog.prefix;
   const always = [...(options.always ?? [])];
-  let discover = [...options.discover];
+  let loose = [...(options.discover ?? [])];
+  let domains = distinct(options.domains ?? []);
+  /** Every discoverable tool, with the domain it is of. */
+  let domainOf = new Map<Tool<S>, string>();
+  let discover: Tool<S>[] = [];
+  const gather = () => {
+    domainOf = new Map(
+      domains.flatMap((d) => d.tools.map((t) => [t, d.name] as const)),
+    );
+    discover = [...loose, ...domains.flatMap((d) => d.tools)];
+  };
+  gather();
   const budget = options.schemaBudget ?? toolDefaults.catalog.schemaBudget;
   const rank = options.rank ?? lexicalRank;
   const all = () => [...always, ...discover];
@@ -82,6 +149,7 @@ export function toolCatalog<S>(options: CatalogOptions<S>): Catalog<S> {
     ...(t.title ? { title: t.title } : {}),
     effect: t.effect,
     summary: firstSentence(t.description),
+    ...(domainOf.has(t) ? { domain: domainOf.get(t) as string } : {}),
   });
 
   const search = defineTool({
@@ -148,10 +216,92 @@ export function toolCatalog<S>(options: CatalogOptions<S>): Catalog<S> {
     },
   });
 
+  const domainBudget =
+    options.domainBudget ?? toolDefaults.catalog.domainBudget;
+  const open = defineTool({
+    name: `${prefix}domain_open`,
+    description: `All the tools of one domain, with their input schemas; run one with ${prefix}tool_call. A tool without inputSchema did not fit: ${prefix}tool_describe gives it.`,
+    input: s.object({ name: s.string({ min: 1 }) }),
+    effect: "read",
+    idempotent: true,
+    // What does not fit the budget is left out below, not refused here.
+    maxChars: Math.max(domainBudget, toolDefaults.tool.maxChars),
+    observe: (input: { name?: unknown }, r) => {
+      const opened = r.ok ? (r.value as OpenedDomain) : null;
+      return {
+        name: String(input.name ?? ""),
+        found: r.ok,
+        ...(opened
+          ? {
+              tools: opened.tools.length + (opened.more ?? 0),
+              schemas: opened.tools.filter((t) => t.inputSchema).length,
+            }
+          : {}),
+      };
+    },
+    run: ({ name }) => {
+      const d = domains.find((x) => x.name === name);
+      if (!d || d.tools.length === 0) {
+        const names = domains.filter((x) => x.tools.length).map((x) => x.name);
+        return fail(
+          "not_found",
+          `no domain ${name}; ${names.length ? `there are: ${names.join(", ")}` : "there is none now"}`,
+        );
+      }
+      return ok(opened(d));
+    },
+  });
+
+  /**
+   * What fits of a domain: every tool's name and first sentence before any
+   * schema, then the schemas in order. Of one too large for that, names
+   * alone, and then how many more there are.
+   */
+  function opened(d: ToolDomain<S>): OpenedDomain {
+    const out: OpenedDomain = {
+      domain: d.name,
+      ...(d.about ? { about: firstSentence(d.about) } : {}),
+      tools: [],
+    };
+    const size = (x: unknown) => JSON.stringify(x).length + 1;
+    // `more` and the commas are in the room left.
+    let room = domainBudget - size(out) - 32;
+    const names = d.tools.map((t) => ({ name: t.name }));
+    const brief = d.tools.map((t) => {
+      const { domain: _, ...e } = entry(t);
+      return e;
+    });
+    const total = (list: readonly unknown[]) =>
+      list.reduce<number>((n, x) => n + size(x), 0);
+    const base: OpenedDomain["tools"] = total(brief) <= room ? brief : names;
+    for (const e of base) {
+      if (size(e) > room) {
+        out.more = base.length - out.tools.length;
+        return out;
+      }
+      room -= size(e);
+      out.tools.push(e);
+    }
+    for (const [i, t] of d.tools.entries()) {
+      const had = out.tools[i] as OpenedDomain["tools"][number];
+      const { summary: _, ...e } = brief[i] as (typeof brief)[number];
+      const full = {
+        ...e,
+        description: t.description,
+        inputSchema: schemaOf(t),
+      };
+      const more = size(full) - size(had);
+      if (more > room) continue;
+      room -= more;
+      out.tools[i] = full;
+    }
+    return out;
+  }
+
   const call = defineTool({
     name: `${prefix}tool_call`,
     description:
-      "Run a tool found with search, with its input as an object matching its schema.",
+      "Run a tool of the catalog, with its input as an object matching its schema.",
     input: s.object({
       name: s.string({ min: 1 }),
       input: s.unknown().optional(),
@@ -171,10 +321,31 @@ export function toolCatalog<S>(options: CatalogOptions<S>): Catalog<S> {
   }) as Tool<S>;
 
   return {
-    tools: () => [...always, search as Tool<S>, describe as Tool<S>, call],
+    tools: () => [
+      ...always,
+      ...(options.domains ? [open as Tool<S>] : []),
+      search as Tool<S>,
+      describe as Tool<S>,
+      call,
+    ],
     setDiscoverable: (tools) => {
-      discover = [...tools];
+      loose = [...tools];
+      gather();
     },
+    setDomains: (next) => {
+      if (!options.domains)
+        throw new Error("the catalog was made without domains");
+      domains = distinct(next);
+      gather();
+    },
+    domains: () =>
+      domains
+        .filter((d) => d.tools.length > 0)
+        .map((d) => ({
+          name: d.name,
+          ...(d.about ? { about: firstSentence(d.about) } : {}),
+          tools: d.tools.length,
+        })),
     find,
   };
 }

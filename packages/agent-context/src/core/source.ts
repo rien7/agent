@@ -36,6 +36,13 @@ export interface ContextScope {
   /** The context window in tokens, as far as it is known now: for limits relative to it. */
   window?: number;
   /**
+   * The session the blocks go to, by the id it was opened with (a resume may
+   * give it another; this stays). What a source remembers of a session holds
+   * while this is the same. Absent in a new session's opening: it has no id
+   * yet, and it may not come about, in which case the one before goes on.
+   */
+  session?: string;
+  /**
    * Present when a new session's opening is being built: sources may then
    * return `opening` blocks. Absent at every turn and on a refresh.
    */

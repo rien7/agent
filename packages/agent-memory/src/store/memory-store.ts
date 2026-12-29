@@ -37,6 +37,9 @@ export function createMemoryStore(
   const log: { seq: number; key: string }[] = [];
   let seq = 0;
   let meta: LineMeta[] = [];
+  let moves = 0;
+  /** The highest version of what was cleared. */
+  let floor = 0;
   const state = new Map<string, unknown>();
 
   const check = (op: WriteOp): WriteResult | null => {
@@ -69,7 +72,7 @@ export function createMemoryStore(
     const at = writtenAt(op.at, clock()) as string;
     const info: DocInfo = {
       key: op.key,
-      version: (cur?.info.version ?? 0) + 1,
+      version: (cur?.info.version ?? floor) + 1,
       updatedAt: at,
       deleted: op.content === null,
       size: op.content?.length ?? 0,
@@ -87,7 +90,13 @@ export function createMemoryStore(
       revisions: [...(cur?.revisions ?? []), revision],
     });
     log.push({ seq: ++seq, key: op.key });
+    moves++;
     return { ...info };
+  };
+
+  const saveMeta = (all: readonly LineMeta[]) => {
+    meta = structuredClone([...all]);
+    moves++;
   };
 
   return {
@@ -104,7 +113,12 @@ export function createMemoryStore(
     async write(op) {
       return check(op) ?? { ok: true, doc: apply(op) };
     },
-    async commit(ops, nextMeta): Promise<CommitResult> {
+    async revision() {
+      return String(moves);
+    },
+    async commit(ops, nextMeta, options): Promise<CommitResult> {
+      if (options?.revision !== undefined && options.revision !== String(moves))
+        return { ok: false, reason: "stale" };
       const seen = new Set<string>();
       for (const op of ops) {
         if (seen.has(op.key))
@@ -127,8 +141,16 @@ export function createMemoryStore(
         }
       }
       const out = ops.map(apply);
-      if (nextMeta) meta = structuredClone([...nextMeta]);
+      if (nextMeta) saveMeta(nextMeta);
       return { ok: true, docs: out };
+    },
+    async clear() {
+      floor = Math.max(floor, ...[...docs.values()].map((e) => e.info.version));
+      docs.clear();
+      log.length = 0;
+      seq++;
+      state.clear();
+      saveMeta([]);
     },
     async history(key, { limit }) {
       return [...(docs.get(key)?.revisions ?? [])].reverse().slice(0, limit);
@@ -161,7 +183,7 @@ export function createMemoryStore(
         return structuredClone(meta);
       },
       async save(all) {
-        meta = structuredClone([...all]);
+        saveMeta(all);
       },
     },
     state: {

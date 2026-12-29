@@ -5,22 +5,44 @@
  *
  * Files edited behind the store's back (by a person, an editor, git) are
  * picked up on the next call and recorded as a revision attributed to
- * what `external` says (else `externalAuthor`). One process per directory: there is no cross-process
- * lock, and no `commit` (callers fall back to ordered writes).
+ * what `external` says (else `externalAuthor`), and so are the lines it put
+ * there: a person's are then as much theirs as those written through a space.
+ *
+ * One process and one store object per directory: there is no lock between
+ * them. `commit` is one step for everything that goes through the object, and
+ * leaves nothing behind when it fails; only a crash in the middle can leave
+ * some of its documents written, which are then found like external edits.
  *
  * A write is on disk, whole, before it is answered, as far as the file system
  * lets a program ask for that. A line of history that cannot be read is
  * skipped and told (`onProblem`); the rest stays readable.
  *
+ * `clear` is many deletions, not one: interrupted, it is to be called again.
+ *
  * Node / Bun only (node:fs).
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
+import {
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  rmdir,
+} from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
 import { validKey } from "../core/keys.ts";
-import type { Attribution, Author, LineMeta } from "../core/lineage.ts";
-import { hash } from "../core/lines.ts";
+import {
+  type Attribution,
+  type Author,
+  type LineMeta,
+  lineage,
+  lineMetaOf,
+  lineMetaToKeep,
+} from "../core/lineage.ts";
+import { hash, splitLines } from "../core/lines.ts";
 import {
   checkHistoryLimits,
   type HistoryLimits,
@@ -29,11 +51,13 @@ import {
 import { writtenAt } from "../core/time.ts";
 import { memoryDefaults } from "../defaults.ts";
 import type {
+  CommitOptions,
+  CommitResult,
   Doc,
   DocInfo,
   MemoryStore,
   Revision,
-  WriteResult,
+  WriteOp,
 } from "./types.ts";
 
 /** A file changed outside the store, about to become a revision. */
@@ -98,9 +122,22 @@ interface IndexEntry {
 }
 interface Index {
   docs: Record<string, IndexEntry>;
+  /** The highest version of what was cleared. */
+  floor?: number;
+  /** Grows with every write of a document or of line metadata (`revision`). */
+  moves?: number;
 }
 /** A line of a history file: with when it was recorded, where `at` is another time. */
 type StoredRevision = Revision & { savedAt?: string };
+
+/** One external change, for whose lines are whose. */
+interface Found {
+  key: string;
+  /** null: there was none. undefined: its history does not say. */
+  was: string | null | undefined;
+  now: string | null;
+  attribution: Attribution;
+}
 
 /** The longest name every common file system takes, in bytes. */
 const NAME_BYTES = 255;
@@ -187,7 +224,14 @@ const isRevision = (v: unknown): v is StoredRevision => {
   );
 };
 
-async function walk(root: string, dir = root): Promise<string[]> {
+/** What `atomicWrite` names a file until it is whole; one is left only by a crash. */
+const LEFTOVER = /^\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/;
+
+async function walk(
+  root: string,
+  take = (name: string) => !name.endsWith(".tmp"),
+  dir = root,
+): Promise<string[]> {
   let entries: import("node:fs").Dirent[];
   try {
     entries = await readdir(dir, { withFileTypes: true });
@@ -198,8 +242,8 @@ async function walk(root: string, dir = root): Promise<string[]> {
   const out: string[] = [];
   for (const e of entries) {
     const full = join(dir, e.name);
-    if (e.isDirectory()) out.push(...(await walk(root, full)));
-    else if (e.isFile() && !e.name.endsWith(".tmp"))
+    if (e.isDirectory()) out.push(...(await walk(root, take, full)));
+    else if (e.isFile() && take(e.name))
       out.push(relative(root, full).split(sep).join("/"));
   }
   return out;
@@ -214,6 +258,7 @@ export function createFsStore(options: FsStoreOptions): MemoryStore {
   const indexPath = join(stateDir, "index.json");
   const historyPath = (key: string) =>
     join(stateDir, "history", fileFor(key, ".jsonl"));
+  const metaPath = join(stateDir, "line-meta.json");
   const statePath = (name: string) =>
     join(stateDir, "state", fileFor(name, ".json"));
   const limits: HistoryLimits =
@@ -235,6 +280,15 @@ export function createFsStore(options: FsStoreOptions): MemoryStore {
   };
   const saveIndex = (index: Index) =>
     atomicWrite(indexPath, JSON.stringify(index));
+
+  const loadMeta = async (): Promise<LineMeta[]> => {
+    const text = await readText(metaPath);
+    return text ? (JSON.parse(text) as LineMeta[]) : [];
+  };
+  const saveMeta = async (index: Index, all: readonly LineMeta[]) => {
+    await atomicWrite(metaPath, JSON.stringify(all));
+    index.moves = (index.moves ?? 0) + 1;
+  };
 
   const told = new Set<string>();
   const tell = (problem: HistoryProblem, text: string) => {
@@ -308,13 +362,14 @@ export function createFsStore(options: FsStoreOptions): MemoryStore {
     const cur = index.docs[key];
     const savedAt = clock().toISOString();
     const entry: IndexEntry = {
-      version: (cur?.version ?? 0) + 1,
+      version: (cur?.version ?? index.floor ?? 0) + 1,
       updatedAt: at,
       deleted: content === null,
       hash: content === null ? "" : hash(content),
       size: content?.length ?? 0,
     };
     index.docs[key] = entry;
+    index.moves = (index.moves ?? 0) + 1;
     await appendRevision({
       key,
       version: entry.version,
@@ -326,14 +381,94 @@ export function createFsStore(options: FsStoreOptions): MemoryStore {
     return entry;
   };
 
-  /** Fold edits made outside the store into the index as revisions. */
+  /** The content of a document as the store last knew it. */
+  const lastKnown = async (key: string, version: number) =>
+    parse(key, (await readText(historyPath(key))) ?? "").find(
+      (r) => r.version === version,
+    )?.content;
+
+  /**
+   * Line metadata across external changes, which no space saw: what each line
+   * was before stays its own, a new one is of whoever made the change.
+   * `texts`: the documents as they are now.
+   */
+  const attribute = async (
+    index: Index,
+    texts: ReadonlyMap<string, string>,
+    found: readonly Found[],
+  ) => {
+    const at = clock().toISOString();
+    let all = await loadMeta();
+    const known = new Set(all.filter((m) => !m.retiredAt).map((m) => m.lineId));
+    const before = new Map(texts);
+    for (const f of found) {
+      const was =
+        f.was === undefined
+          ? // The lines there is metadata for were there.
+            splitLines(f.now ?? "")
+              .filter((l) => l.id !== null && known.has(l.id))
+              .map((l) => l.raw)
+              .join("\n")
+          : f.was;
+      if (was === null) before.delete(f.key);
+      else before.set(f.key, was);
+    }
+    // Those of one author are one change, so that a line taken from one note
+    // to another has moved, whichever is looked at first.
+    const groups = new Map<string, Found[]>();
+    for (const f of found) {
+      const { kind, author, anchors } = f.attribution;
+      const by = JSON.stringify([kind, author, anchors]);
+      groups.set(by, [...(groups.get(by) ?? []), f]);
+    }
+    for (const group of groups.values()) {
+      const after = new Map(before);
+      const holds = new Map<string, Found[]>();
+      for (const f of group) {
+        if (f.now === null) after.delete(f.key);
+        else after.set(f.key, f.now);
+        for (const { id } of splitLines(f.now ?? ""))
+          if (id !== null) holds.set(id, [...(holds.get(id) ?? []), f]);
+      }
+      const one: Attribution = { ...(group[0] as Found).attribution };
+      const { live, tombstones } = lineMetaOf(all, before, at);
+      const lin = lineage(
+        new Map([...tombstones.map((t) => [t.lineId, t] as const), ...live]),
+        before,
+        after,
+        one,
+      );
+      const next = new Map<string, LineMeta>();
+      for (const [id, { retiredAt: _, ...m }] of lin.meta) {
+        // New: of the change to the note it was put in.
+        const by =
+          m.origin === one
+            ? holds.get(id)?.find((f) => m.notes?.includes(f.key) ?? true)
+            : undefined;
+        next.set(id, by ? { ...m, origin: by.attribution } : m);
+      }
+      all = lineMetaToKeep(next, [
+        ...tombstones,
+        ...lin.retired.map((m) => ({ ...m, retiredAt: at })),
+      ]);
+      before.clear();
+      for (const [key, text] of after) before.set(key, text);
+    }
+    await saveMeta(index, all);
+  };
+
+  /** Fold edits made outside the store into the index as revisions, and into the line metadata. */
   const reconcile = async (): Promise<Index> => {
     const index = await loadIndex();
     const onDisk = new Set(
       (await walk(root)).filter((k) => validKey(k) && include(k)),
     );
-    let dirty = false;
+    const texts = new Map<string, string>();
+    const changes: Found[] = [];
     const found = async (key: string, content: string | null) => {
+      const cur = index.docs[key];
+      const was =
+        !cur || cur.deleted ? null : await lastKnown(key, cur.version);
       let source: ExternalSource | null = null;
       try {
         source = (await options.external?.({ key, content })) ?? null;
@@ -351,12 +486,13 @@ export function createFsStore(options: FsStoreOptions): MemoryStore {
             at,
           };
       await record(index, key, content, attribution, at);
-      dirty = true;
+      changes.push({ key, was, now: content, attribution });
     };
     for (const key of onDisk) {
       const text = await readText(join(root, key));
       // Gone since the walk: a later call finds that.
       if (text === null) continue;
+      texts.set(key, text);
       const cur = index.docs[key];
       if (cur && !cur.deleted && cur.hash === hash(text)) continue;
       await found(key, text);
@@ -365,7 +501,10 @@ export function createFsStore(options: FsStoreOptions): MemoryStore {
       if (cur.deleted || onDisk.has(key)) continue;
       await found(key, null);
     }
-    if (dirty) await saveIndex(index);
+    if (changes.length > 0) {
+      await attribute(index, texts, changes);
+      await saveIndex(index);
+    }
     await sweep(index);
     return index;
   };
@@ -377,6 +516,86 @@ export function createFsStore(options: FsStoreOptions): MemoryStore {
     deleted: e.deleted,
     size: e.size,
   });
+
+  /** Makes a document's file what it should be. False: no file can have its name. */
+  const put = async (key: string, content: string | null) => {
+    const path = join(root, key);
+    if (content === null) {
+      await rm(path, { force: true });
+      await syncDir(dirname(path));
+      return true;
+    }
+    try {
+      await atomicWrite(path, content);
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENAMETOOLONG") throw err;
+      return false;
+    }
+  };
+
+  const commit = async (
+    ops: readonly WriteOp[],
+    meta?: readonly LineMeta[],
+    { revision }: CommitOptions = {},
+  ): Promise<CommitResult> => {
+    const rejected = (detail: string): CommitResult => ({
+      ok: false,
+      reason: "rejected",
+      detail,
+    });
+    const index = await reconcile();
+    if (revision !== undefined && revision !== String(index.moves ?? 0))
+      return { ok: false, reason: "stale" };
+    const writes: { op: WriteOp; at: string }[] = [];
+    const seen = new Set<string>();
+    for (const op of ops) {
+      if (!validKey(op.key) || !include(op.key))
+        return rejected(`invalid key ${op.key}`);
+      if (seen.has(op.key)) return rejected(`duplicate key ${op.key}`);
+      seen.add(op.key);
+      const cur = index.docs[op.key];
+      if (op.base !== (cur?.version ?? 0))
+        return {
+          ok: false,
+          reason: "conflict",
+          key: op.key,
+          current: cur ? toInfo(op.key, cur) : null,
+        };
+      const at = writtenAt(op.at, clock());
+      if (at === null) return rejected(`invalid time ${op.at} for ${op.key}`);
+      if (op.content === null && (!cur || cur.deleted))
+        return rejected(`nothing to delete at ${op.key}`);
+      writes.push({ op, at });
+    }
+    const done: { key: string; was: string | null }[] = [];
+    const undo = async () => {
+      for (const { key, was } of done.reverse()) await put(key, was);
+    };
+    for (const { op } of writes) {
+      const was = await readText(join(root, op.key)).catch(() => null);
+      try {
+        if (!(await put(op.key, op.content))) {
+          await undo();
+          return rejected(`no file can be named ${op.key}`);
+        }
+      } catch (err) {
+        await undo();
+        throw err;
+      }
+      done.push({ key: op.key, was });
+    }
+    const docs: DocInfo[] = [];
+    for (const { op, at } of writes) {
+      const { key, content, attribution } = op;
+      docs.push(
+        toInfo(key, await record(index, key, content, attribution, at)),
+      );
+    }
+    if (meta) await saveMeta(index, meta);
+    await saveIndex(index);
+    return { ok: true, docs };
+  };
 
   return {
     id: `fs:${root}`,
@@ -399,61 +618,50 @@ export function createFsStore(options: FsStoreOptions): MemoryStore {
         return { ...toInfo(key, e), content };
       }),
     write: (op) =>
-      serial(async (): Promise<WriteResult> => {
-        if (!validKey(op.key) || !include(op.key)) {
-          return {
-            ok: false,
-            reason: "rejected",
-            detail: `invalid key ${op.key}`,
-          };
-        }
-        const at = writtenAt(op.at, clock());
-        if (at === null)
-          return {
-            ok: false,
-            reason: "rejected",
-            detail: `invalid time ${op.at} for ${op.key}`,
-          };
-        const index = await reconcile();
-        const cur = index.docs[op.key];
-        if (op.base !== (cur?.version ?? 0)) {
-          return {
-            ok: false,
-            reason: "conflict",
-            current: cur ? toInfo(op.key, cur) : null,
-          };
-        }
-        if (op.content === null && (!cur || cur.deleted)) {
-          return {
-            ok: false,
-            reason: "rejected",
-            detail: `nothing to delete at ${op.key}`,
-          };
-        }
-        if (op.content === null) {
-          await rm(join(root, op.key), { force: true });
-          await syncDir(dirname(join(root, op.key)));
-        } else
-          try {
-            await atomicWrite(join(root, op.key), op.content);
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== "ENAMETOOLONG")
-              throw err;
-            return {
+      serial(async () => {
+        const r = await commit([op]);
+        if (r.ok) return { ok: true, doc: r.docs[0] as DocInfo };
+        // Not `stale`: no revision was asked for.
+        return r.reason === "rejected"
+          ? r
+          : {
               ok: false,
-              reason: "rejected",
-              detail: `no file can be named ${op.key}`,
+              reason: "conflict",
+              current: r.reason === "conflict" ? r.current : null,
             };
-          }
-        const entry = await record(
-          index,
-          op.key,
-          op.content,
-          op.attribution,
-          at,
-        );
-        await saveIndex(index);
-        return { ok: true, doc: toInfo(op.key, entry) };
+      }),
+    commit: (ops, meta, how) => serial(() => commit(ops, meta, how)),
+    revision: () => serial(async () => String((await reconcile()).moves ?? 0)),
+    clear: () =>
+      serial(async () => {
+        const index = await loadIndex();
+        const files = [
+          ...(await walk(root)).filter((k) => validKey(k) && include(k)),
+          ...(await walk(root, (name) => LEFTOVER.test(name))),
+        ];
+        const left = new Set<string>();
+        for (const key of files) {
+          await rm(join(root, key), { force: true });
+          for (let d = dirname(key); d !== "."; d = dirname(d)) left.add(d);
+        }
+        // Directories named after notes go too, where nothing else is in them.
+        for (const d of [...left].sort((a, b) => b.length - a.length))
+          await rmdir(join(root, d)).catch(() => undefined);
+        await syncDir(root);
+        for (const path of [join(stateDir, "history"), join(stateDir, "state")])
+          await rm(path, { recursive: true, force: true });
+        await rm(metaPath, { force: true });
+        for (const name of await walk(stateDir, (n) => LEFTOVER.test(n)))
+          await rm(join(stateDir, name), { force: true });
+        // Last: until then the documents are known, and found to be gone.
+        await saveIndex({
+          docs: {},
+          moves: (index.moves ?? 0) + 1,
+          floor: Math.max(
+            index.floor ?? 0,
+            ...Object.values(index.docs).map((e) => e.version),
+          ),
+        });
       }),
     history: (key, { limit }) =>
       serial(async () => {
@@ -464,19 +672,22 @@ export function createFsStore(options: FsStoreOptions): MemoryStore {
           .map(({ savedAt: _, ...revision }): Revision => revision);
       }),
     meta: {
-      load: async () => {
-        const text = await readText(join(stateDir, "line-meta.json"));
-        return text ? (JSON.parse(text) as LineMeta[]) : [];
-      },
+      load: () => serial(loadMeta),
+      // In turn with the rest, or it could come back after a clear.
       save: (all) =>
-        atomicWrite(join(stateDir, "line-meta.json"), JSON.stringify(all)),
+        serial(async () => {
+          const index = await loadIndex();
+          await saveMeta(index, all);
+          await saveIndex(index);
+        }),
     },
     state: {
       get: async (name) => {
         const text = await readText(statePath(name));
         return text ? JSON.parse(text) : undefined;
       },
-      set: (name, value) => atomicWrite(statePath(name), JSON.stringify(value)),
+      set: (name, value) =>
+        serial(() => atomicWrite(statePath(name), JSON.stringify(value))),
     },
   };
 }

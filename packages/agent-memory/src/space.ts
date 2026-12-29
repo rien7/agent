@@ -7,6 +7,13 @@
  * commits documents and metadata together (atomically when the store has
  * `commit`, otherwise in order with best-effort rollback).
  *
+ * Line metadata is one whole, worked out from all the notes, so two writes at
+ * once must not both start from the same. Those of one process take turns on
+ * the store, through however many of these objects; a store with `revision`
+ * refuses what another process overtook, and it is worked out again from what
+ * is there now. Neither lets a write land on a version its caller did not
+ * see: that stays a conflict.
+ *
  * No runtime imports: works wherever the store does.
  */
 
@@ -33,7 +40,13 @@ import {
   type HealthPolicy,
 } from "./core/health.ts";
 import { validKey } from "./core/keys.ts";
-import { type Attribution, type LineMeta, lineage } from "./core/lineage.ts";
+import {
+  type Attribution,
+  type LineMeta,
+  lineage,
+  lineMetaOf,
+  lineMetaToKeep,
+} from "./core/lineage.ts";
 import { type Line, type Snapshot, splitLines } from "./core/lines.ts";
 import { links } from "./core/links.ts";
 import {
@@ -89,9 +102,9 @@ export type ApplyResult =
 export interface ApplyOptions {
   /** Default: memoryDefaults.apply.mode. */
   mode?: "turn" | "job";
-  /** Versions the caller based its changes on; defaults to the current ones. */
+  /** Versions the caller based its changes on; defaults to those there are when it calls. */
   bases?: ReadonlyMap<string, number>;
-  /** Metadata to store instead of what lineage computes (an upkeep verdict's). */
+  /** Metadata to store for these lines, instead of what lineage computes; the others keep theirs. */
   meta?: ReadonlyMap<string, LineMeta>;
 }
 
@@ -100,6 +113,12 @@ export interface Loaded {
   snapshot: Snapshot;
   /** Every document's info, soft-deleted ones included (`deleted: true`). */
   docs: Map<string, DocInfo>;
+}
+
+export interface SpaceChange {
+  /** The documents written or deleted. */
+  keys: readonly string[];
+  attribution: Attribution;
 }
 
 export interface MemorySpace {
@@ -120,6 +139,21 @@ export interface MemorySpace {
     attribution: Attribution,
     options?: ApplyOptions,
   ): Promise<ApplyResult>;
+  /**
+   * Hear of each change once it landed, whoever made it through this object:
+   * give one space to all that share it. What another process wrote is seen
+   * when the notes are next read. Returns the unsubscribe.
+   */
+  watch(changed: (change: SpaceChange) => void): () => void;
+  /**
+   * Erase the space: every note, its versions, who wrote each line, and the
+   * upkeep's state (`MemoryStore.clear`). There is no way back, and the guard
+   * is not asked: it is for the host to call, no tool does. What was read
+   * before it stays a conflict afterwards, and so does a job under way.
+   * Watchers hear of the notes that were there. Absent where the store has
+   * no `clear`.
+   */
+  clear?(attribution: Attribution): Promise<void>;
   blame(key: string): Promise<Array<{ line: Line; meta: LineMeta | null }>>;
   catalog(): Promise<Catalog>;
   findings(options?: { shared?: readonly string[] }): Promise<Finding[]>;
@@ -154,6 +188,62 @@ export interface Stage {
 
 const CHECKPOINT = "upkeep.checkpoint";
 
+/**
+ * What landed while a write waited its turn: each document written since it
+ * was asked for, with the version that was there then.
+ */
+type Overtaken = Map<string, number>;
+
+/** The writes under way on each store, whichever `MemorySpace` they came through. */
+const lines = new WeakMap<
+  MemoryStore,
+  { waiting: Set<Overtaken>; last: Promise<unknown> }
+>();
+
+/** What only this file asks of a write. */
+interface OwnOptions extends ApplyOptions {
+  /** A last word on the metadata of each line: a change of its own, also where no document changes. */
+  amend?: (m: LineMeta) => LineMeta;
+  /** Every document in `bases` must still be known, changed here or not: gone without a trace, the space was cleared. */
+  standing?: boolean;
+}
+
+/**
+ * Runs `fn` once the writes asked for before it are over. Its place is taken
+ * in the call itself, before anything is awaited, so the order is that of the
+ * calls, and from then on it is told what lands ahead of it.
+ */
+function inTurn<T>(
+  store: MemoryStore,
+  fn: (overtaken: Overtaken) => Promise<T>,
+): Promise<T> {
+  const line = lines.get(store) ?? {
+    waiting: new Set<Overtaken>(),
+    last: Promise.resolve(),
+  };
+  lines.set(store, line);
+  const overtaken: Overtaken = new Map();
+  line.waiting.add(overtaken);
+  const run = line.last.then(() => {
+    line.waiting.delete(overtaken);
+    return fn(overtaken);
+  });
+  line.last = run.catch(() => undefined);
+  return run;
+}
+
+/** Tells the writes that wait on `store` which documents were just written, and the versions they had. */
+function overtake(
+  store: MemoryStore,
+  keys: Iterable<string>,
+  docs: ReadonlyMap<string, DocInfo>,
+): void {
+  const waiting = lines.get(store)?.waiting ?? [];
+  for (const key of keys)
+    for (const w of waiting)
+      if (!w.has(key)) w.set(key, docs.get(key)?.version ?? 0);
+}
+
 export function openMemory(deps: {
   store: MemoryStore;
   policy?: Partial<MemoryPolicy>;
@@ -164,6 +254,15 @@ export function openMemory(deps: {
   const clock = deps.clock ?? (() => new Date());
   let localMeta: LineMeta[] = [];
   let localState = new Map<string, unknown>();
+  const watchers = new Set<(change: SpaceChange) => void>();
+  const landed = (change: SpaceChange) => {
+    for (const w of [...watchers])
+      try {
+        w(change);
+      } catch {
+        // A listener does not change what happened.
+      }
+  };
 
   const loadMetaAll = async (): Promise<LineMeta[]> =>
     store.meta ? store.meta.load() : structuredClone(localMeta);
@@ -181,58 +280,55 @@ export function openMemory(deps: {
   };
 
   /** Live metadata, filling lines nobody attributed yet (data written before the memory had metadata). */
-  const metaFor = async (
-    snapshot: Snapshot,
-  ): Promise<{ live: Map<string, LineMeta>; tombstones: LineMeta[] }> => {
-    const all = await loadMetaAll();
-    const live = new Map<string, LineMeta>();
-    const tombstones: LineMeta[] = [];
-    for (const m of all) (m.retiredAt ? tombstones : []).push(m);
-    const byId = new Map(all.map((m) => [m.lineId, m]));
-    const unknown: Attribution = {
-      kind: "system",
-      id: "unattributed",
-      author: "system",
-      at: clock().toISOString(),
-    };
-    for (const text of snapshot.values()) {
-      for (const line of splitLines(text)) {
-        if (line.id === null || live.has(line.id)) continue;
-        const m = byId.get(line.id);
-        if (m && !m.retiredAt) live.set(line.id, m);
-        else
-          live.set(line.id, {
-            lineId: line.id,
-            origin: unknown,
-            author: "system",
-            anchors: [],
-          });
-      }
-    }
-    return { live, tombstones };
-  };
+  const metaFor = async (snapshot: Snapshot) =>
+    lineMetaOf(await loadMetaAll(), snapshot, clock().toISOString());
 
-  const persistable = (
-    live: ReadonlyMap<string, LineMeta>,
-    tombstones: readonly LineMeta[],
-  ): LineMeta[] => {
-    const kept = tombstones
-      .filter((t) => !live.has(t.lineId))
-      .sort((a, b) => (b.retiredAt ?? "").localeCompare(a.retiredAt ?? ""))
-      .slice(0, policy.maxTombstones);
-    return [...live.values(), ...kept];
-  };
-
-  const apply: MemorySpace["apply"] = async (
-    changes,
-    attribution,
-    options = {},
-  ) => {
+  /** Not async up to `inTurn`: a write has its place when it is called. */
+  const change = async (
+    changes: ReadonlyMap<string, string | null>,
+    attribution: Attribution,
+    options: OwnOptions,
+  ): Promise<ApplyResult> => {
     for (const key of changes.keys()) {
       if (!validKey(key))
         return { ok: false, reason: "rejected", detail: `invalid key ${key}` };
     }
+    const bases = new Map(options.bases);
+    return inTurn(store, async (overtaken) => {
+      // The versions there were when this was asked for, not those of the writes it waited for.
+      const based = (docs: ReadonlyMap<string, DocInfo>) => {
+        for (const key of changes.keys())
+          if (!bases.has(key))
+            bases.set(key, overtaken.get(key) ?? docs.get(key)?.version ?? 0);
+      };
+      for (let n = 0; n < memoryDefaults.apply.attempts; n++) {
+        const r = await attempt(changes, attribution, options, bases, based);
+        if (r) return r;
+      }
+      return {
+        ok: false,
+        reason: "rejected",
+        detail: "others kept writing to these notes",
+      };
+    });
+  };
+
+  /** Null: another process wrote in between, and it has to be worked out again. */
+  const attempt = async (
+    changes: ReadonlyMap<string, string | null>,
+    attribution: Attribution,
+    { amend, ...options }: OwnOptions,
+    bases: ReadonlyMap<string, number>,
+    based: (docs: ReadonlyMap<string, DocInfo>) => void,
+  ): Promise<ApplyResult | null> => {
+    // Read first: whatever is written while the rest is read makes it stale.
+    const revision = await store.revision?.();
     const { snapshot: before, docs } = await load();
+    if (options.standing)
+      for (const [key, version] of bases)
+        if (version > 0 && !docs.has(key))
+          return { ok: false, reason: "conflict", key, current: null };
+    based(docs);
     const after = new Map(before);
     for (const [key, content] of changes) {
       if (content === null) after.delete(key);
@@ -241,18 +337,30 @@ export function openMemory(deps: {
     const changed = [...changes.keys()].filter(
       (k) => before.get(k) !== after.get(k),
     );
-    if (changed.length === 0)
+    if (changed.length === 0 && !amend)
       return { ok: true, docs: [], added: [], retired: [] };
+    // Before the guard: against a version its writer did not see, what it
+    // says of the write is not so.
+    for (const key of changed) {
+      const current = docs.get(key) ?? null;
+      if (bases.get(key) !== (current?.version ?? 0))
+        return { ok: false, reason: "conflict", key, current };
+    }
 
     const { live: prev, tombstones } = await metaFor(before);
     const g = guard({
       before,
       after,
       mode: options.mode ?? memoryDefaults.apply.mode,
+      by: attribution.kind,
       meta: prev,
       policy: policy.guard,
     });
-    if (!g.ok) return { ok: false, reason: "guard", violations: g.violations };
+    if (!g.ok) {
+      if (revision !== undefined && (await store.revision?.()) !== revision)
+        return null;
+      return { ok: false, reason: "guard", violations: g.violations };
+    }
 
     const lin = lineage(
       new Map([...tombstones.map((t) => [t.lineId, t] as const), ...prev]),
@@ -261,27 +369,38 @@ export function openMemory(deps: {
       attribution,
     );
     const live = new Map<string, LineMeta>();
-    for (const [id, m] of options.meta ?? lin.meta) {
-      const { retiredAt: _, ...rest } = m;
-      live.set(id, rest);
+    for (const [id, m] of lin.meta) {
+      const { retiredAt: _, ...rest } = options.meta?.get(id) ?? m;
+      live.set(id, amend ? amend(rest) : rest);
     }
     const at = clock().toISOString();
-    const nextMeta = persistable(live, [
-      ...tombstones,
-      ...lin.retired.map((m) => ({ ...m, retiredAt: at })),
-    ]);
+    const nextMeta = lineMetaToKeep(
+      live,
+      [...tombstones, ...lin.retired.map((m) => ({ ...m, retiredAt: at }))],
+      policy.maxTombstones,
+    );
 
     const ops: WriteOp[] = changed.map((key) => ({
       key,
       content: after.get(key) ?? null,
-      base: options.bases?.get(key) ?? docs.get(key)?.version ?? 0,
+      base: bases.get(key) ?? 0,
       attribution,
     }));
 
-    if (store.commit) {
-      const r = await store.commit(ops, nextMeta);
-      if (!r.ok) return r;
+    const tell = () => {
+      if (changed.length > 0) landed({ keys: changed, attribution });
+    };
+
+    if (store.commit && (ops.length > 0 || revision !== undefined)) {
+      const r = await store.commit(
+        ops,
+        nextMeta,
+        revision === undefined ? undefined : { revision },
+      );
+      if (!r.ok) return r.reason === "stale" ? null : r;
+      overtake(store, changed, docs);
       if (!store.meta) localMeta = nextMeta;
+      tell();
       return {
         ok: true,
         docs: r.docs,
@@ -310,8 +429,10 @@ export function openMemory(deps: {
         ? { ok: false, reason: "conflict", key: op.key, current: r.current }
         : { ok: false, reason: "rejected", detail: r.detail };
     }
+    overtake(store, changed, docs);
     if (store.meta) await store.meta.save(nextMeta);
     else localMeta = nextMeta;
+    tell();
     return {
       ok: true,
       docs: done.map((d) => ({
@@ -323,6 +444,9 @@ export function openMemory(deps: {
       retired: lin.retired.map((m) => m.lineId),
     };
   };
+
+  const apply: MemorySpace["apply"] = (changes, attribution, options = {}) =>
+    change(changes, attribution, options);
 
   const getState = async (name: string) =>
     store.state ? store.state.get(name) : structuredClone(localState.get(name));
@@ -363,6 +487,28 @@ export function openMemory(deps: {
     apply,
     write: (key, content, attribution, options) =>
       apply(new Map([[key, content]]), attribution, options),
+    watch(changed) {
+      // Of its own, so that the same function twice is two.
+      const w = (change: SpaceChange) => changed(change);
+      watchers.add(w);
+      return () => void watchers.delete(w);
+    },
+    ...(store.clear
+      ? {
+          clear: (attribution: Attribution) =>
+            inTurn(store, async () => {
+              const docs = new Map((await store.list()).map((d) => [d.key, d]));
+              const keys = [...docs.values()]
+                .filter((d) => !d.deleted)
+                .map((d) => d.key);
+              await store.clear?.();
+              overtake(store, docs.keys(), docs);
+              localMeta = [];
+              localState = new Map();
+              if (keys.length > 0) landed({ keys, attribution });
+            }),
+        }
+      : {}),
     async blame(key) {
       const { snapshot } = await load();
       const { live } = await metaFor(snapshot);
@@ -430,10 +576,29 @@ export function openMemory(deps: {
           if (outcome === "applied") {
             const changes = new Map<string, string | null>();
             for (const key of new Set([...before.keys(), ...files.keys()])) {
-              if (before.get(key) !== files.get(key))
-                changes.set(key, files.get(key) ?? null);
+              if (before.get(key) === files.get(key)) continue;
+              changes.set(key, files.get(key) ?? null);
+              // New to the job: one somebody made since is not its to write over.
+              if (!bases.has(key)) bases.set(key, 0);
             }
-            const r = await apply(
+            // Of the verdict, what it found of lines: the rest is worked out
+            // from the notes as they are now, which others may have written in.
+            const judged = new Set([
+              ...verdict.report.confirmed,
+              ...verdict.report.unsourced,
+            ]);
+            const amend = (m: LineMeta): LineMeta => {
+              const v = judged.has(m.lineId)
+                ? verdict.meta.get(m.lineId)
+                : undefined;
+              if (!v) return m;
+              return {
+                ...m,
+                ...(v.confirmedAt ? { confirmedAt: v.confirmedAt } : {}),
+                ...(v.verdict ? { verdict: v.verdict } : {}),
+              };
+            };
+            const r = await change(
               changes,
               {
                 ...attribution,
@@ -443,16 +608,10 @@ export function openMemory(deps: {
               {
                 mode: "job",
                 bases,
-                meta: verdict.meta,
+                standing: true,
+                ...(judged.size > 0 ? { amend } : {}),
               },
             );
-            if (r.ok && changes.size === 0 && store.meta) {
-              // Only confirmations: no document changed, metadata still moves.
-              const { tombstones } = await metaFor(before);
-              await store.meta.save(persistable(verdict.meta, tombstones));
-            } else if (r.ok && changes.size === 0) {
-              localMeta = persistable(verdict.meta, []);
-            }
             if (!r.ok) {
               outcome = "failed";
               conflict = r.reason === "conflict" ? r.key : r.reason;

@@ -6,8 +6,10 @@
  *   the catalog and links in notes lose nothing when lowered.
  *
  * - `memory.entry`: the entry note's text, ref `memory:note/<key>`.
- * - `memory.catalog`: one line per note, `- <key>: <title>`, newest change
- *   first. Change times are left out so an edit elsewhere is not drift.
+ * - `memory.catalog`: one line per note, `- <key>: <title> — <excerpt>`,
+ *   newest change first. Change times are left out so an edit elsewhere is
+ *   not drift. Excerpts are for as many notes as the memory's catalog budget
+ *   has room for, by key, so that an edit does not change whose are shown.
  */
 
 import {
@@ -15,11 +17,12 @@ import {
   type Block,
   type Card,
   type ContextSource,
+  estimateTokens,
   extractRefs,
   pageText,
   type Resolver,
 } from "@rien7/agent-context/core";
-import { noteTitle } from "./core/catalog.ts";
+import { type CatalogEntry, noteTitle } from "./core/catalog.ts";
 import { memoryDefaults } from "./defaults.ts";
 import type { MemorySpace } from "./space.ts";
 
@@ -60,13 +63,29 @@ export function memorySource(
           id: `${id}.catalog`,
           source: id,
           delivery: "stable",
-          text: entries.map((e) => `- ${e.path}: ${e.title}`).join("\n"),
+          text: catalogText(entries, space.policy.budget.catalog),
           summary: `${entries.length} notes`,
           priority: 50,
         });
       return out;
     },
+    watch: (_conversation, changed) => space.watch(changed),
   };
+}
+
+function catalogText(entries: readonly CatalogEntry[], budget: number): string {
+  const lines = new Map(
+    entries.map((e) => [e.path, `- ${e.path}: ${e.title}`]),
+  );
+  let left = budget - estimateTokens([...lines.values()].join("\n"));
+  for (const e of [...entries].sort((a, b) => (a.path < b.path ? -1 : 1))) {
+    if (e.excerpt === "") continue;
+    const more = ` — ${e.excerpt}`;
+    left -= estimateTokens(more);
+    if (left < 0) break;
+    lines.set(e.path, `${lines.get(e.path)}${more}`);
+  }
+  return [...lines.values()].join("\n");
 }
 
 /** Notes by ref: title, last change, the text paged, and the refs the note links to. */

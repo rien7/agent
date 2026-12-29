@@ -71,9 +71,11 @@ import {
   redact,
   resultText,
   type Tool,
+  type ToolDomainInfo,
   type ToolEvent,
   type ToolPolicy,
   toolCatalog,
+  toolDefaults,
 } from "@rien7/agent-tools";
 import {
   type Activity,
@@ -153,8 +155,19 @@ export interface KitCalls {
   widening?: Parameters<typeof holdWidening>[0];
   /** Every call's start and end. */
   onEvent?: (event: ToolEvent, turn: TurnScope | null) => void;
-  /** The catalog over discoverable sets (prefix, budgets, ranking). */
-  catalog?: Omit<CatalogOptions<TurnScope>, "always" | "discover">;
+  /** The catalog over discoverable sets (prefix, budgets, ranking), and how its domains are listed. */
+  catalog?: Omit<
+    CatalogOptions<TurnScope>,
+    "always" | "discover" | "domains"
+  > & {
+    /**
+     * The list of domains every session has in its context; its changes
+     * reach a running one as any stable context's. Default:
+     * `domainsText(prefix)`. False: none, as the host tells of them itself
+     * (`Agent.domains`).
+     */
+    list?: false | ((domains: readonly ToolDomainInfo[]) => string);
+  };
 }
 
 export interface KitOptions {
@@ -252,6 +265,43 @@ async function refuseOldKeys(kit: KitOptions, spec: AssembleSpec) {
       throw new Error(
         `the store has keys an earlier version wrote under ${JSON.stringify(old)}, and they are now under ${JSON.stringify(now)}: move them once, with \`moveKeys(store, ${JSON.stringify(old)}, ${JSON.stringify(now)})\``,
       );
+}
+
+/** What sessions are told of the domains (`KitCalls.catalog.list`), naming the tools. */
+export const domainsText =
+  (prefix: string = toolDefaults.catalog.prefix) =>
+  (domains: readonly ToolDomainInfo[]): string =>
+    [
+      `Tools that are not loaded, by domain. ${prefix}domain_open gives all the tools of one with their schemas; ${prefix}tool_call runs one.`,
+      ...domains.map(
+        (d) =>
+          `- ${d.name} (${d.tools} ${d.tools === 1 ? "tool" : "tools"})${d.about ? `: ${d.about}` : ""}`,
+      ),
+    ].join("\n");
+
+/** The domains there are, one line each. */
+function domainsSource(
+  domains: () => readonly ToolDomainInfo[],
+  text: (domains: readonly ToolDomainInfo[]) => string,
+): ContextSource {
+  return {
+    id: "domains",
+    async blocks() {
+      const all = domains();
+      return all.length === 0
+        ? []
+        : [
+            {
+              id: "domains.list",
+              source: "domains",
+              delivery: "stable" as const,
+              priority: 450,
+              text: text(all),
+              summary: `${all.length} domains of tools`,
+            },
+          ];
+    },
+  };
 }
 
 /** A set's tool on the turn's scope: the set's own scope is derived inside, so every call meets the same pipeline. */
@@ -532,6 +582,8 @@ export async function assemble(
   const owns: Ownership = {};
   for (const p of parts) Object.assign(owns, p.owns ?? {});
 
+  const { list: listDomains, ...catalogOptions } = kit.calls?.catalog ?? {};
+  let catalog: Catalog<TurnScope> | null = null;
   let engine: ContextEngine | null = null;
   // Writes done in a turn are not done again when it is resumed.
   const receipts = !(spec.receipts ?? kitDefaults.agent.receipts)
@@ -555,6 +607,14 @@ export async function assemble(
           }),
         ]
       : []),
+    ...(listDomains === false
+      ? []
+      : [
+          domainsSource(
+            () => catalog?.domains() ?? [],
+            listDomains ?? domainsText(catalogOptions.prefix),
+          ),
+        ]),
     ...parts.flatMap((p) => p.sources ?? []),
     ...(receipts ? [receipts.source(spec.turn)] : []),
   ];
@@ -792,12 +852,25 @@ export async function assemble(
     await receipt.clear();
   };
 
-  let catalog: Catalog<TurnScope> | null = null;
   let every = new Map<string, Tool<TurnScope>>();
   let bound: BoundTool[] = [];
+  type Domain = { name: string; about?: string; tools: Tool<TurnScope>[] };
+  /** The domain a discoverable set is of: its own, else its giver's. */
+  const domainIn = (domains: Map<string, Domain>, set: ToolSet): Domain => {
+    const by = setFrom.get(set) ?? "host";
+    const name = set.domain?.name ?? by;
+    const about =
+      set.domain?.about ??
+      plugins.find((p) => p.name === by)?.about?.description;
+    const d = domains.get(name) ?? { name, tools: [] };
+    // Of several sets, the first that says what it is about.
+    if (about && !d.about) d.about = about;
+    domains.set(name, d);
+    return d;
+  };
   const build = () => {
     const always: Tool<TurnScope>[] = [];
-    const discover: Tool<TurnScope>[] = [];
+    const domains = new Map<string, Domain>();
     const all = new Map<string, Tool<TurnScope>>();
     const from = new Map<string, { tool: Tool<unknown>; set: ToolSet }>();
     const surface: SurfaceTool[] = [];
@@ -812,13 +885,17 @@ export async function assemble(
         carried.add(t);
         from.set(tool.name, { tool, set });
         const exposure = set.exposure ?? kitDefaults.toolSet.exposure;
-        (exposure === "discover" ? discover : always).push(t);
+        if (exposure === "always") always.push(t);
+        else domainIn(domains, set).tools.push(t);
         if (watch.on)
           surface.push(surfaceOf(tool, setFrom.get(set) ?? "host", exposure));
       }
-    if (discover.length && !catalog)
-      catalog = toolCatalog({ ...kit.calls?.catalog, discover });
-    else catalog?.setDiscoverable(discover);
+    if (domains.size && !catalog)
+      catalog = toolCatalog({
+        ...catalogOptions,
+        domains: [...domains.values()],
+      });
+    else catalog?.setDomains([...domains.values()]);
     const exposed = [...always, ...(catalog?.tools() ?? [])];
     for (const t of catalog?.tools() ?? []) {
       if (all.has(t.name)) throw new Error(`two tools are named ${t.name}`);
@@ -870,6 +947,7 @@ export async function assemble(
     driver,
     source: inboxCtx,
     tools: () => bound,
+    domains: () => catalog?.domains() ?? [],
     hooks: {
       identify: async (who) => {
         for (const p of parts) {
@@ -1125,6 +1203,8 @@ export interface Agent {
   peers: AgentPeers | null;
   /** The tools its sessions carry now. */
   tools(): readonly BoundTool[];
+  /** The tools its sessions do not carry, by domain (`ToolSet.domain`): what they are told of them. */
+  domains(): ToolDomainInfo[];
   /** Call any of its tools as the current turn (tests, or another binding): the same path as the runtime's. */
   call(name: string, input: unknown): Promise<CallOutcome>;
   /** Answer a runtime permission request `approve` left pending (when the runtime can). */
@@ -1450,6 +1530,7 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
     engine: a.engine,
     peers,
     tools: a.tools,
+    domains: a.domains,
     call: a.call,
     async start() {
       await a.start();

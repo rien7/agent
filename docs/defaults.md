@@ -534,6 +534,13 @@ Every value a package uses when an option is not given, by package. Each package
 | `maxFileBytes` | `64 * 1024` | Most UTF-8 bytes per file. |
 | `editedThreshold` | `0.5` | A removed line this similar to an added line counts as edited, not deleted. |
 
+### `violation`: `violationText`: a person's lines quoted in why a write was refused.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `shownLines` | `3` | Most lines quoted. |
+| `shownChars` | `80` | Most characters of each. |
+
 ### `health`: `HealthPolicy` (`defaultHealthPolicy`).
 
 | Key | Default | What |
@@ -579,6 +586,7 @@ Every value a package uses when an option is not given, by package. Each package
 | Key | Default | What |
 | --- | --- | --- |
 | `mode` | `"turn"` | Who is present: `turn` (the owner may ask for anything) or `job` (unattended). |
+| `attempts` | `20` | Times a write is worked out again because another process wrote in between, before it is refused. |
 
 ### `capture`: `FileView.capture`.
 
@@ -597,6 +605,7 @@ Every value a package uses when an option is not given, by package. Each package
 | Key | Default | What |
 | --- | --- | --- |
 | `titleChars` | `40` | Most characters of each catalog entry's title. |
+| `excerptChars` | `80` | Most characters of each catalog entry's excerpt (`noteExcerpt`). |
 
 ### `memorySource`: `memorySource` (`MemorySourceOptions`).
 
@@ -604,6 +613,7 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `id` | `"memory"` | Context source id (block ids are `<id>.entry`, `<id>.catalog`). |
 | `kind` | `noteRefKind` | Ref kind for notes (`MEMORY_REF_KIND`). |
+| `changesTokens` | `400` | `memorySpaces`: most tokens, of all spaces together, that tell what others changed in notes the session read. Under the drift that recycles a session (`deriveContextBudget`). |
 
 ### `memoryResolver`: `memoryResolver`.
 
@@ -823,6 +833,7 @@ Every value a package uses when an option is not given, by package. Each package
 | `schemaBudget` | `16_000` | Characters of full schemas a search returns; with the hits' lines it stays under `tool.maxChars`. |
 | `hits` | `25` | Most hits of a search. |
 | `schemas` | `3` | Hits that come with their full schema. |
+| `domainBudget` | `20_000` | Characters of what opening a domain returns; the schemas that do not fit are left out, never cut. |
 | `prefix` | `""` | Prefix of the catalog's tool names. |
 
 ### `holdWidening`: `holdWidening`.

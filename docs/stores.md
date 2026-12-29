@@ -81,7 +81,7 @@ One row per key. Names in a key are escaped (`%`, `/`, `|`). `<agent>` is the ag
 
 - **pi's sessions** (`piAdapter({ store })`): `pi/session/<id>` is a whole transcript, `pi/latest/<conversation>` which one is current. They come after whatever prefix the host's store adds.
 - **Secrets** (`createAgent({ secrets })`): `<agent>/bridge/<id>/<key>`. With `sealedSecrets` they are unreadable without the key, and a wrong key throws instead of reading as absent.
-- **Memory**: `memory_doc` (notes as they are), `memory_revision` (each earlier version, not pruned), `memory_seq`, `memory_line_meta` (when a line was last seen), `memory_state` (upkeep's place), all by `space`. As a directory: the notes as files, with `index.json`, `history/`, `state/` and `line-meta.json` beside them. Without the history, notes stay and cannot be taken back.
+- **Memory**: `memory_doc` (notes as they are), `memory_revision` (each earlier version, not pruned), `memory_seq`, `memory_line_meta` (when a line was last seen), `memory_state` (upkeep's place), `memory_cleared` (the highest version before a `clear`), all by `space`. As a directory: the notes as files, with `index.json`, `history/`, `state/` and `line-meta.json` beside them. Without the history, notes stay and cannot be taken back.
 - **The index**: `idx_*`. Safe to delete at any time; the next sync fills it.
 - **Telemetry**: `kvSink` has `index`, `trace/<id>`, `trace/<id>/<n>` and is bounded; a `fileSink` and `dirBlobs` grow until the host trims them. `otlp/<name>` is how far an exporter came: without it everything kept is sent again.
 

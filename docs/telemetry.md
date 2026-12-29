@@ -153,7 +153,7 @@ An `error` or `aborted` span has status code 2 and `error.type` (the tool's outc
 | `memory_list`, `memory_search` | `count`; `hits`, `keys` |
 | `context_resolve`, `context_read` | `ref`, `found`, `paged`, `reason`; `messages` |
 | `context_search` | `hits`, `scope`, `refs` |
-| `tools_search`, `tool_describe`, `tool_call` | `hits`, `names`, `schemas`; `name`, `found` |
+| `domain_open`, `tools_search`, `tool_describe`, `tool_call` | `name`, `found`, `tools`, `schemas`; `hits`, `names`, `schemas`; `name`, `found` |
 
 **Plugins** record through `ctx.telemetry`: `point(type, attrs)`, `span(type, name, attrs)` with `point` and `end`, `blob(text)`, `content`. Types are prefixed with the plugin's name. They go into the running turn, else the running idle work, else stand alone. Without a recorder these calls do nothing. The kit's own plugins:
 
