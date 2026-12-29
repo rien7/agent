@@ -4,6 +4,7 @@ import {
   defaultGuardPolicy,
   guard,
   lineage,
+  violationText,
 } from "../src/core/index.ts";
 
 const snap = (files: Record<string, string>) => new Map(Object.entries(files));
@@ -78,14 +79,111 @@ describe("guard", () => {
     ).toBe(true);
   });
 
-  test("owner lines may change in a turn but not in a job", () => {
-    const before = snap({ "MEMORY.md": `${facts(10)}\n- 主人写的一行` });
-    const meta = lineage(new Map(), snap({}), before, by("owner")).meta;
-    const after = snap({ "MEMORY.md": facts(10) });
-    expect(guard({ before, after, mode: "turn", meta, policy }).ok).toBe(true);
-    const r = guard({ before, after, mode: "job", meta, policy });
-    expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.violations.map((v) => v.kind)).toEqual(["owner_lines"]);
+  describe("lines a person wrote", () => {
+    const line = "- 不要在晚上发消息";
+    const theirs = snap({ "MEMORY.md": `# 要求\n${line}\n- [ ] 交水电费` });
+    const written = lineage(new Map(), snap({}), theirs, by("owner")).meta;
+    const before = snap({
+      "MEMORY.md": `${theirs.get("MEMORY.md")}\n- 自动写的一行`,
+    });
+    const meta = lineage(written, theirs, before, by("agent")).meta;
+    const check = (
+      after: Record<string, string>,
+      who: Attribution["kind"] = "turn",
+    ) =>
+      guard({
+        before,
+        after: snap(after),
+        mode: who === "job" ? "job" : "turn",
+        by: who,
+        meta,
+        policy,
+      });
+    const kinds = (r: ReturnType<typeof guard>) =>
+      r.ok ? [] : r.violations.map((v) => v.kind);
+    const rest = `# 要求\n- [ ] 交水电费`;
+
+    test("removed, reworded or struck out: refused for turns and jobs, not for the person", () => {
+      for (const after of [
+        rest,
+        `${rest}\n- 可以在晚上发消息`,
+        `${rest}\n- 不要，在晚上发消息`,
+        `${rest}\n- ~~不要在晚上发消息~~`,
+        `# 要求\n${line}\n- [x] 交水电费`,
+        "",
+      ]) {
+        expect(kinds(check({ "MEMORY.md": after }))).toEqual(["owner_lines"]);
+        expect(kinds(check({ "MEMORY.md": after }, "job"))).toEqual([
+          "owner_lines",
+        ]);
+        expect(check({ "MEMORY.md": after }, "owner").ok).toBe(true);
+      }
+      expect(kinds(check({}))).toEqual(["owner_lines"]);
+    });
+
+    test("moved to another note, it is gone from the one they wrote it in", () => {
+      const r = check({ "MEMORY.md": rest, "notes/a.md": line });
+      expect(kinds(r)).toEqual(["owner_lines"]);
+      if (!r.ok)
+        expect(r.violations[0]).toMatchObject({
+          lines: [{ path: "MEMORY.md", text: line }],
+        });
+    });
+
+    test("around it anything may change: order, list marker, other lines", () => {
+      expect(
+        check({
+          "MEMORY.md": `# 要求\n1. [ ] 交水电费\n  * 不要在晚上发消息\n- 另一行`,
+        }).ok,
+      ).toBe(true);
+    });
+
+    test("a copy an agent made elsewhere is the agent's to remove", () => {
+      const copied = snap({
+        "MEMORY.md": before.get("MEMORY.md") as string,
+        "notes/a.md": `# 要求\n- 细节`,
+      });
+      const m = lineage(meta, before, copied, by("agent")).meta;
+      expect(
+        guard({
+          before: copied,
+          after: snap({
+            "MEMORY.md": before.get("MEMORY.md") as string,
+            "notes/a.md": "- 细节",
+          }),
+          mode: "turn",
+          meta: m,
+          policy,
+        }).ok,
+      ).toBe(true);
+    });
+
+    test("where they move it, it is kept from then on", () => {
+      const moved = snap({ "MEMORY.md": rest, "notes/a.md": line });
+      const m = lineage(meta, before, moved, by("owner")).meta;
+      const r = guard({
+        before: moved,
+        after: snap({ "MEMORY.md": `${rest}\n${line}`, "notes/a.md": "" }),
+        mode: "turn",
+        meta: m,
+        policy,
+      });
+      expect(r.ok).toBe(false);
+    });
+
+    test("the reason quotes a few of the lines and counts the rest", () => {
+      const many = snap({ "MEMORY.md": facts(5) });
+      const r = guard({
+        before: many,
+        after: snap({ "MEMORY.md": "" }),
+        mode: "turn",
+        meta: lineage(new Map(), snap({}), many, by("owner")).meta,
+      });
+      if (r.ok) throw new Error("expected a violation");
+      const text = violationText(r.violations[0] as never);
+      expect(text).toContain('MEMORY.md: "- 第0条长期事实');
+      expect(text).toContain("2 more");
+    });
   });
 
   test("non-notes files and oversized files are held; untouched existing files are not re-judged", () => {

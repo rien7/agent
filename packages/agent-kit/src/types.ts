@@ -58,6 +58,7 @@ import type {
   CallInfo,
   CallOutcome,
   Tool,
+  ToolDomainInfo,
   ToolEvent,
   ToolPolicy,
 } from "@rien7/agent-tools";
@@ -93,7 +94,7 @@ export interface TurnScope {
 /**
  * Tools of one scope type, with how that scope comes from the turn. A set
  * marked `discover` is not carried by every session: it is found through
- * the catalog tools (search, describe, call). `tools` may be a function
+ * the catalog tools (open a domain, search, describe, call). `tools` may be a function
  * when the set changes (call `ctx.toolsChanged()` after it does).
  */
 export interface ToolSet<S = unknown> {
@@ -103,6 +104,12 @@ export interface ToolSet<S = unknown> {
   scope(turn: TurnScope): S | null;
   /** Default: kitDefaults.toolSet.exposure. */
   exposure?: "always" | "discover";
+  /**
+   * Of a `discover` set: the domain its tools are listed and opened under.
+   * Sets of the same name are one. Default: the plugin's name and
+   * `about.description` (`host` for the host's own).
+   */
+  domain?: { name: string; about?: string };
 }
 
 /** A tool set, or one tool on the turn's own scope. */
@@ -682,6 +689,8 @@ export interface Assembled {
   source: NonNullable<RunOptions["source"]>;
   /** What sessions carry now (the always tools and, with discoverable ones, the catalog tools). */
   tools(): readonly BoundTool[];
+  /** The discoverable ones by domain. */
+  domains(): ToolDomainInfo[];
   classify(item: InboxItem): WakeClass | undefined;
   /** The plugins' `identify` and `route`, as one. */
   hooks: Required<PortHooks>;

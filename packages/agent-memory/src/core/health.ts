@@ -69,6 +69,8 @@ export type Finding =
 export interface HealthPolicy {
   /** A note neither changed nor confirmed for this many days is stale. */
   staleDays: number;
+  /** The same for single notes, by path, in place of `staleDays`; `Infinity`: never stale. */
+  staleDaysOf?: Readonly<Record<string, number>>;
   /** Lines at least this similar (and not identical) are near-duplicates. */
   duplicateThreshold: number;
   /** Lines shorter than this (normalised characters) are not compared for near-duplicates. */
@@ -93,6 +95,13 @@ export interface HealthInput {
 }
 
 const DAY = 86_400_000;
+
+const staleDaysOf = (policy: HealthPolicy, path: string) => {
+  const own = policy.staleDaysOf;
+  return own && Object.hasOwn(own, path)
+    ? (own[path] as number)
+    : policy.staleDays;
+};
 
 export function assess(input: HealthInput): Finding[] {
   const layout = input.layout ?? defaultLayout;
@@ -157,7 +166,7 @@ export function assess(input: HealthInput): Finding[] {
     );
     if (fresh > 0) {
       const days = Math.floor((input.now.getTime() - fresh) / DAY);
-      if (days >= policy.staleDays)
+      if (days >= staleDaysOf(policy, entry.path))
         out.push({
           kind: "stale",
           key: `stale:${entry.path}`,

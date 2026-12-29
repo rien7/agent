@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { z } from "zod";
 import {
   type CallInfo,
+  type CatalogOptions,
   callClock,
   defineTool,
   denyNames,
@@ -433,6 +434,179 @@ describe("catalog", () => {
     expect(
       (await invoke(callTool as never, { name: "nope" }, { scope })).result,
     ).toMatchObject({ ok: false, error: { code: "not_found" } });
+  });
+
+  describe("domains", () => {
+    const tool = (
+      name: string,
+      chars = 10,
+      effect: "read" | "write" = "read",
+    ) =>
+      defineTool({
+        name,
+        description: `Does ${name}. And more about it.`,
+        input: s.object({ q: s.string().describe("d".repeat(chars)) }),
+        effect,
+        run: ({ q }) => ok(`${name}:${q}`),
+      });
+    const make = (o: Partial<CatalogOptions<Scope>> = {}) => {
+      const cat = toolCatalog<Scope>({
+        discover: [tool("loose")] as never,
+        domains: [
+          {
+            name: "mail",
+            about: "Mail of one account. Read it all.",
+            tools: [tool("mail_list"), tool("mail_send", 10, "write")] as never,
+          },
+          { name: "empty", tools: [] },
+        ],
+        ...o,
+      });
+      const call = async (name: string, input: unknown, extra: object = {}) => {
+        const t = cat.tools().find((x) => x.name === name);
+        if (!t) throw new Error(`no ${name}`);
+        return invoke(t as never, input, { scope, ...extra });
+      };
+      return { cat, call };
+    };
+    type Opened = {
+      tools: { name: string; summary?: string; inputSchema?: unknown }[];
+      more?: number;
+    };
+
+    test("the list has names, a sentence and counts; opening one gives every schema", async () => {
+      const { cat, call } = make();
+      expect(cat.domains()).toEqual([
+        { name: "mail", about: "Mail of one account.", tools: 2 },
+      ]);
+      const events: ToolEvent[] = [];
+      const r = await call(
+        "domain_open",
+        { name: "mail" },
+        { onEvent: (e: ToolEvent) => events.push(e) },
+      );
+      expect(r.result).toMatchObject({
+        ok: true,
+        value: {
+          domain: "mail",
+          tools: [
+            {
+              name: "mail_list",
+              effect: "read",
+              description: "Does mail_list. And more about it.",
+              inputSchema: { type: "object", required: ["q"] },
+            },
+            { name: "mail_send", effect: "write" },
+          ],
+        },
+      });
+      expect(events.at(-1)).toMatchObject({
+        facts: { name: "mail", found: true, tools: 2, schemas: 2 },
+      });
+      for (const name of ["empty", "nope"])
+        expect((await call("domain_open", { name })).result).toMatchObject({
+          error: {
+            code: "not_found",
+            message: expect.stringContaining("mail"),
+          },
+        });
+      expect(
+        (await call("tools_search", { query: "mail_list" })).result,
+      ).toMatchObject({
+        value: { tools: [{ name: "mail_list", domain: "mail" }] },
+      });
+    });
+
+    test("over the budget schemas are left out, never cut, and tool_describe has them", async () => {
+      const tools = [tool("a", 300), tool("b", 3_000), tool("c", 300)] as never;
+      const { call } = make({
+        domains: [{ name: "big", tools }],
+        domainBudget: 1_500,
+      });
+      const r = await call("domain_open", { name: "big" });
+      expect(r.text.length).toBeLessThanOrEqual(1_500);
+      const v = (r.result as { value: Opened }).value;
+      expect(v.tools.map((t) => [t.name, t.inputSchema !== undefined])).toEqual(
+        [
+          ["a", true],
+          ["b", false],
+          ["c", true],
+        ],
+      );
+      expect(v.tools[1]?.summary).toBe("Does b.");
+      expect((await call("tool_describe", { name: "b" })).result).toMatchObject(
+        {
+          value: { inputSchema: { type: "object" } },
+        },
+      );
+    });
+
+    test("a domain too large for its sentences has names, then a count", async () => {
+      const many = (n: number) => [
+        {
+          name: "big",
+          tools: Array.from({ length: n }, (_, i) => tool(`t${i}`)) as never,
+        },
+      ];
+      const open = async (n: number) => {
+        const r = await make({
+          domains: many(n),
+          domainBudget: 1_000,
+        }).call("domain_open", { name: "big" });
+        expect(r.text.length).toBeLessThanOrEqual(1_000);
+        return (r.result as { value: Opened }).value;
+      };
+      const names = await open(40);
+      expect(names.tools).toHaveLength(40);
+      expect(names.more).toBeUndefined();
+      const cut = await open(500);
+      expect(cut.tools.length + (cut.more ?? 0)).toBe(500);
+      expect(cut.more).toBeGreaterThan(0);
+      // By default even hundreds of tools fit the call.
+      const r = await make({ domains: many(900) }).call("domain_open", {
+        name: "big",
+      });
+      expect(r.result.ok).toBe(true);
+    });
+
+    test("a tool of a domain is called and refused by itself; opening asks nothing of it", async () => {
+      const { call } = make();
+      const policies = [
+        denyNames<Scope>([{ match: /^mail_send$/, reason: "no" }]),
+      ];
+      expect(
+        (await call("domain_open", { name: "mail" }, { policies })).result.ok,
+      ).toBe(true);
+      const run = (name: string) =>
+        call("tool_call", { name, input: { q: "1" } }, { policies });
+      expect((await run("mail_list")).result).toMatchObject({
+        value: "mail_list:1",
+      });
+      expect((await run("mail_send")).result).toMatchObject({
+        error: { code: "denied" },
+      });
+      expect((await run("loose")).result.ok).toBe(true);
+    });
+
+    test("domains come and go; without any given there is no tool to open one", async () => {
+      const { cat, call } = make({ domains: [] });
+      expect(cat.tools().map((t) => t.name)).toContain("domain_open");
+      expect(cat.domains()).toEqual([]);
+      cat.setDomains([{ name: "x", tools: [tool("x_a")] as never }]);
+      expect(cat.domains()).toEqual([{ name: "x", tools: 1 }]);
+      expect(
+        (await call("tool_call", { name: "x_a", input: { q: "" } })).result.ok,
+      ).toBe(true);
+      expect(() =>
+        cat.setDomains([
+          { name: "x", tools: [] },
+          { name: "x", tools: [] },
+        ]),
+      ).toThrow("two domains are named x");
+      const flat = toolCatalog<Scope>({ discover: [] });
+      expect(flat.tools().map((t) => t.name)).not.toContain("domain_open");
+      expect(() => flat.setDomains([])).toThrow("without domains");
+    });
   });
 
   test("a search with long entries and big schemas still fits the call's limit", async () => {

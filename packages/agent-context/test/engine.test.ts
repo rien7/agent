@@ -457,6 +457,57 @@ describe("engine: references and recall", () => {
   });
 });
 
+describe("the session in a source's scope", () => {
+  test("the same through compactions, recycles that fail and resumes that rename it; another in a new one", async () => {
+    const scopes: ContextScope[] = [];
+    const host = scriptedHost({
+      opening: { mode: "append", refresh: "next_compaction" },
+      window: 128_000,
+    });
+    const store = memoryContextStore();
+    const boot = () =>
+      createContext({
+        host,
+        store,
+        sources: [
+          scriptedSource("s", {
+            blocks: (scope) => {
+              scopes.push(scope);
+              return [];
+            },
+          }),
+        ],
+      });
+    let n = 0;
+    const told = async (what: () => Promise<unknown>) => {
+      scopes.splice(0);
+      await what();
+      return scopes.map((x) => (x.opening ? "opening" : x.session));
+    };
+    const say = (e: ContextEngine) => () =>
+      e.send("c", { id: `m${++n}`, text: "hi" });
+    const one = boot();
+    expect(await told(say(one))).toEqual(["opening", "s1"]);
+    expect(scopes[0]?.session).toBeUndefined();
+    await one.compacted("c");
+    expect(await told(say(one))).toEqual(["s1"]);
+    // An opening alone does not say that the session is another.
+    host.failNextOpen("no");
+    expect(await told(() => one.recycle("c", "switch"))).toEqual(["opening"]);
+    expect(await told(say(one))).toEqual(["s1"]);
+    // Resumed after a restart under another id, it is still the one it was.
+    host.holds = (s) => s === "s1-again";
+    host.resume = async () => "s1-again";
+    const two = boot();
+    expect(await told(say(two))).toEqual(["s1", "s1"]);
+    expect(await two.session("c")).toBe("s1-again");
+    expect(await told(say(two))).toEqual(["s1"]);
+    host.holds = () => true;
+    await two.recycle("c", "switch");
+    expect(await told(say(two))).toEqual(["s2"]);
+  });
+});
+
 describe("a recorded session this process does not hold", () => {
   const surface: Surface = {
     opening: { mode: "append", refresh: "next_compaction" },

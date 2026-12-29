@@ -274,7 +274,8 @@ const meaningful = (text: string) =>
     .map((l) => l.trimEnd())
     .filter((l) => l.trim() !== "");
 
-function lineDiff(a: string, b: string) {
+/** The lines of one text and not the other, order aside; blank lines and trailing spaces do not count. */
+export function lineDiff(a: string, b: string) {
   const left = new Map<string, number>();
   for (const l of meaningful(a)) left.set(l, (left.get(l) ?? 0) + 1);
   const added: string[] = [];

@@ -41,6 +41,13 @@ export const memoryDefaults = {
     /** A removed line this similar to an added line counts as edited, not deleted. */
     editedThreshold: 0.5,
   },
+  /** `violationText`: a person's lines quoted in why a write was refused. */
+  violation: {
+    /** Most lines quoted. */
+    shownLines: 3,
+    /** Most characters of each. */
+    shownChars: 80,
+  },
   /** `HealthPolicy` (`defaultHealthPolicy`). */
   health: {
     /** A note neither changed nor confirmed for this many days is stale. */
@@ -105,6 +112,8 @@ export const memoryDefaults = {
   catalog: {
     /** Most characters of each catalog entry's title. */
     titleChars: 40,
+    /** Most characters of each catalog entry's excerpt (`noteExcerpt`). */
+    excerptChars: 80,
   },
   /** `memorySource` (`MemorySourceOptions`). */
   memorySource: {
@@ -112,6 +121,8 @@ export const memoryDefaults = {
     id: "memory",
     /** Ref kind for notes (`MEMORY_REF_KIND`). */
     kind: noteRefKind,
+    /** `memorySpaces`: most tokens, of all spaces together, that tell what others changed in notes the session read. Under the drift that recycles a session (`deriveContextBudget`). */
+    changesTokens: 400,
   },
   /** `memoryResolver`. */
   memoryResolver: {

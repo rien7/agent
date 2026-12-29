@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   type Attribution,
   assess,
+  defaultHealthPolicy,
   deriveBudget,
   type LineMeta,
   lineage,
@@ -81,6 +82,34 @@ describe("assess", () => {
         .filter((x) => x.kind === "stale")
         .map((x) => ("path" in x ? x.path : "")),
     ).toEqual(["notes/a.md"]);
+  });
+
+  test("a note may have days of its own", () => {
+    const snap = new Map(
+      ["a", "b", "c", "d"].map((n) => [`notes/${n}.md`, `- fact ${n}`]),
+    );
+    const at = (days: number) =>
+      new Date(now.getTime() - days * 86_400_000).toISOString();
+    const f = assess({
+      snapshot: snap,
+      stats: [
+        { path: "notes/a.md", modifiedAt: at(8) },
+        { path: "notes/b.md", modifiedAt: at(8) },
+        { path: "notes/c.md", modifiedAt: at(400) },
+        { path: "notes/d.md", modifiedAt: at(400) },
+      ],
+      meta: new Map(),
+      budget: deriveBudget(),
+      now,
+      policy: {
+        ...defaultHealthPolicy,
+        staleDaysOf: { "notes/a.md": 7, "notes/c.md": Infinity },
+      },
+    }).filter((x) => x.kind === "stale");
+    expect(f).toMatchObject([
+      { path: "notes/a.md", days: 8 },
+      { path: "notes/d.md", days: 400 },
+    ]);
   });
 
   test("exact and near duplicates among notes; the entry note may repeat a note", () => {

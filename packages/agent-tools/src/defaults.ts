@@ -15,6 +15,8 @@ export const toolDefaults = {
     hits: 25,
     /** Hits that come with their full schema. */
     schemas: 3,
+    /** Characters of what opening a domain returns; the schemas that do not fit are left out, never cut. */
+    domainBudget: 20_000,
     /** Prefix of the catalog's tool names. */
     prefix: "",
   },

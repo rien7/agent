@@ -2,7 +2,7 @@
  * Catalog: the system-generated table of contents of the notes.
  *
  * The agent no longer maintains links from the entry note to every note:
- * the catalog lists them all (path, title, last change), so no note can be
+ * the catalog lists them all (path, title, a sentence, last change), so no note can be
  * orphaned and the entry note's budget goes to content. Files the notes
  * space should not hold are reported as strays.
  *
@@ -10,7 +10,7 @@
  */
 
 import { memoryDefaults } from "../defaults.ts";
-import { type Snapshot, splitLines } from "./lines.ts";
+import { type Line, type Snapshot, splitLines } from "./lines.ts";
 
 export interface Layout {
   /** The entry note every fresh session reads. Default: memoryDefaults.layout.entry. */
@@ -32,6 +32,8 @@ export interface FileStat {
 export interface CatalogEntry {
   path: string;
   title: string;
+  /** The first sentence of what it says; empty when there is nothing under the title. */
+  excerpt: string;
   modifiedAt: string;
   chars: number;
 }
@@ -51,6 +53,25 @@ export function isNote(path: string, layout: Layout = defaultLayout): boolean {
   );
 }
 
+/** The line a note's title is taken from. */
+const titleLine = (lines: readonly Line[]) =>
+  lines.find((l) => l.kind === "heading") ?? lines[0];
+
+const unmarked = (raw: string) =>
+  raw
+    .trim()
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/^(?:[-*+]|\d+[.)])\s+/, "")
+    .replace(/[*_`~]/g, "")
+    .trim();
+
+const clip = (text: string, maxChars: number) => {
+  const chars = [...text];
+  return chars.length <= maxChars
+    ? text
+    : `${chars.slice(0, maxChars - 1).join("")}…`;
+};
+
 /** First heading, else first content line, stripped of Markdown marks and clipped. */
 export function noteTitle(
   path: string,
@@ -58,25 +79,33 @@ export function noteTitle(
   maxChars: number = memoryDefaults.noteTitle.maxChars,
 ): string {
   const lines = splitLines(text).filter((l) => l.id !== null);
-  const pick = lines.find((l) => l.kind === "heading") ?? lines[0];
-  const raw = pick
-    ? pick.raw
-        .trim()
-        .replace(/^#{1,6}\s+/, "")
-        .replace(/^(?:[-*+]|\d+[.)])\s+/, "")
-        .replace(/[*_`~]/g, "")
-        .trim()
-    : "";
+  const pick = titleLine(lines);
+  const raw = pick ? unmarked(pick.raw) : "";
   const fallback =
     path
       .split("/")
       .pop()
       ?.replace(/\.[^.]+$/, "") ?? path;
-  const title = raw === "" ? fallback : raw;
-  const chars = [...title];
-  return chars.length <= maxChars
-    ? title
-    : `${chars.slice(0, maxChars - 1).join("")}…`;
+  return clip(raw === "" ? fallback : raw, maxChars);
+}
+
+/** The first sentence of the first line under the title, stripped of Markdown marks (a link is its label) and clipped. */
+export function noteExcerpt(
+  text: string,
+  maxChars: number = memoryDefaults.catalog.excerptChars,
+): string {
+  const lines = splitLines(text).filter((l) => l.id !== null);
+  const title = titleLine(lines);
+  const first = lines.find((l) => l !== title && l.kind === "text");
+  if (!first) return "";
+  const said = unmarked(
+    first.raw
+      .trim()
+      .replace(/^(?:>\s?)+/, "")
+      .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1"),
+  ).replace(/^\[[ xX]\]\s+/, "");
+  const sentence = /^.*?(?:[。！？]|[.!?](?=\s|$))/u.exec(said)?.[0] ?? said;
+  return clip(sentence, maxChars);
 }
 
 export function catalog(
@@ -97,6 +126,7 @@ export function catalog(
     entries.push({
       path,
       title: noteTitle(path, text, titleChars),
+      excerpt: noteExcerpt(text),
       modifiedAt: modified.get(path) ?? "",
       chars: [...text].length,
     });

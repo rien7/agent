@@ -102,6 +102,12 @@ export interface Loaded {
   docs: Map<string, DocInfo>;
 }
 
+export interface SpaceChange {
+  /** The documents written or deleted. */
+  keys: readonly string[];
+  attribution: Attribution;
+}
+
 export interface MemorySpace {
   readonly store: MemoryStore;
   readonly policy: MemoryPolicy;
@@ -120,6 +126,12 @@ export interface MemorySpace {
     attribution: Attribution,
     options?: ApplyOptions,
   ): Promise<ApplyResult>;
+  /**
+   * Hear of each change once it landed, whoever made it through this object:
+   * give one space to all that share it. What another process wrote is seen
+   * when the notes are next read. Returns the unsubscribe.
+   */
+  watch(changed: (change: SpaceChange) => void): () => void;
   blame(key: string): Promise<Array<{ line: Line; meta: LineMeta | null }>>;
   catalog(): Promise<Catalog>;
   findings(options?: { shared?: readonly string[] }): Promise<Finding[]>;
@@ -164,6 +176,15 @@ export function openMemory(deps: {
   const clock = deps.clock ?? (() => new Date());
   let localMeta: LineMeta[] = [];
   let localState = new Map<string, unknown>();
+  const watchers = new Set<(change: SpaceChange) => void>();
+  const landed = (change: SpaceChange) => {
+    for (const w of [...watchers])
+      try {
+        w(change);
+      } catch {
+        // A listener does not change what happened.
+      }
+  };
 
   const loadMetaAll = async (): Promise<LineMeta[]> =>
     store.meta ? store.meta.load() : structuredClone(localMeta);
@@ -249,6 +270,7 @@ export function openMemory(deps: {
       before,
       after,
       mode: options.mode ?? memoryDefaults.apply.mode,
+      by: attribution.kind,
       meta: prev,
       policy: policy.guard,
     });
@@ -282,6 +304,7 @@ export function openMemory(deps: {
       const r = await store.commit(ops, nextMeta);
       if (!r.ok) return r;
       if (!store.meta) localMeta = nextMeta;
+      landed({ keys: changed, attribution });
       return {
         ok: true,
         docs: r.docs,
@@ -312,6 +335,7 @@ export function openMemory(deps: {
     }
     if (store.meta) await store.meta.save(nextMeta);
     else localMeta = nextMeta;
+    landed({ keys: changed, attribution });
     return {
       ok: true,
       docs: done.map((d) => ({
@@ -363,6 +387,12 @@ export function openMemory(deps: {
     apply,
     write: (key, content, attribution, options) =>
       apply(new Map([[key, content]]), attribution, options),
+    watch(changed) {
+      // Of its own, so that the same function twice is two.
+      const w = (change: SpaceChange) => changed(change);
+      watchers.add(w);
+      return () => void watchers.delete(w);
+    },
     async blame(key) {
       const { snapshot } = await load();
       const { live } = await metaFor(snapshot);

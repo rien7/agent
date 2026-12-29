@@ -257,6 +257,54 @@ for (const [name, make] of backends) {
       expect((await space.checkpoint()).cursors).toEqual({});
     });
 
+    test("a turn cannot change what a person wrote, and is told why; the person can", async () => {
+      const space = openMemory({ store: await make() });
+      const mine = "- 对外的消息先给我看";
+      await space.write("MEMORY.md", mine, turn("o1", "owner"));
+      const tool = (n: string) =>
+        memoryTools(space).find((t) => t.name === `memory_${n}`);
+      expect(
+        await callTool(
+          tool("write"),
+          { key: "MEMORY.md", content: `${mine}\n- 新的事实` },
+          turn("t1"),
+        ),
+      ).toMatchObject({ ok: true });
+      for (const [name, input] of [
+        ["edit", { key: "MEMORY.md", old: "先给我看", new: "不用给我看" }],
+        ["write", { key: "MEMORY.md", content: "- 新的事实" }],
+        ["delete", { key: "MEMORY.md" }],
+      ] as const) {
+        const r = await callTool(tool(name), input, turn("t2"));
+        expect(r).toMatchObject({
+          ok: false,
+          error: {
+            code: "denied",
+            retry: "never",
+            details: { reason: "owner_lines" },
+          },
+        });
+        if (!r.ok) {
+          expect(r.error.message).toContain(`MEMORY.md: "${mine}"`);
+          expect(r.error.message).toContain("a person wrote");
+        }
+      }
+      expect((await space.load()).snapshot.get("MEMORY.md")).toBe(
+        `${mine}\n- 新的事实`,
+      );
+      expect(
+        (await space.write("MEMORY.md", "- 新的事实", turn("o2", "owner"))).ok,
+      ).toBe(true);
+      // Taken out by the person and put back by a turn, it is the turn's.
+      await space.write("MEMORY.md", `- 新的事实\n${mine}`, turn("t3"));
+      expect((await space.meta()).get(id("对外的消息先给我看"))?.author).toBe(
+        "agent",
+      );
+      expect(
+        (await space.write("MEMORY.md", "- 新的事实", turn("t4"))).ok,
+      ).toBe(true);
+    });
+
     test("recover marks an interrupted job as failed", async () => {
       const space = openMemory({ store: await make() });
       await space.write("MEMORY.md", "- x 事实", turn("t1"));
@@ -456,7 +504,7 @@ describe("indexed search", () => {
         value: [{ key: "notes/run.md", author: "owner" }],
       });
       await space.write("MEMORY.md", "- 住在上海", turn("t3"));
-      await space.write("notes/run.md", null, turn("t4"));
+      await space.write("notes/run.md", null, turn("t4", "owner"));
       expect(await q("杭州")).toEqual({ ok: true, value: [] });
       expect(await q("5km")).toEqual({ ok: true, value: [] });
       expect(await q("上海")).toMatchObject({

@@ -27,12 +27,14 @@
    - Dispatcher tools (`dispatches: true`, such as `tool_call`) skip `before`. The inner call goes through the policies itself, with `call.parent` set.
 8. **Events with secrets masked.** `onEvent` receives `started` and `ended`. `ended` carries the outcome, summary, chars, `maxChars` and ms, plus a failure's `retry`, the `issues` paths (no values), the `policy` that denied or held the call, and `asked` (what the ask answered). Fields marked `.secret()` and token-shaped strings are masked as `•••`.
    - A tool's own facts come with `ended` as `facts`. `observe(input, result)` returns ids, keys, counts and versions about the finished call, never the content. `input` is masked; a throw gives none. The catalog tools give theirs (`hits`, `names`, `found`). See `telemetry.md`.
-9. **Discovery for big tool sets.** `toolCatalog({ always, discover })` exposes the `always` tools plus three meta tools:
+9. **Discovery for big tool sets.** `toolCatalog({ always, discover })` exposes the `always` tools plus meta tools:
    - `tools_search` returns lexical hits; it scores CJK by character, and you can swap in your own ranker with `rank`;
    - `tool_describe` returns up to 3 schemas within a 24 000-character budget, and never truncates a schema;
    - `tool_call` dispatches through `ctx.invoke`.
 
    The model sees a few schemas instead of every one of them.
+
+   With `domains` (`{ name, about?, tools }`: tools that belong together) there is a fourth, `domain_open`. It returns all the tools of one with their schemas. Within `domainBudget` (20 000 characters) every tool has at least its name and first sentence, and a schema that does not fit is left out, never cut: `tool_describe` has it. `catalog.domains()` lists them (name, first sentence, number of tools) for the host to put where the model always sees it. A domain groups what is shown and nothing else: tools are called with `tool_call`, and policies, holds and grants are each tool's own.
 10. **A testkit every tool passes.** `toolContract` checks the definition (name, description length, an object schema with `additionalProperties: false`). It also checks that valid inputs neither fail with `internal` nor exceed `maxChars`, that invalid inputs fail with `invalid_input` and issues, and that an aborted signal gives `cancelled`.
 
 ## Binding to oar

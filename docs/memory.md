@@ -13,7 +13,7 @@ An LLM agent's context is finite and gets lost (sessions end, compact, switch mo
 3. **Line identity** is the hash of normalised text (list markers, heading marks, emphasis, punctuation and whitespace removed). Whole-file rewrites and moves keep identities; a new line similar to a removed one records `derivedFrom`.
 4. **The agent edits freely**, through either access mode: a **file view** (the memory materialised as a directory, edited with the runtime's own file tools, captured at turn end) or a **tool view** (`memory_list/read/write/edit/delete/search`, `edit` being exact string replacement). Both go through one `apply`. Code guards the failure modes instead of prompt rules:
    - one write removing more than **30%** of content characters (moves and edits excluded) is held;
-   - an unattended job may not change owner-written lines (a turn may: the owner is present);
+   - **a line a person wrote stays as they wrote it**: a turn's or a job's write that rewords it, strikes it out, removes it, or takes it out of the note they wrote it in is refused, with the lines named (`owner_lines`; the tools fail `denied`). Only a write that is itself a person's (`Attribution.kind: "owner"`) may, so an agent that wants one changed asks, and the host makes the change in the person's name. It goes by who wrote the line, not where it is; order, list markers and indentation may change. `LineMeta.notes` has the notes a person wrote it in: a copy an agent made elsewhere is the agent's to remove. A person's line they took out themselves and an agent puts back is the agent's;
    - only keys of the layout (entry note, `notes/**.md`), file count and size quotas.
    Upkeep jobs run on a staged copy: verify + guard, then one commit, else nothing lands.
 5. **References** are `domain:noun/id`, or **short** `alias:<last 10 hex digits of the UUID>` written as Markdown links `[label](m:2d3e4f5a6b)`. Short refs resolve only inside a host-chosen scope and are rejected when ambiguous. Bare short refs are not recognised. Writing references is optional; the system reads them for backlinks and as extra evidence.
@@ -55,6 +55,20 @@ What `createFsStore` keeps beside the files:
 
 `openMemory({ store })` returns a `MemorySpace`: `apply` (guard → lineage → commit), `blame`, `catalog`, `findings`, and upkeep (`plan`, `stage` → `finish`, `fail`, `recover`, checkpoint kept in `state`). `memoryTools(space)` / `stageTools(stage)` are the tool view; `createFileView(space, dir)` (`/fs`) is the file view, where the store wins a conflict and the discarded local text is returned to the host.
 
+## More spaces
+
+An agent has one space of its own. It may be given others beside it (`memorySpaces({ spaces })`, a function read at every call and turn): notes it shares with other agents, or that matter only at times.
+
+- **The tools take a space by name** (`memoryTools(space, { spaces })`): every tool has an optional `space`; without it, the agent's own. It is a plain string checked at the call, so a session's tools stay as they are while spaces come and go.
+- **Their notes are not in the opening**, only a line for each space (`list: false`: not even that). A host that wants one's entry note there too adds `memorySource(space, { id, kind })` and `memoryResolver(space, { id, kind })` with an id and kind of its own.
+- **What others change reaches a running session** with its next message, as stable context the opening did not have, so the engine's delta tells it, tells it again after a compaction, and takes it back.
+  - Only of notes the session has read or written whole, line by line (`was`, `now`), and of notes that are new or gone in a space it read from. Its own writes are not news.
+  - A tool of the host's own that gives a note says so by reading it through `MemorySpaces.read(space, key)`.
+  - At most `changesTokens` for all spaces together: a note whose lines do not fit is only named. That is under the drift that recycles a session, so other people's writing does not cost a session its context.
+  - What the session was given is kept (`store`) with the session it is about (`ContextScope.session`): it holds after a restart, and a new session has been given nothing.
+- **The agent's own space needs none of this**: its entry note and catalog are stable context, so another session's change to them is in the delta. Another of its notes, read and then changed elsewhere, is not told.
+- `MemorySpace.watch` (and `watch` of both sources) says when a change landed through that object, for a host that acts between turns. The engine does not need it: it asks the sources at each message. Nothing is steered into a turn that is running.
+
 ## Search index
 
 Retrieval indexes are derived: nothing lives only in an index, and dropping one and syncing again gives the same answers. `@rien7/agent/index` defines `SearchIndex` (upsert / remove documents of chunks, `search`, per-source `versions` and `state`) with one matching rule on every backend — every whitespace-separated query term occurs in the chunk, ignoring case — so CJK text needs no tokenizer. Ranking may differ (BM25 on SQLite, density in memory). Queries filter by source, document key, chunk attributes and an `at` time range, and sort by relevance or time.
@@ -74,8 +88,8 @@ A `Corpus` lists its documents with versions and loads chunks on demand; `syncIn
 ## Upkeep and schedule
 
 - **Budget**: one root (tokens at session start, default 4000) splits into entry note 60%, catalog 30%, findings 10%; health thresholds use the same numbers.
-- **Catalog** replaces hand-kept index links: every `notes/*.md` with title and last change; other files in the space are strays.
-- **Health** findings are recomputed, never stored, each with a stable `key` (hint cooldown) and `weight` (order under a short budget): entry over budget, note too large, stray file, exact/near duplicates among notes (the entry note may repeat a note), repeats of a shared space, unsourced lines, stale notes (neither changed nor confirmed for 90 days).
+- **Catalog** replaces hand-kept index links: every `notes/*.md` with title, the first sentence under it (`excerpt`) and last change; other files in the space are strays. In the context, excerpts take what the titles leave of the catalog's share, by key, so an edit does not change which notes have theirs.
+- **Health** findings are recomputed, never stored, each with a stable `key` (hint cooldown) and `weight` (order under a short budget): entry over budget, note too large, stray file, exact/near duplicates among notes (the entry note may repeat a note), repeats of a shared space, unsourced lines, stale notes (neither changed nor confirmed for 90 days, or for the days the note has of its own: `HealthPolicy.staleDaysOf`, by path).
 - **Job**: `plan` takes evidence after the checkpoint cursors (system-written text excluded; stops at the first item over budget so each conversation's prefix is contiguous; one item always taken) and the oldest unchecked agent lines with job-local handles. `verify` runs the guard in job mode, carries lineage with the job's evidence as provenance, applies the report, computes stats from the diff, and warns (not fails) when the entry note is still over budget. `advance` merges cursors monotonically on `applied` / `nothing`; `failed` keeps them and counts toward the local day. `begin` / `recover` record a job interrupted by a restart as failed.
 - **Schedule** (`decide`, pure): `idle` → hint when findings exist, suppressed for 24 h unless findings are new or the entry note grew 25%; `recycle` → job before a session recycle when work is pending (job level); `manual` → always (unless busy or running). Clock-driven runs (a nightly job, catch-up, retries) are host glue: a timer starts the job as idle work (`run.background` in `@rien7/agent/run`, which yields to turns) and reads `runs.daily` / `failures` from the checkpoint.
 

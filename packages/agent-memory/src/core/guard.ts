@@ -8,15 +8,18 @@
  * - `mass_delete`: one write removes too large a share of the notes' content.
  *   Measured on content lines: moving text between notes does not count, and
  *   neither does a line replaced by a similar one (an edit, not a deletion).
- * - `owner_lines`: an unattended job changed lines the owner wrote. In a
- *   turn the owner is present and may ask for exactly that, so turns pass.
+ * - `owner_lines`: a turn or a job changed a line a person wrote, or took it
+ *   out of the note they wrote it in. Only a person's own write may (`by`),
+ *   so an agent that wants one changed has to ask. What counts is who wrote
+ *   the line, not where it is. Its place in the note, its list marker and
+ *   its indentation may change; every other character stays.
  * - `extension` / `quota`: files the notes space does not hold.
  *
  * Pure: no IO.
  */
 
 import { memoryDefaults } from "../defaults.ts";
-import type { LineMeta } from "./lineage.ts";
+import { type Attribution, type LineMeta, ownersLine } from "./lineage.ts";
 import { occurrences, type Snapshot, similarity } from "./lines.ts";
 
 export interface GuardPolicy {
@@ -42,7 +45,12 @@ export type Violation =
       totalChars: number;
       ratio: number;
     }
-  | { kind: "owner_lines"; lineIds: string[] }
+  | {
+      kind: "owner_lines";
+      lineIds: string[];
+      /** The lines as they were written, and the notes that have to keep them. */
+      lines: { lineId: string; path: string; text: string }[];
+    }
   | { kind: "extension"; paths: string[] }
   | {
       kind: "quota";
@@ -57,6 +65,8 @@ export interface GuardInput {
   before: Snapshot;
   after: Snapshot;
   mode: "turn" | "job";
+  /** What performs the write (`Attribution.kind`): a person's own (`owner`) may change their lines. Default: `mode`. */
+  by?: Attribution["kind"];
   /** Metadata describing `before`; only consulted for authorship. */
   meta: ReadonlyMap<string, LineMeta>;
   policy?: GuardPolicy;
@@ -68,6 +78,7 @@ export function guard({
   before,
   after,
   mode,
+  by = mode,
   meta,
   policy = defaultGuardPolicy,
 }: GuardInput): GuardResult {
@@ -102,12 +113,10 @@ export function guard({
     if (!beforeOcc.has(id) && occ[0]) addedNorms.push(occ[0].line.norm);
   let total = 0;
   let removed = 0;
-  const ownerGone: string[] = [];
   for (const [id, occ] of beforeOcc) {
     const chars = occ.reduce((n, o) => n + [...o.line.raw.trim()].length, 0);
     total += chars;
     if (afterOcc.has(id)) continue;
-    if (meta.get(id)?.author === "owner") ownerGone.push(id);
     const norm = occ[0]?.line.norm ?? "";
     if (!addedNorms.some((a) => similarity(norm, a) >= policy.editedThreshold))
       removed += chars;
@@ -123,8 +132,72 @@ export function guard({
       ratio: removed / total,
     });
   }
-  if (mode === "job" && ownerGone.length > 0)
-    violations.push({ kind: "owner_lines", lineIds: ownerGone.sort() });
+  if (mode === "job" || by === "turn" || by === "job") {
+    const lines = ownersChanged(beforeOcc, afterOcc, meta);
+    if (lines.length > 0)
+      violations.push({
+        kind: "owner_lines",
+        lineIds: [...new Set(lines.map((l) => l.lineId))].sort(),
+        lines,
+      });
+  }
 
   return violations.length === 0 ? { ok: true } : { ok: false, violations };
+}
+
+/** A line as a person wrote it, but for its list marker and indentation. */
+const asWritten = (raw: string) =>
+  raw.trim().replace(/^(?:[-*+]|\d+[.)])\s+/, "");
+
+type Occurrences = ReturnType<typeof occurrences>;
+
+/** The people's lines that `after` does not have as they were, in the notes they wrote them in (anywhere, where those are not known). */
+function ownersChanged(
+  before: Occurrences,
+  after: Occurrences,
+  meta: ReadonlyMap<string, LineMeta>,
+) {
+  const out: { lineId: string; path: string; text: string }[] = [];
+  for (const [lineId, occ] of before) {
+    const m = meta.get(lineId);
+    if (!m || !ownersLine(m)) continue;
+    const now = after.get(lineId) ?? [];
+    const told = new Set<string>();
+    for (const o of occ) {
+      if (m.notes && !m.notes.includes(o.path)) continue;
+      const text = asWritten(o.line.raw);
+      const stays = now.some(
+        (n) =>
+          (!m.notes || n.path === o.path) && asWritten(n.line.raw) === text,
+      );
+      const key = `${o.path}\n${text}`;
+      if (stays || told.has(key)) continue;
+      told.add(key);
+      out.push({ lineId, path: o.path, text: o.line.raw.trim() });
+    }
+  }
+  return out;
+}
+
+/** What was wrong with a write, for whoever made it. */
+export function violationText(v: Violation): string {
+  switch (v.kind) {
+    case "mass_delete":
+      return `it removes ${Math.round(v.ratio * 100)}% of the notes' content in one write`;
+    case "owner_lines": {
+      const { shownLines: most, shownChars: chars } = memoryDefaults.violation;
+      const shown = v.lines.slice(0, most).map((l) => {
+        const text = [...l.text];
+        return `${l.path}: "${text.length > chars ? `${text.slice(0, chars - 1).join("")}…` : l.text}"`;
+      });
+      const more = v.lines.length - shown.length;
+      return `it changes or removes lines a person wrote (${shown.join("; ")}${more > 0 ? `; ${more} more` : ""}). Only a person may: keep them as they are, or ask`;
+    }
+    case "extension":
+      return `the notes do not hold such files: ${v.paths.join(", ")}`;
+    case "quota":
+      return v.oversized.length > 0
+        ? `too large: ${v.oversized.map((o) => `${o.path} (${o.bytes} bytes)`).join(", ")}`
+        : `it makes ${v.files} files, over ${v.maxFiles}`;
+  }
 }
