@@ -366,6 +366,7 @@ Every value a package uses when an option is not given, by package. Each package
 | Key | Default | What |
 | --- | --- | --- |
 | `onceMs` | `60 * 60_000` | How long an answer to a held call stays good for its retry. |
+| `applyMs` | `24 * 60 * 60_000` | How long after it was held a call may still be run on its answer (`apply`); then it expires. |
 | `waitMs` | `0` | Wait this long for an answer before a held call fails `held`. |
 | `member` | `{ id: "approvals", kind: "system", name: "approvals" }` | Who writes asks. |
 
@@ -756,6 +757,12 @@ Every value a package uses when an option is not given, by package. Each package
 | `hits` | `25` | Most hits of a search. |
 | `schemas` | `3` | Hits that come with their full schema. |
 | `prefix` | `""` | Prefix of the catalog's tool names. |
+
+### `holdWidening`: `holdWidening`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `reason` | (text, 62 characters) | Why a call that widens what the agent may do is held. |
 
 ### `summary`: `summary`.
 

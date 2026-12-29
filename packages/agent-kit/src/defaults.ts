@@ -42,6 +42,8 @@ export const kitDefaults = {
   approvals: {
     /** How long an answer to a held call stays good for its retry. */
     onceMs: 60 * 60_000,
+    /** How long after it was held a call may still be run on its answer (`apply`); then it expires. */
+    applyMs: 24 * 60 * 60_000,
     /** Wait this long for an answer before a held call fails `held`. */
     waitMs: 0,
     /** Who writes asks. */

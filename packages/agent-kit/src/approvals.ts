@@ -14,14 +14,22 @@
  *   asked in its own stream; asked elsewhere, it is told in its own stream.
  *   It calls again: the decision is read from the record then, once. "Always"
  *   grants the tool to the principal (not for `everyTime` holds).
+ * - A hold with `apply: "on_answer"` needs no second call: the held call is
+ *   kept with its ask, and an allowing answer has the agent run it (`applies`)
+ *   and be told the outcome. Answered while the agent was away, that happens
+ *   when it starts. One not run within `applyMs` of being held expires: its
+ *   ask is closed, and the agent told so.
+ * - One answer covers the call: when several policies hold it, a person is
+ *   asked once.
  * - "Deny and stop" refuses and stops the requester's work: asked elsewhere
  *   with a stop mark (a crew's task), an entry in its own stream (the record,
  *   so it holds across restarts); else its `stop` (its running turn).
  * - Runtime requests wait in the runtime: the decision goes to it as it
  *   arrives; one it no longer waits on is closed (an edit of the ask).
  *
- * `store` keeps lasting grants and which ask stands for a held call (an
- * index into the record; lost, the call is asked again): pass a durable
+ * `store` keeps lasting grants, which ask stands for a held call (an index
+ * into the record; lost, the call is asked again) and the calls to be run on
+ * their answer, with their input: pass a durable
  * one (`prefixKv(store, "approvals/")`). The runtime requests being waited
  * on live in memory, as the runtime's wait does; those a previous process
  * left open are closed at creation (`ready`).
@@ -31,7 +39,13 @@
  * asks still open are closed.
  */
 
-import type { Inbox, Member, StreamState } from "@rien7/agent-inbox";
+import {
+  type Entry,
+  type Inbox,
+  InboxError,
+  type Member,
+  type StreamState,
+} from "@rien7/agent-inbox";
 import { type AskAnswer, redact, summary } from "@rien7/agent-tools";
 import {
   type AskData,
@@ -40,12 +54,17 @@ import {
   askBody,
   asksIn,
   type Decision,
+  LASTING,
 } from "./asks.ts";
 import { kitDefaults } from "./defaults.ts";
 import { postAs } from "./post.ts";
+import { createReceipts } from "./receipts.ts";
+import { prefixKv } from "./stores.ts";
 import type {
+  ApplyHeld,
   ApprovalRequest,
   Approve,
+  HeldCall,
   KeyValue,
   QuestionAnswer,
   RuntimeQuestion,
@@ -61,6 +80,14 @@ export interface ApprovalText {
   question(r: Extract<ApprovalRequest, { kind: "question" }>): string;
   /** What the model reads for a held call while a person is asked. */
   held(reason: string): string;
+  /** The same for a call that is run on the answer. */
+  heldToApply(reason: string): string;
+  /** What the model reads when it makes such a call again after it was allowed, before it was told the outcome. */
+  applying(tool: string): string;
+  /** Told to the requester in its own stream: the call was run on the answer. `outcome` is what a call returns to the model. */
+  applied(tool: string, outcome: string): string;
+  /** Told to the requester in its own stream: the call was not run within `applyMs`, and will not be. */
+  expired(tool: string): string;
   /** Told to the requester in its own stream when it was asked elsewhere: its held call was answered. */
   answered(tool: string, decision: "allow" | "deny"): string;
   /** The ask's last line once answered. */
@@ -87,6 +114,14 @@ export const defaultApprovalText: ApprovalText = {
     `${where(r)} asks: ${r.questions.map((q) => q.question).join(" / ")}`,
   held: (reason) =>
     `${reason}. A person was asked. Do not call it again or work around it until they answer; you are told when they do, then call it again.`,
+  heldToApply: (reason) =>
+    `${reason}. A person was asked. If they allow it in time, this call is run as you made it and you are told its outcome. Do not call it again or work around it, before or after they answer.`,
+  applying: (tool) =>
+    `This call to ${tool} was allowed and is being run. Do not call it again: you are told its outcome.`,
+  applied: (tool, outcome) =>
+    `The held call to ${tool} was allowed and has been run. Its outcome: ${outcome}`,
+  expired: (tool) =>
+    `The held call to ${tool} expired: it was not run, and an answer to it no longer counts. Call it again if it is still wanted.`,
   answered: (tool, d) =>
     d === "allow"
       ? `The held call to ${tool} was allowed: call it again.`
@@ -111,10 +146,12 @@ export interface InboxApproveOptions {
     request: ApprovalRequest,
     stream: StreamState,
   ) => readonly string[] | undefined;
-  /** Lasting grants and held calls' asks; default in memory. Pass a durable one (the kit's `kv`) to keep them across restarts. */
+  /** Lasting grants, held calls' asks, and the calls to run on their answer (input as given, until it is settled); default in memory. Pass a durable one (the kit's `kv`) to keep them across restarts. */
   store?: KeyValue;
   /** How long an answer to a held call stays good for its retry. Default: kitDefaults.approvals.onceMs. */
   onceMs?: number;
+  /** How long after it was held a call may still be run on its answer; then it expires. Default: kitDefaults.approvals.applyMs. */
+  applyMs?: number;
   /** Wait this long for an answer before a held call fails `held` (someone may be right there). Default: kitDefaults.approvals.waitMs. */
   waitMs?: number;
   /** Who writes asks. Default: kitDefaults.approvals.member. */
@@ -137,6 +174,36 @@ interface Posted {
   ask: AskData;
   stream: string;
   seq: number;
+}
+
+/** Which ask stands for a held call. */
+interface HeldAsk {
+  stream: string;
+  seq: number;
+  /** For one run on the answer. */
+  apply?: {
+    ask: string;
+    call: HeldCall;
+    /** When it was held (epoch milliseconds). */
+    at: number;
+    /** The lasting grant "always" gives; absent for `everyTime`. */
+    grant?: string;
+  };
+}
+
+/**
+ * An approve that changes each request before `approve` sees it (where it is
+ * asked, for whom), and stays able to run held calls on their answer.
+ */
+export function routeApprove(
+  approve: Approve,
+  route: (r: ApprovalRequest) => ApprovalRequest,
+): Approve {
+  const { applies } = approve;
+  return Object.assign(
+    (r: ApprovalRequest) => approve(route(r)),
+    applies ? { applies } : {},
+  );
 }
 
 const stable = (v: unknown): string =>
@@ -169,6 +236,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
   };
   const now = options.now ?? Date.now;
   const onceMs = options.onceMs ?? kitDefaults.approvals.onceMs;
+  const applyMs = options.applyMs ?? kitDefaults.approvals.applyMs;
   const waitMs = options.waitMs ?? kitDefaults.approvals.waitMs;
   const mem = new Map<string, unknown>();
   const store: KeyValue = options.store ?? {
@@ -185,12 +253,40 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
 
   const grantKey = (principal: string, what: string) =>
     `always|${principal}|${what}`;
+  // One run on the answer is run for the agent that made it, so it is that agent's alone.
   const heldKey = (r: ToolRequest) =>
-    `held|${r.principal ?? r.agent}|${r.tool.name}|${hash(stable(r.call.input))}`;
+    `held|${r.principal ?? r.agent}|${r.tool.name}|${hash(stable(r.call.input))}${r.apply ? `|${r.agent}` : ""}`;
+
+  /** How each agent running here runs its allowed calls. */
+  const appliers = new Map<string, ApplyHeld>();
+  /** Asks whose call is being run, or may still go through by itself (`waitMs`). */
+  const busy = new Set<string>();
+  /** Calls a person's answer (not a grant) let through: it covers their further holds. */
+  const covered = new WeakSet<object>();
+  const chains = new Map<string, Promise<unknown>>();
+  /** One change at a time to what is kept for an agent. */
+  const inOrder = <T>(agent: string, f: () => Promise<T>): Promise<T> => {
+    const next = (chains.get(agent) ?? Promise.resolve()).then(f);
+    const settled = next
+      .catch(() => undefined)
+      .then(() => {
+        if (chains.get(agent) === settled) chains.delete(agent);
+      });
+    chains.set(agent, settled);
+    return next;
+  };
+  /** The keys of the calls an agent has to run on their answer: a store lists nothing. */
+  const toApply = (agent: string) => `apply|${agent}`;
+  const keysOf = async (agent: string) =>
+    ((await store.get(toApply(agent))) as string[] | null | undefined) ?? [];
+  const heldAt = async (key: string) =>
+    ((await store.get(key)) as HeldAsk | null | undefined) ?? null;
 
   const choices = (lasting: boolean, stoppable: boolean): AskOption[] => [
     { id: "allow", label: text.options.once },
-    ...(lasting ? [{ id: "always", label: text.options.always }] : []),
+    ...(lasting
+      ? [{ id: LASTING, label: text.options.always, lasting: true }]
+      : []),
     { id: "deny", label: text.options.deny },
     ...(stoppable ? [{ id: "stop", label: text.options.stop }] : []),
   ];
@@ -277,15 +373,16 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
   }
 
   /** Show how the ask ended, on the ask itself (bridges edit it, buttons go). */
-  const mark = (p: Posted, done: "answered" | "closed", status: string) =>
-    postAs(
-      inbox,
-      p.stream,
-      member,
-      askBody({ ...p.ask, done }, status),
-      undefined,
-      { kind: "edit", target: p.seq },
-    );
+  const mark = (
+    p: Posted,
+    done: "answered" | "closed",
+    status: string,
+    key?: string,
+  ) =>
+    postAs(inbox, p.stream, member, askBody({ ...p.ask, done }, status), key, {
+      kind: "edit",
+      target: p.seq,
+    });
 
   /** Tell the requester in its own stream, when it was asked elsewhere. */
   const tellHome = (ask: AskData, said: string, wake: boolean) =>
@@ -303,13 +400,18 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
         )
       : Promise.resolve(null);
 
+  /** Its ask is spent, or stands for it no more. */
+  const forget = (r: ToolRequest) =>
+    inOrder(r.agent, () => store.put(heldKey(r), null));
+
   async function settleTool(
     r: ToolRequest,
     d: Answered,
   ): Promise<"allow" | "deny"> {
-    await store.put(heldKey(r), null);
+    await forget(r);
     if (refused(d)) return "deny";
-    if (d.choice === "always" && !r.everyTime)
+    covered.add(r.call);
+    if (d.choice === LASTING && !r.everyTime)
       await store.put(
         grantKey(r.principal ?? r.agent, `tool:${r.tool.name}`),
         true,
@@ -331,46 +433,276 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
       signal.addEventListener("abort", () => done(null), { once: true });
     });
 
+  type ToApply = NonNullable<HeldAsk["apply"]>;
+  const receiptsOf = (id: string) => prefixKv(store, `applied|${id}|`);
+  const overdue = (a: ToApply) => now() >= a.at + applyMs;
+  /** When the next of an agent's held calls expires. */
+  const timers = new Map<string, ReturnType<typeof setTimeout>>();
+  let closed = false;
+  function wakeAt(agent: string, at: number | undefined) {
+    clearTimeout(timers.get(agent));
+    timers.delete(agent);
+    if (at === undefined || closed) return;
+    const timer = setTimeout(
+      () => sweepSoon(agent),
+      Math.min(Math.max(1, at - now()), 2 ** 31 - 1),
+    );
+    (timer as { unref?: () => void }).unref?.();
+    timers.set(agent, timer);
+  }
+
+  /** Too late to run it. Each step is keyed, so one cut short is done again. */
+  async function expire(
+    ask: AskData,
+    stream: string,
+    seq: number,
+    call: HeldCall,
+  ) {
+    stoppers.delete(ask.id);
+    await mark({ ask, stream, seq }, "closed", text.closed, `closed:${ask.id}`);
+    await tellCall(ask, stream, text.expired(call.tool), {
+      expired: ask.id,
+      tool: call.tool,
+    });
+  }
+
+  /** The end of a held call, in its agent's stream: said once, whatever it was. */
+  async function tellCall(
+    ask: AskData,
+    stream: string,
+    said: string,
+    data: Record<string, unknown>,
+  ) {
+    try {
+      await postAs(
+        inbox,
+        ask.home?.stream ?? stream,
+        member,
+        { text: said, data: { ...ask.home?.resumed, ...data } },
+        `applied:${ask.id}`,
+        { mentions: [ask.for] },
+      );
+    } catch (e) {
+      // Told before a crash, in other words: told.
+      if (!(e instanceof InboxError && e.code === "conflict")) throw e;
+    }
+  }
+
+  /**
+   * Go through what an agent has kept: run what was allowed (when the agent
+   * is here), end what expired, drop what was refused or closed. Asked again
+   * at will.
+   */
+  const sweep = (agent: string): Promise<void> =>
+    inOrder(agent, async () => {
+      if (closed) return;
+      const run = appliers.get(agent);
+      const keys = await keysOf(agent);
+      const left: string[] = [];
+      let next: number | undefined;
+      for (const key of keys) {
+        const h = await heldAt(key);
+        if (!h?.apply) continue;
+        const { ask: id, grant } = h.apply;
+        if (busy.has(id)) {
+          left.push(key);
+          continue;
+        }
+        const s = await askAt(inbox, h.stream, h.seq);
+        const d = s?.decision;
+        if (d?.state === "answered" && refused(d)) {
+          // Read when it is called again, as any refusal; its input is not needed.
+          await store.put(key, { stream: h.stream, seq: h.seq });
+          continue;
+        }
+        // One that began is not too late: its receipt says what became of it.
+        const began = (await createReceipts(receiptsOf(id)).read()) !== null;
+        if (s && overdue(h.apply) && !began) {
+          await expire(s.ask, h.stream, h.seq, h.apply.call);
+          await store.put(key, null);
+          continue;
+        }
+        if (!s || d?.state === "closed") {
+          await store.put(key, null);
+          continue;
+        }
+        left.push(key);
+        if (!began) next = Math.min(next ?? Infinity, h.apply.at + applyMs);
+        if (d?.state !== "answered" || !run) continue;
+        if (d.choice === LASTING && grant) await store.put(grant, true);
+        busy.add(id);
+        void applyNow(run, agent, key, h.apply, s.ask, h.stream);
+      }
+      if (left.length < keys.length)
+        await store.put(toApply(agent), left.length ? left : null);
+      wakeAt(agent, next);
+    });
+  const sweepSoon = (agent: string) => void sweep(agent).catch(() => undefined);
+
+  async function applyNow(
+    run: ApplyHeld,
+    agent: string,
+    key: string,
+    { ask: id, call }: ToApply,
+    ask: AskData,
+    stream: string,
+  ) {
+    try {
+      await run(call, {
+        ask: id,
+        store: receiptsOf(id),
+        async tell({ result, text: outcome }) {
+          await tellCall(ask, stream, text.applied(call.tool, outcome), {
+            applied: id,
+            tool: call.tool,
+            ok: result.ok,
+            ...(result.ok ? {} : { error: result.error.code }),
+          });
+          await inOrder(agent, async () => {
+            await store.put(key, null);
+            const left = (await keysOf(agent)).filter((k) => k !== key);
+            await store.put(toApply(agent), left.length ? left : null);
+          });
+        },
+      });
+    } catch {
+      // Not told: it stays, and its receipt says how far it came.
+    } finally {
+      busy.delete(id);
+      // The agent was started again while its last run was being cut off.
+      const now = appliers.get(agent);
+      if (now && now !== run) sweepSoon(agent);
+    }
+  }
+
+  /** Whether an allowed ask's call is still to be run or was: else (its record was lost) the agent has to call again. */
+  async function accounted(ask: AskData, stream: string): Promise<boolean> {
+    if (busy.has(ask.id)) return true;
+    const kept = await inOrder(ask.for, async () => {
+      for (const key of await keysOf(ask.for))
+        if ((await heldAt(key))?.apply?.ask === ask.id) return true;
+      return false;
+    });
+    if (kept) return true;
+    const st = await inbox.stream(ask.home?.stream ?? stream);
+    if (!st) return true;
+    const recent = await inbox.history(st.id, {
+      before: st.seq + 1,
+      limit: kitDefaults.asks.limit,
+    });
+    return recent.some(
+      (e) => e.data?.applied === ask.id || e.data?.expired === ask.id,
+    );
+  }
+
+  /** An allowing reply came: run its call, or have the agent call again when nothing is known of it. */
+  async function runAllowed(ask: AskData, stream: string) {
+    await sweep(ask.for);
+    // Expired is told too, so it is accounted for.
+    if (await accounted(ask, stream)) return;
+    await postAs(
+      inbox,
+      ask.home?.stream ?? stream,
+      member,
+      {
+        text: text.answered(ask.tool ?? "", "allow"),
+        ...(ask.home?.resumed ? { data: ask.home.resumed } : {}),
+      },
+      `answered:${ask.id}`,
+      { mentions: [ask.for] },
+    );
+  }
+
   async function tool(r: ToolRequest): Promise<AskAnswer> {
+    if (r.further && covered.has(r.call)) return "allow";
     const principal = r.principal ?? r.agent;
     if (
       !r.everyTime &&
       (await store.get(grantKey(principal, `tool:${r.tool.name}`)))
     )
       return "allow";
-    const held = { pending: text.held(r.reason) };
-    const h = (await store.get(heldKey(r))) as
-      | { stream: string; seq: number }
-      | null
-      | undefined;
+    const held = {
+      pending: r.apply ? text.heldToApply(r.reason) : text.held(r.reason),
+    };
+    let h = await heldAt(heldKey(r));
+    if (h?.apply && overdue(h.apply)) {
+      await sweep(r.agent);
+      h = await heldAt(heldKey(r));
+    }
     if (h) {
       const s = await askAt(inbox, h.stream, h.seq);
       const d = s?.decision;
       if (d?.state === "open") return held;
+      if (h.apply && d?.state === "answered" && !refused(d)) {
+        // The answer is spent on the run; this call would be a second one.
+        sweepSoon(r.agent);
+        return { pending: text.applying(r.tool.name) };
+      }
       if (d?.state === "answered" && now() - Date.parse(d.at) <= onceMs)
         return settleTool(r, d);
       // Closed, gone or stale: ask again.
-      await store.put(heldKey(r), null);
+      await forget(r);
     }
-    const input = summary(redact(r.tool.input, r.call.input), 200);
-    const p = await post(r, {
-      kind: "tool",
-      tool: r.tool.name,
-      title: text.tool(r, input),
-      options: choices(!r.everyTime, stoppable(r)),
-    });
-    if (!p) return "deny";
-    await store.put(heldKey(r), { stream: p.stream, seq: p.seq });
-    if (waitMs > 0) {
-      const d = await within(p.ask.id, waitMs, r.signal);
-      if (d) {
-        const decided = await settleTool(r, d);
-        if (d.choice === "stop") await stopFor(p.ask, d, r.stop);
-        return decided;
+    const id = newId();
+    // Until this call is over it may go through by itself.
+    if (r.apply) busy.add(id);
+    try {
+      const input = summary(redact(r.tool.input, r.call.input), 200);
+      const p = await post(
+        r,
+        {
+          kind: "tool",
+          tool: r.tool.name,
+          title: text.tool(r, input),
+          options: choices(!r.everyTime, stoppable(r)),
+          ...(r.apply ? { apply: true as const } : {}),
+        },
+        id,
+      );
+      if (!p) return "deny";
+      await keep(r, p);
+      if (waitMs > 0) {
+        const d = await within(p.ask.id, waitMs, r.signal);
+        if (d) {
+          const decided = await settleTool(r, d);
+          if (d.choice === "stop") await stopFor(p.ask, d, r.stop);
+          return decided;
+        }
+      }
+      if (r.stop) stoppers.set(p.ask.id, r.stop);
+      return held;
+    } finally {
+      if (r.apply) {
+        busy.delete(id);
+        // It may have been answered meanwhile.
+        sweepSoon(r.agent);
       }
     }
-    if (r.stop) stoppers.set(p.ask.id, r.stop);
-    return held;
+  }
+
+  /** Which ask stands for this call; with the call itself when it is run on the answer. */
+  async function keep(r: ToolRequest, p: Posted) {
+    const key = heldKey(r);
+    const at = { stream: p.stream, seq: p.seq };
+    const { apply } = r;
+    if (!apply) return store.put(key, at);
+    const kept: HeldAsk = {
+      ...at,
+      apply: {
+        ask: p.ask.id,
+        call: apply,
+        at: now(),
+        ...(r.everyTime
+          ? {}
+          : { grant: grantKey(r.principal ?? r.agent, `tool:${r.tool.name}`) }),
+      },
+    };
+    await inOrder(r.agent, async () => {
+      const keys = await keysOf(r.agent);
+      if (!keys.includes(key))
+        await store.put(toApply(r.agent), [...keys, key]);
+      await store.put(key, kept);
+    });
   }
 
   const closeOn = (signal: AbortSignal, p: Posted) =>
@@ -392,7 +724,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     // Waited on from before it is posted, so the start-up sweep leaves it.
     const id = newId();
     live.set(id, async (d) => {
-      if (d.choice === "always")
+      if (d.choice === LASTING)
         await store.put(grantKey(principal, what), true);
       await r.answer(refused(d) ? "deny" : "allow");
       if (d.choice === "stop" && p) await stopFor(p.ask, d, r.stop);
@@ -461,6 +793,12 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     if (!s || s.by !== member.id || s.ask.done) return;
     const d = s.decision;
     if (d.state !== "answered" || d.seq !== seq) return;
+    // Before the ask is marked: a failure here has the reply read again.
+    if (s.ask.apply && !refused(d) && !live.has(s.ask.id)) {
+      await runAllowed(s.ask, stream);
+      // It came too late: the ask says so already.
+      if ((await askAt(inbox, stream, replyTo))?.ask.done) return;
+    }
     const p: Posted = { ask: s.ask, stream, seq: s.seq };
     const label = labelOf(s.ask, d);
     await mark(p, "answered", text.outcome(label, d.by));
@@ -476,7 +814,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     // A held call that waited for it went through already.
     else if (!act) {
       if (d.choice === "stop") await stopFor(s.ask, d, stop);
-      else
+      else if (!s.ask.apply || refused(d))
         await tellHome(
           s.ask,
           text.answered(s.ask.tool ?? "", refused(d) ? "deny" : "allow"),
@@ -485,10 +823,18 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     }
   }
 
+  const isReply = (e: Entry): e is Entry & { replyTo: number } =>
+    e.kind === "message" &&
+    e.replyTo !== undefined &&
+    e.author.kind !== "system" &&
+    e.author.kind !== "agent";
   const replies = inbox.consume(`approvals/${member.id}`, async (e) => {
-    if (e.kind !== "message" || e.replyTo === undefined) return;
-    if (e.author.kind === "system" || e.author.kind === "agent") return;
-    await onReply(e.stream, e.seq, e.replyTo);
+    if (isReply(e)) await onReply(e.stream, e.seq, e.replyTo);
+  });
+  // Another process may be the one that consumes a reply to an agent of this one.
+  const unhear = inbox.on((e) => {
+    if (e.kind === "appended" && isReply(e.entry))
+      for (const agent of appliers.keys()) sweepSoon(agent);
   });
 
   // A runtime's wait does not survive its process: what an earlier one left open is closed.
@@ -496,7 +842,12 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     .then(async () => {
       for (const st of await inbox.streams(member.id))
         for (const s of await asksIn(inbox, st.id)) {
-          if (s.by !== member.id || s.ask.kind === "tool") continue;
+          if (s.by !== member.id) continue;
+          if (s.ask.kind === "tool") {
+            // Whether or not its agent comes back, it does not stay open past its time.
+            if (s.ask.apply && !s.ask.done) await sweep(s.ask.for);
+            continue;
+          }
           if (s.decision.state !== "open" || live.has(s.ask.id)) continue;
           const p: Posted = { ask: s.ask, stream: st.id, seq: s.seq };
           await mark(p, "closed", text.closed);
@@ -505,15 +856,29 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     })
     .catch(() => undefined);
 
+  const approve: Approve = async (r) =>
+    r.kind === "tool"
+      ? tool(r)
+      : r.kind === "runtime"
+        ? runtime(r)
+        : question(r);
+  approve.applies = (agent, run) => {
+    appliers.set(agent, run);
+    sweepSoon(agent);
+    return () => {
+      if (appliers.get(agent) === run) appliers.delete(agent);
+    };
+  };
   return {
     ready,
-    approve: async (r) =>
-      r.kind === "tool"
-        ? tool(r)
-        : r.kind === "runtime"
-          ? runtime(r)
-          : question(r),
+    approve,
     open: () => [...live.keys()],
-    close: () => replies.close(),
+    close: () => {
+      closed = true;
+      for (const t of timers.values()) clearTimeout(t);
+      appliers.clear();
+      unhear();
+      replies.close();
+    },
   };
 }

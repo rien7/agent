@@ -235,3 +235,83 @@ describe("receipts", () => {
     await b.agent.close();
   });
 });
+
+describe("receipts of a single call (`once`)", () => {
+  const scope = { agent: "a", conversation: "c", turn: "t" };
+  const ctx = {
+    call: { id: "1", tool: "send" },
+    scope: {},
+    signal: new AbortController().signal,
+    invoke: async () => ok(null),
+  };
+  const make = (run: () => ReturnType<typeof ok> | ReturnType<typeof fail>) => {
+    let n = 0;
+    const tool = defineTool({
+      name: "send",
+      description: "Do it.",
+      input: s.object({}),
+      effect: "write",
+      run: () => {
+        n++;
+        return run();
+      },
+    });
+    return { tool, ran: () => n };
+  };
+  const by = (kv: KeyValue, instance: string) =>
+    createReceipts(kv, { agent: "a", once: true, instance });
+
+  test("what it came to is given back as it was, a failure too, and it does not run again", async () => {
+    for (const run of [
+      () => ok({ x: 1 }, "did it"),
+      () => fail("unavailable", "no"),
+      () => {
+        throw new Error("broke");
+      },
+    ]) {
+      const kv = memoryKv();
+      const m = make(run);
+      const first = await by(kv, "p1")
+        .run(m.tool, {}, ctx, scope)
+        .catch(() => null);
+      const again = await by(kv, "p2").run(m.tool, {}, ctx, scope);
+      expect(m.ran()).toBe(1);
+      if (first) expect(again).toEqual(first);
+      else
+        expect(again).toMatchObject({
+          error: { code: "internal", message: "broke" },
+        });
+      await by(kv, "p2").clear();
+      expect(kv.data.size).toBe(0);
+    }
+  });
+
+  test("cut off, it is never run again; coming back after it was cleared leaves nothing", async () => {
+    const kv = memoryKv();
+    const m = make(() => fail("timeout", "slow"));
+    await by(kv, "p1").run(m.tool, {}, ctx, scope);
+    for (let i = 0; i < 2; i++) {
+      const r = await by(kv, "p2").run(m.tool, {}, ctx, scope);
+      expect(r).toMatchObject({ error: { code: "unavailable" } });
+    }
+    expect(m.ran()).toBe(1);
+
+    const late = memoryKv();
+    const receipts = by(late, "p1");
+    const slow = make(() => ok(null));
+    const gate = Promise.withResolvers<void>();
+    const tool = {
+      ...slow.tool,
+      run: async () => {
+        await gate.promise;
+        return ok(null);
+      },
+    };
+    const running = receipts.run(tool, {}, ctx, scope);
+    await until(() => late.data.size === 1, "started");
+    await receipts.clear();
+    gate.resolve();
+    await running;
+    expect(late.data.size).toBe(0);
+  });
+});

@@ -7,6 +7,7 @@
  * Pure: no IO.
  */
 
+import { toolDefaults } from "./defaults.ts";
 import type { ToolResult } from "./result.ts";
 import type { Effect, Tool } from "./tool.ts";
 
@@ -18,6 +19,13 @@ export interface CallInfo {
   input: unknown;
 }
 
+/**
+ * What follows an allowing answer to a held call. `on_answer`: the host runs
+ * the call itself and tells the agent the outcome, where it can; absent, the
+ * agent calls again. Only for calls whose input is complete on its own.
+ */
+export type ApplyHold = "on_answer";
+
 export type Verdict =
   | { allow: true }
   | { deny: string }
@@ -27,6 +35,7 @@ export type Verdict =
         details?: unknown;
         /** Ask every time: no lasting grant answers it. */
         everyTime?: boolean;
+        apply?: ApplyHold;
       };
     };
 
@@ -82,6 +91,8 @@ export function holdWhen<S>(options: {
   reason: string;
   /** Ask every time: no lasting grant answers it. */
   everyTime?: boolean;
+  /** Run the call once it is allowed, instead of having the agent call again. */
+  apply?: ApplyHold;
 }): ToolPolicy<S> {
   return {
     id: "hold-when",
@@ -91,8 +102,40 @@ export function holdWhen<S>(options: {
             hold: {
               reason: options.reason,
               ...(options.everyTime ? { everyTime: true } : {}),
+              ...(options.apply ? { apply: options.apply } : {}),
             },
           }
         : allow,
+  };
+}
+
+/**
+ * Hold every call its tool says widens what the agent may do (`Tool.leeway`),
+ * each time: no lasting grant answers it. Tools that say nothing, and calls
+ * that narrow, pass.
+ */
+export function holdWidening<S>(
+  options: {
+    /** Default: toolDefaults.holdWidening.reason. */
+    reason?: string;
+    apply?: ApplyHold;
+  } = {},
+): ToolPolicy<S> {
+  return {
+    id: "hold-widening",
+    before: async (call, tool) => {
+      const { leeway } = tool;
+      const way =
+        typeof leeway === "function" ? await leeway(call.input) : leeway;
+      return way === "widens"
+        ? {
+            hold: {
+              reason: options.reason ?? toolDefaults.holdWidening.reason,
+              everyTime: true,
+              ...(options.apply ? { apply: options.apply } : {}),
+            },
+          }
+        : allow;
+    },
   };
 }

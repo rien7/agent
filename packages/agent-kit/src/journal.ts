@@ -38,7 +38,7 @@ export type JournalStep =
   | {
       at: string;
       kind: "recovered";
-      action: "resend" | "dropped" | "gave_up";
+      action: "resend" | "dropped" | "gave_up" | "restored";
     };
 
 export interface TurnJournal {

@@ -1,6 +1,7 @@
 /**
- * What a run keeps across restarts: the turn in flight, its wake memory, and
- * the runtime's background work (running, or ended and owed a turn).
+ * What a run keeps across restarts: the turn in flight, what comes next (a
+ * resend, a follow-up, a recovery), its wake memory, and the runtime's
+ * background work (running, or ended and owed a turn).
  * Everything else (what was read, what was said) is in the inbox already.
  */
 
@@ -47,8 +48,22 @@ export interface TaskEnd {
   summary?: string;
 }
 
+/** A turn that comes by itself: a resend, a policy's follow-up, a recovery. */
+export interface NextTurn {
+  /** As it is sent: a resend has its turn's id and the next `attempt`, a follow-up its `note` and `parent`. */
+  turn: Turn;
+  /** When it is due (epoch milliseconds). */
+  at: number;
+}
+
 export interface RunRecord {
   turn: Turn | null;
+  /**
+   * What comes next, from the save that ends the turn before it until it is
+   * handed to the runtime. While it is being prepared, `turn` is the same
+   * turn, `starting`: with `next` it was not sent, without it it may have been.
+   */
+  next?: NextTurn;
   wake: WakeState;
   /** The runtime's background work still running (lost if the run restarts). */
   tasks?: Record<string, { startedAt: number; type?: string; title?: string }>;

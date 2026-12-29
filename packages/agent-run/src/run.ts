@@ -20,8 +20,8 @@
  * Also: `stop`, a watchdog for a turn that goes quiet (paused while the
  * runtime waits for an approval), recovery after a restart (a committed
  * turn is resent once with the same id, so the engine replays it
- * verbatim), and background tasks that run while idle and give way to the
- * next turn.
+ * verbatim; what was to come next still comes), and background tasks that
+ * run while idle and give way to the next turn.
  */
 
 import {
@@ -38,6 +38,7 @@ import { runDefaults } from "./defaults.ts";
 import type { Driver, DriverEvent, Tokens } from "./driver.ts";
 import {
   memoryRunStore,
+  type NextTurn,
   type RunRecord,
   type RunStore,
   type TaskEnd,
@@ -244,7 +245,12 @@ export type RunEvent =
       session?: string;
       unattributed?: Tokens;
     }
-  | { kind: "recovered"; turn: Turn; action: "resend" | "dropped" | "gave_up" }
+  /** What the run before left. `restored`: `turn` was to come next (a resend, a follow-up, a recovery) and still is. */
+  | {
+      kind: "recovered";
+      turn: Turn;
+      action: "resend" | "dropped" | "gave_up" | "restored";
+    }
   | { kind: "approval"; turn: Turn | null; requestId: string; type: string }
   /** The runtime no longer waits for it: answered, withdrawn, or the turn it was asked in, or its process, ended. */
   | { kind: "approval_ended"; turn: Turn | null; requestId: string }
@@ -506,7 +512,11 @@ export function createRun(options: RunOptions): Run {
   let turn: Turn | null = null;
   /** The turn whose end is being settled. */
   let ending: Turn | null = null;
-  let follow: { turn: Turn; at: number } | null = null;
+  /** The turn of ours whose end is not in the record yet: the record keeps it until what follows is known. */
+  let unsettled: Turn | null = null;
+  let follow: NextTurn | null = null;
+  /** `follow` as the record has it: kept there until it is handed to the runtime. */
+  let kept: NextTurn | null = null;
   let pendingEnd: DriverEvent | null = null;
   let stalled = false;
   let sentAt = 0;
@@ -612,13 +622,15 @@ export function createRun(options: RunOptions): Run {
   // The runtime's background work, and what ended since the last turn began.
   const tasks: NonNullable<RunRecord["tasks"]> = {};
   let owed: RunRecord["owed"];
-  const save = () =>
-    store.put({
-      turn,
-      wake,
-      ...(Object.keys(tasks).length > 0 ? { tasks } : {}),
-      ...(owed ? { owed } : {}),
-    } satisfies RunRecord);
+  const record = (): RunRecord => ({
+    // One the runtime began meanwhile is dropped by a restart anyway.
+    turn: unsettled ?? turn,
+    ...(kept ? { next: kept } : {}),
+    wake,
+    ...(Object.keys(tasks).length > 0 ? { tasks } : {}),
+    ...(owed ? { owed } : {}),
+  });
+  const save = () => store.put(record());
   const runtimeText = options.runtimeText ?? defaultRuntimeText;
 
   function pump() {
@@ -643,7 +655,8 @@ export function createRun(options: RunOptions): Run {
   }
 
   async function step() {
-    if (closed || turn) return;
+    // A turn's end is settled first: what follows it goes before what came in.
+    if (closed || turn || ending || unsettled) return;
     clear("wake");
     const t = now();
     if (follow) {
@@ -893,6 +906,8 @@ export function createRun(options: RunOptions): Run {
         report(e);
         return null;
       });
+    // What this turn's text tells, as it was (a resend tells nothing new).
+    const untold = { wake, owed: t.attempt === 1 ? owed : undefined };
     const others = t.focus.filter((s) => s !== chat);
     const told = t.attempt === 1 ? await screenedNote(t.focus) : "";
     // Any turn that begins pays what is owed; one about it says so itself.
@@ -915,8 +930,34 @@ export function createRun(options: RunOptions): Run {
     try {
       if (!closed && engine.open) await engine.open(conversation);
       if (!closed) await driver.bind();
+      const next = kept?.turn.id === id ? kept : null;
+      if (next && !closed) {
+        // From here the runtime may have it, so a restart must not send it
+        // again. What its text tells is not told until the runtime took it.
+        const put = () =>
+          store.put({
+            ...record(),
+            wake: untold.wake,
+            ...(untold.owed
+              ? {
+                  owed: {
+                    since: untold.owed.since,
+                    ended: [...untold.owed.ended, ...(owed?.ended ?? [])],
+                  },
+                }
+              : {}),
+          });
+        kept = null;
+        await put();
+        if (closed && turn?.id === id) {
+          // Not sent after all.
+          kept = next;
+          turn = null;
+          await put();
+        }
+      }
       // Closed while it was starting: not sent, nothing committed. Its record
-      // stays `starting`, which a restart drops.
+      // stays `starting`, which a restart drops, or with `next`, does.
       if (closed) {
         turn = null;
         return;
@@ -1069,10 +1110,14 @@ export function createRun(options: RunOptions): Run {
     if (!t) return;
     turn = null;
     ending = t;
+    if (!t.native) unsettled = t;
     try {
       await settle(t, e, gone || e.kind === "exited");
     } finally {
       if (ending === t) ending = null;
+      if (unsettled === t) unsettled = null;
+      // What came in meanwhile waited for this, also when it failed.
+      pump();
     }
   }
 
@@ -1148,10 +1193,12 @@ export function createRun(options: RunOptions): Run {
             at,
           };
     }
+    // One save: the turn is over, and this is what comes next.
+    kept = follow;
+    if (unsettled === t) unsettled = null;
     await save();
     if (ending === t) ending = null;
     emit({ kind: "turn_ended", end, next });
-    pump();
   }
 
   /** The chat's unread messages as text and images, not yet marked read. */
@@ -1438,7 +1485,9 @@ export function createRun(options: RunOptions): Run {
           for (const taskId of lost)
             emit({ kind: "task", state: "ended", taskId, status: "lost" });
         }
-        const t = rec.turn;
+        const next = rec.next;
+        // The turn that is `next` too was not sent: it is still to come.
+        const t = rec.turn?.id === next?.turn.id ? null : rec.turn;
         if (t?.native) emit({ kind: "recovered", turn: t, action: "dropped" });
         else if (t) {
           if (t.state === "starting")
@@ -1458,6 +1507,11 @@ export function createRun(options: RunOptions): Run {
             emit({ kind: "recovered", turn: t, action: "resend" });
           }
         }
+        if (next && !follow) {
+          follow = next;
+          emit({ kind: "recovered", turn: next.turn, action: "restored" });
+        }
+        kept = follow;
         await save();
       }
       pump();
