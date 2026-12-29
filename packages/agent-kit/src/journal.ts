@@ -11,16 +11,18 @@
  *
  * It records what the run and the tool path report, nothing more: no model
  * text (that is the runtime's own record), tool inputs masked as the call
- * path masks them.
+ * path masks them. Token-shaped strings are taken out of a record in one
+ * place, as it is stored or read (`clean`).
  */
 
 import type { ReadSpan } from "@rien7/agent-inbox";
 import type { RunEvent, Tokens } from "@rien7/agent-run";
 import { addUsage } from "@rien7/agent-run";
-import type { ToolEvent } from "@rien7/agent-tools";
+import { maskDeep, type ToolEvent } from "@rien7/agent-tools";
 import { kitDefaults } from "./defaults.ts";
 import { isObject, isString, listOf } from "./shape.ts";
 import { checkKv } from "./stores.ts";
+import { turnErrorShape } from "./telemetry.ts";
 import type { KeyValue, TurnScope } from "./types.ts";
 
 export type JournalStep =
@@ -61,10 +63,19 @@ export interface TurnJournal {
   /** Its text, when it was a follow-up note. */
   note?: string;
   startedAt: string;
+  /** Absent: it runs, or it is `abandoned`. */
   endedAt?: string;
+  /**
+   * It has no end, and nobody is running it: its process died, or its agent
+   * was closed, in the middle of it. Only as it is read, by the journal of
+   * the agent that runs: sent again after the restart, it is under way.
+   */
+  abandoned?: true;
   outcome?: string;
   failure?: string;
   why?: string;
+  /** Of a turn that went wrong: its failure's class and `errorShape` of why, the same for each of its kind. */
+  errorShape?: string;
   ms?: number;
   /** From a send to the first thing the model put out (`TurnEnd.firstOutputMs`): of the first send that got any. */
   firstOutputMs?: number;
@@ -141,9 +152,18 @@ export function createJournal(kv: KeyValue, o: JournalOptions = {}): Journal {
     if (keep > 0) chain = chain.then(f).catch(() => undefined);
   };
   const ids = async () => listOf(await kv.get("index"), isString);
+  /** A record as it is stored and given out: nothing token-shaped in it. */
+  const clean = (j: TurnJournal): TurnJournal => maskDeep(j);
   const get = async (turn: string) => {
     const found = live.get(turn) ?? (await kv.get(`turn/${turn}`));
     return isTurn(found) ? found : null;
+  };
+  /** A record for whoever reads the journal. */
+  const read = async (turn: string) => {
+    const j = await get(turn);
+    if (!j) return null;
+    const over = !j.endedAt && !live.has(turn);
+    return { ...clean(j), ...(over ? { abandoned: true as const } : {}) };
   };
   /** The turn as the newest of the index; the ones past `keep` go. */
   const enter = async (turn: string) => {
@@ -165,7 +185,7 @@ export function createJournal(kv: KeyValue, o: JournalOptions = {}): Journal {
   };
   const save = (j: TurnJournal) => {
     unsaved.delete(j);
-    later(() => kv.put(`turn/${j.turn}`, j));
+    later(() => kv.put(`turn/${j.turn}`, clean(j)));
   };
   const saveAll = () => {
     disarm?.();
@@ -188,18 +208,18 @@ export function createJournal(kv: KeyValue, o: JournalOptions = {}): Journal {
       const list = (await ids()).reverse().slice(0, q.limit ?? keep);
       const out: TurnJournal[] = [];
       for (const id of list) {
-        const j = await get(id);
+        const j = await read(id);
         if (j) out.push(j);
       }
       return out;
     },
     async get(turn) {
       await chain;
-      return get(turn);
+      return read(turn);
     },
     async screens(q = {}) {
       await chain;
-      const all = listOf(await kv.get("screens"), isScreen);
+      const all = maskDeep(listOf(await kv.get("screens"), isScreen));
       return all.reverse().slice(0, q.limit ?? keep);
     },
     run(e) {
@@ -226,6 +246,7 @@ export function createJournal(kv: KeyValue, o: JournalOptions = {}): Journal {
                 steps: [],
               };
           delete j.endedAt;
+          delete j.errorShape;
           delete j.next;
           live.set(t.id, j);
           if (prior) unsaved.delete(prior);
@@ -275,9 +296,10 @@ export function createJournal(kv: KeyValue, o: JournalOptions = {}): Journal {
           later(() =>
             kv
               .update("screens", (v) =>
-                [...listOf(v, isScreen), { at, results: e.results }].slice(
-                  -keep,
-                ),
+                [
+                  ...listOf(v, isScreen),
+                  { at, results: maskDeep(e.results) },
+                ].slice(-keep),
               )
               .then(() => undefined),
           );
@@ -316,6 +338,8 @@ export function createJournal(kv: KeyValue, o: JournalOptions = {}): Journal {
           j.outcome = end.outcome;
           if (end.failure) j.failure = end.failure;
           if (end.reason) j.why = end.reason;
+          if (end.outcome !== "completed" && end.outcome !== "aborted")
+            j.errorShape = turnErrorShape(end);
           j.ms = (j.ms ?? 0) + end.ms;
           if (end.firstOutputMs !== undefined)
             j.firstOutputMs ??= end.firstOutputMs;

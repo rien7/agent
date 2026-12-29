@@ -28,6 +28,11 @@ export const toolDefaults = {
     /** Most characters of the one line. */
     max: 120,
   },
+  /** `errorShape`. */
+  errorShape: {
+    /** Most characters of the shape. */
+    max: 160,
+  },
   /** `fail` and `ToolFailure`: `retry` by error code when the caller gives none. */
   fail: {
     retry: {

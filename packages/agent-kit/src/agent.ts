@@ -961,6 +961,7 @@ export async function assemble(
       await attached.close();
       await theEngine.flush().catch(() => undefined);
       live.close();
+      quiet(() => watch.close());
       // What it recorded is stored or sent, within a bound: a slow sink does not hold the close.
       if (kit.telemetry) await flushed(kit.telemetry);
     },

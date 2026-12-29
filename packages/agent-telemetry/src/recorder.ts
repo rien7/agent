@@ -4,7 +4,13 @@
  * blobs when the content level is `full`, and hands each event to every
  * sink. A sink that throws is ignored, as is a blob store that fails: what
  * is recorded never changes what happens.
+ *
+ * It is the one place secrets are taken out: every text of an event and every
+ * blob goes through `scrub` here, whoever records it, so no sink is given a
+ * token-shaped string. Whoever records need not mask anything first.
  */
+
+import { errorShape, maskDeep, maskTokens } from "@rien7/agent-tools";
 
 import { blobRef } from "./core/hash.ts";
 import type {
@@ -14,6 +20,7 @@ import type {
   SpanRef,
   SpanStatus,
   TelemetryEvent,
+  Value,
 } from "./core/types.ts";
 import { telemetryDefaults } from "./defaults.ts";
 
@@ -76,6 +83,8 @@ export interface TelemetryOptions {
   content?: ContentLevel;
   /** Needed for `full`; without it texts are not kept. */
   blobs?: BlobStore;
+  /** Takes out more of a text than token-shaped strings, which always go (`maskTokens`): a host's own secrets, say. One that throws leaves nothing of the text. */
+  scrub?: (text: string) => string;
   now?: () => Date;
   /** Random hex ids: 32 characters for traces, 16 for spans and points. */
   ids?: { trace(): string; span(): string };
@@ -99,6 +108,22 @@ export function createTelemetry(o: TelemetryOptions): Telemetry {
   const blobs = content === "full" ? o.blobs : undefined;
   const kept = new Set<string>();
   let pending: Promise<unknown> = Promise.resolve();
+  const clean = (text: string) => {
+    const masked = maskTokens(text);
+    if (!o.scrub) return masked;
+    try {
+      return o.scrub(masked);
+    } catch {
+      return "";
+    }
+  };
+  /** Facts as they are kept: scrubbed, and with an error's shape to group it by. */
+  const facts = (attrs: Attrs | undefined, error?: unknown): Attrs => {
+    const kept = maskDeep({ ...attrs }, clean) as Record<string, Value>;
+    if (typeof error === "string" && kept["error.shape"] === undefined)
+      kept["error.shape"] = errorShape(clean(error));
+    return kept;
+  };
   const write = (e: TelemetryEvent) => {
     for (const s of sinks) {
       try {
@@ -123,9 +148,9 @@ export function createTelemetry(o: TelemetryOptions): Telemetry {
         at: b.at ?? now(),
         ...(b.agent ? { agent: b.agent } : {}),
         type: b.type,
-        name: b.name,
+        name: clean(b.name),
         ...(b.links?.length ? { links: [...b.links] } : {}),
-        attrs: { ...b.attrs },
+        attrs: facts(b.attrs),
       });
       return ref;
     },
@@ -136,8 +161,8 @@ export function createTelemetry(o: TelemetryOptions): Telemetry {
         span: span.span,
         at: e.at ?? now(),
         status: e.status ?? "ok",
-        ...(e.error === undefined ? {} : { error: e.error }),
-        attrs: { ...e.attrs },
+        ...(e.error === undefined ? {} : { error: clean(e.error) }),
+        attrs: facts(e.attrs, e.error),
       });
     },
     point(p) {
@@ -149,11 +174,12 @@ export function createTelemetry(o: TelemetryOptions): Telemetry {
         at: p.at ?? now(),
         ...(p.agent ? { agent: p.agent } : {}),
         type: p.type,
-        attrs: { ...p.attrs },
+        attrs: facts(p.attrs, p.attrs?.error),
       });
     },
-    blob(text) {
+    blob(given) {
       if (!blobs) return undefined;
+      const text = clean(given);
       const ref = blobRef(text);
       if (!kept.has(ref.blob)) {
         kept.add(ref.blob);

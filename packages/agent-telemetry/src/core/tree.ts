@@ -22,8 +22,10 @@ export interface SpanNode {
   name: string;
   agent?: string;
   start: string;
-  /** Absent: not ended (yet). */
+  /** Absent: not ended (yet; see `abandoned`). */
   end?: string;
+  /** It has no end and will have none: whoever recorded it is gone. Only where that is known (`TreeOptions.running`). */
+  abandoned?: true;
   status?: SpanStatus;
   error?: string;
   links?: readonly SpanRef[];
@@ -39,7 +41,15 @@ export interface Tree {
   points: PointEvent[];
 }
 
-export function tree(events: readonly TelemetryEvent[]): Tree {
+export interface TreeOptions {
+  /** Whether a span without an end is still being recorded. Absent: unknown, and none is called abandoned. */
+  running?: (span: string) => boolean;
+}
+
+export function tree(
+  events: readonly TelemetryEvent[],
+  o: TreeOptions = {},
+): Tree {
   const nodes = new Map<string, SpanNode>();
   const order: SpanNode[] = [];
   for (const e of events) {
@@ -75,6 +85,9 @@ export function tree(events: readonly TelemetryEvent[]): Tree {
       else loose.push(e);
     }
   }
+  if (o.running)
+    for (const n of order)
+      if (n.end === undefined && !o.running(n.span)) n.abandoned = true;
   const roots: SpanNode[] = [];
   for (const n of order) {
     const p = n.parent ? nodes.get(n.parent) : undefined;

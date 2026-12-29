@@ -9,5 +9,8 @@
     "./core": "./src/core/index.ts",
     "./fs": "./src/fs.ts",
     "./testkit": "./src/testkit.ts"
+  },
+  "dependencies": {
+    "@rien7/agent-tools": "workspace:*"
   }
 }

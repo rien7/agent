@@ -115,6 +115,9 @@ describe("when the journal is stored", () => {
     const [found] = await createJournal(kv).list();
     expect(found).toMatchObject({ turn: "t1", steps: [] });
     expect(found?.endedAt).toBeUndefined();
+    // Nobody runs it any more; the one that does knows so.
+    expect(found?.abandoned).toBe(true);
+    expect(await r.j.get("t1")).not.toHaveProperty("abandoned");
   });
 
   test("closing stores what is left, and what comes after it at once", async () => {
@@ -319,4 +322,28 @@ describe("what a turn was given, posted, waited and cost", () => {
     await r.j.flush();
     expect(await kv.get("turn/gone")).toBeUndefined();
   });
+});
+
+test("a turn that went wrong has its error's shape, and no record has a token in it", async () => {
+  const kv = memoryKv();
+  const r = rig({}, kv);
+  const key = `sk-${"aB3".repeat(8)}`;
+  const fail = (id: string, over: object) => {
+    r.j.run(started(id, { note: `use ${key}` }));
+    r.j.run({
+      kind: "turn_ended",
+      end: { turn: turn(id), outcome: "failed", ms: 1, posts: [], ...over },
+      next: null,
+    } as unknown as RunEvent);
+  };
+  fail("t1", { failure: "auth", reason: `HTTP 401 for ${key} after 12 ms` });
+  fail("t2", { failure: "auth", reason: "HTTP 401 for sk-other after 9 ms" });
+  fail("t3", { outcome: "stalled" });
+  fail("t4", { outcome: "aborted" });
+  const [t4, t3, , t1] = await r.j.list();
+  expect(t1?.errorShape).toBe("auth: HTTP 401 for <secret> after <n> ms");
+  expect(t1).toMatchObject({ why: "HTTP 401 for ••• after 12 ms" });
+  expect(t3?.errorShape).toBe("stalled");
+  expect(t4).not.toHaveProperty("errorShape");
+  expect(JSON.stringify(await kv.get("turn/t1"))).not.toContain(key);
 });
