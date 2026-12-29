@@ -3,6 +3,7 @@
  * their own entry points: `/agent-peers`, `/contacts`, `/crew`, `/memory`,
  * `/reminders`, `/journal`, `/asks`, `/screen`. Skills on disk: `/skills-fs`.
  */
+export * from "./activity.ts";
 export * from "./agent.ts";
 export * from "./approvals.ts";
 export * from "./asks.ts";

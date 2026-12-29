@@ -112,6 +112,7 @@ interface AgentPlugin { name: string; requires?: string[]; setup(ctx: PluginCont
 | `poke()` | decide again whether to wake: something `classify` reads changed |
 | `signal` | aborts at close |
 | `telemetry` | facts about its own work for the kit's telemetry: `point(type, attrs)`, `span(type, name, attrs)` (`point`, `end`), `blob(text)`, `content`. Types get the plugin's name as a prefix. A record goes into the running turn, else the running idle work, else stands alone. Without `KitOptions.telemetry` it does nothing |
+| `work(id, facts)` | work of its own under way beside turns, for whoever watches the agent (see "Activity"): what is the case now (`{ title?, status?, tool?, stream?, agent?, startedAt? }`), said again when it changes, `null` once it is over. `asyncTool` and `crew` do it for theirs |
 | `spawn(options)` | another agent on the same kit (stores, runtime, kv, tool policies, `approve`), not started; `runtime` may be its own. A crew's workers are spawned agents |
 
 `PluginParts`, every part optional: the capabilities above, and
@@ -140,7 +141,7 @@ Ours, each its own entry point (`@rien7/agent/kit/<name>`), so a host pulls in o
   - **Hints** (on by default): when the agent goes idle and its notes have health findings, they are written into its own `memory:<agent>` stream by the `memory` system member, mentioning the agent, which wakes it. A hint is not repeated for a day unless a finding is new or the entry note grew. When it went out last is kept in the plugin's kv.
   - **Jobs** (`upkeep.job`): the host's `execute(stage, signal)` edits a staged copy, for example an LLM session with `stageTools(stage)`. The memory verifies it and commits all or nothing. Jobs run as idle work once a local day after `dailyAt` (minutes after midnight in `timeZone`; at most `maxFailures` failed runs a day), and when `memory().upkeep()` is called. Evidence is what the agent's streams said since the last job; `evidence(cursors)` replaces it. A job cut short by a restart is recorded as failed at start.
 - `contacts({ contacts? })` is who the agent knows, on which bridges, and how to reach them by name; `agentPeers({ … })` keeps its conversations with other agents in bounds (see "Bridges, contacts and other agents").
-- `crew({ … })` adds the lead tools and the open-tasks block, and wakes the lead for reports. Each worker is an agent (`ctx.spawn`) in chat mode on its task, with only `task_report` plus its plugins, so it has what any agent has: `approve` for its runtime's requests, observers, background work, the kit's kv and tool policies. Workers do not start workers: `crew` among the worker or profile plugins fails assembly. `crew()` returns the `Crew` for a UI (tasks, `timeline`, `stop`; see "Watching a task" in `run.md`). `activity(task, { actions? })` is what the worker did, from its trace: `{ plan, actions, notes, running, live }`, the runtime's own tools included; live while it runs, then as kept in the kit's store (none with contexts in memory). Live tool calls come through `calls.onEvent`, with the worker's id as `turn.agent`. Plugins read a conversation's stored trace with `ctx.trace(conversation)` (`readTrace` in `@rien7/agent/context`). Options:
+- `crew({ … })` adds the lead tools and the open-tasks block, and wakes the lead for reports. Each worker is an agent (`ctx.spawn`) in chat mode on its task, with only `task_report` plus its plugins, so it has what any agent has: `approve` for its runtime's requests, observers, background work, the kit's kv and tool policies. Workers do not start workers: `crew` among the worker or profile plugins fails assembly. `crew()` returns the `Crew` for a UI (tasks, `timeline`, `stop`; see "Watching a task" in `run.md`). `activity(task, { actions? })` is what the worker did, from its trace: `{ plan, actions, notes, running, live }`, the runtime's own tools included; live while it runs, then as kept in the kit's store (none with contexts in memory). Live tool calls come through `agent.on` as the worker's (see "Activity"), and through `calls.onEvent`, with the worker's id as `turn.agent`. Plugins read a conversation's stored trace with `ctx.trace(conversation)` (`readTrace` in `@rien7/agent/context`). Options:
 
   | Option | What it changes |
   | --- | --- |
@@ -184,6 +185,7 @@ createAgent({
 
 - While the agent runs, each bridge with `connect` is kept connected (`runBridges` of `@rien7/agent/inbox/bridges`), with its place in the kit's store under `kv/<agent>/bridge/<id>/`. `bridging` is `{ reconnectMs?, closeMs?, onError? }`.
 - `agent.sync({ limit? })` sends what is due through them, and tells the other sides what the agent read (`Bridge.read`). When is the host's choice: after a turn, or on a timer.
+- **Typing.** While a turn about a bound stream runs, the kit has its bridges show that a reply is being written (`Bridge.typing`), again before each showing goes away (at 0.8 of `Bridge.typingMs`; 5 s for a bridge that does not say). It is a courtesy: nothing waits for it, and one that fails changes nothing. It is not shown where `writesTo` does not let the agent write, nor while the runtime waits for a person's answer (nothing is being written then). It ends when the turn ends or is being stopped. A `writesTo` of the host's own is therefore also asked once per turn, for the stream's bindings.
 - What comes in is asked of the plugins' `identify` and `route` first, then of the inbox's own. A stranger's new chat therefore goes to the host's `route`, and is passed over without one.
 - **`writesTo`: whom the agent may write to in outside chats.**
   - `"contacts"` (the default with `bridges` or `contacts`): only where every chat an entry goes to is known to a plugin (`knows`). Anything else is refused (`denied`), whatever tool wrote it. Streams bound to nothing are not concerned. An agent with `bridges` and no `contacts` therefore writes to nobody outside: it hears what comes in, and its posts there are refused until the host sets `writesTo` or installs `contacts`.
@@ -293,6 +295,47 @@ Not kept, since it ends with the process: the runtime's session, a runtime's wai
 
 The `journal()` plugin keeps the newest 50 turns (`keep`) in its kv. Each `TurnJournal` records why the turn ran (`reason`, `focus`, `parent`, a follow-up's `note`), its steps (tool calls with outcome, masked summary and time; notices; approvals; stalls; recoveries), how it ended (`outcome`, `failure`, `why`, `next`), `ms` and `usage`. A resend adds to the same record. `list({ limit? })` returns the newest first, and `get(turn)` returns one record. `screens({ limit? })` gives the screenings between turns, newest first (see "Screening" in `run.md`). It holds no model text, which is the runtime's own record. `judgeScreen({ judge, instructions, store?, … })` (`/screen`) is the screen without the plugin, for `run: { screen }`.
 
+## Activity
+
+What the agent is doing now, for a host that shows it: a snapshot, and one listener for every change to it. Neither needs anything at construction.
+
+```ts
+agent.activity()          // now, as plain data
+agent.on((e) => { … })    // each change
+```
+
+```ts
+agent.on(() => show(agent.activity()))   // enough for a view: a listener that hears of a change finds it in the snapshot already
+
+agent.on((e) => {
+  if (e.kind === "worker" && e.event.kind === "tool") log(e.agent, e.event.state, e.event.call.tool)
+})
+```
+
+Facts only: what is the case, and since when (epoch milliseconds). Nothing is scored, summed up or put into words; those are the host's.
+
+| In `activity()` | What | Its events |
+| --- | --- | --- |
+| `agent`, `conversation` | who | |
+| `turn` | the turn (`id`, `reason`, `focus`, `attempt`, `startedAt`…) and its `state`: `starting`, `active`, `stopping`, `ending`; null: none | `turn_starting`, `turn_started`, `turn_stopping`, `turn_ending`, `turn_ended` |
+| `next` | a turn due by itself, and when: a resend, a follow-up, one owed to background work | `turn_ended`, `recovered`, `task` |
+| `held` | streams with something unread that wake nobody now, the rule that holds each (`by`), and until when | `held` |
+| `approvals` | the runtime's requests nobody answered yet (`requestId`, `type`, `since`) | `approval`, `approval_ended` |
+| `tasks`, `background` | the runtime's background work; the idle work running | `task`, `background` |
+| `calls` | tool calls in flight: `id`, `tool`, `title?`, `origin` (`kit`, or `runtime` for the runtime's own), `startedAt`, `parent?`, and `askedAt` while `approve` is being asked about it | `tool`: `started`, `asked`, `answered`, `ended` with its `outcome` |
+| `work` | what plugins have under way beside turns: an async tool's job, a crew's task with its `status` and the `agent` that does it | `work`: `started`, `changed`, `ended` |
+| `workers` | the agents it spawned and did not close, each as its own `activity()` | `worker`: `{ agent, event }`, where `event` is `opened`, `closed`, or any event of that agent's |
+
+The part of the run is `Run.activity()` (`run.md`, "What it is doing now").
+
+- **`agent.on` is the one stream.** It was the run's events (`RunEvent`), and it still is: they are the turn, the holds, the requests. What goes on beside the run is added to it (`AgentEvent`) instead of on a bus of its own. A worker's events come inside `worker`, so a `turn_started` that is not is the agent's own. A throwing listener is ignored.
+- **A call the runtime makes to a kit tool** is seen from both sides. By one id it is one call (`started` is said again when the kit takes it over). Under a name and an id of the runtime's own (an MCP host tool), the kit's call has the runtime's as `parent`, but only when a single open call can be it; between two alike, nothing says which.
+- **A call of the runtime's still open when its turn ends** ends with it, with no `outcome`.
+- **An ask that outlives its call is in the record, not here.** A held call that fails `held`, or an `ask_person`, waits for nothing in this process: `asksIn(inbox, stream)` reads those that are open.
+- **Closed**, an agent does nothing: the snapshot is empty. What it goes on with at the next start is in the store.
+- It keeps nothing. What happened in past turns is the journal's and telemetry's, fed from the same events.
+- Not in it: what a runtime's own sub-agents call (telemetry has it), inputs and results (`calls.onEvent` gives them, masked), whether a runtime can be reached (nothing knows until a turn fails, and then `turn_ended` and `next` say so).
+
 ## Telemetry
 
 `createAgent({ telemetry: createTelemetry({ sinks, content?, blobs? }) })` (`@rien7/agent/telemetry`) records every participant's facts: the agent and the workers it spawns. Each turn is a trace. It holds the context the turn was sent with (each block's level, what was lowered or skipped), its model calls, its tool calls (kit, MCP and the runtime's own, nested by parent, with each tool's own `facts`), notices, approvals and the idle decision after it. Idle work is a span of its own, and the tools a session carries are a point whenever they change. Plugins add their own through `ctx.telemetry` (`memory` its hints and upkeep jobs, `crew` its workers, MCP plugins their connections). Content is off by default: `masked` adds masked inputs and summaries, `full` adds texts as blobs. Without `telemetry` nothing is recorded. The details are in `telemetry.md`.
@@ -317,9 +360,10 @@ const agent = await createAgent({
   calls?: { policies?, onEvent?, catalog? }, toolPolicies?, approve?, telemetry?,
   meta?, wake?, turnPolicies?, run?, now?,
 })
-agent.start() / close() / call(name, input) / tools() / answer(id, decision) / run / engine / on(listener)
+agent.start() / close() / call(name, input) / tools() / answer(id, decision) / run / engine
+agent.activity() / on(listener)   // what it is doing now, and every change ("Activity")
 
-assemble(kit, spec)   // the parts without a run: { engine, driver, source, tools(), classify, turnPolicies, call, answer?, observeRun, bindRun, start, close }
+assemble(kit, spec)   // the parts without a run: { engine, driver, source, tools(), classify, turnPolicies, call, answer?, activity, on, mayWrite, observeRun, bindRun, start, close }
 ```
 
 `answered(post, answers)` is what follows when a post answers entries of other streams (`message_post({ answers })`). The default marks those streams done up to them, so they get no reminder and no longer wait; a host may replace it.

@@ -287,7 +287,12 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
             inboxText: workerText,
             run,
           });
-          await w.start();
+          try {
+            await w.start();
+          } catch (e) {
+            await w.close().catch(() => undefined);
+            throw e;
+          }
           workers.set(task.id, w);
           // Where to find the worker's own traces: its agent and conversation.
           const facts = {
@@ -308,6 +313,27 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
         },
       });
       made = c;
+      const told = new Set<string>();
+      const tell = (t: Task) => {
+        const over =
+          t.status === "done" ||
+          t.status === "failed" ||
+          t.status === "cancelled";
+        // Said again as its worker is released: it was over then.
+        if (over && !told.delete(t.id)) return;
+        if (!over) told.add(t.id);
+        ctx.work(t.id, {
+          title: t.title,
+          status: t.status,
+          stream: t.id,
+          agent: t.worker,
+          startedAt: Date.parse(t.startedAt) || ctx.now().getTime(),
+        });
+        if (over) ctx.work(t.id, null);
+      };
+      c.on((e) => {
+        if (e.kind === "task") tell(e.task);
+      });
       const wakes = taskClassify(() => "never", options.wakeOn);
       return {
         ...(options.instructions === false
@@ -337,7 +363,11 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
           },
         ],
         classify: (item) => (wakes(item) === "person" ? "person" : undefined),
-        start: () => c.start(),
+        async start() {
+          await c.start();
+          // Those from before a restart that still queue.
+          for (const t of await c.list().catch(() => [])) tell(t);
+        },
         close: () => c.close(),
       };
     },

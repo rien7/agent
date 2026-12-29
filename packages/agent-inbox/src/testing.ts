@@ -23,6 +23,8 @@ export interface ScriptedBridgeOptions {
   read?: boolean;
   /** It can start conversations: `open` gives the chats `open-1`, `open-2`… */
   open?: boolean;
+  /** It shows typing (`typings`), each time for this long; `fail` makes a call fail. */
+  typing?: { ms?: number; fail?: (n: number) => Error | undefined };
   /** It has an inbound side; `say`, `receipt` and `status` reach its port while it is connected. */
   connect?: boolean;
 }
@@ -41,6 +43,8 @@ export interface ScriptedBridge extends Bridge {
   retracted: { target: BridgeTarget; externalIds: string[] }[];
   /** The receipts given to it: up to which message was read here. */
   receipts: { target: BridgeTarget; externalId: string }[];
+  /** Where typing was shown, call by call, the failed ones too. */
+  typings: BridgeTarget[];
   opened: { peer: string; title?: string; target: BridgeTarget }[];
   /** Whether `connect` is running. */
   readonly connected: boolean;
@@ -85,6 +89,10 @@ export function scriptedBridge(
     edited: [],
     retracted: [],
     receipts: [],
+    typings: [],
+    ...(options.typing?.ms === undefined
+      ? {}
+      : { typingMs: options.typing.ms }),
     opened: [],
     get connected() {
       return live !== null;
@@ -118,6 +126,12 @@ export function scriptedBridge(
   if (options.read)
     b.read = async (target, externalId) => {
       b.receipts.push({ target, externalId });
+    };
+  if (options.typing)
+    b.typing = async (target) => {
+      const n = b.typings.push(target) - 1;
+      const err = options.typing?.fail?.(n);
+      if (err) throw err;
     };
   if (options.open)
     b.open = async (peer, o) => {

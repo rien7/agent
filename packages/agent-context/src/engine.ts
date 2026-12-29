@@ -383,6 +383,8 @@ export interface ContextOptions {
   keepTurns?: number;
   /** What the engine did; a throwing observer is ignored. */
   observe?: (event: ContextEvent) => void;
+  /** Only the runtime's events, as the trace records them (`observe`'s `recorded`): costs nothing else, so a host can always listen. A throwing listener is ignored. */
+  onRecord?: (event: TraceEvent, of: { session: string }) => void;
 }
 
 export interface SendResult {
@@ -852,6 +854,11 @@ export function createContext(options: ContextOptions): ContextEngine {
   }
 
   function tellRecorded(c: string, session: string, event: TraceEvent) {
+    try {
+      options.onRecord?.(event, { session });
+    } catch {
+      // A listener does not change what happens.
+    }
     tell(() => ({
       kind: "recorded",
       at: now(),

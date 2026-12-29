@@ -110,6 +110,7 @@ export function asyncTool<Sh extends Shape>(
     else if (ctx.signal.aborted)
       result = fail("cancelled", "the job was stopped when the agent closed");
     await report(id, stream, result);
+    ctx.work(id, null);
     await update((r) => {
       delete r[id];
       return r;
@@ -129,6 +130,11 @@ export function asyncTool<Sh extends Shape>(
       const id = newId();
       const stream = c.scope.stream;
       const turn = { ...c.scope };
+      ctx.work(id, {
+        tool: spec.name,
+        ...(spec.title ? { title: spec.title } : {}),
+        stream,
+      });
       void update((r) => ({
         ...r,
         [id]: { stream, at: new Date().toISOString() },

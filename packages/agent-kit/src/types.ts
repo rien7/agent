@@ -60,6 +60,7 @@ import type {
   ToolEvent,
   ToolPolicy,
 } from "@rien7/agent-tools";
+import type { PartsActivity, PartsEvent } from "./activity.ts";
 import type { Agent, AgentOptions, KitOptions } from "./agent.ts";
 import type { SkillInput, SkillSource } from "./skills.ts";
 
@@ -318,6 +319,21 @@ export interface PluginTelemetry {
   blob(text: string): BlobRef | undefined;
 }
 
+/** What a plugin says of work it has under way beside turns (`PluginContext.work`). */
+export interface WorkFacts {
+  title?: string;
+  /** Where it stands, in the plugin's words for it (a crew's `TaskStatus`). */
+  status?: string;
+  /** The tool that began it. */
+  tool?: string;
+  /** The stream it is in, or its result goes to. */
+  stream?: string;
+  /** The agent that does it, when another one does. */
+  agent?: string;
+  /** Epoch milliseconds. Default: when it was first told of. */
+  startedAt?: number;
+}
+
 /** What a plugin gets: the agent it is installed in, and ways to build more. */
 export interface PluginContext {
   agent: string;
@@ -345,6 +361,8 @@ export interface PluginContext {
   signal: AbortSignal;
   /** Facts about the plugin's own work, for the kit's telemetry. */
   telemetry: PluginTelemetry;
+  /** Work of its own that goes on beside turns, for whoever watches the agent (`Agent.activity`): what is the case now, said again when it changes; null: it is over. */
+  work(id: string, facts: WorkFacts | null): void;
   /** The kit's approve, if any (to route a spawned agent's). */
   approve?: Approve;
   /** Another agent on the same kit (stores, runtime, policies, approve): a crew's worker, say. Not started. */
@@ -528,6 +546,12 @@ export interface Assembled {
   answer?(requestId: string, decision: RuntimeDecision): Promise<void>;
   describe?(requestId: string): Promise<RuntimeAsk | null>;
   answerQuestion?(requestId: string, answer: QuestionAnswer): Promise<void>;
+  /** What goes on beside the run now: tool calls, plugins' work, spawned agents. */
+  activity(): PartsActivity;
+  /** Every change to that. */
+  on(listener: (event: PartsEvent) => void): () => void;
+  /** Whether `writesTo` lets it write in a stream to these chats. */
+  mayWrite(stream: Stream, to: readonly Binding[]): Promise<boolean>;
   /** Tell the plugins' run observers (and the kit's telemetry). */
   observeRun(event: RunEvent): void;
   /** The run that drives these parts, for the kit's telemetry. */

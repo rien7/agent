@@ -38,6 +38,8 @@ The inbox already keeps the conversation as one record and syncs it with outside
      /** What the other side wrote was read here, up to this message. */
      read?(target: BridgeTarget, externalId: string): Promise<void>;
      typing?(target: BridgeTarget): Promise<void>;
+     /** How long one `typing` shows (ms). */
+     readonly typingMs?: number;
      /** Start a new conversation with someone on the other side (a new session of a wrapped agent). */
      open?(peer: string, options?: { title?: string }): Promise<BridgeTarget>;
      /** Run the inbound side until `signal` aborts: messages, read receipts, status. */

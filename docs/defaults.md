@@ -42,6 +42,7 @@ Every value a package uses when an option is not given, by package. Each package
 | `captionChars` | `1_024` | Text up to this long goes as the caption of the first file (Telegram's own limit). |
 | `photoBytes` | `10_485_760` | A larger image goes as a document (Telegram's own limit for photos). |
 | `pollSeconds` | `30` | How long one poll waits for something to come. |
+| `typingMs` | `5_000` | How long "typing" shows after one call (Telegram's own time). |
 
 ### `wechat`: `wechatBridge` (`WechatBridgeOptions`) and `wechatLogin`.
 
@@ -340,6 +341,13 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `turns` | `50` | Recent turns remembered per agent, so a resend joins its trace and a follow-up links to its turn. |
 | `flushMs` | `5_000` | How long closing an agent waits for its telemetry to be stored or sent. |
+
+### `typing`: "Typing" in the chats a turn is about (`Bridge.typing`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `showsMs` | `5_000` | How long one call is taken to show, for a bridge that does not say (`Bridge.typingMs`). |
+| `again` | `0.8` | It is called again after this share of that. |
 
 ### `receipts`: `createReceipts`.
 

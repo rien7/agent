@@ -32,7 +32,7 @@ createAgent({
 | External id | the message id, one series for both directions | theirs: iLink's `message_id`; ours: made from the part's key |
 | Text of a message | 4096 | 2000 (ours; iLink names none) |
 | `edit`, `retract` | yes; Telegram takes back only what is younger than 48 hours | no: iLink cannot |
-| `typing` | yes, 5 s at a time | yes; it ends when something is sent, or 10 s after the last call |
+| `typing` | yes, 5 s at a time | yes; it ends when something is sent, or 10 s after the last call (`typingMs`) |
 | `read`, `open` | no: bots cannot | no |
 | Who can write | `from` | who scanned the code, nobody else |
 

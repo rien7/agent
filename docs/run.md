@@ -32,7 +32,7 @@
    - `retryTransient` (on by default) resends the same turn for `rate_limited`, `overloaded`, `provider` and `runtime_exited`: at most 3 sends, after 30 s, then 2 min. The same id makes the engine replay the recorded text verbatim. Auth and quota failures are not retried.
    - Posting the agent's last text on its behalf is not a default: that text is often its reasoning.
 7. **Stuck turns.**
-   - A turn quiet for 15 min is stopped as `stalled`. The watchdog pauses while the runtime waits for an approval; `onApproval` hands the request to the host.
+   - A turn quiet for 15 min is stopped as `stalled`. The watchdog pauses while the runtime waits for an approval; `onApproval` hands the request to the host. The `stalled` event says what was observed: how long the runtime was not heard (`quietMs`), and what was heard last (`last`: `turn_started` when nothing came at all, `approval_answered` when nothing came after the answer).
    - `stop()` aborts. An abort that does not end the turn within 3 s replaces the session, as does a runtime that exited.
 8. **Recovery.**
    - Only the turn in flight, the wake memory and the runtime's background work are stored (`RunStore`); everything else is in the inbox.
@@ -47,6 +47,18 @@
       - A runtime that reports neither its own turns nor its tasks gets none of this: what it does on its own is invisible to the run.
 
 The numbers are defaults; each is an option.
+
+## What it is doing now
+
+`run.activity()` is a snapshot of plain facts, and `run.on` says each change to it; a listener finds the change in the snapshot already.
+
+- **`turn`:** the turn with its `state`. `starting`: being sent. `active`: the runtime took it. `stopping`: being aborted. `ending`: the runtime is done with it, and the engine's idle point (a compaction, say) and what follows are being settled; `current()` is null by then. The events are `turn_starting`, `turn_started`, `turn_stopping`, `turn_ending`, `turn_ended`. A send that fails has no `turn_started`; a turn the runtime began has no `turn_starting`.
+- **`held`:** why unread entries wake nobody now. One `{ stream, by, until? }` per stream, as last decided: `burst`, `quiet_hours`, `agent_rate`, `auto_rate`, `screen_window`, `screen_later`, `screening`, `parked` (by `classify`), `loop_guard`. `until` is when time alone lets go of it. These are the rules of `decide` and nothing else: `weigh(items, state, now, policy)` is the same decision with what it held. A stream whose class is `never` is not held, it wakes nobody by design. During a turn the list is empty, since nothing is decided then: the turn is why.
+- **`next`:** a resend, a follow-up or an owed turn, and when it is due. What comes in before a resend or a follow-up waits behind it.
+- **`approvals`:** the runtime's requests, until `approval_ended`: answered, withdrawn, or their turn or process ended.
+- **`tasks`, `background`:** the runtime's background work (decision 10) and the idle work running (decision 9).
+
+Closed, a run does nothing, and the snapshot is empty.
 
 ## Screening
 
@@ -127,7 +139,7 @@ const run = createRun({
 run.start() / stop() / close() / poke()
 run.scope()        // for toHostTools(tools, { scope: () => run.scope() })
 run.focus()        // for inboxSource({ focus: () => run.focus() })
-run.background(name, task) / current() / on(listener)
+run.background(name, task) / current() / activity() / on(listener)
 ```
 
 - **Driver port:** `{ bind, events, steer(text, images?), abort, close }`. It reports `activity`, `turn_ended`, `approval`, `approval_answered`, `exited`, `usage`, `runtime_turn`, `task_started` and `task_ended` for the root agent. Optionally it also reports `model`, one model call: `model`, `provider`, that call's own `tokens`, `startedAt`, `ms`, `stop`, `error`, `output`. The run treats it as activity, and the kit records it (`telemetry.md`). pi's driver reports it; oar reports only running totals, so it sends none. `usage` is a running total since the session was opened here, tagged with the `session`. oar's `total` is used where the runtime has one, because it covers sub-agents; otherwise the root's `tokens`. With both, the root's own part goes as `own`, and the run's `usage` event says what grew outside it (`unattributed`). Optionally a driver also reports `subagent`: what a sub-agent did (its task's start and end, its tool calls, words, model, turns), for observers; the run takes it as activity.

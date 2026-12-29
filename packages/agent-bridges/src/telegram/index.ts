@@ -508,6 +508,7 @@ export function telegramBridge(options: TelegramBridgeOptions): TelegramBridge {
         for (const message of all[`${target.chat}:${first}`]?.ids ?? [first])
           await remove(target, message);
     },
+    typingMs: bridgesDefaults.telegram.typingMs,
     async typing(target) {
       await ask("sendChatAction", { ...where(target), action: "typing" });
     },

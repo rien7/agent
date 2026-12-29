@@ -503,6 +503,7 @@ describe("out", () => {
 
   test("typing", async () => {
     const { bridge } = await setup();
+    expect(bridge.typingMs).toBe(5_000);
     await bridge.typing?.({ chat: "7", thread: "5" });
     expect(tg.state.actions).toEqual([
       { chat_id: "7", message_thread_id: 5, action: "typing" },

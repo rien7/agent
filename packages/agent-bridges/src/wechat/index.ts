@@ -364,6 +364,7 @@ export function wechatBridge(options: WechatBridgeOptions): WechatBridge {
       still();
       return { externalId: first as string };
     },
+    typingMs,
     typing: (target) =>
       to(target.chat, async (account, token) => {
         if (ticket?.of !== account) {

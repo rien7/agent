@@ -28,6 +28,7 @@
  *   wake.
  *
  * `noteWake` records a wake into the state; neither function mutates.
+ * `weigh` is `decide` with what it held back, and by which of these rules.
  */
 
 import type { InboxItem } from "@rien7/agent-inbox";
@@ -118,6 +119,31 @@ export interface WakeDecision {
   screening?: string[];
 }
 
+/**
+ * The rule that keeps a stream's unread entries from waking the agent now:
+ * `burst` (it may not be over), `quiet_hours`, `agent_rate`
+ * (`agentPerMinute`), `auto_rate` (`autoPerHour`), `screen_window` (gathering
+ * for the screen), `screen_later` (the screen said later), `screening` (the
+ * screen has it now), `parked` (by `classify`), `loop_guard`.
+ */
+export type HeldBy =
+  | "burst"
+  | "quiet_hours"
+  | "agent_rate"
+  | "auto_rate"
+  | "screen_window"
+  | "screen_later"
+  | "screening"
+  | "parked"
+  | "loop_guard";
+
+export interface Held {
+  stream: string;
+  by: HeldBy;
+  /** When the rule lets go (ms), if time alone does it. */
+  until?: number;
+}
+
 const HOUR = 3_600_000;
 const MINUTE = 60_000;
 
@@ -127,10 +153,28 @@ export function decide(
   now: number,
   policy: WakePolicy,
 ): WakeDecision {
-  const out: WakeDecision = { park: [] };
+  const { held: _, ...decision } = weigh(items, state, now, policy);
+  return decision;
+}
+
+/**
+ * `decide`, and the streams with something unread it held back. What wakes
+ * nobody by its class (`never`), or was read already, is not held.
+ */
+export function weigh(
+  items: readonly InboxItem[],
+  state: WakeState,
+  now: number,
+  policy: WakePolicy,
+): WakeDecision & { held: Held[] } {
+  const out: WakeDecision & { held: Held[] } = { park: [], held: [] };
   const later = (at: number) => {
     if (at > now && (out.nextAt === undefined || at < out.nextAt))
       out.nextAt = at;
+  };
+  const hold = (stream: string, by: HeldBy, until?: number) => {
+    out.held.push({ stream, by, ...(until === undefined ? {} : { until }) });
+    if (until !== undefined) later(until);
   };
   const person: string[] = [];
   const agent: string[] = [];
@@ -142,6 +186,7 @@ export function decide(
   const quietEnd = policy.quietHours(now);
   for (const it of items) {
     const cls = policy.classify(it);
+    if (cls === "parked" && it.unread > 0) hold(it.stream, "parked");
     if (cls === "never" || cls === "parked") continue;
     // It waits, but was read: a wait is not a new reason each time.
     if (
@@ -152,11 +197,15 @@ export function decide(
       continue;
     let memo = state.streams[it.stream];
     if (memo?.parkedAt !== undefined) {
-      if (it.seq <= memo.parkedAt) continue;
+      if (it.seq <= memo.parkedAt) {
+        if (it.unread > 0) hold(it.stream, "loop_guard");
+        continue;
+      }
       memo = undefined;
     }
     if (memo && memo.strikes >= policy.loopStrikes && memo.seen === it.seen) {
       out.park.push({ stream: it.stream, seq: it.seq });
+      if (it.unread > 0) hold(it.stream, "loop_guard");
       continue;
     }
     if (cls === "screen") {
@@ -165,15 +214,20 @@ export function decide(
       const s = state.screening?.[it.stream];
       if (!s) {
         screening.push(it.stream);
-        later(now + policy.screenWindowMs);
+        hold(it.stream, "screen_window", now + policy.screenWindowMs);
         continue;
       }
-      const at = Math.max(s.since + policy.screenWindowMs, s.notBefore ?? 0);
-      if (at > now) later(at);
-      else if (quietEnd !== null) later(quietEnd);
+      const window = s.since + policy.screenWindowMs;
+      const at = Math.max(window, s.notBefore ?? 0);
+      if (at > now)
+        hold(it.stream, at > window ? "screen_later" : "screen_window", at);
+      else if (quietEnd !== null) hold(it.stream, "quiet_hours", quietEnd);
       else if (recent.length >= policy.autoPerHour)
-        later((recent[0] ?? now) + HOUR);
-      else screen.push(it.stream);
+        hold(it.stream, "auto_rate", (recent[0] ?? now) + HOUR);
+      else {
+        hold(it.stream, "screening");
+        screen.push(it.stream);
+      }
       continue;
     }
     if (cls === "person" || cls === "agent") {
@@ -183,19 +237,19 @@ export function decide(
         newest + policy.quietMs,
         oldest + policy.maxWaitMs,
       );
-      if (readyAt > now) later(readyAt);
+      if (readyAt > now) hold(it.stream, "burst", readyAt);
       else if (cls === "person") person.push(it.stream);
-      else if (quietEnd !== null) later(quietEnd);
+      else if (quietEnd !== null) hold(it.stream, "quiet_hours", quietEnd);
       else if (byAgents.length >= policy.agentPerMinute)
-        later((byAgents[0] ?? now) + MINUTE);
+        hold(it.stream, "agent_rate", (byAgents[0] ?? now) + MINUTE);
       else agent.push(it.stream);
     } else {
       if (quietEnd !== null) {
-        later(quietEnd);
+        hold(it.stream, "quiet_hours", quietEnd);
         continue;
       }
       if (recent.length >= policy.autoPerHour) {
-        later((recent[0] ?? now) + HOUR);
+        hold(it.stream, "auto_rate", (recent[0] ?? now) + HOUR);
         continue;
       }
       auto.push(it.stream);

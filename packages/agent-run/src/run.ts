@@ -42,11 +42,12 @@ import {
   type RunStore,
   type TaskEnd,
   type Turn,
+  type TurnReason,
 } from "./store.ts";
 import {
-  decide,
   defaultWakePolicy,
   emptyWakeState,
+  type Held,
   noteScreen,
   noteScreening,
   noteWake,
@@ -54,6 +55,7 @@ import {
   tellScreened,
   type WakePolicy,
   type WakeState,
+  weigh,
 } from "./wake.ts";
 
 /** A stream for the screen: its item and its unread entries (oldest first, at most 50). */
@@ -193,16 +195,39 @@ export function retryTransient(
 }
 
 export type RunEvent =
+  /** A turn is being sent: the session opens, the context is packed. A send that fails ends it (`turn_ended`) without `turn_started`. */
+  | { kind: "turn_starting"; turn: Turn }
+  /** The runtime took it. */
   | { kind: "turn_started"; turn: Turn }
+  /** It is being aborted: by `stop`, or by the watchdog (`stalled` came first). */
+  | { kind: "turn_stopping"; turn: Turn }
+  /** The runtime is done with it; the engine's idle point (a compaction, a new session) and what comes next are being settled. `turn_ended` follows. */
+  | { kind: "turn_ending"; turn: Turn }
   | { kind: "notice"; turn: Turn; streams: string[]; steered: boolean }
   | { kind: "turn_ended"; end: TurnEnd; next: FollowUp | null }
-  | { kind: "stalled"; turn: Turn }
+  /**
+   * The watchdog stops the turn: the runtime was not heard for `quietMs`
+   * since `last`, what was heard then (`turn_started`: nothing since the
+   * turn began). It does not count while the runtime waits for an answer,
+   * so `approval_answered` means nothing came after the answer.
+   */
+  | {
+      kind: "stalled";
+      turn: Turn;
+      quietMs: number;
+      last: "turn_started" | DriverEvent["kind"];
+    }
   | { kind: "parked"; streams: string[] }
+  /** What holds unread entries back changed (`RunActivity.held`): all of it, as it is now. */
+  | { kind: "held"; held: Held[] }
   /** The runtime's background work: `ended` owes the agent a turn about it (any turn that begins after it pays it). */
   | {
       kind: "task";
       state: "started" | "ended";
       taskId: string;
+      /** `started`: what it is, as the runtime says; said again when it says more. */
+      type?: string;
+      title?: string;
       status?: TaskEnd["status"];
       summary?: string;
     }
@@ -221,6 +246,8 @@ export type RunEvent =
     }
   | { kind: "recovered"; turn: Turn; action: "resend" | "dropped" | "gave_up" }
   | { kind: "approval"; turn: Turn | null; requestId: string; type: string }
+  /** The runtime no longer waits for it: answered, withdrawn, or its turn or process ended. */
+  | { kind: "approval_ended"; turn: Turn | null; requestId: string }
   | {
       kind: "background";
       name: string;
@@ -239,6 +266,29 @@ export type RunEvent =
       }[];
     }
   | { kind: "error"; error: string };
+
+/** What a run is doing now: facts, as plain data. Times are epoch milliseconds. */
+export interface RunActivity {
+  /** The turn there is, until its `turn_ended`; `ending`: from `turn_ending` on. Null: none. */
+  turn: (Omit<Turn, "state"> & { state: Turn["state"] | "ending" }) | null;
+  /** A turn due by itself: a resend, a follow-up, or one owed to background work that ended. Entries that come before a resend or a follow-up wait behind it. */
+  next: {
+    /** Absent for an owed turn, which has none until it begins. */
+    id?: string;
+    reason: TurnReason;
+    focus: string[];
+    attempt: number;
+    at: number;
+  } | null;
+  /** Streams with something unread that wake nobody now, and the rule that holds each, as last decided. Empty during a turn: nothing is decided then. */
+  held: Held[];
+  /** The runtime's requests nobody answered yet. */
+  approvals: { requestId: string; type: string; since: number }[];
+  /** The runtime's background work. */
+  tasks: { taskId: string; startedAt: number; type?: string; title?: string }[];
+  /** Idle work (`Run.background`) running now. */
+  background: { name: string; startedAt: number } | null;
+}
 
 export interface RunOptions {
   /** The inbox reader the agent is. */
@@ -339,6 +389,8 @@ export interface Run {
   /** The streams the current turn is about (for the inbox source's `focus`). */
   focus(): readonly string[];
   current(): Turn | null;
+  /** What it is doing now. A listener that hears of a change finds it in here already. Closed: nothing. */
+  activity(): RunActivity;
   /** Run `task` while idle; it is aborted (and given `graceMs`) when a turn is due. */
   background(name: string, task: (signal: AbortSignal) => Promise<void>): void;
   /** Decide again now (the host saw something the inbox did not report). */
@@ -401,6 +453,8 @@ export function createRun(options: RunOptions): Run {
 
   let wake: WakeState = emptyWakeState();
   let turn: Turn | null = null;
+  /** The turn whose end is being settled. */
+  let ending: Turn | null = null;
   let follow: { turn: Turn; at: number } | null = null;
   let pendingEnd: DriverEvent | null = null;
   let stalled = false;
@@ -412,7 +466,16 @@ export function createRun(options: RunOptions): Run {
   let closed = false;
   let pumping = false;
   let again = false;
+  /** Requests that pause the watchdog in this turn. */
   const approvals = new Set<string>();
+  /** Every request the runtime waits on, with a turn or without. */
+  const asked = new Map<string, { type: string; since: number }>();
+  let held: Held[] = [];
+  /** What the watchdog last heard, and when. */
+  let lastHeard: {
+    last: "turn_started" | DriverEvent["kind"];
+    at: number;
+  } = { last: "turn_started", at: 0 };
   const posted = new Set<string>();
   const notices = new Set<string>();
   let atStart: { waiting: Set<string>; done: Map<string, number> } = {
@@ -420,8 +483,12 @@ export function createRun(options: RunOptions): Run {
     done: new Map(),
   };
   const queue: { name: string; task: (s: AbortSignal) => Promise<void> }[] = [];
-  let bg: { name: string; ctrl: AbortController; done: Promise<void> } | null =
-    null;
+  let bg: {
+    name: string;
+    startedAt: number;
+    ctrl: AbortController;
+    done: Promise<void>;
+  } | null = null;
   const timers: Record<
     "wake" | "watchdog" | "notice" | "grace" | "tick",
     Timer | null
@@ -439,6 +506,21 @@ export function createRun(options: RunOptions): Run {
   };
   const report = (e: unknown) =>
     emit({ kind: "error", error: e instanceof Error ? e.message : String(e) });
+  const holding = (now: Held[]) => {
+    if (JSON.stringify(now) === JSON.stringify(held)) return;
+    held = now;
+    emit({ kind: "held", held: held.map((h) => ({ ...h })) });
+  };
+  /** The runtime waits no more for `id` (absent: for anything). */
+  const unasked = (t: Turn | null, id?: string) => {
+    for (const requestId of id === undefined ? [...asked.keys()] : [id])
+      if (asked.delete(requestId))
+        emit({
+          kind: "approval_ended",
+          turn: t ? { ...t } : null,
+          requestId,
+        });
+  };
   const clear = (k: keyof typeof timers) => {
     const t = timers[k];
     if (t) clearTimeout(t);
@@ -504,7 +586,9 @@ export function createRun(options: RunOptions): Run {
       return;
     }
     const items = await inbox.list(reader);
-    const d = decide(items, wake, t, policy);
+    const d = weigh(items, wake, t, policy);
+    // The turn it wakes is why the rest waits.
+    if (!d.wake) holding(d.held);
     if (d.screening?.length) {
       wake = noteScreening(wake, d.screening, t);
       await save();
@@ -687,12 +771,14 @@ export function createRun(options: RunOptions): Run {
   }
 
   async function begin(t: Turn, items: readonly InboxItem[]) {
+    holding([]);
     turn = { ...t, state: "starting" };
     stalled = false;
     pendingEnd = null;
     used = null;
     posted.clear();
     approvals.clear();
+    emit({ kind: "turn_starting", turn: { ...turn } });
     const fresh =
       t.reason === "person" || t.reason === "agent" || t.reason === "auto";
     if (fresh) {
@@ -790,7 +876,7 @@ export function createRun(options: RunOptions): Run {
     }
     await save();
     emit({ kind: "turn_started", turn: { ...turn } });
-    watch();
+    watch("turn_started");
     if (pendingEnd) {
       const e = pendingEnd;
       pendingEnd = null;
@@ -798,7 +884,8 @@ export function createRun(options: RunOptions): Run {
     }
   }
 
-  function watch() {
+  function watch(last: typeof lastHeard.last) {
+    lastHeard = { last, at: now() };
     if (!turn || approvals.size > 0) {
       clear("watchdog");
       return;
@@ -806,7 +893,12 @@ export function createRun(options: RunOptions): Run {
     arm("watchdog", watchdogMs, () => {
       if (!turn) return;
       stalled = true;
-      emit({ kind: "stalled", turn: { ...turn } });
+      emit({
+        kind: "stalled",
+        turn: { ...turn },
+        quietMs: Math.max(0, now() - lastHeard.at),
+        last: lastHeard.last,
+      });
       void halt();
     });
   }
@@ -814,6 +906,7 @@ export function createRun(options: RunOptions): Run {
   /** A turn the runtime began itself, while idle: it is the run's turn like any other. */
   function adopt() {
     if (turn || closed) return;
+    holding([]);
     const t = now();
     turn = {
       id: newId(),
@@ -841,14 +934,17 @@ export function createRun(options: RunOptions): Run {
     }
     void save().catch(report);
     emit({ kind: "turn_started", turn: { ...turn } });
-    watch();
+    watch("turn_started");
   }
 
   /** Abort the turn; replace the session when the abort does not end it in time. */
   async function halt() {
     const t = turn;
     if (!t) return;
-    t.state = "stopping";
+    if (t.state !== "stopping") {
+      t.state = "stopping";
+      emit({ kind: "turn_stopping", turn: { ...t } });
+    }
     try {
       await driver.abort();
     } catch (e) {
@@ -875,6 +971,15 @@ export function createRun(options: RunOptions): Run {
     const t = turn;
     if (!t) return;
     turn = null;
+    ending = t;
+    try {
+      await settle(t, e);
+    } finally {
+      if (ending === t) ending = null;
+    }
+  }
+
+  async function settle(t: Turn, e: DriverEvent) {
     for (const k of ["watchdog", "notice", "grace"] as const) clear(k);
     notices.clear();
     let outcome: TurnOutcome;
@@ -889,6 +994,8 @@ export function createRun(options: RunOptions): Run {
       failure = e.failure;
       reason = e.reason;
     } else return;
+    emit({ kind: "turn_ending", turn: { ...t } });
+    unasked(t);
     const unanswered: string[] = [];
     for (const s of atStart.waiting) {
       if (!t.focus.includes(s) || posted.has(s)) continue;
@@ -941,6 +1048,7 @@ export function createRun(options: RunOptions): Run {
           };
     }
     await save();
+    if (ending === t) ending = null;
     emit({ kind: "turn_ended", end, next });
     pump();
   }
@@ -1028,20 +1136,21 @@ export function createRun(options: RunOptions): Run {
     const next = queue.shift();
     if (!next) return;
     const ctrl = new AbortController();
-    emit({ kind: "background", name: next.name, state: "started" });
     const job = {
       name: next.name,
+      startedAt: now(),
       ctrl,
-      done: next
-        .task(ctrl.signal)
-        .catch(report)
-        .finally(() => {
-          if (bg === job) bg = null;
-          emit({ kind: "background", name: next.name, state: "ended" });
-          pump();
-        }),
+      done: Promise.resolve(),
     };
     bg = job;
+    emit({ kind: "background", name: next.name, state: "started" });
+    job.done = (async () => next.task(ctrl.signal))()
+      .catch(report)
+      .finally(() => {
+        if (bg === job) bg = null;
+        emit({ kind: "background", name: next.name, state: "ended" });
+        pump();
+      });
   }
 
   async function preempt() {
@@ -1067,22 +1176,18 @@ export function createRun(options: RunOptions): Run {
       case "activity":
       case "model":
       case "subagent":
-        if (turn?.state === "active") watch();
+        if (turn?.state === "active") watch(e.kind);
         return;
       case "runtime_turn":
         adopt();
         return;
       case "task_started": {
-        tasks[e.taskId] = {
-          startedAt: tasks[e.taskId]?.startedAt ?? now(),
-          ...(e.type ? { type: e.type } : {}),
-          ...(e.title
-            ? { title: e.title }
-            : tasks[e.taskId]?.title
-              ? { title: tasks[e.taskId]?.title as string }
-              : {}),
-        };
-        emit({ kind: "task", state: "started", taskId: e.taskId });
+        const had = tasks[e.taskId];
+        const type = e.type || had?.type;
+        const title = e.title || had?.title;
+        const what = { ...(type ? { type } : {}), ...(title ? { title } : {}) };
+        tasks[e.taskId] = { startedAt: had?.startedAt ?? now(), ...what };
+        emit({ kind: "task", state: "started", taskId: e.taskId, ...what });
         void save().catch(report);
         return;
       }
@@ -1117,7 +1222,7 @@ export function createRun(options: RunOptions): Run {
         };
         const delta = grew(key, e.tokens);
         const own = e.own ? grew(`${key}\u0000own`, e.own) : undefined;
-        if (turn?.state === "active") watch();
+        if (turn?.state === "active") watch(e.kind);
         if (delta.input === 0 && delta.output === 0) return;
         if (turn) used = used ? addUsage(used, delta) : delta;
         const rest = own ? growth(delta, own) : undefined;
@@ -1134,6 +1239,7 @@ export function createRun(options: RunOptions): Run {
       }
       case "approval":
         approvals.add(e.requestId);
+        asked.set(e.requestId, { type: e.type, since: now() });
         clear("watchdog");
         emit({
           kind: "approval",
@@ -1145,11 +1251,13 @@ export function createRun(options: RunOptions): Run {
         return;
       case "approval_answered":
         approvals.delete(e.requestId);
-        watch();
+        unasked(turn, e.requestId);
+        watch(e.kind);
         return;
       case "turn_ended":
       case "exited":
         if (!turn) {
+          unasked(null);
           if (e.kind === "exited") void driver.close().catch(report);
           return;
         }
@@ -1250,6 +1358,41 @@ export function createRun(options: RunOptions): Run {
 
     focus: () => turn?.focus ?? [],
     current: () => (turn ? { ...turn } : null),
+
+    activity() {
+      if (closed)
+        return {
+          turn: null,
+          next: null,
+          held: [],
+          approvals: [],
+          tasks: [],
+          background: null,
+        };
+      return structuredClone({
+        turn: turn ?? (ending && { ...ending, state: "ending" as const }),
+        next: follow
+          ? {
+              id: follow.turn.id,
+              reason: follow.turn.reason,
+              focus: follow.turn.focus,
+              attempt: follow.turn.attempt,
+              at: follow.at,
+            }
+          : owed && !turn && !ending
+            ? {
+                reason: "runtime" as const,
+                focus: [],
+                attempt: 1,
+                at: owed.since + policy.quietMs,
+              }
+            : null,
+        held,
+        approvals: [...asked].map(([requestId, a]) => ({ requestId, ...a })),
+        tasks: Object.entries(tasks).map(([taskId, t]) => ({ taskId, ...t })),
+        background: bg ? { name: bg.name, startedAt: bg.startedAt } : null,
+      });
+    },
 
     background(name, task) {
       queue.push({ name, task });

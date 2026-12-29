@@ -621,6 +621,24 @@ describe("engine: observe", () => {
     });
   });
 
+  test("onRecord hears the runtime's events alone, with no observer; one that throws changes nothing", async () => {
+    const heard: unknown[] = [];
+    const s = setup(undefined, {
+      onRecord: (e, of) => {
+        heard.push([of.session, e.kind]);
+        throw new Error("listener down");
+      },
+    });
+    await s.engine.send("c", { id: "m1", text: "hi" });
+    const session = (await s.engine.session("c")) as string;
+    const at = "2026-12-25T10:00:00.000Z";
+    const sink = s.host.sink(session);
+    sink.record({ kind: "tool_started", at, callId: "1", tool: "Read" });
+    expect(heard).toEqual([[session, "tool_started"]]);
+    await settle();
+    expect(Object.keys((await s.engine.trace("c"))?.open ?? {})).toEqual(["1"]);
+  });
+
   test("runtime events are told as recorded; a throwing observer changes nothing", async () => {
     const events: import("../src/engine.ts").ContextEvent[] = [];
     const { engine, host } = setup(undefined, {
