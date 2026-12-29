@@ -224,6 +224,8 @@ export interface ApprovalRouting {
     resumed(id: string): Record<string, unknown>;
     /** Data for the entry in the requester's own stream that stops its work there (a crew's task), on "deny and stop". Kept with the ask, so it holds across restarts. */
     stopped?(id: string): Record<string, unknown>;
+    /** The key of that entry (unique in the stream), read when it is asked: what else ends the same work there has it too, so it ends once (a crew's `taskEndKey`). */
+    stopKey?(): Promise<string>;
   };
   /**
    * Stop the requester's work, on "deny and stop" (`by`: who answered). The

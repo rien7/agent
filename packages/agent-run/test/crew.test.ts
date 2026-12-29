@@ -1,7 +1,12 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   createInbox,
   createMemoryStore,
+  createSqliteStore,
   type Inbox,
   type InboxTool,
   inboxSource,
@@ -15,7 +20,9 @@ import {
   createCrew,
   startWorkerRun,
   taskClassify,
+  taskEndKey,
   taskResumed,
+  taskStopped,
   taskWaiting,
 } from "../src/crew.ts";
 import {
@@ -38,6 +45,42 @@ const until = async (
   }
 };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/**
+ * An inbox where what `data.task` says of a task waits to be written, for the
+ * kinds held: by then its writer has decided on it.
+ */
+function gated(inbox: Inbox) {
+  const held = new Set<string>();
+  const waiting = new Map<string, () => void>();
+  return {
+    inbox: {
+      ...inbox,
+      append: async (...a: Parameters<Inbox["append"]>) => {
+        const kind = a[1].body.data?.task as string;
+        if (held.delete(kind))
+          await new Promise<void>((go) => waiting.set(kind, go));
+        return inbox.append(...a);
+      },
+    } satisfies Inbox,
+    /** Hold the next entry of each kind. */
+    hold: (...kinds: string[]) => {
+      for (const k of kinds) held.add(k);
+    },
+    /** Let one be written, once it is about to be. */
+    async release(kind: string) {
+      await until(() => waiting.has(kind), `${kind} decided`);
+      waiting.get(kind)?.();
+      waiting.delete(kind);
+    },
+    ready: (kind: string) => until(() => waiting.has(kind), `${kind} decided`),
+  };
+}
+const ENDS = ["done", "failed", "cancelled"];
+/** The entries that end a task. */
+const endsOf = async (inbox: Inbox, task: string) =>
+  (await inbox.history(task, { limit: 200 }))
+    .map((e) => e.data?.task as string)
+    .filter((k) => ENDS.includes(k));
 
 const CHAT: Stream = {
   id: "chat",
@@ -775,6 +818,250 @@ describe("what people said goes with the work as written", () => {
         quote: { stream: "other", seqs: [1] },
       }),
     ).rejects.toThrow("not in other");
+    await r.crew.close();
+  });
+});
+
+describe("a round of a task ends once", () => {
+  /** A crew with one task, its worker in its first turn. */
+  async function one(inbox = createInbox({ store: createMemoryStore() })) {
+    const g = gated(inbox);
+    const r = rig({ inbox: g.inbox });
+    await r.crew.start();
+    const t = await r.crew.create({ title: "x", brief: "do x" });
+    const w = r.workers.get(t.id) as Worker;
+    await until(() => w.sends.length === 1, "turn 1");
+    const status = async () => (await r.crew.get(t.id))?.status;
+    const kinds = async () => (await r.crew.timeline(t.id)).map((i) => i.kind);
+    return { ...r, g, t, w, status, kinds };
+  }
+
+  for (const first of ["cancelled", "done"] as const)
+    test(`task_stop and done at once, ${first} written first`, async () => {
+      const r = await one();
+      r.g.hold("done", "cancelled");
+      const done = r.workerCall(r.w, { status: "done", text: "did x" });
+      const stop = r.leadCall(r.tools.stop, { task: r.t.ref, reason: "moot" });
+      // Both have looked at the same task: running.
+      await r.g.ready("done");
+      await r.g.ready("cancelled");
+      await r.g.release(first);
+      await (first === "done" ? done : stop);
+      await r.g.release(first === "done" ? "cancelled" : "done");
+      const [told, stopped] = await Promise.all([done, stop]);
+
+      expect(await endsOf(r.inbox, r.t.id)).toEqual([first]);
+      expect(await r.status()).toBe(first);
+      expect(stopped.result).toMatchObject({ ok: true });
+      if (first === "cancelled") {
+        expect(told.result).toMatchObject({
+          ok: false,
+          error: { code: "conflict" },
+        });
+        expect(told.text).toContain("was stopped");
+        expect(stopped.text).toBe("Stopped.");
+        expect(r.w.closed).toBe(true);
+      } else {
+        expect(told.result).toMatchObject({ ok: true });
+        expect(stopped.text).toContain("is done");
+        // Its worker goes as it does after any report.
+        r.w.driver.emit({ kind: "turn_ended", outcome: "completed" });
+        await until(() => r.w.closed, "released");
+      }
+      await r.crew.close();
+    });
+
+  for (const first of ["cancelled", "failed"] as const)
+    test(`a stop and the crew's own failure at once, ${first} written first`, async () => {
+      const r = await one();
+      r.w.driver.emit({ kind: "turn_ended", outcome: "completed" });
+      await until(() => r.w.sends.length === 2, "reminded");
+      r.g.hold("failed", "cancelled");
+      const stop = r.crew.stop(r.t.id, "moot", { by: "p" });
+      await r.g.ready("cancelled");
+      r.w.driver.emit({ kind: "turn_ended", outcome: "completed" });
+      await r.g.ready("failed");
+      await r.g.release(first);
+      await until(
+        async () => (await endsOf(r.inbox, r.t.id)).length === 1,
+        "the first",
+      );
+      await r.g.release(first === "failed" ? "cancelled" : "failed");
+      expect(await stop).toBe(first === "cancelled");
+      await until(() => r.w.closed, "released");
+      expect(await endsOf(r.inbox, r.t.id)).toEqual([first]);
+      expect(await r.status()).toBe(first);
+      await r.crew.close();
+    });
+
+  test("reopened, it can end again; a stop meant for the round before does not end it", async () => {
+    const r = await one();
+    r.g.hold("cancelled");
+    const stale = r.crew.stop(r.t.id, "moot", { by: "p" });
+    await r.g.ready("cancelled");
+    await r.workerCall(r.w, { status: "done", text: "did x" });
+    r.w.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => r.w.closed, "released");
+    await r.inbox.done("lead", r.t.id);
+    await r.crew.send(r.t.id, "do y");
+    const again = r.workers.get(r.t.id) as Worker;
+    await until(() => again.sends.length === 1, "reopened");
+    await r.g.release("cancelled");
+    expect(await stale).toBe(false);
+    expect(await r.status()).toBe("running");
+    expect(again.closed).toBe(false);
+
+    // The same words end it that ended the round before.
+    const done = await r.workerCall(again, { status: "done", text: "did x" });
+    expect(done.result).toMatchObject({ ok: true });
+    again.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => again.closed, "released again");
+    await r.inbox.done("lead", r.t.id);
+    await r.crew.send(r.t.id, "do z");
+    expect(await r.crew.stop(r.t.id, "moot", { by: "p" })).toBe(true);
+    expect(await r.crew.stop(r.t.id, "moot", { by: "p" })).toBe(false);
+    expect(await r.kinds()).toEqual([
+      "brief",
+      "done",
+      "reopened",
+      "done",
+      "reopened",
+      "stopped",
+    ]);
+    await r.crew.close();
+  });
+
+  test("reopened twice at once, it is one round", async () => {
+    const r = await one();
+    await r.crew.stop(r.t.id);
+    const both = await Promise.all([
+      r.crew.send(r.t.id, "do y"),
+      r.crew.send(r.t.id, "do z"),
+    ]);
+    const seqs = both.map((x) => (x.status === "held" ? 0 : x.entry.seq));
+    expect((await r.kinds()).slice(-2)).toEqual(["reopened", "reopened"]);
+    expect(await taskEndKey(r.inbox, r.t.id)).toBe(`end:${Math.min(...seqs)}`);
+    await r.crew.close();
+  });
+
+  test("progress on its way when the task was stopped does not undo the stop", async () => {
+    const r = await one();
+    r.g.hold("progress");
+    const late = r.workerCall(r.w, { status: "progress", text: "halfway" });
+    await r.g.ready("progress");
+    expect(await r.crew.stop(r.t.id, "moot", { by: "p" })).toBe(true);
+    await r.g.release("progress");
+    await late;
+    expect(await r.kinds()).toEqual(["brief", "stopped", "progress"]);
+    expect(await r.crew.get(r.t.id)).toMatchObject({
+      status: "cancelled",
+      last: "stopped by p: moot",
+    });
+    expect(await r.crew.list()).toEqual([]);
+    await r.crew.close();
+  });
+
+  test("stopped while its worker is about to start: it does not stay", async () => {
+    const inbox = createInbox({ store: createMemoryStore() });
+    let looks = 0;
+    let queued = "";
+    let go = () => {};
+    const gate = new Promise<void>((x) => {
+      go = x;
+    });
+    const r = rig({
+      max: 1,
+      inbox: {
+        ...inbox,
+        stream: async (id) => {
+          // Its launch has seen it open, and does not listen to it yet.
+          if (id === queued && ++looks === 2) await gate;
+          return inbox.stream(id);
+        },
+      },
+    });
+    await r.crew.start();
+    const a = await r.crew.create({ title: "a", brief: "do a" });
+    const b = await r.crew.create({ title: "b", brief: "do b" });
+    queued = b.id;
+    const next = r.crew.stop(a.id);
+    await until(() => looks === 2, "b about to start");
+    expect(await r.crew.stop(b.id, "moot")).toBe(true);
+    go();
+    await next;
+    expect(r.workers.get(b.id)?.closed).toBe(true);
+    expect(await endsOf(inbox, b.id)).toEqual(["cancelled"]);
+    await r.crew.close();
+  });
+
+  test("it holds across a restart", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "crew-end-"));
+    const open = () => {
+      const db = new Database(join(dir, "inbox.db"));
+      return { db, inbox: createInbox({ store: createSqliteStore({ db }) }) };
+    };
+    try {
+      const before = open();
+      const r = await one(before.inbox);
+      // Someone decides to stop it; the process goes before that is written.
+      const key = await taskEndKey(r.inbox, r.t.id);
+      await r.workerCall(r.w, { status: "done", text: "did x" });
+      await r.crew.close();
+      before.db.close();
+
+      const after = open();
+      const second = rig({ inbox: after.inbox });
+      await second.crew.start();
+      const stop = () =>
+        after.inbox.append(
+          r.t.id,
+          {
+            author: CREW.id,
+            kind: "event",
+            body: { text: "stopped", data: taskStopped("p") },
+            key,
+          },
+          { basis: null },
+        );
+      await expect(stop()).rejects.toMatchObject({
+        code: "conflict",
+        entry: { body: { data: { task: "done" } } },
+      });
+      expect(await second.crew.stop(r.t.id)).toBe(false);
+      expect(await endsOf(after.inbox, r.t.id)).toEqual(["done"]);
+
+      await after.inbox.done("lead", r.t.id);
+      await second.crew.send(r.t.id, "do y");
+      await expect(stop()).rejects.toMatchObject({ code: "conflict" });
+      expect((await second.crew.get(r.t.id))?.status).toBe("running");
+      expect(await second.crew.stop(r.t.id)).toBe(true);
+      await second.crew.close();
+      after.db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a record from before, its ends without a key, reads as it did and can go on", async () => {
+    const r = await one();
+    const old = (task: string, author = r.t.worker) =>
+      r.inbox.append(
+        r.t.id,
+        { author, kind: "event", body: { text: task, data: { task } } },
+        { basis: null },
+      );
+    await old("done");
+    expect(await r.status()).toBe("done");
+    await old("progress");
+    expect(await r.status()).toBe("running");
+    await old("done");
+    await old("cancelled", "lead");
+    expect(await r.status()).toBe("cancelled");
+    expect(await r.crew.stop(r.t.id)).toBe(false);
+    await r.inbox.done("lead", r.t.id);
+    await r.crew.send(r.t.id, "do y");
+    expect(await r.status()).toBe("running");
+    expect(await r.crew.stop(r.t.id)).toBe(true);
     await r.crew.close();
   });
 });

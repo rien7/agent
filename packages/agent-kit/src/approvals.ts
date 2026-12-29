@@ -25,7 +25,9 @@
  *   asked once.
  * - "Deny and stop" refuses and stops the requester's work: asked elsewhere
  *   with a stop mark (a crew's task), an entry in its own stream (the record,
- *   so it holds across restarts); else its `stop` (its running turn).
+ *   so it holds across restarts); else its `stop` (its running turn). Work
+ *   that ended before that entry was written is not stopped: it is told of
+ *   the refusal, as of any.
  * - Runtime requests wait in the runtime: the decision goes to it as it
  *   arrives; one it no longer waits on is closed (an edit of the ask).
  *
@@ -327,17 +329,25 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     stop: ((by: string) => Promise<void>) | undefined,
   ) {
     if (ask.home?.stopped)
-      await postAs(
-        inbox,
-        ask.home.stream,
-        member,
-        {
-          text: text.stopped(ask.title),
-          data: { ...ask.home.stopped, by: d.by },
-        },
-        undefined,
-        { kind: "event" },
-      );
+      try {
+        await postAs(
+          inbox,
+          ask.home.stream,
+          member,
+          {
+            text: text.stopped(ask.title),
+            data: { ...ask.home.stopped, by: d.by },
+          },
+          ask.home.stopKey,
+          { kind: "event" },
+        );
+      } catch (e) {
+        if (!(e instanceof InboxError && e.code === "conflict")) throw e;
+        // The work it was asked for ended first: a refusal like any other.
+        if (ask.kind === "tool")
+          await tellHome(ask, text.answered(ask.tool ?? "", "deny"), true);
+        else await tellHome(ask, text.replied(labelOf(ask, d)), false);
+      }
     else {
       if (ask.home) await tellHome(ask, text.stopped(ask.title), false);
       await stop?.(d.by);
@@ -360,6 +370,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
       return null;
     const home = r.turn?.stream;
     const away = home !== undefined && home !== stream ? home : undefined;
+    const stopKey = away && (await r.waitMarks?.stopKey?.());
     const data: AskData = {
       ...ask,
       id,
@@ -373,6 +384,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
               ...(r.waitMarks?.stopped
                 ? { stopped: r.waitMarks.stopped(id) }
                 : {}),
+              ...(stopKey ? { stopKey } : {}),
             },
           }
         : {}),

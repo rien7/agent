@@ -27,6 +27,8 @@ export interface ViewEntry {
   replyTo?: number;
   /** `edit` / `retract` outside the span: the seq they change. */
   target?: number;
+  /** The writer's idempotency key (unique per stream). */
+  key?: string;
   edited?: true;
   retracted?: true;
   /** What it said is no longer kept (`Inbox.wipe`): the text is empty for that reason. */
@@ -52,6 +54,7 @@ export function view(e: Entry): ViewEntry {
   if (e.mentions?.length) v.mentions = e.mentions;
   if (e.replyTo !== undefined) v.replyTo = e.replyTo;
   if (e.target !== undefined) v.target = e.target;
+  if (e.key !== undefined) v.key = e.key;
   if (e.wiped) v.wiped = true;
   return v;
 }

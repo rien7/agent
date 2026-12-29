@@ -1108,3 +1108,30 @@ describe("text cannot pass for the format", () => {
     );
   });
 });
+
+test("a key taken by other content: the conflict has the entry, and a read one shows its key", async () => {
+  const inbox = createInbox({ store: createMemoryStore() });
+  await inbox.saveStream({
+    id: "s",
+    kind: "job",
+    members: [
+      { id: "a", kind: "agent" },
+      { id: "b", kind: "agent" },
+    ],
+    bindings: [],
+  });
+  const say = (author: string, text: string) =>
+    inbox.append(
+      "s",
+      { author, kind: "event", body: { text }, key: "k" },
+      { basis: null },
+    );
+  await say("a", "first");
+  await expect(say("b", "second")).rejects.toMatchObject({
+    code: "conflict",
+    entry: { seq: 1, author: { id: "a" }, body: { text: "first" } },
+  });
+  expect(await inbox.history("s", { limit: 10 })).toMatchObject([
+    { text: "first", key: "k" },
+  ]);
+});

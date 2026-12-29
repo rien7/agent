@@ -45,7 +45,7 @@ The inbox is the list derived from positions. The outbox is the pending deliveri
    - This is the same mechanism as a memory write's `base`.
 7. **Idempotent both ways.**
    - Inbound, `(bridge, chat, externalId)` is taken once.
-   - Outbound, an append's `key` is unique per stream: the same content returns the entry, other content is `conflict`.
+   - Outbound, an append's `key` is unique per stream: the same content returns the entry, other content is `conflict` (`InboxError.entry`: the entry that has the key). So a key also settles which of two writers was first, for events too, which `basis` does not hold. A read entry shows its `key`.
    - Entries carry ids, and the tools tell the model that an id already handled needs nothing more.
 8. **Sync is one table in two directions.**
    - Inbound: a bridge calls `ingest` (through its port, below). The author a bridge reports is its platform's identity; `createInbox({ identify })` says which member that is, before anything else is done with it (`null`, or no hook: the identity itself is the member). An unbound chat goes to `route`, which may create its stream. The author becomes a member. The entry keeps the bridge it came through (`via`, a column of its own: an entry's `ExternalRef`s do not tell the chat it came from from those it was sent to), and the reader sees it with the author (`Ann via telegram`). Replies and edits are resolved through `ExternalRef`.

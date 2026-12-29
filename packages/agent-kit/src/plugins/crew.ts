@@ -27,6 +27,7 @@ import {
   TASK_KIND,
   type Task,
   taskClassify,
+  taskEndKey,
   taskResumed,
   taskStopped,
   taskWaiting,
@@ -235,6 +236,7 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
                       waiting: taskWaiting,
                       resumed: taskResumed,
                       stopped: () => taskStopped(),
+                      stopKey: () => taskEndKey(ctx.inbox, task.id),
                     },
                   }))
                 : undefined;
@@ -324,10 +326,8 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
       const cancelling =
         (task: string): CancelWork =>
         async ({ by, reason }) => {
-          const t = await c.get(task);
-          if (!t || isOver(t)) return false;
-          await c.stop(task, reason, by === undefined ? {} : { by });
-          return true;
+          if (!(await c.get(task))) return false;
+          return c.stop(task, reason, by === undefined ? {} : { by });
         };
       const told = new Set<string>();
       const tell = (t: Task) => {
