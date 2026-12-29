@@ -4,8 +4,9 @@
  * system member, so it wakes the agent like any entry. Nothing waits on a
  * call; nothing is a second way in.
  *
- * A job is aborted when the agent closes or past `jobTimeoutMs`; either
- * way its outcome is written. The work does not survive a restart, but the
+ * A job is aborted when the agent closes, past `jobTimeoutMs`, or when
+ * someone cancels it (`Agent.cancel`); each way its outcome is written: for
+ * a cancel at once, with who did it. The work does not survive a restart, but the
  * job's record does (in the plugin's kv): the next start writes that it was
  * interrupted, so the agent is not left waiting.
  */
@@ -24,7 +25,7 @@ import {
 } from "@rien7/agent-tools";
 import { kitDefaults } from "./defaults.ts";
 import { postAs } from "./post.ts";
-import type { PluginContext, ToolSet, TurnScope } from "./types.ts";
+import type { CancelWork, PluginContext, ToolSet, TurnScope } from "./types.ts";
 
 export interface AsyncToolSpec<Sh extends Shape> {
   name: string;
@@ -42,6 +43,18 @@ export interface AsyncToolSpec<Sh extends Shape> {
   /** Who writes results. Default: kitDefaults.asyncTool.author. */
   author?: Member;
   id?: () => string;
+}
+
+/** A job in this process. */
+interface Job {
+  id: string;
+  turn: TurnScope;
+  /** Aborted by a cancel. */
+  ctrl: AbortController;
+  /** Aborts for any reason. */
+  signal: AbortSignal;
+  /** Its outcome, once there is one: the first stands. */
+  outcome?: { result: ToolResult; cancelled?: true; by?: string };
 }
 
 let n = 0;
@@ -78,7 +91,7 @@ export function asyncTool<Sh extends Shape>(
   });
 
   /** Write a job's outcome; a second outcome for the same job is dropped. */
-  const report = (id: string, stream: string, result: ToolResult) =>
+  const write = (id: string, stream: string, result: ToolResult, by?: string) =>
     postAs(
       ctx.inbox,
       stream,
@@ -90,18 +103,23 @@ export function asyncTool<Sh extends Shape>(
           tool: spec.name,
           ok: result.ok,
           ...(result.ok ? {} : { error: result.error.code }),
+          ...(by === undefined ? {} : { by }),
         },
       },
       `job:${id}`,
-    ).catch(() => undefined);
+    );
+  const report = (...a: Parameters<typeof write>) =>
+    write(...a).catch(() => undefined);
 
-  async function work(id: string, input: InferShape<Sh>, turn: TurnScope) {
-    const stream = turn.stream as string;
+  async function work(job: Job, input: InferShape<Sh>) {
+    const { id, turn } = job;
     const timeout = AbortSignal.timeout(limit);
-    const signal = AbortSignal.any([ctx.signal, timeout]);
-    let result: ToolResult;
+    job.signal = AbortSignal.any([job.signal, timeout]);
+    let result: ToolResult | undefined;
     try {
-      result = await spec.run(input, { id, turn, signal });
+      // Cancelled before it began: it never does.
+      if (!job.outcome)
+        result = await spec.run(input, { id, turn, signal: job.signal });
     } catch (e) {
       result = fail("internal", e instanceof Error ? e.message : String(e));
     }
@@ -109,13 +127,41 @@ export function asyncTool<Sh extends Shape>(
       result = fail("timeout", `the job took longer than ${limit} ms`);
     else if (ctx.signal.aborted)
       result = fail("cancelled", "the job was stopped when the agent closed");
-    await report(id, stream, result);
+    job.outcome ??= { result: result as ToolResult };
+    // One that was cancelled is written already, unless that failed.
+    await report(id, turn.stream as string, job.outcome.result, job.outcome.by);
     ctx.work(id, null);
     await update((r) => {
       delete r[id];
       return r;
     }).catch(() => undefined);
   }
+
+  /** What is written is what the host is told: once cancelled, whatever the job still returns is dropped. */
+  const cancelling =
+    (job: Job): CancelWork =>
+    async ({ by, reason }) => {
+      // Cancelled, and not written then: written now, as it was.
+      if (!job.outcome?.cancelled) {
+        if (job.outcome || job.signal.aborted) return false;
+        job.outcome = {
+          result: fail(
+            "cancelled",
+            `the job was cancelled${by === undefined ? "" : ` by ${by}`}${reason ? `: ${reason}` : ""}`,
+          ),
+          cancelled: true,
+          ...(by === undefined ? {} : { by }),
+        };
+        job.ctrl.abort();
+      }
+      await write(
+        job.id,
+        job.turn.stream as string,
+        job.outcome.result,
+        job.outcome.by,
+      );
+      return true;
+    };
 
   const tool = defineTool<Sh, TurnScope>({
     name: spec.name,
@@ -129,18 +175,28 @@ export function asyncTool<Sh extends Shape>(
         return fail("unavailable", "this turn has no stream for the result");
       const id = newId();
       const stream = c.scope.stream;
-      const turn = { ...c.scope };
-      ctx.work(id, {
-        tool: spec.name,
-        ...(spec.title ? { title: spec.title } : {}),
-        stream,
-      });
+      const ctrl = new AbortController();
+      const job: Job = {
+        id,
+        turn: { ...c.scope },
+        ctrl,
+        signal: AbortSignal.any([ctx.signal, ctrl.signal]),
+      };
+      ctx.work(
+        id,
+        {
+          tool: spec.name,
+          ...(spec.title ? { title: spec.title } : {}),
+          stream,
+        },
+        cancelling(job),
+      );
       void update((r) => ({
         ...r,
         [id]: { stream, at: new Date().toISOString() },
       }))
         .catch(() => undefined)
-        .then(() => work(id, input, turn));
+        .then(() => work(job, input));
       return ok(
         { job: id, status: "started" },
         `started ${id}; its result will arrive in this stream as a message from ${author.name ?? author.id}`,

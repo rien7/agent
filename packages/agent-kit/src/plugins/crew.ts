@@ -39,6 +39,7 @@ import type {
   AgentPlugin,
   Approve,
   AttachMeta,
+  CancelWork,
   Capabilities,
   RuntimeAdapter,
   TurnScope,
@@ -313,24 +314,38 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
         },
       });
       made = c;
+      const isOver = (t: Task) =>
+        t.status === "done" ||
+        t.status === "failed" ||
+        t.status === "cancelled";
+      /** The crew's own stop, unless the record says the task is over. */
+      const cancelling =
+        (task: string): CancelWork =>
+        async ({ by, reason }) => {
+          const t = await c.get(task);
+          if (!t || isOver(t)) return false;
+          await c.stop(task, reason, by === undefined ? {} : { by });
+          return true;
+        };
       const told = new Set<string>();
       const tell = (t: Task) => {
-        const over =
-          t.status === "done" ||
-          t.status === "failed" ||
-          t.status === "cancelled";
+        const over = isOver(t);
         // Said again as its worker is released: it was over then.
         if (over && !told.delete(t.id)) return;
         if (!over) told.add(t.id);
         // Without a time of its own it keeps the one it was first told at.
         const startedAt = Date.parse(t.startedAt);
-        ctx.work(t.id, {
-          title: t.title,
-          status: t.status,
-          stream: t.id,
-          agent: t.worker,
-          ...(Number.isNaN(startedAt) ? {} : { startedAt }),
-        });
+        ctx.work(
+          t.id,
+          {
+            title: t.title,
+            status: t.status,
+            stream: t.id,
+            agent: t.worker,
+            ...(Number.isNaN(startedAt) ? {} : { startedAt }),
+          },
+          over ? undefined : cancelling(t.id),
+        );
         if (over) ctx.work(t.id, null);
       };
       c.on((e) => {

@@ -6,14 +6,23 @@
  *
  * The two agree: a listener that hears of a change finds it in the snapshot
  * already. A host keeps no state of its own; it asks again on each event.
+ *
+ * What is listed as `cancellable`, the host can cancel (`Agent.cancel`).
  */
 
 import type { TraceEvent } from "@rien7/agent-context/core";
-import type { RunActivity, RunEvent } from "@rien7/agent-run";
+import type {
+  Cancellable,
+  CancelOptions,
+  CancelOutcome,
+  RunActivity,
+  RunEvent,
+  RunWork,
+} from "@rien7/agent-run";
 import type { AskAnswer, ErrorCode, ToolEvent } from "@rien7/agent-tools";
 import type { Agent } from "./agent.ts";
 import { hostsName } from "./telemetry.ts";
-import type { WorkFacts } from "./types.ts";
+import type { CancelWork, WorkFacts } from "./types.ts";
 
 /** A tool call in flight. Times are epoch milliseconds. */
 export interface ToolCall {
@@ -35,12 +44,23 @@ export interface ToolCall {
 }
 
 /** Work of a plugin's that goes on beside turns (`PluginContext.work`): an async tool's job, a crew's task. */
-export interface Work extends WorkFacts {
+export interface Work extends WorkFacts, Cancellable {
   /** The plugin's id for it. */
   id: string;
   /** The plugin. */
   plugin: string;
   startedAt: number;
+}
+
+/** A plugin's work to cancel: as it is listed, or only what names it. */
+export type PluginWork = Pick<Work, "plugin" | "id">;
+
+/** What `Agent.cancel` takes: an item of `work`, `background` or `tasks` as it is listed, or only what names it. */
+export type AnyWork = PluginWork | RunWork;
+
+export interface AgentCancelOptions extends CancelOptions {
+  /** Whose work it is, when it is listed under one of `workers`: that agent's id. */
+  agent?: string;
 }
 
 /** What an agent does outside its run. */
@@ -96,16 +116,41 @@ export interface PartsWatch {
   recorded(e: TraceEvent): void;
   /** The turn ended: the runtime's calls with it. */
   turnEnded(): void;
-  work(plugin: string, id: string, facts: WorkFacts | null): void;
+  work(
+    plugin: string,
+    id: string,
+    facts: WorkFacts | null,
+    cancel?: CancelWork,
+  ): void;
+  /** Cancel a plugin's work. */
+  cancel(work: PluginWork, options?: CancelOptions): Promise<CancelOutcome>;
+  /** Cancel work of an agent it spawned, or one that agent spawned. */
+  cancelIn(
+    agent: string,
+    work: AnyWork,
+    options?: CancelOptions,
+  ): Promise<CancelOutcome>;
   /** An agent was spawned; what is returned is it, and its closing is noticed. */
   spawned(agent: Agent): Agent;
   close(): void;
 }
 
+const workKey = (plugin: string, id: string) => JSON.stringify([plugin, id]);
+
+/** Work the kit lists, and what it needs to cancel it. */
+interface Listed {
+  work: Work;
+  facts: WorkFacts;
+  cancel?: CancelWork | undefined;
+  stopping?: boolean;
+}
+
 export function watchParts(now: () => number): PartsWatch {
   const listeners = new Set<(e: PartsEvent) => void>();
   const calls = new Map<string, ToolCall>();
-  const works = new Map<string, Work>();
+  const works = new Map<string, Listed>();
+  /** Work that ended lately, so a cancel that comes late is told so. */
+  const over = new Set<string>();
   /** Each with how to stop listening to it. */
   const workers = new Map<Agent, () => void>();
 
@@ -126,6 +171,34 @@ export function watchParts(now: () => number): PartsWatch {
         c.origin === "runtime" && !taken.has(c.id) && hostsName(c.tool, tool),
     );
     return could.length === 1 ? could[0]?.id : undefined;
+  }
+
+  /** Say an item as it is now, if that is news. */
+  function tellWork(
+    plugin: string,
+    id: string,
+    item: Omit<Listed, "work"> & { work?: Work },
+  ) {
+    const key = workKey(plugin, id);
+    const had = item.work;
+    const work: Work = {
+      ...item.facts,
+      id,
+      plugin,
+      startedAt: item.facts.startedAt ?? had?.startedAt ?? now(),
+      ...(item.stopping
+        ? { stopping: true as const }
+        : item.cancel
+          ? { cancellable: true as const }
+          : {}),
+    };
+    if (had && JSON.stringify(had) === JSON.stringify(work)) return;
+    works.set(key, Object.assign(item, { work }));
+    emit({
+      kind: "work",
+      state: had ? "changed" : "started",
+      work: { ...work },
+    });
   }
 
   function begin(call: ToolCall) {
@@ -160,7 +233,7 @@ export function watchParts(now: () => number): PartsWatch {
   return {
     activity: () => ({
       calls: [...calls.values()].map((c) => ({ ...c })),
-      work: [...works.values()].map((w) => ({ ...w })),
+      work: [...works.values()].map((w) => ({ ...w.work })),
       workers: [...workers.keys()].map((w) => w.activity()),
     }),
 
@@ -224,28 +297,51 @@ export function watchParts(now: () => number): PartsWatch {
 
     turnEnded: () => endRuntime(now()),
 
-    work(plugin, id, facts) {
-      const key = JSON.stringify([plugin, id]);
+    work(plugin, id, facts, cancel) {
+      const key = workKey(plugin, id);
       const had = works.get(key);
       if (facts === null) {
         if (!had) return;
         works.delete(key);
-        emit({ kind: "work", state: "ended", work: { ...had } });
+        over.delete(key);
+        over.add(key);
+        if (over.size > 256) over.delete(over.values().next().value as string);
+        emit({ kind: "work", state: "ended", work: { ...had.work } });
         return;
       }
-      const work: Work = {
-        ...facts,
-        id,
-        plugin,
-        startedAt: facts.startedAt ?? had?.startedAt ?? now(),
-      };
-      if (had && JSON.stringify(had) === JSON.stringify(work)) return;
-      works.set(key, work);
-      emit({
-        kind: "work",
-        state: had ? "changed" : "started",
-        work: { ...work },
-      });
+      tellWork(plugin, id, Object.assign(had ?? {}, { facts, cancel }));
+    },
+
+    async cancel({ plugin, id }, { by, reason } = {}) {
+      const key = workKey(plugin, id);
+      const item = works.get(key);
+      if (!item) return over.has(key) ? "already_over" : "not_found";
+      if (item.stopping) return "already_over";
+      if (!item.cancel) return "not_cancellable";
+      const cancel = item.cancel;
+      // From here on it is this one's: a second cancel finds it stopping.
+      item.stopping = true;
+      tellWork(plugin, id, item);
+      try {
+        const did = await cancel({
+          ...(by === undefined ? {} : { by }),
+          ...(reason === undefined ? {} : { reason }),
+        });
+        return did ? "cancelled" : "already_over";
+      } catch (e) {
+        item.stopping = false;
+        if (works.get(key) === item) tellWork(plugin, id, item);
+        throw e;
+      }
+    },
+
+    async cancelIn(agent, work, options) {
+      for (const w of [...workers.keys()]) {
+        if (w.id === agent) return w.cancel(work, options);
+        const deeper = await w.cancel(work, { ...options, agent });
+        if (deeper !== "not_found") return deeper;
+      }
+      return "not_found";
     },
 
     spawned(agent) {
@@ -270,6 +366,7 @@ export function watchParts(now: () => number): PartsWatch {
     close() {
       calls.clear();
       works.clear();
+      over.clear();
       for (const off of workers.values()) off();
       workers.clear();
       listeners.clear();

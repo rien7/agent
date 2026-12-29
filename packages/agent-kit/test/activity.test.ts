@@ -386,6 +386,7 @@ describe("activity: work beside turns", () => {
         title: "Render",
         stream: "chat",
         startedAt: expect.any(Number),
+        cancellable: true,
       },
     ]);
     g.open();

@@ -805,7 +805,12 @@ export function watchAgent(
           } else if (background) {
             t.end(background, {
               status: e.state === "ended" ? "ok" : "aborted",
-              attrs: { state: e.state },
+              attrs: {
+                state: e.state,
+                ...(e.state === "cancelled" && e.by !== undefined
+                  ? { by: e.by }
+                  : {}),
+              },
             });
             background = null;
           }
