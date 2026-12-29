@@ -53,6 +53,8 @@ The inbox already keeps the conversation as one record and syncs it with outside
      read(target: BridgeTarget, externalId: string, by: string): Promise<void>;
      /** The other side is working on a reply, idle, or gone. Not recorded. */
      status(target: BridgeTarget, state: "working" | "idle" | "gone"): void;
+     /** How the connection stands, as only the bridge knows it: `connected` once the platform answered, `idle` without an account. */
+     link?(state: "connecting" | "connected" | "down" | "idle", retryAt?: number): void;
      /** The bridge's own place in the outside platform: a namespace of the kit's one store, `kv/<agent>/bridge/<id>`. */
      kv: { get(key: string): Promise<unknown>; set(key: string, value: unknown): Promise<void> };
      /** The same, for tokens: the host's storage for secrets. Absent: a bridge has them in memory only. */
@@ -62,7 +64,7 @@ The inbox already keeps the conversation as one record and syncs it with outside
 
    `BridgeTarget` is today's `ChannelTarget` (`{ chat, thread? }`).
 
-6. **Catching up is the bridge's job, and safe to overdo.** After a restart or a dropped connection, a bridge reads back from its own place (`kv`) and ingests again. `ingest` takes each message once, so reading back too far adds nothing. Nothing in the inbox tracks a bridge's connection.
+6. **Catching up is the bridge's job, and safe to overdo.** After a restart or a dropped connection, a bridge reads back from its own place (`kv`) and ingests again. `ingest` takes each message once, so reading back too far adds nothing. The record tracks no connection. Whoever runs the bridges knows how each stands now (`runBridges(…).links()`, `inbox.md`), and keeps none of it.
 
 7. **Read receipts are positions, not messages.** The other side is a member of the stream. A receipt moves that member's `seen` (`port.read`), the same position every reader has. So nobody has to say "got it", and a host shows "read" from the record.
 

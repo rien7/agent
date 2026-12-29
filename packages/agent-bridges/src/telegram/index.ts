@@ -207,7 +207,12 @@ export function telegramBridge(options: TelegramBridgeOptions): TelegramBridge {
 
   // ------------------------------------------------------------------ in
 
-  async function poll(token: string, port: BridgePort, signal: AbortSignal) {
+  async function poll(
+    token: string,
+    port: BridgePort,
+    signal: AbortSignal,
+    first: boolean,
+  ) {
     const bot = botOf(token);
     const place = (await port.kv.get(PLACE)) as
       | { bot: string; offset: number; at: number }
@@ -219,7 +224,7 @@ export function telegramBridge(options: TelegramBridgeOptions): TelegramBridge {
     const updates = await api.updates(
       token,
       offset,
-      options.pollSeconds ?? d.pollSeconds,
+      first ? 0 : (options.pollSeconds ?? d.pollSeconds),
       signal,
     );
     if (updates === null) return 0;

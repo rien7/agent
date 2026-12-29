@@ -57,6 +57,15 @@ export interface OutPart {
 /** Whether the other side is working on a reply, idle, or gone. */
 export type BridgeState = "working" | "idle" | "gone";
 
+/**
+ * How a bridge's inbound side stands with its outside platform.
+ * - `connecting`: being tried, and nothing answered yet.
+ * - `connected`: the platform answered, and what comes is heard.
+ * - `down`: it cannot be reached, or refused; it is tried again.
+ * - `idle`: there is nothing to connect with (no account).
+ */
+export type LinkState = "connecting" | "connected" | "down" | "idle";
+
 /** A bridge's own small storage: its place in the outside platform (an offset, a cursor). `undefined` deletes. */
 export interface BridgeKv {
   get(key: string): Promise<unknown>;
@@ -75,6 +84,15 @@ export interface BridgePort {
   read(target: BridgeTarget, externalId: string, by: string): Promise<void>;
   /** The other side is working on a reply, idle, or gone. Live only: never recorded. */
   status(target: BridgeTarget, state: BridgeState): void;
+  /**
+   * How the connection stands, as only the bridge knows it: `connected` once
+   * the platform answered, `idle` while it has no account, `connecting` when
+   * it begins with another one, `down` while it waits by itself (`retryAt`,
+   * epoch milliseconds). Said again it changes nothing. A bridge that never
+   * says is `connected` from the first thing it brings in. Absent: whoever
+   * runs the bridge does not keep track.
+   */
+  link?(state: LinkState, retryAt?: number): void;
   kv: BridgeKv;
   /**
    * Where what lets someone write or sign in is kept (a token), by the host's

@@ -293,6 +293,32 @@ describe("the account", () => {
     ]);
   });
 
+  test("how it stands is said: connected at once though nobody writes, down when refused, idle without a token", async () => {
+    const bridge = make({ pollSeconds: 30 });
+    const h = await home(bridge, CHAT);
+    const running = h.run();
+    open.push(running);
+    const state = () => running.links()[0]?.state;
+    await until(() => state() === "connected", "connected");
+    tg.state.token = "4242:new";
+    bridge.use("4242:newer");
+    await until(() => running.links()[0]?.failures === 1, "refused");
+    // It waits by itself now: down all the while, and until when is known.
+    await until(
+      () => (running.links()[0]?.retryAt ?? 0) > Date.now() + 60_000,
+      "held",
+    );
+    expect(running.links()[0]).toMatchObject({
+      state: "down",
+      error: expect.stringMatching(/^disconnected: /),
+    });
+    bridge.use(null);
+    await until(() => state() === "idle", "idle");
+    expect(running.links()[0]).not.toHaveProperty("error");
+    bridge.use("4242:new");
+    await until(() => state() === "connected", "connected again");
+  });
+
   test("without a token it waits for one", async () => {
     const { bridge, texts, say, delivery } = await setup({ token: null });
     expect(bridge.session).toBe("none");

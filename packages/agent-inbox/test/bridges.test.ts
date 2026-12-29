@@ -4,7 +4,13 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
-import { BridgeError, type BridgeKv, runBridges } from "../src/bridges.ts";
+import {
+  BridgeError,
+  type BridgeKv,
+  type BridgeLink,
+  type LinkState,
+  runBridges,
+} from "../src/bridges.ts";
 import {
   type AppendInput,
   type AppendOptions,
@@ -780,6 +786,81 @@ describe("runBridges", () => {
     await inbox.sync([tg]);
     await tg.receipt({ chat: "7" }, tg.sent[0]?.externalId ?? "", "p");
     expect((await inbox.cursor("pat", "own-7")).seen).toBe(2);
+    await running.close();
+  });
+
+  test("how each stands is known: tried, connected, down since when and why, nothing to connect with", async () => {
+    const { inbox } = await setup();
+    const key = `sk-${"aB3".repeat(8)}`;
+    let tries = 0;
+    let drop = (_: Error) => {};
+    let say = (_: LinkState) => {};
+    const said: BridgeLink[] = [];
+    const found: BridgeLink[][] = [];
+    const running = runBridges({
+      inbox,
+      bridges: [
+        {
+          ...scriptedBridge({ id: "tg" }),
+          connect: (p) => {
+            say = (state) => p.link?.(state);
+            if (++tries < 3) throw new Error(`refused ${tries} ${key}`);
+            p.link?.("connected");
+            p.link?.("connected");
+            return new Promise<void>((_, no) => {
+              drop = no;
+            });
+          },
+        },
+        scriptedBridge({ id: "out" }),
+      ],
+      kv,
+      reconnectMs: [5, 5, 60_000],
+      onLink: (l) => {
+        said.push(l);
+        found.push(running.links());
+        throw new Error("a listener's own trouble");
+      },
+    });
+    expect(running.links()).toMatchObject([
+      { bridge: "tg", state: "connecting" },
+    ]);
+    await until(() => running.links()[0]?.state === "connected", "connected");
+    // Whoever hears of it finds it there.
+    expect(found).toEqual(said.map((l) => [l]));
+    expect(said.map((l) => [l.state, l.failures, l.error])).toEqual([
+      ["down", 1, "refused 1 •••"],
+      ["connecting", 1, "refused 1 •••"],
+      ["down", 2, "refused 2 •••"],
+      ["connecting", 2, "refused 2 •••"],
+      ["connected", undefined, undefined],
+    ]);
+    // It is down since the first of them, however often it is tried.
+    const [first, , second] = said;
+    expect(second?.downSince).toBe(first?.downSince as number);
+    expect(second?.retryAt).toBeGreaterThanOrEqual(second?.since ?? 0);
+    expect(running.links()[0]).not.toHaveProperty("downSince");
+
+    drop(new Error("gone"));
+    await until(() => running.links()[0]?.state === "down", "down again");
+    expect(running.links()[0]).toMatchObject({ failures: 1, error: "gone" });
+    // What the bridge says of itself: another account, or none.
+    say("connecting");
+    expect(running.links()[0]).not.toHaveProperty("error");
+    say("idle");
+    expect(running.links()).toMatchObject([{ bridge: "tg", state: "idle" }]);
+    await running.close();
+    expect(running.links()).toEqual([]);
+  });
+
+  test("a bridge that never says is connected once something comes from it", async () => {
+    const { inbox } = await setup();
+    const tg = scriptedBridge({ id: "tg", connect: true });
+    const running = runBridges({ inbox, bridges: [tg], kv });
+    await until(() => tg.connected, "connected");
+    expect(running.links()[0]?.state).toBe("connecting");
+    await tg.say(said(1));
+    expect(running.links()[0]?.state).toBe("connected");
     await running.close();
   });
 

@@ -422,6 +422,7 @@ export async function protocolBridge(
         );
         if (!res.ok) throw await failure(res);
         if (!res.body) throw new Error("no event stream");
+        port.link?.("connected");
         const body = res.body.getReader();
         reader = body;
         if (ctrl.signal.aborted) stop();

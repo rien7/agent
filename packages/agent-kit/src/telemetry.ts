@@ -31,6 +31,7 @@
  */
 
 import type { ContextEvent, PackFacts } from "@rien7/agent-context";
+import type { BridgeLink } from "@rien7/agent-inbox/bridges";
 import type {
   DriverEvent,
   Run,
@@ -86,6 +87,8 @@ export interface AgentWatch {
   context(e: ContextEvent): void;
   driver(e: DriverEvent): void;
   surface(tools: readonly SurfaceTool[]): void;
+  /** A bridge's link: a point when it comes up, goes down or has nothing to connect with, not at each try. */
+  link(l: BridgeLink): void;
   plugin(name: string): PluginTelemetry;
   /** The agent is closed: what is still open ends here, as nobody will end it later. */
   close(): void;
@@ -175,6 +178,7 @@ const off: AgentWatch = {
   context: () => undefined,
   driver: () => undefined,
   surface: () => undefined,
+  link: () => undefined,
   plugin: () => offPlugin,
   close: () => undefined,
 };
@@ -227,6 +231,8 @@ export function watchAgent(
   /** The runtime's words since its last tool call. */
   let text = "";
   let surfaceSeen = "";
+  /** What was last recorded of each bridge. */
+  const linked = new Map<string, string>();
   const known = new Map<string, SurfaceTool>();
   /** Sub-agents by name: their span, their words since their last tool call, whether a task started them. */
   const agents = new Map<
@@ -1029,6 +1035,19 @@ export function watchAgent(
             .filter((x) => x.exposure === "always")
             .reduce((n, x) => n + x.schemaChars + x.descriptionChars, 0),
           tools: tools.map((x) => ({ ...x })),
+        },
+        undefined,
+        null,
+      );
+    },
+    link(l) {
+      if (l.state === "connecting" || linked.get(l.bridge) === l.state) return;
+      linked.set(l.bridge, l.state);
+      point(
+        `bridge.${l.state}`,
+        {
+          bridge: l.bridge,
+          ...(l.error === undefined ? {} : { error: l.error }),
         },
         undefined,
         null,
