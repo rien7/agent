@@ -1174,6 +1174,130 @@ describe("chat mode", () => {
     await run.close();
   });
 
+  for (const what of ["taken", "not taken", "for a runtime that exited"])
+    test(`a notice still being steered in when its turn is sent again, ${what}: told once, and recorded as it was`, async () => {
+      const { inbox, driver, run, say, sends, events } = setup({
+        chat: true,
+        policies: [retryTransient({ backoffMs: [0] })],
+      });
+      const steer = driver.steer.bind(driver);
+      const open: ((took: boolean) => void)[] = [];
+      const texts: string[] = [];
+      driver.steer = (text) => {
+        texts.push(text);
+        return new Promise<boolean>((r) => open.push(r));
+      };
+      const other = (stream: string) =>
+        inbox.append(
+          stream,
+          { author: "p", body: { text: "elsewhere" } },
+          { basis: null },
+        );
+      const told = async (stream: string) =>
+        (await inbox.cursor("a", stream)).told;
+      await inbox.saveStream(S1);
+      for (const id of ["s2", "s3"]) await inbox.saveStream({ ...S1, id });
+      await run.start();
+      await say("one");
+      await until(() => run.current()?.state === "active", "active");
+      await sleep(30);
+      await other("s2");
+      await until(() => texts.length === 1, "steering");
+      expect(texts[0]).toContain("inbox:stream/s2");
+      const exited = what === "for a runtime that exited";
+      driver.emit(
+        exited
+          ? { kind: "exited", reason: "crash" }
+          : { kind: "turn_ended", outcome: "failed", failure: "overloaded" },
+      );
+      await until(
+        () => sends.length === 2 && run.current()?.state === "active",
+        "sent again",
+      );
+      driver.steer = (text, ...rest) => {
+        texts.push(text);
+        return steer(text, ...rest);
+      };
+      const notices = () => events.filter((e) => e.kind === "notice").length;
+      const before = notices();
+      await other("s2");
+      await other("s3");
+      await sleep(60);
+      if (exited) {
+        // The next runtime is told of both, and the late answer changes nothing.
+        expect(texts).toHaveLength(2);
+        expect(texts[1]).toContain("inbox:stream/s2: 2 new");
+        expect(texts[1]).toContain("inbox:stream/s3");
+        open[0]?.(true);
+        await sleep(40);
+        expect(texts).toHaveLength(2);
+        expect(notices()).toBe(before + 1);
+        await run.close();
+        return;
+      }
+      expect(texts).toHaveLength(1);
+      open[0]?.(what === "taken");
+      await until(() => texts.length === 2, "what came meanwhile");
+      // Of what the first told, nothing more.
+      expect(texts[1]).toContain(
+        `inbox:stream/s2: ${what === "taken" ? 1 : 2} new`,
+      );
+      expect(texts[1]).toContain("inbox:stream/s3: 1 new");
+      await until(
+        async () => (await told("s2")) === 2 && (await told("s3")) === 1,
+        "recorded",
+      );
+      await sleep(40);
+      expect(texts).toHaveLength(2);
+      // The first is not said of the turn as it is now.
+      expect(notices()).toBe(before + 1);
+      await run.close();
+    });
+
+  test("a notice taken as its turn was sent again is not told a second time", async () => {
+    const { inbox, driver, run, say, sends } = setup({
+      chat: true,
+      policies: [retryTransient({ backoffMs: [0] })],
+    });
+    let took = (_: boolean) => {};
+    let calls = 0;
+    driver.steer = () => {
+      calls++;
+      return new Promise<boolean>((r) => {
+        took = r;
+      });
+    };
+    await inbox.saveStream(S1);
+    await inbox.saveStream({ ...S1, id: "s2" });
+    await run.start();
+    await say("one");
+    await until(() => run.current()?.state === "active", "active");
+    await sleep(30);
+    await inbox.append(
+      "s2",
+      { author: "p", body: { text: "elsewhere" } },
+      { basis: null },
+    );
+    await until(() => calls === 1, "steering");
+    driver.emit({
+      kind: "turn_ended",
+      outcome: "failed",
+      failure: "overloaded",
+    });
+    await until(
+      () => sends.length === 2 && run.current()?.state === "active",
+      "sent again",
+    );
+    took(true);
+    await until(
+      async () => (await inbox.cursor("a", "s2")).told === 1,
+      "recorded",
+    );
+    await sleep(60);
+    expect(calls).toBe(1);
+    await run.close();
+  });
+
   test("while the inbox fails, new entries do not have it tried at every notice", async () => {
     const { inbox, run, say } = setup({ chat: true, noticeMs: 20 });
     await inbox.saveStream(S1);

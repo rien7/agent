@@ -572,7 +572,8 @@ export interface Inbox {
    * Hand every entry to `handler`, in rev order, at least once: the position
    * moves after the handler returns, and is kept under `name` in the store.
    * A handler that throws is retried later. Handlers must be idempotent, and
-   * two processes consuming one name both get every entry.
+   * two processes consuming one name both get every entry. A name that starts
+   * with `mark:` throws: those are the places of `marked`'s sets.
    */
   consume(
     name: string,
@@ -592,6 +593,8 @@ const EDIT_SCAN = 1000;
 const MARK_PAGE = 200;
 /** Before a set's name: its place in the log, and the marks of what waits to be looked at again (`forgotten`). */
 const MARK_PLACE = "mark:";
+/** Before a set's name: the marks of what is in it. Every key has one of the two, so no name of a set makes one of another's. */
+const MARK_SET = "set:";
 /** Most that may wait in a set. */
 const MARKS_WAITING = 500;
 /** Entries looked back through for the last one a receipt can name. */
@@ -975,6 +978,7 @@ export function createInbox(options: InboxOptions): Inbox {
   /** Bring a rule's marks forward by a page of the log; false: there is more. */
   async function markOn(tx: InboxTx, rule: MarkRule): Promise<boolean> {
     const name = MARK_PLACE + rule.name;
+    const set = MARK_SET + rule.name;
     const place = async () => (await tx.position(name)) ?? 0;
     if (
       (await place()) >= (await tx.head()) &&
@@ -1001,12 +1005,7 @@ export function createInbox(options: InboxOptions): Inbox {
     }
     for (const [id, seqs] of touched)
       for (const seq of seqs)
-        await tx.mark(
-          rule.name,
-          id,
-          seq,
-          (await holds(tx, rule, id, seq)) !== null,
-        );
+        await tx.mark(set, id, seq, (await holds(tx, rule, id, seq)) !== null);
     const more = page.length === MARK_PAGE;
     // At the end it is the head: the last entries may have been purged.
     await tx.savePosition(
@@ -1017,7 +1016,7 @@ export function createInbox(options: InboxOptions): Inbox {
     for (const { stream, seq } of again.slice(0, MARK_PAGE)) {
       await tx.mark(name, stream, seq, false);
       await tx.mark(
-        rule.name,
+        set,
         stream,
         seq,
         (await holds(tx, rule, stream, seq)) !== null,
@@ -1040,8 +1039,8 @@ export function createInbox(options: InboxOptions): Inbox {
     if (about.length === 0) return;
     // As in `markOn`: not while a set is brought forward from what it was.
     await tx.holdLog();
-    const sets = await tx.positions(MARK_PLACE);
-    if (sets.length === 0) return;
+    const places = await tx.positions(MARK_PLACE);
+    if (places.length === 0) return;
     const again = new Map<string, { stream: string; seq: number }>();
     const note = async (stream: string, seq: number | undefined) => {
       const e = seq === undefined ? null : await tx.entry(stream, seq);
@@ -1054,18 +1053,18 @@ export function createInbox(options: InboxOptions): Inbox {
       await note(e.stream, e.target === undefined ? e.replyTo : of?.replyTo);
     }
     if (again.size === 0) return;
-    for (const set of sets) {
-      const waiting = await tx.marked(set);
+    for (const place of places) {
+      const waiting = await tx.marked(place);
       if (waiting.length + again.size <= MARKS_WAITING) {
         for (const { stream, seq } of again.values())
-          await tx.mark(set, stream, seq, true);
+          await tx.mark(place, stream, seq, true);
         continue;
       }
-      for (const m of waiting) await tx.mark(set, m.stream, m.seq, false);
-      const name = set.slice(MARK_PLACE.length);
-      for (const m of await tx.marked(name))
-        await tx.mark(name, m.stream, m.seq, false);
-      await tx.removePosition(set);
+      for (const m of waiting) await tx.mark(place, m.stream, m.seq, false);
+      const set = MARK_SET + place.slice(MARK_PLACE.length);
+      for (const m of await tx.marked(set))
+        await tx.mark(set, m.stream, m.seq, false);
+      await tx.removePosition(place);
     }
   }
 
@@ -1694,7 +1693,7 @@ export function createInbox(options: InboxOptions): Inbox {
       for (;;) {
         const found = await store.transaction(async (tx) => {
           if (!(await markOn(tx, rule))) return null;
-          const all = await tx.marked(rule.name);
+          const all = await tx.marked(MARK_SET + rule.name);
           if (all.length === 0) return [];
           const ids = new Set(
             "stream" in of ? [of.stream] : await tx.streamsOf(of.member),
@@ -1718,7 +1717,7 @@ export function createInbox(options: InboxOptions): Inbox {
           if (over.length > 0) await tx.holdLog();
           for (const m of over)
             if (!(await look(m.stream, m.seq)))
-              await tx.mark(rule.name, m.stream, m.seq, false);
+              await tx.mark(MARK_SET + rule.name, m.stream, m.seq, false);
           return out;
         });
         if (found)
@@ -1986,6 +1985,11 @@ export function createInbox(options: InboxOptions): Inbox {
       }),
 
     consume(name, handler, opts = {}) {
+      if (name.startsWith(MARK_PLACE))
+        throw new InboxError(
+          "invalid",
+          `${name}: names with ${MARK_PLACE} are the inbox's own`,
+        );
       const maxFailures = opts.maxFailures ?? inboxDefaults.consume.maxFailures;
       let closed = false;
       let running: Promise<void> | null = null;

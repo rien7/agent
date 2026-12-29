@@ -1047,7 +1047,7 @@ export function storeContract(
       // Asked for another stream, all that waits is looked at.
       eq(await inbox.marked(rule("new"), { stream: "s2" }), [], "none there");
       eq(await rows("mark:new"), 0, "nothing waits");
-      eq(await rows("new"), 1, "only what is of the set");
+      eq(await rows("set:new"), 1, "only what is of the set");
       eq(await rows("mark:old"), 2, "waiting where nobody asked");
 
       // More than may wait, for both: many answers forgotten at once.
@@ -1075,7 +1075,7 @@ export function storeContract(
       eq(await inbox.purge({ wipedBefore: "9999" }), 503, "purged");
       for (const name of ["old", "new"]) {
         eq(await rows(`mark:${name}`), 0, `${name}: nothing waits`);
-        eq(await rows(name), 0, `${name}: let go`);
+        eq(await rows(`set:${name}`), 0, `${name}: let go`);
         eq(
           await inbox.position(`mark:${name}`),
           null,
@@ -1094,6 +1094,55 @@ export function storeContract(
       eq(await rows("mark:new"), 1, "the other goes on");
     },
   );
+
+  register("marked: no name of a set is in the way of another's", async () => {
+    const inbox = await setup();
+    await inbox.saveStream({ ...pair, bindings: [] });
+    const rule = (name: string, text: string) => ({
+      name,
+      may: (e: { body: { text: string } }) => e.body.text === text,
+      has: ({ replies }: { replies: { text: string }[] }) =>
+        replies.every((r) => !r.text),
+    });
+    const rules = [
+      rule("x", "q"),
+      rule("mark:x", "w"),
+      rule("set:x", "e"),
+      rule("mark:mark:x", "r"),
+    ];
+    const say = (text: string, replyTo?: number) =>
+      inbox.append(
+        "s1",
+        {
+          author: "p",
+          body: { text },
+          ...(replyTo === undefined ? {} : { replyTo }),
+        },
+        { basis: null },
+      );
+    const sets = async () => {
+      const out: number[][] = [];
+      for (const r of rules)
+        out.push(
+          (await inbox.marked(r, { stream: "s1" })).map((m) => m.entry.seq),
+        );
+      return out;
+    };
+    for (const text of ["q", "w", "e", "r"]) await say(text);
+    eq(await sets(), [[1], [2], [3], [4]], "each its own");
+    for (const seq of [1, 2, 3, 4]) await say("a", seq);
+    eq(await sets(), [[], [], [], []], "answered");
+    for (const seq of [5, 6, 7, 8]) await inbox.wipe("s1", seq);
+    eq(await sets(), [[1], [2], [3], [4]], "each looked at again");
+    eq(await sets(), [[1], [2], [3], [4]], "and kept");
+    let refused = false;
+    try {
+      inbox.consume("mark:x", () => {}).close();
+    } catch {
+      refused = true;
+    }
+    ok(refused, "a consumer cannot take the place of a set");
+  });
 
   register("position: a consumer's, and none", async () => {
     const inbox = await setup();

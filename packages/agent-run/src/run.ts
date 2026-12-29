@@ -662,6 +662,8 @@ export function createRun(options: RunOptions): Run {
     }
   >();
   let steered = 0;
+  /** Notices being steered in. `after`: the streams a later send of the turn is to be told of once it is known what became of this one. */
+  const noticing = new Set<{ turn: string; after: Set<string> }>();
   /** What the turn was given before anything was steered in. */
   let given: readonly ReadSpan[] | undefined;
   /** Of that, what was steered into an earlier send of it. */
@@ -1540,6 +1542,12 @@ export function createRun(options: RunOptions): Run {
       }
     }
     if (streams.length === 0 || turn !== t) return;
+    // As with the texts: the runtime may yet take the one an earlier send of this turn is steering in.
+    const earlier = [...noticing].find((n) => n.turn === t.id);
+    if (earlier) {
+      for (const s of streams) earlier.after.add(s);
+      return;
+    }
     const items = (await inbox.list(reader).catch(back)).filter(
       (i) => streams.includes(i.stream) && i.untold > 0,
     );
@@ -1548,10 +1556,24 @@ export function createRun(options: RunOptions): Run {
       (i) =>
         `${i.ref}: ${i.untold} new${i.waitingUnread > 0 ? `, ${i.waitingUnread} waiting on you` : ""}${i.title ? ` (${i.title})` : ""}`,
     );
-    const steered = await driver.steer(words.notice(lines)).catch(() => false);
+    const mine = { turn: t.id, after: new Set(items.map((i) => i.stream)) };
+    noticing.add(mine);
+    let steered = false;
+    try {
+      steered = await driver.steer(words.notice(lines)).catch(() => false);
+      // The runtime it was for is gone (`giveUpSteers`): nobody was told.
+      if (!noticing.has(mine)) return;
+      // Told, whatever became of the turn meanwhile.
+      if (steered)
+        for (const i of items) await inbox.tell(reader, i.stream, i.seq);
+    } finally {
+      // Sent again meanwhile, the turn waited for this.
+      if (noticing.delete(mine) && turn && turn !== t && turn.id === t.id) {
+        for (const s of mine.after) notices.add(s);
+        tellSoon();
+      }
+    }
     if (turn !== t) return;
-    if (steered)
-      for (const i of items) await inbox.tell(reader, i.stream, i.seq);
     emit({
       kind: "notice",
       turn: { ...t },
@@ -1614,6 +1636,7 @@ export function createRun(options: RunOptions): Run {
 
   /** The runtime they were for is gone, so it takes none it has not taken: they may be steered into the next, and a late answer counts for nothing. */
   function giveUpSteers() {
+    noticing.clear();
     for (const s of steers.values())
       if (s.busy && !s.took) {
         s.dropped = true;
