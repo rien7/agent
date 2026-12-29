@@ -21,6 +21,9 @@
  */
 
 import { hashKey } from "@rien7/agent-inbox";
+import { keySegment, segmentName } from "./keys.ts";
+import { isObject, isString } from "./shape.ts";
+import { checkKv } from "./stores.ts";
 import type { KeyValue } from "./types.ts";
 
 export interface SkillInput {
@@ -215,21 +218,42 @@ interface Stored {
   hash: string;
 }
 
-/** Skills in a key-value store: `index` lists them, `skill/<name>` holds each. */
+const isStored = (v: unknown): v is Stored =>
+  isObject(v) &&
+  isString(v.description) &&
+  isString(v.body) &&
+  isString(v.hash) &&
+  (v.files === undefined || isObject(v.files));
+
+/**
+ * Skills in a key-value store, `skill/<name>` each. `base` is checked in the
+ * same step as the skill is written, so of two edits of one version one is
+ * refused, whichever processes they come from. (An earlier version also kept
+ * an `index` of them; it is not read, and removed with the next change.)
+ */
 export function kvSkills(kv: KeyValue): SkillStore {
-  const index = async () =>
-    ((await kv.get("index")) as SkillMeta[] | undefined) ?? [];
-  let chain: Promise<unknown> = Promise.resolve();
-  const serial = <T>(f: () => Promise<T>): Promise<T> => {
-    const run = chain.then(f);
-    chain = run.catch(() => undefined);
-    return run;
+  checkKv(kv);
+  const at = (name: string) => `skill/${keySegment(name)}`;
+  let indexed = true;
+  const forgetIndex = async () => {
+    if (indexed) await kv.put("index", undefined);
+    indexed = false;
   };
   return {
-    list: async () => (await index()).map((m) => ({ ...m })),
+    async list() {
+      const out: SkillMeta[] = [];
+      for (const { key, value } of await kv.list("skill/"))
+        if (isStored(value))
+          out.push({
+            name: segmentName(key.slice("skill/".length)),
+            description: value.description,
+            hash: value.hash,
+          });
+      return out.sort((a, b) => (a.name < b.name ? -1 : 1));
+    },
     async read(name) {
-      const s = (await kv.get(`skill/${name}`)) as Stored | undefined;
-      if (!s) return null;
+      const s = await kv.get(at(name));
+      if (!isStored(s)) return null;
       const files = s.files
         ? Object.fromEntries(
             Object.entries(s.files).map(([p, v]) => [
@@ -246,43 +270,36 @@ export function kvSkills(kv: KeyValue): SkillStore {
         hash: s.hash,
       };
     },
-    put: (skill, o = {}) =>
-      serial(async () => {
-        const d = skillDoc(skill);
-        const list = await index();
-        const current = list.find((m) => m.name === d.name)?.hash ?? null;
+    async put(skill, o = {}) {
+      const d = skillDoc(skill);
+      const stored: Stored = {
+        description: d.description,
+        body: d.body,
+        hash: d.hash,
+        ...(d.files
+          ? {
+              files: Object.fromEntries(
+                Object.entries(d.files).map(([p, v]) => [
+                  p,
+                  typeof v === "string" ? v : { b64: b64(v) },
+                ]),
+              ),
+            }
+          : {}),
+      };
+      await kv.update(at(d.name), (v) => {
+        const current = isStored(v) ? v.hash : null;
         if (o.base !== undefined && o.base !== current)
           throw new SkillConflict(d.name, current);
-        const stored: Stored = {
-          description: d.description,
-          body: d.body,
-          hash: d.hash,
-          ...(d.files
-            ? {
-                files: Object.fromEntries(
-                  Object.entries(d.files).map(([p, v]) => [
-                    p,
-                    typeof v === "string" ? v : { b64: b64(v) },
-                  ]),
-                ),
-              }
-            : {}),
-        };
-        await kv.put(`skill/${d.name}`, stored);
-        await kv.put("index", [
-          ...list.filter((m) => m.name !== d.name),
-          meta(d),
-        ]);
-        return meta(d);
-      }),
-    remove: (name) =>
-      serial(async () => {
-        await kv.put(`skill/${name}`, undefined);
-        await kv.put(
-          "index",
-          (await index()).filter((m) => m.name !== name),
-        );
-      }),
+        return stored;
+      });
+      await forgetIndex();
+      return meta(d);
+    },
+    async remove(name) {
+      await kv.put(at(name), undefined);
+      await forgetIndex();
+    },
   };
 }
 

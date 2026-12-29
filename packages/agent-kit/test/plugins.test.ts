@@ -296,7 +296,7 @@ describe("plugin services", () => {
       at: new Date(Date.now() + 3_600_000).toISOString(),
       text: "later",
     });
-    expect(await spaces.get("a/reminders")?.get("reminders")).toHaveLength(1);
+    expect(await spaces.get("a/reminders")?.list("reminders/")).toHaveLength(1);
     await r.end();
     await r.agent.close();
   });

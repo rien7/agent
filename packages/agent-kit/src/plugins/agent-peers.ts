@@ -46,7 +46,9 @@ import {
 import type { BridgeState } from "@rien7/agent-inbox/bridges";
 import type { RunEvent, WakeClass } from "@rien7/agent-run";
 import { kitDefaults } from "../defaults.ts";
+import { keySegment, nameBefore } from "../keys.ts";
 import { postAs } from "../post.ts";
+import { dictOf, isCount, isObject } from "../shape.ts";
 import type { AgentPlugin, PluginContext } from "../types.ts";
 
 /** The levels of a budget, in turns. */
@@ -130,6 +132,42 @@ interface Kept {
   marks: Record<string, { seq: number; seen: Record<string, number> }>;
 }
 
+type Mark = Kept["marks"][string];
+const isMark = (v: unknown): v is Mark =>
+  isObject(v) && isCount(v.seq) && isObject(v.seen);
+/** What was kept, as far as it is what it should be; nothing kept: from the start. */
+function asKept(v: unknown): Kept {
+  const k = isObject(v) ? v : {};
+  const marks = dictOf(k.marks, isMark);
+  for (const [id, m] of Object.entries(marks))
+    marks[id] = { seq: m.seq, seen: dictOf(m.seen, isCount) };
+  return {
+    turns: isCount(k.turns) ? k.turns : 0,
+    round: isCount(k.round) ? k.round : 0,
+    ...(k.said === "notice" || k.said === "parked" ? { said: k.said } : {}),
+    marks,
+  };
+}
+const markOf = (k: Kept, stream: string): Mark => {
+  k.marks[stream] ??= { seq: 0, seen: dictOf(null, isCount) };
+  return k.marks[stream];
+};
+/** Positions only go up, so the further one stands, whoever has it. */
+function markIn(k: Kept, stream: string, by: Mark): void {
+  const m = markOf(k, stream);
+  m.seq = Math.max(m.seq, by.seq);
+  for (const [p, seen] of Object.entries(by.seen))
+    m.seen[p] = Math.max(m.seen[p] ?? 0, seen);
+}
+
+/** The count starts again. */
+function reset(k: Kept): void {
+  if (k.turns === 0) return;
+  k.turns = 0;
+  k.round++;
+  delete k.said;
+}
+
 interface Talk {
   stream: Stream;
   /** People write there through a bridge too: a group, where who is meant is the inbox's to say. */
@@ -193,12 +231,56 @@ export function agentPeers(options: AgentPeersOptions = {}): AgentPeers {
       stream.members.filter((m) => m.kind === "person").map((m) => m.id);
 
     const keptOf = (peer: string): Kept => {
-      const k = kept.get(peer) ?? { turns: 0, round: 0, marks: {} };
+      const k = kept.get(peer) ?? asKept(null);
       kept.set(peer, k);
       return k;
     };
-    const keep = (peer: string) =>
-      kv.put(`state/${peer}`, structuredClone(keptOf(peer)));
+    const stateKey = (peer: string) => `state/${keySegment(peer)}`;
+    /** Where an earlier version kept it, when that was elsewhere, and what is there. */
+    const before = async (peer: string) => {
+      const was = nameBefore(peer);
+      if (was === null) return null;
+      const value = await kv.get(`state/${was}`);
+      return value === undefined ? null : { key: `state/${was}`, value };
+    };
+
+    /** Changes made here and not stored yet, by peer. */
+    const unsaved = new Map<string, ((k: Kept) => void)[]>();
+    /**
+     * Change what is kept of a peer: here now, and with `save` in the store,
+     * over what is there by then (another process may have changed it). So
+     * `f` is called several times.
+     */
+    function change(peer: string, f: (k: Kept) => void): void {
+      f(keptOf(peer));
+      const mine = unsaved.get(peer) ?? [];
+      unsaved.set(peer, mine);
+      mine.push(f);
+    }
+    /** Store what was changed; one that fails is stored with the next. In `later`'s turn. */
+    async function save(peer: string) {
+      const mine = unsaved.get(peer) ?? [];
+      const n = mine.length;
+      const old = await before(peer);
+      const now = await kv.update(stateKey(peer), (v) => {
+        const k = asKept(v ?? old?.value);
+        for (const f of mine.slice(0, n)) f(k);
+        for (const [id, m] of Object.entries(keptOf(peer).marks))
+          markIn(k, id, m);
+        return k;
+      });
+      mine.splice(0, n);
+      if (old) await kv.put(old.key, undefined);
+      // What is there now, with what changed here since.
+      const next = asKept(now);
+      for (const f of mine) f(next);
+      for (const [id, m] of Object.entries(keptOf(peer).marks))
+        markIn(next, id, m);
+      const was = usageOf(peer);
+      kept.set(peer, next);
+      // Another process heard a person: what waited here may go on.
+      if (was.parked && !usageOf(peer).parked) ctx.poke();
+    }
 
     const usageOf = (peer: string): PeerUsage => {
       const own = options.levels?.[peer];
@@ -232,19 +314,16 @@ export function agentPeers(options: AgentPeersOptions = {}): AgentPeers {
         t.group = true;
       for (const p of peersIn(stream)) {
         if (kept.has(p.id)) continue;
-        const k = (await kv.get(`state/${p.id}`)) as Kept | undefined;
-        if (k && !kept.has(p.id)) kept.set(p.id, k);
+        const k = (await kv.get(stateKey(p.id))) ?? (await before(p.id))?.value;
+        if (k !== undefined && !kept.has(p.id)) kept.set(p.id, asKept(k));
       }
     }
 
-    /** A person looked: count from here. */
-    function attention(peer: string) {
-      const k = keptOf(peer);
-      if (k.turns === 0) return;
+    /** Change what is kept in a way that may start the count again (a person looked), and tell when it did. */
+    function looking(peer: string, f: (k: Kept) => void) {
       const was = usageOf(peer);
-      k.turns = 0;
-      k.round++;
-      delete k.said;
+      change(peer, f);
+      if (was.turns === 0 || usageOf(peer).turns > 0) return;
       if (was.parked || was.turns >= was.notice)
         ctx.telemetry.point("attention", {
           peer,
@@ -256,35 +335,59 @@ export function agentPeers(options: AgentPeersOptions = {}): AgentPeers {
 
     /**
      * Look in the record for attention that was not heard live: what
-     * happened while down, and what other processes did.
+     * happened while down, and what other processes did. Streams that are
+     * gone, or that the peer left, are forgotten, and so are all but the
+     * `kitDefaults.agentPeers.marks` that were last written in.
      */
     async function look(peer: string) {
-      const k = keptOf(peer);
-      let found = false;
+      const found: { id: string; at: string; person: number; mark: Mark }[] =
+        [];
       for (const [id, t] of [...talks]) {
         if (!peersIn(t.stream).some((p) => p.id === peer)) continue;
         const st = await inbox.stream(id);
         if (!st || !track(st)) continue;
-        const mark = k.marks[id];
-        const seen: Record<string, number> = {};
-        for (const p of personsIn(st)) {
+        const seen = dictOf(null, isCount);
+        for (const p of personsIn(st))
           seen[p] = (await inbox.cursor(p, id)).seen;
-          if (mark && seen[p] > (mark.seen[p] ?? 0)) found = true;
-        }
-        for (let after = mark?.seq ?? st.seq; after < st.seq; ) {
+        /** The last entry of a person's. */
+        let person = 0;
+        for (
+          let after = keptOf(peer).marks[id]?.seq ?? st.seq;
+          after < st.seq;
+        ) {
           const page = await inbox.history(id, { after, limit: 200 });
           if (page.length === 0) break;
-          if (page.some((e) => e.author.kind === "person")) found = true;
+          for (const e of page)
+            if (e.author.kind === "person") person = Math.max(person, e.seq);
           after = page.at(-1)?.seq ?? st.seq;
         }
-        // What was heard live meanwhile is further on.
-        const now = k.marks[id];
-        for (const p of Object.keys(seen))
-          seen[p] = Math.max(seen[p] ?? 0, now?.seen[p] ?? 0);
-        k.marks[id] = { seq: Math.max(st.seq, now?.seq ?? 0), seen };
+        found.push({
+          id,
+          at: st.lastAt ?? "",
+          person,
+          mark: { seq: st.seq, seen },
+        });
       }
-      if (found) attention(peer);
-      await keep(peer);
+      found.sort((a, b) => b.at.localeCompare(a.at));
+      const stays = new Set(
+        found.slice(0, kitDefaults.agentPeers.marks).map((x) => x.id),
+      );
+      looking(peer, (k) => {
+        // Against what was known there: heard live, or by another process, it is no news.
+        const news = found.some(({ id, person, mark }) => {
+          const m = k.marks[id];
+          return (
+            m !== undefined &&
+            (person > m.seq ||
+              Object.entries(mark.seen).some(([p, n]) => n > (m.seen[p] ?? 0)))
+          );
+        });
+        for (const { id, mark } of found) markIn(k, id, mark);
+        for (const id of Object.keys(k.marks))
+          if (!stays.has(id)) delete k.marks[id];
+        if (news) reset(k);
+      });
+      await save(peer);
     }
 
     /** After a turn for them: say where the budget stands, once per level. */
@@ -320,8 +423,11 @@ export function agentPeers(options: AgentPeersOptions = {}): AgentPeers {
           // Written before a restart, at another count: it is there.
           if (!(e instanceof InboxError && e.code === "conflict")) throw e;
         }
-      k.said = level;
-      await keep(peer.id);
+      const { round } = k;
+      change(peer.id, (x) => {
+        if (x.round === round) x.said = level;
+      });
+      await save(peer.id);
       ctx.telemetry.point("budget", {
         peer: peer.id,
         level,
@@ -356,8 +462,10 @@ export function agentPeers(options: AgentPeersOptions = {}): AgentPeers {
 
     const count = (focus: readonly string[]) => {
       for (const peer of peersOf(focus).keys()) {
-        keptOf(peer).turns++;
-        quietly(later(() => keep(peer)));
+        change(peer, (k) => {
+          k.turns++;
+        });
+        quietly(later(() => save(peer)));
       }
     };
 
@@ -400,17 +508,22 @@ export function agentPeers(options: AgentPeersOptions = {}): AgentPeers {
         const by = e.entry.author;
         if (by.kind === "person" && e.entry.via !== undefined) t.group = true;
         for (const { id: peer } of peersIn(e.stream)) {
-          const { marks } = keptOf(peer);
-          const mark = marks[e.stream.id] ?? { seq: 0, seen: {} };
-          marks[e.stream.id] = mark;
-          if (by.kind === "person") {
-            // Writing moves the writer's position when it was current.
-            if ((mark.seen[by.id] ?? 0) >= e.entry.seq - 1)
-              mark.seen[by.id] = e.entry.seq;
-            attention(peer);
-          }
+          const { id } = e.stream;
+          const mark = markOf(keptOf(peer), id);
+          // Writing moves the writer's position when it was current.
+          if (
+            by.kind === "person" &&
+            (mark.seen[by.id] ?? 0) >= e.entry.seq - 1
+          )
+            mark.seen[by.id] = Math.max(mark.seen[by.id] ?? 0, e.entry.seq);
           if (mark.seq === e.entry.seq - 1) mark.seq = e.entry.seq;
-          if (by.kind === "person") quietly(later(() => keep(peer)));
+          if (by.kind !== "person") continue;
+          const here: Mark = { seq: mark.seq, seen: { ...mark.seen } };
+          looking(peer, (k) => {
+            markIn(k, id, here);
+            reset(k);
+          });
+          quietly(later(() => save(peer)));
         }
       } else if (e.kind === "seen" && e.reader !== ctx.agent) {
         const t = talks.get(e.stream);
@@ -423,12 +536,13 @@ export function agentPeers(options: AgentPeersOptions = {}): AgentPeers {
           return;
         }
         for (const p of peers) {
-          const { marks } = keptOf(p);
-          const mark = marks[e.stream] ?? { seq: 0, seen: {} };
-          marks[e.stream] = mark;
-          mark.seen[e.reader] = Math.max(mark.seen[e.reader] ?? 0, e.seen);
-          attention(p);
-          quietly(later(() => keep(p)));
+          const { stream, reader, seen } = e;
+          looking(p, (k) => {
+            const m = markOf(k, stream);
+            m.seen[reader] = Math.max(m.seen[reader] ?? 0, seen);
+            reset(k);
+          });
+          quietly(later(() => save(p)));
         }
       }
     }
@@ -516,8 +630,8 @@ export function agentPeers(options: AgentPeersOptions = {}): AgentPeers {
         kept.has(peer) || known().includes(peer) ? usageOf(peer) : null,
       looked: (peer: string) =>
         later(async () => {
-          attention(peer);
-          await keep(peer);
+          looking(peer, reset);
+          await save(peer);
         }),
       parts: {
         ...((options.status ?? d.status) ? { sources: [source] } : {}),

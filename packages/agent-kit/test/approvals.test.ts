@@ -256,7 +256,7 @@ describe("inboxApprove: held tool calls", () => {
     }
     await r.agent.close();
     r.approvals.close();
-    // Run on the answer: the call, the list of them, the offer and the receipt.
+    // Run on the answer: the call and the offer, and then its receipt.
     const applied = await rig({
       approve: { store },
       policies: [
@@ -268,7 +268,7 @@ describe("inboxApprove: held tool calls", () => {
       ],
     });
     await applied.agent.call("save", { text: "x" });
-    expect(rows()).toHaveLength(3);
+    expect(rows()).toHaveLength(2);
     await settle(applied.inbox, "allow");
     await until(() => rows().length === 0, "nothing kept");
     // A row an earlier version emptied instead of deleting reads as absent.
@@ -280,6 +280,186 @@ describe("inboxApprove: held tool calls", () => {
     expect(await openAsks(applied.inbox)).toHaveLength(2);
     await applied.agent.close();
     applied.approvals.close();
+  });
+
+  /** A request as the kit makes it, for an approver without an agent. */
+  const asked = (o: {
+    agent?: string;
+    principal?: string;
+    tool?: string;
+    input?: unknown;
+    apply?: boolean;
+  }) => {
+    const { agent = "a", tool = "save", input = { text: "x" } } = o;
+    const turn = { agent, conversation: "c", turn: "t", stream: "chat" };
+    return {
+      kind: "tool" as const,
+      agent,
+      ...(o.principal === undefined ? {} : { principal: o.principal }),
+      turn,
+      tool: { ...save, name: tool } as never,
+      call: { id: "c", tool, input },
+      reason: "writes are confirmed",
+      signal: new AbortController().signal,
+      ...(o.apply ? { apply: { id: "c", tool, input, turn } } : {}),
+    };
+  };
+  const quiet = async (store = memoryKv(), now?: () => number) => {
+    const inbox = createInbox({ store: createMemoryStore() });
+    await inbox.saveStream(chat("a"));
+    const open = async () => {
+      const a = inboxApprove({ inbox, store, ...(now ? { now } : {}) });
+      await a.ready;
+      return a;
+    };
+    const say = async (choice: string) => {
+      const [a] = await openAsks(inbox);
+      await answerAsk(inbox, "chat", {
+        ask: a?.ask as never,
+        seq: a?.seq as number,
+        by: "p",
+        choice,
+      });
+    };
+    return { inbox, store, open, say };
+  };
+
+  test("what is granted to one principal for one tool is not another's, however they are named", async () => {
+    const q = await quiet();
+    const a = await q.open();
+    const first = asked({ principal: "x", tool: "y|tool:z" });
+    expect(await a.approve(first)).toMatchObject({
+      pending: expect.any(String),
+    });
+    await q.say("always");
+    expect(await a.approve(first)).toBe("allow");
+    expect(await a.approve(first)).toBe("allow");
+    // Joined as they are, these would be the same key, or run into it.
+    for (const o of [
+      { principal: "x|tool:y", tool: "z" },
+      { principal: "x", tool: "y%7Ctool:z" },
+      { principal: "x", tool: "y" },
+    ])
+      expect(await a.approve(asked(o))).toMatchObject({
+        pending: expect.any(String),
+      });
+    a.close();
+  });
+
+  test("an answer counts for the input it was asked for, and for none that only hashes alike", async () => {
+    // Two inputs with one 32-bit FNV-1a, which told them apart before.
+    const fnv = (s: string) => {
+      let h = 2166136261;
+      for (let i = 0; i < s.length; i++)
+        h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+      return h >>> 0;
+    };
+    const seen = new Map<number, string>();
+    let alike: [string, string] | undefined;
+    for (let i = 0; !alike; i++) {
+      const text = `n${i}`;
+      const h = fnv(`{"text":${JSON.stringify(text)}}`);
+      const other = seen.get(h);
+      if (other) alike = [other, text];
+      seen.set(h, text);
+    }
+    const q = await quiet();
+    const a = await q.open();
+    await a.approve(asked({ input: { text: alike[0] } }));
+    await q.say("allow");
+    expect(await a.approve(asked({ input: { text: alike[1] } }))).toMatchObject(
+      { pending: expect.any(String) },
+    );
+    expect(await a.approve(asked({ input: { text: alike[0] } }))).toBe("allow");
+    a.close();
+  });
+
+  test("rows of an earlier version: grants, asks and calls to run go on; what is spent is cleared at the start", async () => {
+    let at = Date.now();
+    const q = await quiet(memoryKv(), () => at);
+    const first = await q.open();
+    // The keys as they were: the ask of a held call, and one to be run.
+    const plain = asked({});
+    const run = asked({ apply: true, input: { text: "r" } });
+    await first.approve(plain);
+    await first.approve(run);
+    first.close();
+    const rows = await q.store.list("");
+    const rowOf = (prefix: string) =>
+      rows.find((x) => x.key.startsWith(prefix));
+    const hashed = (s: string) => {
+      let h = 2166136261;
+      for (let i = 0; i < s.length; i++)
+        h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+      return (h >>> 0).toString(36);
+    };
+    const old = {
+      plain: `held|a|save|${hashed('{"text":"x"}')}`,
+      run: `held|a|save|${hashed('{"text":"r"}')}|a`,
+    };
+    q.store.data.clear();
+    await q.store.put(old.plain, rowOf("held|")?.value);
+    await q.store.put(old.run, rowOf("apply|")?.value);
+    await q.store.put("apply|a", [old.run]);
+    await q.store.put("always|a|tool:other", true);
+    for (const k of ["held|a|save|zz", "held|b|save|zz|b", "apply|b"])
+      await q.store.put(k, null);
+
+    const second = await q.open();
+    expect([...q.store.data.keys()].sort()).toEqual(
+      ["always|a|tool:other", "apply|a", old.plain, old.run].sort(),
+    );
+    expect(await second.approve(asked({ tool: "other" }))).toBe("allow");
+    // Neither is asked again.
+    expect(await second.approve(plain)).toMatchObject({
+      pending: expect.any(String),
+    });
+    expect(await openAsks(q.inbox)).toHaveLength(2);
+    const ran: unknown[] = [];
+    second.approve.applies?.("a", async (call, { tell }) => {
+      ran.push(call.input);
+      await tell({ result: ok(1), text: "done" } as never);
+    });
+    await q.say("allow");
+    await q.say("allow");
+    expect(await second.approve(plain)).toBe("allow");
+    await until(() => ran.length === 1, "run");
+    expect(ran).toEqual([{ text: "r" }]);
+    await until(() => q.store.data.size === 1, "nothing but the grant");
+
+    // Answered and never called again: gone once the answer is too old.
+    await second.approve(plain);
+    await q.say("deny");
+    second.close();
+    const third = await q.open();
+    expect(await q.store.list("held|")).toHaveLength(1);
+    third.close();
+    at += 2 * 60 * 60_000;
+    const fourth = await q.open();
+    expect([...q.store.data.keys()]).toEqual(["always|a|tool:other"]);
+    fourth.close();
+  });
+
+  test("calls held at once by two processes are all kept, and all run", async () => {
+    const store = memoryKv();
+    const q = await quiet(store);
+    const all = [await q.open(), await q.open()];
+    await Promise.all(
+      Array.from({ length: 10 }, (_, i) =>
+        all[i % 2]?.approve(asked({ apply: true, input: { text: `${i}` } })),
+      ),
+    );
+    expect(await store.list("apply|a|")).toHaveLength(10);
+    const ran: unknown[] = [];
+    all[0]?.approve.applies?.("a", async (call, { tell }) => {
+      ran.push((call.input as { text: string }).text);
+      await tell({ result: ok(1), text: "done" } as never);
+    });
+    for (let i = 0; i < 10; i++) await q.say("allow");
+    await until(() => ran.length === 10, "all run");
+    await until(() => store.data.size === 0, "nothing kept");
+    expect(ran.sort()).toEqual([..."0123456789"]);
+    for (const a of all) a.close();
   });
 
   test("everyTime: no lasting option, nothing granted; the model is told not to work around it", async () => {

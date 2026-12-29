@@ -34,6 +34,9 @@ import {
 } from "@rien7/agent-inbox/bridges";
 import { defineTool, fail, ok, s } from "@rien7/agent-tools";
 import { kitDefaults } from "../defaults.ts";
+import { keySegment, nameBefore } from "../keys.ts";
+import { kvRows } from "../rows.ts";
+import { isObject, isString, listOf } from "../shape.ts";
 import type { AgentPlugin, PluginContext, TurnScope } from "../types.ts";
 
 /** Someone the agent knows, its owner included. */
@@ -88,6 +91,37 @@ const bindingOf = (bridge: string, t: BridgeTarget): Binding => ({
 
 const chatKey = (b: Binding) =>
   JSON.stringify([b.bridge, b.chat, b.thread ?? null]);
+
+const isBinding = (v: unknown): v is Binding =>
+  isObject(v) &&
+  isString(v.bridge) &&
+  isString(v.chat) &&
+  (v.thread === undefined || isString(v.thread));
+
+const isContact = (v: unknown): v is Contact =>
+  isObject(v) &&
+  isString(v.name) &&
+  isString(v.description) &&
+  (v.kind === "person" || v.kind === "agent") &&
+  Array.isArray(v.identities) &&
+  v.identities.every(
+    (i) => isObject(i) && isString(i.bridge) && isString(i.id),
+  ) &&
+  (v.reach === undefined || (isObject(v.reach) && isString(v.reach.bridge)));
+
+/**
+ * The newest of the chats opened with a contact, each once. An older one is
+ * still theirs by its stream, whose members they are; this list says it of a
+ * chat whatever its stream says.
+ */
+function latest(chats: readonly Binding[]): Binding[] {
+  const out = new Map<string, Binding>();
+  for (const b of chats) {
+    out.delete(chatKey(b));
+    out.set(chatKey(b), b);
+  }
+  return [...out.values()].slice(-kitDefaults.contacts.opened);
+}
 
 /** The id of a stream made here for a chat. */
 const streamId = (b: Binding) =>
@@ -144,6 +178,18 @@ export function contacts(options: ContactsOptions = {}): Contacts {
   function install(ctx: PluginContext) {
     const { inbox } = ctx;
     const kv = ctx.kv();
+    const book = kvRows<Contact>(kv, {
+      key: "book",
+      id: (c) => c.name,
+      is: isContact,
+    });
+    /** The chats opened with one, oldest first: `opened/<name>`. */
+    const openedAt = (name: string) => `opened/${keySegment(name)}`;
+    /** Where an earlier version kept them, when that was elsewhere. */
+    const openedBefore = (name: string) => {
+      const was = nameBefore(name);
+      return was === null ? null : `opened/${was}`;
+    };
     const bridges = new Map<string, Bridge>(ctx.bridges.map((b) => [b.id, b]));
     const saved = new Map<string, Contact>();
     /** Chats the agent opened, by contact. */
@@ -348,9 +394,14 @@ export function contacts(options: ContactsOptions = {}): Contacts {
         );
       }
       const binding = bindingOf(bridge.id, target);
-      const all = [...(opened.get(c.name) ?? []), binding];
-      opened.set(c.name, all);
-      await kv.put(`opened/${c.name}`, all);
+      const before = opened.get(c.name) ?? [];
+      opened.set(c.name, latest([...before, binding]));
+      const kept = await kv.update(openedAt(c.name), (v) =>
+        latest([...(v === undefined ? before : listOf(v, isBinding)), binding]),
+      );
+      opened.set(c.name, listOf(kept, isBinding));
+      const old = openedBefore(c.name);
+      if (old) await kv.put(old, undefined);
       return streamFor(c, binding, title);
     }
 
@@ -458,7 +509,7 @@ export function contacts(options: ContactsOptions = {}): Contacts {
         check(c, list());
         fits(c);
         saved.set(c.name, structuredClone(c));
-        await kv.put("book", [...saved.values()]);
+        await book.put(c);
         await settleIn(c);
         await find();
         ctx.poke();
@@ -467,16 +518,25 @@ export function contacts(options: ContactsOptions = {}): Contacts {
         if (given.has(name))
           throw new Error(`contact ${name} is given in code`);
         saved.delete(name);
-        await kv.put("book", [...saved.values()]);
+        // The next one of that name is somebody else.
+        opened.delete(name);
+        await book.remove(name);
+        await kv.put(openedAt(name), undefined);
+        const old = openedBefore(name);
+        if (old) await kv.put(old, undefined);
         await find();
       },
       async load() {
         for (const c of given.values()) fits(c);
-        for (const c of ((await kv.get("book")) as Contact[] | undefined) ?? [])
+        const kept = await book.all();
+        for (const c of kept.sort((a, b) => (a.name < b.name ? -1 : 1)))
           saved.set(c.name, c);
         for (const c of list()) {
-          const k = await kv.get(`opened/${c.name}`);
-          if (k) opened.set(c.name, k as Binding[]);
+          const old = openedBefore(c.name);
+          const k =
+            (await kv.get(openedAt(c.name))) ?? (old && (await kv.get(old)));
+          const chats = latest(listOf(k, isBinding));
+          if (chats.length > 0) opened.set(c.name, chats);
         }
       },
       parts: {
