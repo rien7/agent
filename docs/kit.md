@@ -185,7 +185,7 @@ Ours, each its own entry point (`@rien7/agent/kit/<name>`), so a host pulls in o
   | `approvals: "owner" \| "deny"` (worker or profile) | `owner` (default): the worker's holds and runtime requests go to the kit's `approve`, with the task's origin as `where`, `<lead>/crew/<profile>` as `principal` and the task as `context`. People decide in the stream the task came from. The worker waits (its task is `waiting`, by `taskWaiting` / `taskResumed` in its stream), and the lead sees the ask there without being woken by it. `deny`: refused without asking. There is no "lead" mode: an agent's approval is no approval. |
   | `max` | workers at once (default 3); the rest queue |
   | `wakeOn` | reports that wake the lead (default question, done, failed, and cancelled: someone else stopped the task). A list of your own without `cancelled` leaves such a stop unread until the next turn |
-  | `prefix`, `text` | tool names; the reminder, resume, worker and quoted texts |
+  | `prefix`, `text` | tool names; the reminder, resume, reopened, worker and quoted texts |
   | `quote` | how much of what people said goes with a brief or an instruction as written (`run.md`, "People's words go as written") |
   | `run` | worker run options (`wake`, watchdog…); their `policies` come after the crew's report reminder (default transient retries; no answer reminder: a worker answers by reporting) |
 - `reminders({ store?, stream?, clock? })` adds `remind`, `reminder_list` and `reminder_cancel`. A due reminder is written into the stream the turn was about, as a `system` clock, which wakes the agent. Reminders are kept in the plugin's `kv` by default (or a `ReminderStore`), so they survive restarts when the host's `kv` does; overdue ones fire at start.

@@ -114,6 +114,8 @@ export interface CrewText {
   reminder(names: CrewToolNames): string;
   /** A worker resumes after a restart. */
   resume: string;
+  /** A task was reopened before its last worker was gone: that one had read the lead's message, and its turn was dropped. What the lead said follows (`quoted`). */
+  reopened: string;
   /** A worker's stable context: its task and how to report. */
   worker(task: Task, names: CrewToolNames): string;
   /** What was said in `stream`, as written, after a brief or an instruction; `left`: older entries left out. */
@@ -156,6 +158,8 @@ export const defaultCrewText: CrewText = {
     `The turn ended without a report. Report with ${n.report}: done with the result, failed if it cannot be done, question if you need an answer, or progress and go on.`,
   resume:
     "This task was interrupted (a restart). Continue it: check what is already done before doing anything again.",
+  reopened:
+    "This task had ended and was reopened. The turn that was to answer the message below was dropped before it was finished. Take the message up: check what is already done before doing anything again.",
   worker: (t, n) =>
     `You work on one task, ${t.ref}: ${t.title}. The task's messages are your instructions; they come from the agent that gave it. You reach nobody else, and nobody else reaches you. Report with ${n.report}: progress as you go, question when you need an answer (then end your turn), done with the complete result, failed when it cannot be done.`,
   quoted: (stream, entries, left) =>
@@ -284,7 +288,8 @@ export interface Crew {
  * task was started with; `instruction`: the lead's later messages;
  * `progress` … `failed`: the worker's reports (and the crew's failures);
  * `waiting` / `resumed`: on an answer asked for it elsewhere; `stopped`;
- * `restarted`: picked up after a restart.
+ * `restarted`: picked up after a restart, or by the next worker when the
+ * last one was released with the reopening message read.
  */
 export interface TimelineItem {
   seq: number;
@@ -873,7 +878,7 @@ export function createCrew(options: CrewOptions): Crew {
       {
         author: CREW.id,
         body: {
-          text: `${text.resume}\n\n${text.quoted(id, taken, 0)}`,
+          text: `${text.reopened}\n\n${text.quoted(id, taken, 0)}`,
           ...(attachments.length ? { attachments } : {}),
         },
       },
@@ -1080,7 +1085,10 @@ export function createCrew(options: CrewOptions): Crew {
         else if (resumeOf(e)) item("resumed");
         else if (e.author.id === lead && e.kind === "message")
           item(e.seq === 1 ? "brief" : "instruction");
-        else if (e.author.id === CREW.id && e.text.startsWith(text.resume))
+        else if (
+          e.author.id === CREW.id &&
+          (e.text === text.resume || e.text.startsWith(text.reopened))
+        )
           item("restarted");
       }
       return out;

@@ -18,6 +18,7 @@ import {
   CREW,
   type Crew,
   createCrew,
+  defaultCrewText,
   startWorkerRun,
   taskClassify,
   taskEndKey,
@@ -459,7 +460,7 @@ describe("crew", () => {
     expect([...second.workers.keys()]).toEqual([t.id]);
     const w = second.workers.get(t.id) as Worker;
     await until(() => w.sends.length === 1, "resumed");
-    expect(w.sends[0]).toContain("interrupted");
+    expect(w.sends[0]).toContain(defaultCrewText.resume);
     await second.crew.close();
   });
 
@@ -1122,6 +1123,9 @@ describe("reopened while its worker is still being released", () => {
         await sleep(60);
         // Never two at once on one task.
         expect(r.workers.get(t.id)).toBe(first);
+        // The old one has read it: the reopening is the last entry.
+        const st = await r.inbox.stream(t.id);
+        expect((await r.inbox.cursor(t.worker, t.id)).seen).toBe(st?.seq ?? 0);
         release();
         if (stopped) expect(await stopped).toBe(true);
         await until(() => r.workers.get(t.id) !== first, "a worker again");
@@ -1131,6 +1135,10 @@ describe("reopened while its worker is still being released", () => {
         expect(store.record?.turn?.attempt).toBe(1);
         // Also when the old one had read it; what that was at does not come back.
         expect(again.sends[0]).toContain("do y");
+        // Told what happened: reopened, not a restart.
+        expect(again.sends[0]).toContain(defaultCrewText.reopened);
+        expect(again.sends[0]).not.toContain(defaultCrewText.resume);
+        expect((await r.crew.timeline(t.id)).at(-1)?.kind).toBe("restarted");
         expect(again.sends[0]).not.toContain("do x");
         await sleep(60);
         expect(again.sends).toHaveLength(1);
