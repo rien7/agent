@@ -742,6 +742,12 @@ export function watchAgent(
         case "notice":
           point("notice", { streams: e.streams, steered: e.steered });
           return;
+        case "steer_dropped":
+          point("steer_dropped", {
+            turn: e.turn.id,
+            streams: e.read.map((r) => r.stream),
+          });
+          return;
         case "stalled":
           point("stalled", { quietMs: e.quietMs, last: e.last });
           return;

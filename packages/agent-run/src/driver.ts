@@ -60,6 +60,12 @@ export type DriverEvent =
     }
   /** The runtime asks the application something (an approval, a question). */
   | { kind: "approval"; requestId: string; type: string }
+  /**
+   * A steer the runtime took (`steer` answered true) never got to the model:
+   * the runtime dropped it, or the turn it was meant for ended without it.
+   * `id`: the one it was steered with. It may come after that turn's end.
+   */
+  | { kind: "steer_dropped"; id: string }
   /** Answered, or withdrawn; a driver that leaves a session says it for what that session still asked. */
   | { kind: "approval_answered"; requestId: string }
   /** The runtime process ended. */
@@ -122,10 +128,15 @@ export interface Driver {
   /** Follow the conversation's current session (called before and after each send). */
   bind(): Promise<void>;
   events(listener: (event: DriverEvent) => void): () => void;
-  /** Put text into the running turn; false when the runtime cannot or did not take it. */
+  /**
+   * Put text into the running turn; false when the runtime cannot or did not
+   * take it. With an `id`, a driver that can tell reports a steer that was
+   * taken and then lost as `steer_dropped`.
+   */
   steer(
     text: string,
     images?: readonly { path: string; mediaType?: string }[],
+    id?: string,
   ): Promise<boolean>;
   /** Stop the running turn; it ends `aborted`. */
   abort(): Promise<void>;

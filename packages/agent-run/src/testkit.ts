@@ -67,7 +67,7 @@ export function driverContract(
         await f.driver.bind();
         await f.send("wait");
         await f.driver.bind();
-        const steered = await f.driver.steer("more");
+        const steered = await f.driver.steer("more", undefined, "s1");
         if (typeof steered !== "boolean")
           throw new Error("steer must answer a boolean");
         await f.driver.abort();

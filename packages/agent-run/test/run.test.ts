@@ -768,6 +768,73 @@ describe("chat mode", () => {
     expect(sends).toHaveLength(1);
   });
 
+  test("a steer the runtime lost is unread again and wakes a turn of its own; the others stay read", async () => {
+    const { inbox, driver, run, sends, say, ends, events } = setup({
+      chat: true,
+    });
+    const seen = async () => (await inbox.cursor("a", "s1")).seen;
+    const active = () =>
+      until(() => run.current()?.state === "active", "active");
+    const steer = async (text: string) => {
+      const n = driver.steered.length;
+      await say(text);
+      await until(() => driver.steered.length === n + 1, `steered ${text}`);
+      await until(
+        () => events.filter((e) => e.kind === "notice").length === n + 1,
+        `told of ${text}`,
+      );
+    };
+    await inbox.saveStream(S1);
+    await run.start();
+    await say("一");
+    await active();
+    await steer("二");
+    await steer("三");
+    expect(await seen()).toBe(3);
+    expect(run.scope()?.read).toEqual([{ stream: "s1", from: 1, to: 3 }]);
+
+    // During the turn: what it was given no longer has it.
+    driver.emit({ kind: "steer_dropped", id: driver.steerIds[1] ?? "" });
+    await until(() => events.some((e) => e.kind === "steer_dropped"), "told");
+    expect(await seen()).toBe(2);
+    expect(run.scope()?.read).toEqual([{ stream: "s1", from: 1, to: 2 }]);
+    expect(events.find((e) => e.kind === "steer_dropped")).toMatchObject({
+      read: [{ stream: "s1", from: 3, to: 3 }],
+    });
+    // Told twice, or of one that is not known: nothing more.
+    driver.emit({ kind: "steer_dropped", id: driver.steerIds[1] ?? "" });
+    driver.emit({ kind: "steer_dropped", id: "other" });
+    await inbox.done("a", "s1", { through: 2 });
+    driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => sends.length === 2, "a turn of its own");
+    expect(sends[1]?.text).toMatch(/\] 三$/);
+    expect(sends[1]?.text).not.toContain("二");
+
+    // With the turn's end, and after it.
+    await active();
+    await steer("四");
+    await inbox.done("a", "s1", { through: 3 });
+    driver.emit({ kind: "steer_dropped", id: driver.steerIds[2] ?? "" });
+    driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => sends.length === 3, "a third turn");
+    expect(sends[2]?.text).toMatch(/\] 四$/);
+    expect(ends()[1]?.end.turn.read).toEqual([
+      { stream: "s1", from: 3, to: 3 },
+    ]);
+    await active();
+    await steer("五");
+    await inbox.done("a", "s1", { through: 4 });
+    driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => ends().length === 3, "ended");
+    await until(() => run.current() === null, "idle");
+    expect(sends).toHaveLength(3);
+    driver.emit({ kind: "steer_dropped", id: driver.steerIds[3] ?? "" });
+    await until(() => sends.length === 4, "a fourth turn");
+    expect(sends[3]?.text).toMatch(/\] 五$/);
+    expect(events.filter((e) => e.kind === "steer_dropped")).toHaveLength(3);
+    await run.close();
+  });
+
   test("another agent's texts are marked, with what is expected after them", async () => {
     const { inbox, run, sends } = setup({ chat: true });
     await inbox.saveStream({

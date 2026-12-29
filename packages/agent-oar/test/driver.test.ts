@@ -124,6 +124,131 @@ describe("oar driver: requests of a session that is left", () => {
   });
 });
 
+describe("oar driver: steers", () => {
+  /** A driver on a session the test plays; `answer` holds the runtime's answer to a steer back. */
+  async function steering(answer?: Promise<void>) {
+    const heard: DriverEvent[] = [];
+    const inputs: string[] = [];
+    let session = "one";
+    const sinks = new Map<string, (e: unknown) => void>();
+    const driver = oarDriver({
+      conversation: "c",
+      steerGraceMs: 30,
+      engine: { session: async () => session, recycle: async () => undefined },
+      live: (id: string) => ({
+        id,
+        events: (l: (e: unknown) => void) => {
+          sinks.set(id, l);
+          return () => sinks.delete(id);
+        },
+        steer: async (_text: string, o: { inputId: string }) => {
+          inputs.push(o.inputId);
+          await answer;
+          return { kind: "accepted", requestId: `r${inputs.length}` };
+        },
+      }),
+    } as unknown as Parameters<typeof oarDriver>[0]);
+    driver.events((e) => heard.push(e));
+    await driver.bind();
+    const say = (body: Record<string, unknown>) =>
+      sinks.get(session)?.({ sessionId: session, agentPath: [], ...body });
+    const lost = () =>
+      heard.flatMap((e) => (e.kind === "steer_dropped" ? [e.id] : []));
+    const end = (inputIds?: string[]) =>
+      say({
+        kind: "turn_ended",
+        outcome: { kind: "completed" },
+        ...(inputIds ? { inputIds } : {}),
+      });
+    say({ kind: "turn_started", requestId: "p", input: "go" });
+    return {
+      driver,
+      heard,
+      inputs,
+      say,
+      lost,
+      end,
+      move: async (to: string) => {
+        session = to;
+        await driver.bind();
+      },
+    };
+  }
+  const grace = () => new Promise((r) => setTimeout(r, 60));
+
+  test("one the runtime dropped is reported, by its input or its request", async () => {
+    const r = await steering();
+    for (const id of ["a", "b", "c"])
+      expect(await r.driver.steer(id, undefined, id)).toBe(true);
+    expect(new Set(r.inputs).size).toBe(3);
+    r.say({ kind: "input_dropped", inputId: r.inputs[0] });
+    r.say({ kind: "input_dropped", requestId: "r2" });
+    r.say({ kind: "input_dropped", inputId: "someone else's" });
+    expect(r.lost()).toEqual(["a", "b"]);
+    // The turn's end names what it covered; the loss is not told again.
+    r.end([r.inputs[2] ?? ""]);
+    await grace();
+    expect(r.lost()).toEqual(["a", "b"]);
+  });
+
+  test("dropped before the runtime's answer: it was not taken", async () => {
+    let answered = () => {};
+    const r = await steering(
+      new Promise((x) => {
+        answered = x;
+      }),
+    );
+    const took = r.driver.steer("a", undefined, "a");
+    await until(() => r.inputs.length === 1, "sent");
+    r.say({ kind: "input_dropped", inputId: r.inputs[0] });
+    answered();
+    expect(await took).toBe(false);
+    expect(r.lost()).toEqual([]);
+  });
+
+  test("one its turn ended without is lost after a moment, unless the runtime begins a turn that has it", async () => {
+    const r = await steering();
+    await r.driver.steer("a", undefined, "a");
+    r.end(["p"]);
+    expect(r.lost()).toEqual([]);
+    await grace();
+    expect(r.lost()).toEqual(["a"]);
+
+    // Too late for its turn: the runtime's next one is about it.
+    r.say({ kind: "turn_started", requestId: "p2", input: "go" });
+    await r.driver.steer("b", undefined, "b");
+    await r.driver.steer("c", undefined, "c");
+    r.end(["p2"]);
+    r.say({ kind: "turn_active" });
+    await grace();
+    expect(r.lost()).toEqual(["a"]);
+    // That one has only one of them.
+    r.end([r.inputs[1] ?? ""]);
+    expect(r.lost()).toEqual(["a", "c"]);
+    expect(r.heard.at(-1)?.kind).toBe("turn_ended");
+  });
+
+  test("a turn that names no inputs is taken to have covered them", async () => {
+    const r = await steering();
+    await r.driver.steer("a", undefined, "a");
+    r.end();
+    await grace();
+    await r.move("two");
+    expect(r.lost()).toEqual([]);
+  });
+
+  test("those a session is left with, or exits with, are lost", async () => {
+    const r = await steering();
+    await r.driver.steer("a", undefined, "a");
+    await r.move("two");
+    expect(r.lost()).toEqual(["a"]);
+    await r.driver.steer("b", undefined, "b");
+    r.say({ kind: "exited", code: 1 });
+    expect(r.lost()).toEqual(["a", "b"]);
+    expect(r.heard.at(-1)?.kind).toBe("exited");
+  });
+});
+
 describe("a run over a scripted runtime", () => {
   test("a message wakes the agent; it reads, posts, and the turn ends without a reminder", async () => {
     const inbox = createInbox({ store: createMemoryStore() });

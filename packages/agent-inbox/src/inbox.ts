@@ -472,6 +472,12 @@ export interface Inbox {
   cursor(reader: string, stream: string): Promise<Cursor>;
   /** Move `seen` (and `told`) forward; never back. */
   seen(reader: string, stream: string, upTo: number): Promise<void>;
+  /**
+   * Take back a `seen` whose content never got to the reader: entries from
+   * `from` on are unread, and untold, again. What the reader marked done
+   * stays so. Nobody is told: a read receipt that went out is not recalled.
+   */
+  unseen(reader: string, stream: string, from: number): Promise<void>;
   /** Move `told` forward. */
   tell(reader: string, stream: string, upTo: number): Promise<void>;
   /** Mark the stream done (and read) up to its last entry, or `through` one; never back. Why, and what answered, is kept with the position. */
@@ -1555,6 +1561,12 @@ export function createInbox(options: InboxOptions): Inbox {
       bump(reader, stream, (c, seq) => {
         const to = Math.min(upTo, seq);
         return to > c.seen ? { ...c, seen: to, told: Math.max(c.told, to) } : c;
+      }),
+
+    unseen: (reader, stream, from) =>
+      bump(reader, stream, (c) => {
+        const to = Math.max(c.done, from - 1);
+        return to < c.seen ? { ...c, seen: to, told: Math.min(c.told, to) } : c;
       }),
 
     tell: (reader, stream, upTo) =>

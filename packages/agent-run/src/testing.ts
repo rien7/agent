@@ -10,6 +10,8 @@ export interface ScriptedDriver extends Driver {
   steered: string[];
   /** Images steered in with each text, by index. */
   steeredImages: (readonly { path: string; mediaType?: string }[])[];
+  /** The id given with each text, by index. */
+  steerIds: (string | undefined)[];
   aborts: number;
   closes: number;
   binds: number;
@@ -24,6 +26,7 @@ export function scriptedDriver(): ScriptedDriver {
   const d: ScriptedDriver = {
     steered: [],
     steeredImages: [],
+    steerIds: [],
     aborts: 0,
     closes: 0,
     binds: 0,
@@ -39,10 +42,11 @@ export function scriptedDriver(): ScriptedDriver {
       listeners.add(l);
       return () => listeners.delete(l);
     },
-    async steer(text, images) {
+    async steer(text, images, id) {
       if (!d.canSteer) return false;
       d.steered.push(text);
       d.steeredImages.push(images ?? []);
+      d.steerIds.push(id);
       return true;
     },
     async abort() {

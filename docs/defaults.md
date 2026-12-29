@@ -624,6 +624,12 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `serverName` | `"agent"` | The MCP server's name in sessions (runtimes prefix tools with it). |
 
+### `driver`: `oarDriver` (`OarDriverOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `steerGraceMs` | `1_000` | After a turn that ended without a steer it was sent, how long the runtime has to begin a turn of its own for it before it counts as lost. |
+
 ### `surface`: `surfaceFromOar` (`SurfaceFromOarInput`), and `prefer` of `oarHost` and `oarAdapter`.
 
 | Key | Default | What |

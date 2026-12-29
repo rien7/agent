@@ -10,6 +10,14 @@
  * A turn the runtime runs without a send of ours shows as `turn_active`
  * while no turn is open: the driver reports it as `runtime_turn`.
  *
+ * A steer the runtime took can still be lost: it says so (`input_dropped`),
+ * or its turn ends and names the inputs it covered (`inputIds`) without it.
+ * A steer that came too late for its turn can open one of the runtime's own,
+ * so that is waited for a moment (`steerGraceMs`); a steer the next turn does
+ * not cover either, or that the session is left with, is lost. Each is
+ * reported as `steer_dropped`. A turn that names no inputs is taken to have
+ * covered them all.
+ *
  * A runtime whose sub-agents are sessions of their own (codex child threads)
  * reports their records in the same stream, under the child's `sessionId`
  * and with `agentPath` `[]`. Only the root session's facts are the run's: a
@@ -25,6 +33,7 @@ import type {
   SubagentEvent,
   Tokens,
 } from "@rien7/agent-run";
+import { oarDefaults } from "./defaults.ts";
 
 export interface OarDriverOptions {
   engine: {
@@ -37,6 +46,8 @@ export interface OarDriverOptions {
   /** The live session by id (`oarHost(...).live`). */
   live: (session: string) => Session | undefined;
   conversation: string;
+  /** How long the runtime has to take up a steer its turn ended without. Default: oarDefaults.driver.steerGraceMs. */
+  steerGraceMs?: number;
 }
 
 /**
@@ -321,9 +332,84 @@ export function oarDriver(options: OarDriverOptions): Driver {
   };
   /** What the current session asked and nobody answered. */
   const asked = new Set<string>();
+  /** Whether a turn is open in the current session: ours from its prompt, else the runtime's own. */
+  let open = false;
+  /** Steers sent, until it is known whether the model got them, by input id. */
+  const steers = new Map<
+    string,
+    {
+      id?: string;
+      requestId?: string;
+      /** `steer` answered true: from then on a loss is reported. */
+      taken: boolean;
+      /** A turn ended without it. */
+      missed: boolean;
+      lost: boolean;
+    }
+  >();
+  let grace: ReturnType<typeof setTimeout> | null = null;
+  const lose = (inputId: string) => {
+    const s = steers.get(inputId);
+    if (!s) return;
+    steers.delete(inputId);
+    s.lost = true;
+    if (s.taken && s.id !== undefined)
+      emit({ kind: "steer_dropped", id: s.id });
+  };
+  const loseAll = () => {
+    if (grace) clearTimeout(grace);
+    grace = null;
+    for (const inputId of [...steers.keys()]) lose(inputId);
+  };
+  /** What an event of the root session says of the steers. */
+  const follow = (e: Event) => {
+    if (steers.size === 0) return;
+    switch (e.kind) {
+      case "input_dropped": {
+        const at =
+          e.inputId ??
+          [...steers].find(
+            ([, s]) => s.requestId !== undefined && s.requestId === e.requestId,
+          )?.[0];
+        if (at !== undefined) lose(at);
+        return;
+      }
+      // The runtime dealt with it itself, or began a turn for it.
+      case "input_handled":
+      case "turn_active":
+        if (e.inputId !== undefined) steers.delete(e.inputId);
+        return;
+      case "exited":
+        loseAll();
+        return;
+      case "turn_ended": {
+        if (e.inputIds === undefined) {
+          steers.clear();
+          return;
+        }
+        for (const inputId of e.inputIds) steers.delete(inputId);
+        for (const [inputId, s] of [...steers])
+          if (s.missed) lose(inputId);
+          else s.missed = true;
+        if (grace) clearTimeout(grace);
+        grace = null;
+        if (steers.size > 0)
+          grace = setTimeout(() => {
+            grace = null;
+            // A turn that began meanwhile answers for them as it ends.
+            if (!open)
+              for (const [inputId, s] of [...steers])
+                if (s.missed) lose(inputId);
+          }, options.steerGraceMs ?? oarDefaults.driver.steerGraceMs);
+        return;
+      }
+    }
+  };
   const detach = () => {
     current?.off();
     current = null;
+    open = false;
+    loseAll();
     // Nobody can answer a session that was left: its requests are withdrawn.
     for (const requestId of [...asked]) {
       asked.delete(requestId);
@@ -338,8 +424,6 @@ export function oarDriver(options: OarDriverOptions): Driver {
       if (!id) return;
       const session = options.live(id);
       if (!session) return;
-      // Whether a turn is open in this session: ours from its prompt, else the runtime's own.
-      let open = false;
       const subs = subagentTasks();
       const off = session.events(
         (e) => {
@@ -349,6 +433,7 @@ export function oarDriver(options: OarDriverOptions): Driver {
               open = true;
               emit({ kind: "runtime_turn" });
             }
+            follow(e);
           }
           const d = driverEvent(e, session.id);
           if (d?.kind === "turn_ended" || d?.kind === "exited") open = false;
@@ -376,11 +461,34 @@ export function oarDriver(options: OarDriverOptions): Driver {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-    async steer(text, images) {
+    async steer(text, images, id) {
       const s = current?.session;
       if (!s?.steer) return false;
-      const r = await s.steer(text, images?.length ? { images } : undefined);
-      return r.kind === "accepted";
+      const inputId = crypto.randomUUID();
+      // Known before it is sent: what becomes of it can be told before the answer.
+      const sent = {
+        ...(id === undefined ? {} : { id }),
+        taken: false,
+        missed: false,
+        lost: false,
+      };
+      steers.set(inputId, sent);
+      try {
+        const r = await s.steer(text, {
+          inputId,
+          ...(images?.length ? { images } : {}),
+        });
+        if (r.kind !== "accepted") {
+          steers.delete(inputId);
+          return false;
+        }
+        if (sent.lost) return false;
+        Object.assign(sent, { taken: true, requestId: r.requestId });
+        return true;
+      } catch (e) {
+        steers.delete(inputId);
+        throw e;
+      }
     },
     async abort() {
       await current?.session.abort();

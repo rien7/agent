@@ -216,6 +216,12 @@ export type RunEvent =
       steered: boolean;
       read?: ReadSpan[];
     }
+  /**
+   * What was steered into `turn` (chat mode) never got to the model: these
+   * entries are unread again, and wake a turn of their own. It can come after
+   * the turn's end.
+   */
+  | { kind: "steer_dropped"; turn: Turn; read: ReadSpan[] }
   | { kind: "turn_ended"; end: TurnEnd; next: FollowUp | null }
   /**
    * The watchdog stops the turn: the runtime was not heard for `quietMs`
@@ -528,6 +534,8 @@ export function createRun(options: RunOptions): Run {
   let ending: Turn | null = null;
   /** The turn of ours whose end is not in the record yet: the record keeps it until what follows is known. */
   let unsettled: Turn | null = null;
+  /** The last turn that began: by the time another does, the turn before it. */
+  let turnBefore: string | null = null;
   let follow: NextTurn | null = null;
   /** `follow` as the record has it: kept there until it is handed to the runtime. */
   let kept: NextTurn | null = null;
@@ -561,6 +569,24 @@ export function createRun(options: RunOptions): Run {
   } = { last: "turn_started", at: 0 };
   const posted = new Set<string>();
   const notices = new Set<string>();
+  /** The chat's texts steered into this turn and the one before, by the id the driver was given. */
+  const steers = new Map<
+    string,
+    {
+      turn: Turn;
+      read: ReadSpan;
+      /** They were marked read. */
+      seen: boolean;
+      dropped: boolean;
+      /** Resolved once it is known whether the runtime took it. */
+      settled: Promise<void>;
+    }
+  >();
+  let steered = 0;
+  /** What the turn was given before anything was steered in. */
+  let given: readonly ReadSpan[] | undefined;
+  /** Dropped steers being made unread; a turn's end waits for it. */
+  let undoing: Promise<void> = Promise.resolve();
   let atStart: { waiting: Set<string>; done: Map<string, number> } = {
     waiting: new Set(),
     done: new Map(),
@@ -891,7 +917,10 @@ export function createRun(options: RunOptions): Run {
     holding([]);
     // After what a listener did just now.
     if (closed) return;
+    keepSteersOf(turnBefore);
     turn = { ...t, state: "starting" };
+    turnBefore = t.id;
+    given = t.read;
     stalled = false;
     early = [];
     used = null;
@@ -1022,6 +1051,7 @@ export function createRun(options: RunOptions): Run {
       ];
       if (spans.length > 0 && turn?.id === id)
         turn.read = addRead(turn.read, spans);
+      if (turn?.id === id) given = turn.read;
     } catch (e) {
       report(e);
     }
@@ -1074,6 +1104,8 @@ export function createRun(options: RunOptions): Run {
     holding([]);
     if (closed) return;
     const t = now();
+    keepSteersOf(turnBefore);
+    given = undefined;
     turn = {
       id: newId(),
       focus: [],
@@ -1083,6 +1115,7 @@ export function createRun(options: RunOptions): Run {
       state: "active",
       native: true,
     };
+    turnBefore = turn.id;
     stalled = false;
     early = [];
     used = null;
@@ -1166,6 +1199,8 @@ export function createRun(options: RunOptions): Run {
       reason = e.reason;
     } else return;
     emit({ kind: "turn_ending", turn: { ...t } });
+    // A steer that was lost is unread before what comes next is decided.
+    await undoing;
     // What was asked between turns waits on, unless its process is gone.
     unasked(
       t,
@@ -1275,14 +1310,12 @@ export function createRun(options: RunOptions): Run {
       streams.splice(streams.indexOf(chat), 1);
       const said = await heard();
       if (said && turn?.id === t.id) {
-        const steered = await driver
-          .steer(said.text, said.images)
-          .catch(() => false);
         const read = [{ stream: chat, from: said.from, to: said.through }];
-        if (steered) {
-          await inbox.seen(reader, chat, said.through);
-          if (turn?.id === t.id) turn.read = addRead(turn.read, read);
-        }
+        const steered = await steerIn(t, said, {
+          stream: chat,
+          from: said.from,
+          to: said.through,
+        });
         emit({
           kind: "notice",
           turn: { ...t },
@@ -1310,6 +1343,76 @@ export function createRun(options: RunOptions): Run {
       streams: items.map((i) => i.stream),
       steered,
     });
+  }
+
+  /** Steer the chat's texts in and mark them read; false when the runtime did not take them. */
+  async function steerIn(
+    t: Turn,
+    said: { text: string; images: RunImage[] },
+    read: ReadSpan,
+  ): Promise<boolean> {
+    const id = `steer-${++steered}`;
+    let settle = () => {};
+    const s = {
+      turn: t,
+      read,
+      seen: false,
+      dropped: false,
+      settled: new Promise<void>((r) => {
+        settle = r;
+      }),
+    };
+    steers.set(id, s);
+    try {
+      const took = await driver
+        .steer(said.text, said.images, id)
+        .catch(() => false);
+      if (!took || s.dropped) {
+        steers.delete(id);
+        return false;
+      }
+      await inbox.seen(reader, read.stream, read.to);
+      s.seen = true;
+      if (turn?.id === t.id) turn.read = addRead(turn.read, [read]);
+      return true;
+    } finally {
+      settle();
+    }
+  }
+
+  /** A turn begins: a steer can still be reported lost for the one before it, not for older ones. */
+  function keepSteersOf(id: string | null) {
+    for (const [k, s] of steers) if (s.turn.id !== id) steers.delete(k);
+  }
+
+  /** The model never got a steer the runtime took: its entries are unread again. */
+  function lost(id: string) {
+    const s = steers.get(id);
+    if (!s || s.dropped) return;
+    s.dropped = true;
+    undoing = undoing
+      .then(async () => {
+        await s.settled;
+        steers.delete(id);
+        if (!s.seen) return;
+        await inbox.unseen(reader, s.read.stream, s.read.from);
+        const t = s.turn;
+        if (turn === t || ending === t) {
+          let read = given?.length ? addRead(given, []) : undefined;
+          for (const o of steers.values())
+            if (o.turn === t && o.seen && !o.dropped)
+              read = addRead(read, [o.read]);
+          if (read) t.read = read;
+          else delete t.read;
+        }
+        emit({
+          kind: "steer_dropped",
+          turn: { ...t },
+          read: [{ ...s.read }],
+        });
+        if (!turn) pump();
+      })
+      .catch(report);
   }
 
   function startBackground() {
@@ -1375,6 +1478,9 @@ export function createRun(options: RunOptions): Run {
         return;
       case "runtime_turn":
         adopt();
+        return;
+      case "steer_dropped":
+        lost(e.id);
         return;
       case "task_started": {
         const had = tasks[e.taskId];
