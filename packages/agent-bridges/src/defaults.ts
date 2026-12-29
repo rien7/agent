@@ -22,4 +22,51 @@ export const bridgesDefaults = {
     /** An event stream silent this long is taken for dead: longer than a server's heartbeat. */
     silenceMs: 30_000,
   },
+  /** What `telegramBridge` and `wechatBridge` have in common. */
+  messenger: {
+    /** An ordinary request taking longer fails, and may be retried. */
+    timeoutMs: 15_000,
+    /** The same for one that carries a file. */
+    fileTimeoutMs: 60_000,
+    /** A larger file that comes in is not taken. */
+    maxFileBytes: 52_428_800,
+    /** After the platform refused the account: asked again this much later, unless given another account before. */
+    expiredPauseMs: 3_600_000,
+    /** At least this long from one empty poll to the next. */
+    emptyPollGapMs: 1_000,
+    /** Most characters of a quoted message in `MessengerText.quote`. */
+    quoteChars: 200,
+  },
+  /** `telegramBridge` (`TelegramBridgeOptions`). */
+  telegram: {
+    /** The Bot API server. */
+    baseUrl: "https://api.telegram.org",
+    /** Most characters of a message (Telegram's own limit). */
+    maxChars: 4_096,
+    /** Text up to this long goes as the caption of the first file (Telegram's own limit). */
+    captionChars: 1_024,
+    /** A larger image goes as a document (Telegram's own limit for photos). */
+    photoBytes: 10_485_760,
+    /** How long one poll waits for something to come. */
+    pollSeconds: 30,
+  },
+  /** `wechatBridge` (`WechatBridgeOptions`) and `wechatLogin`. */
+  wechat: {
+    /** The iLink bot API, before an account says otherwise. */
+    baseUrl: "https://ilinkai.weixin.qq.com",
+    /** Where the bytes of images and files are, encrypted. */
+    cdnUrl: "https://novac2c.cdn.weixin.qq.com/c2c",
+    /** Most characters of a message: iLink names no limit, this keeps each one readable. */
+    maxChars: 2_000,
+    /** How long after their last message someone can still be written to. Tencent names no time; this is on the safe side. */
+    windowMs: 86_400_000,
+    /** A poll taking longer is given up and asked again: longer than iLink holds one (35 s). */
+    pollTimeoutMs: 45_000,
+    /** "Typing" goes away this long after `typing` was last called. */
+    typingMs: 10_000,
+    /** Between two questions about a login's QR code that brought nothing. */
+    loginGapMs: 1_000,
+    /** What the client calls itself to iLink (`bot_agent`). */
+    botAgent: "agent",
+  },
 } as const;

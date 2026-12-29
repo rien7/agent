@@ -1,6 +1,6 @@
 # Bridges
 
-Status: design agreed (2026-12-28). Built: the rename and the contract (decisions 1–8, 10), running bridges (11), `via`, `identify`, `deliver`, settling and waits (13–17), our read receipts (18), in `@rien7/agent/inbox`; waking for agents in `@rien7/agent/run`; `createAgent({ bridges })`, contacts and the rules for other agents (9, 12, 14, 18) in `@rien7/agent/kit`, `/contacts` and `/agent-peers`; the bridge protocol in `@rien7/agent/bridges/protocol` (as built: `bridge-protocol.md`). Adapters for particular platforms wait until the interface has settled.
+Status: design agreed (2026-12-28). Built: the rename and the contract (decisions 1–8, 10), running bridges (11), `via`, `identify`, `deliver`, settling and waits (13–17), our read receipts (18), in `@rien7/agent/inbox`; waking for agents in `@rien7/agent/run`; `createAgent({ bridges })`, contacts and the rules for other agents (9, 12, 14, 18) in `@rien7/agent/kit`, `/contacts` and `/agent-peers`; the bridge protocol in `@rien7/agent/bridges/protocol` (as built: `bridge-protocol.md`); the adapters for Telegram and WeChat (as built: `messengers.md`). Other platforms are not built.
 
 ## Problem
 
@@ -81,7 +81,7 @@ The inbox already keeps the conversation as one record and syncs it with outside
 
 11. **Where things live.**
     - The contract, `bridgeContract` (`/testkit`) and `scriptedBridge` (`/testing`) stay in `@rien7/agent/inbox`.
-    - Adapters are their own workspace packages, published as subpaths `@rien7/agent/bridges/<name>` (`slack`, `discord`, `telegram`, `lark`, `wechat`, `cli`, `mcp`, `http`). Each platform's SDK is an optional peer.
+    - Adapters are published as subpaths `@rien7/agent/bridges/<name>` (`slack`, `discord`, `telegram`, `lark`, `wechat`, `cli`, `mcp`, `http`), of one workspace package. Each platform's SDK is an optional peer; `telegram` and `wechat` need none. What messengers have in common for a host (files, texts, reasons, whether the account works) is `@rien7/agent/bridges/messenger`.
     - Running bridges (the connect loop, reconnecting, each bridge's `kv`) is in `@rien7/agent/inbox/bridges` too, with the contract: anything with an inbox can run them, not only a kit agent. See "Boundaries".
     - The bridge protocol (below) is `@rien7/agent/bridges/protocol`: a bridge that speaks it, and a request handler that serves it over an inbox. A relay that stores and forwards for agents that are not always online is an example on top of the handler, not a package.
 
@@ -177,3 +177,9 @@ The rest came up in the first relay in use (a member's app on several devices, a
 6. **How urgent a message is.** A notifier wants to know a reminder from small talk. Decision 10 keeps notifying out of bridges, so this would be a hint in the message, and what the levels mean is the product's. Perhaps it stays outside.
 7. **Asking and answering** (a request with one response, refused at once when nobody is there). It is not a message: it is not recorded, does not wait and has a deadline. It may be another protocol beside this one and not a part of it.
 8. **Cursors do not say which record they are of.** A record made anew can meet a cursor of the old one. With `firstRev` at the time it was made, its cursors are past every old one, so nothing is skipped; a clock set back would break that. A cursor with the record's id in it would not depend on clocks, but every client keeps cursors as numbers now.
+
+These came up with the first messenger adapters (`messengers.md`).
+
+9. **A delivery that failed for good cannot be sent again.** `window_closed` and `disconnected` end when the person writes or signs in, and then the message could go. The record has no way to say so: a host appends it anew. An operation of the inbox (`resend` of failed deliveries of a stream) is the obvious step; open is whether old messages should go at all once the window opens, which is the host's to say.
+10. **Quick replies as buttons.** Telegram has them (inline keyboards). Pressing one is not a message there: the bridge would have to say in the person's name what the button said, know the labels of messages sent long ago, and take the buttons away once used.
+11. **Groups on messengers.** A bot added to a group is only heard through `from`, and mentions of it are plain text. Goes with 1.

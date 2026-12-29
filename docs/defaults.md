@@ -22,6 +22,40 @@ Every value a package uses when an option is not given, by package. Each package
 | `timeoutMs` | `30_000` | A request (not the event stream) taking longer fails, and may be retried. |
 | `silenceMs` | `30_000` | An event stream silent this long is taken for dead: longer than a server's heartbeat. |
 
+### `messenger`: What `telegramBridge` and `wechatBridge` have in common.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `timeoutMs` | `15_000` | An ordinary request taking longer fails, and may be retried. |
+| `fileTimeoutMs` | `60_000` | The same for one that carries a file. |
+| `maxFileBytes` | `52_428_800` | A larger file that comes in is not taken. |
+| `expiredPauseMs` | `3_600_000` | After the platform refused the account: asked again this much later, unless given another account before. |
+| `emptyPollGapMs` | `1_000` | At least this long from one empty poll to the next. |
+| `quoteChars` | `200` | Most characters of a quoted message in `MessengerText.quote`. |
+
+### `telegram`: `telegramBridge` (`TelegramBridgeOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `baseUrl` | `"https://api.telegram.org"` | The Bot API server. |
+| `maxChars` | `4_096` | Most characters of a message (Telegram's own limit). |
+| `captionChars` | `1_024` | Text up to this long goes as the caption of the first file (Telegram's own limit). |
+| `photoBytes` | `10_485_760` | A larger image goes as a document (Telegram's own limit for photos). |
+| `pollSeconds` | `30` | How long one poll waits for something to come. |
+
+### `wechat`: `wechatBridge` (`WechatBridgeOptions`) and `wechatLogin`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `baseUrl` | `"https://ilinkai.weixin.qq.com"` | The iLink bot API, before an account says otherwise. |
+| `cdnUrl` | `"https://novac2c.cdn.weixin.qq.com/c2c"` | Where the bytes of images and files are, encrypted. |
+| `maxChars` | `2_000` | Most characters of a message: iLink names no limit, this keeps each one readable. |
+| `windowMs` | `86_400_000` | How long after their last message someone can still be written to. Tencent names no time; this is on the safe side. |
+| `pollTimeoutMs` | `45_000` | A poll taking longer is given up and asked again: longer than iLink holds one (35 s). |
+| `typingMs` | `10_000` | "Typing" goes away this long after `typing` was last called. |
+| `loginGapMs` | `1_000` | Between two questions about a login's QR code that brought nothing. |
+| `botAgent` | `"agent"` | What the client calls itself to iLink (`bot_agent`). |
+
 ## @rien7/agent/context: `contextDefaults`
 
 ### `context`: `createContext` (`ContextOptions`).

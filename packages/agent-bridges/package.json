@@ -5,7 +5,10 @@
   "type": "module",
   "license": "MIT",
   "exports": {
-    "./protocol": "./src/protocol/index.ts"
+    "./messenger": "./src/messenger/index.ts",
+    "./protocol": "./src/protocol/index.ts",
+    "./telegram": "./src/telegram/index.ts",
+    "./wechat": "./src/wechat/index.ts"
   },
   "dependencies": {
     "@rien7/agent-inbox": "workspace:*"
