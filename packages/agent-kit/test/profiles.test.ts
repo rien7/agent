@@ -321,7 +321,11 @@ describe("workers are agents", () => {
     w?.driver.emit({ kind: "approval_answered", requestId: "r9" });
     await w?.call("task_report", { status: "progress", text: "half" });
     w?.driver.emit({ kind: "turn_ended", outcome: "completed" });
-    // Idle now: its background work runs in its own run.
+    // Still running, so the crew's reminder follows; once that ends too the
+    // worker is idle, and its background work runs in its own run (it may
+    // have run already, before the first turn).
+    await until(() => (w?.sent().length ?? 0) === 2, "reminder");
+    w?.driver.emit({ kind: "turn_ended", outcome: "completed" });
     await until(() => ranIn === t.worker, "worker background");
     await lead.close();
   });

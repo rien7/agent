@@ -5,6 +5,7 @@ import {
   type Inbox,
   type Stream,
 } from "@rien7/agent-inbox";
+import type { RunEvent } from "@rien7/agent-run";
 import { defineTool, holdWhen, ok, s } from "@rien7/agent-tools";
 import {
   type AgentPlugin,
@@ -30,6 +31,24 @@ const until = async (
   }
 };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/**
+ * The run's events from now on. A stopped turn is followed at once by the
+ * one the person's answer wakes, so "no turn" or "not active" may never be
+ * there to poll; the events say what happened either way.
+ */
+const record = (run: { on(l: (e: RunEvent) => void): () => void }) => {
+  const events: RunEvent[] = [];
+  run.on((e) => events.push(e));
+  return {
+    ended: (id: string | undefined) => {
+      for (const e of events)
+        if (e.kind === "turn_ended" && e.end.turn.id === id) return e.end;
+      return undefined;
+    },
+    startedAfter: (id: string | undefined) =>
+      events.some((e) => e.kind === "turn_started" && e.turn.id !== id),
+  };
+};
 const fast = {
   wake: { quietMs: 5, maxWaitMs: 20 },
   run: { noticeMs: 5, tickMs: 0 },
@@ -297,6 +316,8 @@ describe("inboxApprove: deny and stop", () => {
   test("a runtime request: refused, and the agent's turn stops", async () => {
     const r = await rig();
     const c = r.c();
+    const first = r.agent.run.current()?.id;
+    const seen = record(r.agent.run);
     c?.driver.emit({ kind: "approval", requestId: "q1", type: "permission" });
     await until(async () => (await openAsks(r.inbox)).length === 1, "asked");
     const [a] = await openAsks(r.inbox);
@@ -314,8 +335,10 @@ describe("inboxApprove: deny and stop", () => {
     });
     await until(() => c?.answers.length === 1, "answered");
     expect(c?.answers[0]).toEqual({ requestId: "q1", decision: "deny" });
-    // The reply may wake it again at once, so the stop is seen by the abort.
-    await until(() => c?.driver.aborts === 1, "stopped", 5_000);
+    // The reply may wake it again at once, so the stop is seen by its end.
+    await until(() => seen.ended(first) !== undefined, "stopped", 5_000);
+    expect(seen.ended(first)?.outcome).toBe("aborted");
+    expect(c?.driver.aborts).toBe(1);
     const [card] = await r.inbox.history("chat", { after: 1, limit: 1 });
     expect(card?.text).toContain("Deny and stop · p");
     await r.agent.close();
@@ -328,6 +351,8 @@ describe("inboxApprove: deny and stop", () => {
     const [a] = await openAsks(r.inbox);
     expect(a?.ask.options.map((o) => o.id)).toContain("stop");
     expect(r.agent.run.current()?.state).toBe("active");
+    const first = r.agent.run.current()?.id;
+    const seen = record(r.agent.run);
     await answerAsk(r.inbox, "chat", {
       ask: a?.ask as never,
       seq: a?.seq as number,
@@ -335,13 +360,11 @@ describe("inboxApprove: deny and stop", () => {
       choice: "stop",
     });
     await until(async () => (await openAsks(r.inbox)).length === 0, "answered");
-    await until(() => r.c()?.driver.aborts === 1, "stopping");
-    await until(() => r.turns() === 2, "woken again");
-    await until(
-      () => r.agent.run.current() !== null,
-      "woken by the reply",
-      5_000,
-    );
+    await until(() => seen.ended(first) !== undefined, "stopped", 5_000);
+    expect(seen.ended(first)?.outcome).toBe("aborted");
+    expect(r.c()?.driver.aborts).toBe(1);
+    await until(() => seen.startedAfter(first), "woken by the reply", 5_000);
+    expect(r.turns()).toBe(2);
     await until(() => r.agent.run.current()?.state === "active", "turn");
     expect((await r.agent.call("save", { text: "x" })).result).toMatchObject({
       ok: false,
