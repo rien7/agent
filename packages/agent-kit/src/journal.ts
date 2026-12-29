@@ -4,6 +4,11 @@
  * ended, what it cost). One record per turn in a `KeyValue`, the newest
  * `keep` of them; older ones are deleted.
  *
+ * A record is stored when its turn begins and when it ends. The steps
+ * between are stored together, at most `flushMs` after the first of them: a
+ * crash loses no more than that. `index` holds the turns' order, which their
+ * keys do not say, and what `keep` counts; it changes with a turn's start.
+ *
  * It records what the run and the tool path report, nothing more: no model
  * text (that is the runtime's own record), tool inputs masked as the call
  * path masks them.
@@ -13,6 +18,8 @@ import type { RunEvent, Tokens } from "@rien7/agent-run";
 import { addUsage } from "@rien7/agent-run";
 import type { ToolEvent } from "@rien7/agent-tools";
 import { kitDefaults } from "./defaults.ts";
+import { isObject, isString, listOf } from "./shape.ts";
+import { checkKv } from "./stores.ts";
 import type { KeyValue, TurnScope } from "./types.ts";
 
 export type JournalStep =
@@ -80,43 +87,92 @@ export interface Journal {
   get(turn: string): Promise<TurnJournal | null>;
   run(event: RunEvent): void;
   tool(event: ToolEvent, turn: TurnScope | null): void;
-  /** Writes so far are stored. */
+  /** What happened so far is stored. */
   flush(): Promise<void>;
+  /** The same, and what still comes is stored at once: no timer is left. */
+  close(): Promise<void>;
 }
 
-export function createJournal(
-  kv: KeyValue,
-  o: { keep?: number; maxSteps?: number; now?: () => Date } = {},
-): Journal {
-  const keep = o.keep ?? kitDefaults.journal.keep;
+export interface JournalOptions {
+  /** Turns kept (and screenings). Default: kitDefaults.journal.keep. */
+  keep?: number;
+  /** Steps kept per turn. Default: kitDefaults.journal.maxSteps. */
+  maxSteps?: number;
+  /** A running turn's steps are stored at most this long (ms) after the first unsaved one. 0: each at once. Default: kitDefaults.journal.flushMs. */
+  flushMs?: number;
+  now?: () => Date;
+  /** Call `fn` once, `ms` from now; what it returns takes that back. Default: a timer that does not keep the process running. */
+  after?: (ms: number, fn: () => void) => () => void;
+}
+
+const isTurn = (v: unknown): v is TurnJournal =>
+  isObject(v) && isString(v.turn) && Array.isArray(v.steps);
+const isScreen = (v: unknown): v is ScreenRecord =>
+  isObject(v) && isString(v.at) && Array.isArray(v.results);
+
+const timer = (ms: number, fn: () => void) => {
+  const t = setTimeout(fn, ms);
+  t.unref?.();
+  return () => clearTimeout(t);
+};
+
+export function createJournal(kv: KeyValue, o: JournalOptions = {}): Journal {
+  checkKv(kv);
+  const keep = Math.max(0, o.keep ?? kitDefaults.journal.keep);
   const maxSteps = o.maxSteps ?? kitDefaults.journal.maxSteps;
+  const flushMs = o.flushMs ?? kitDefaults.journal.flushMs;
+  const after = o.after ?? timer;
   const now = () => (o.now ? o.now() : new Date()).toISOString();
   const live = new Map<string, TurnJournal>();
+  /** Records with steps not stored yet, and the timer that will. */
+  const unsaved = new Set<TurnJournal>();
+  let disarm: (() => void) | null = null;
+  let closed = false;
   let chain: Promise<void> = Promise.resolve();
   const later = (f: () => Promise<void>) => {
-    chain = chain.then(f).catch(() => undefined);
+    if (keep > 0) chain = chain.then(f).catch(() => undefined);
   };
-  const ids = async () =>
-    ((await kv.get("index")) as string[] | undefined) ?? [];
-  const get = async (turn: string) =>
-    live.get(turn) ??
-    ((await kv.get(`turn/${turn}`)) as TurnJournal | undefined) ??
-    null;
-  const save = (j: TurnJournal) =>
-    later(async () => {
-      await kv.put(`turn/${j.turn}`, j);
-      const list = (await ids()).filter((x) => x !== j.turn);
-      list.push(j.turn);
-      for (const old of list.splice(0, Math.max(0, list.length - keep)))
-        await kv.put(`turn/${old}`, undefined);
-      await kv.put("index", list);
-    });
+  const ids = async () => listOf(await kv.get("index"), isString);
+  const get = async (turn: string) => {
+    const found = live.get(turn) ?? (await kv.get(`turn/${turn}`));
+    return isTurn(found) ? found : null;
+  };
+  /** The turn as the newest of the index; the ones past `keep` go. */
+  const enter = async (turn: string) => {
+    let old: string[] = [];
+    const entered = (v: unknown) => {
+      const list = listOf(v, isString).filter((x) => x !== turn);
+      list.push(turn);
+      old = list.splice(0, Math.max(0, list.length - keep));
+      return list;
+    };
+    const drop = async () => {
+      for (const x of old) await kv.put(`turn/${x}`, undefined);
+    };
+    // Before the index forgets them: nothing would find them after.
+    entered(await kv.get("index"));
+    await drop();
+    await kv.update("index", entered);
+    await drop();
+  };
+  const save = (j: TurnJournal) => {
+    unsaved.delete(j);
+    later(() => kv.put(`turn/${j.turn}`, j));
+  };
+  const saveAll = () => {
+    disarm?.();
+    disarm = null;
+    for (const j of [...unsaved]) save(j);
+  };
   const step = (turn: string | undefined, s: JournalStep) => {
     const j = turn ? live.get(turn) : undefined;
     if (!j) return;
     if (j.steps.length >= maxSteps) j.dropped = (j.dropped ?? 0) + 1;
     else j.steps.push(s);
-    save(j);
+    unsaved.add(j);
+    if (closed || flushMs <= 0) saveAll();
+    // From the first of them: more steps do not put it off.
+    else disarm ??= after(flushMs, saveAll);
   };
   return {
     async list(q = {}) {
@@ -135,8 +191,7 @@ export function createJournal(
     },
     async screens(q = {}) {
       await chain;
-      const all =
-        ((await kv.get("screens")) as ScreenRecord[] | undefined) ?? [];
+      const all = listOf(await kv.get("screens"), isScreen);
       return all.reverse().slice(0, q.limit ?? keep);
     },
     run(e) {
@@ -160,6 +215,9 @@ export function createJournal(
           delete j.endedAt;
           delete j.next;
           live.set(t.id, j);
+          if (prior) unsaved.delete(prior);
+          // The index first: a record it does not name would never be deleted.
+          later(() => enter(j.turn));
           save(j);
           return;
         }
@@ -178,12 +236,15 @@ export function createJournal(
             type: e.type,
           });
         case "screened":
-          later(async () => {
-            const all =
-              ((await kv.get("screens")) as ScreenRecord[] | undefined) ?? [];
-            all.push({ at, results: e.results });
-            await kv.put("screens", all.slice(-keep));
-          });
+          later(() =>
+            kv
+              .update("screens", (v) =>
+                [...listOf(v, isScreen), { at, results: e.results }].slice(
+                  -keep,
+                ),
+              )
+              .then(() => undefined),
+          );
           return;
         case "task": {
           // Background work: noted in the turn running now (between turns, the owed turn says it).
@@ -224,6 +285,10 @@ export function createJournal(
             j.usage = j.usage ? addUsage(j.usage, end.usage) : end.usage;
           j.next = e.next ? (e.next.resend ? "resend" : "follow_up") : "none";
           save(j);
+          // It is there since the start, unless that write failed.
+          later(async () => {
+            if (!(await ids()).includes(j.turn)) await enter(j.turn);
+          });
           // A resend comes back as the same turn; anything else is over.
           if (!e.next?.resend) live.delete(j.turn);
           return;
@@ -243,6 +308,14 @@ export function createJournal(
         ms: e.ms,
       });
     },
-    flush: () => chain,
+    flush() {
+      saveAll();
+      return chain;
+    },
+    close() {
+      closed = true;
+      saveAll();
+      return chain;
+    },
   };
 }

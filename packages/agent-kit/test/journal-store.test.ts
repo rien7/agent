@@ -1,0 +1,241 @@
+import { describe, expect, test } from "bun:test";
+import type { RunEvent, Turn } from "@rien7/agent-run";
+import type { ToolEvent } from "@rien7/agent-tools";
+import { type KeyValue, kitDefaults, memoryKv } from "../src/index.ts";
+import { createJournal, type JournalOptions } from "../src/journal.ts";
+
+/** A store that counts its writes by key. */
+function counted(kv: KeyValue = memoryKv()) {
+  const writes: string[] = [];
+  const store: KeyValue = {
+    ...kv,
+    put: (k, v) => {
+      writes.push(v === undefined ? `-${k}` : k);
+      return kv.put(k, v);
+    },
+    update: (k, fn) => {
+      writes.push(k);
+      return kv.update(k, fn);
+    },
+  };
+  return { kv: store, writes };
+}
+
+/** A timer the test lets go. */
+function clock() {
+  const due = new Set<{ ms: number; fn: () => void }>();
+  return {
+    due,
+    after: (ms: number, fn: () => void) => {
+      const t = { ms, fn };
+      due.add(t);
+      return () => void due.delete(t);
+    },
+    fire() {
+      for (const t of [...due]) {
+        due.delete(t);
+        t.fn();
+      }
+    },
+  };
+}
+
+const turn = (id: string, over: Partial<Turn> = {}): Turn => ({
+  id,
+  focus: ["s1"],
+  reason: "person",
+  attempt: 1,
+  startedAt: 0,
+  state: "active",
+  ...over,
+});
+const started = (id: string, over: Partial<Turn> = {}) =>
+  ({ kind: "turn_started", turn: turn(id, over) }) as RunEvent;
+const ended = (id: string, next: unknown = null) =>
+  ({
+    kind: "turn_ended",
+    end: { turn: turn(id), outcome: "completed", ms: 5 },
+    next,
+  }) as unknown as RunEvent;
+const called = (tool = "t") =>
+  ({
+    kind: "ended",
+    at: 0,
+    tool,
+    outcome: "ok",
+    summary: "",
+    ms: 1,
+  }) as unknown as ToolEvent;
+const at = (id: string) =>
+  ({ turn: id }) as unknown as Parameters<
+    ReturnType<typeof createJournal>["tool"]
+  >[1];
+
+function rig(o: JournalOptions = {}, kv?: KeyValue) {
+  const store = counted(kv);
+  const time = clock();
+  const j = createJournal(store.kv, { after: time.after, ...o });
+  return { ...store, time, j };
+}
+
+describe("when the journal is stored", () => {
+  test("a turn of many steps: its start, its steps together, its end; the index once", async () => {
+    const r = rig();
+    r.j.run(started("t1"));
+    await r.j.flush();
+    expect(r.writes).toEqual(["index", "turn/t1"]);
+    for (let i = 0; i < 40; i++) r.j.tool(called(), at("t1"));
+    // One timer, from the first of them.
+    expect([...r.time.due].map((t) => t.ms)).toEqual([
+      kitDefaults.journal.flushMs,
+    ]);
+    expect(r.writes).toHaveLength(2);
+    r.time.fire();
+    await r.j.flush();
+    expect(r.writes).toEqual(["index", "turn/t1", "turn/t1"]);
+    r.j.tool(called("last"), at("t1"));
+    r.j.run(ended("t1"));
+    await r.j.flush();
+    // The end takes the step along.
+    expect(r.writes).toEqual(["index", "turn/t1", "turn/t1", "turn/t1"]);
+    const stored = (await r.kv.get("turn/t1")) as { steps: unknown[] };
+    expect(stored.steps).toHaveLength(41);
+    expect(stored).toMatchObject({ outcome: "completed" });
+  });
+
+  test("reading has the steps not stored yet; a crash leaves the turn listed without them", async () => {
+    const kv = memoryKv();
+    const r = rig({}, kv);
+    r.j.run(started("t1"));
+    await r.j.flush();
+    r.j.tool(called(), at("t1"));
+    expect((await r.j.list())[0]?.steps).toHaveLength(1);
+    expect((await r.j.get("t1"))?.steps).toHaveLength(1);
+    // Another process, as after a crash.
+    const [found] = await createJournal(kv).list();
+    expect(found).toMatchObject({ turn: "t1", steps: [] });
+    expect(found?.endedAt).toBeUndefined();
+  });
+
+  test("closing stores what is left, and what comes after it at once", async () => {
+    const r = rig();
+    r.j.run(started("t1"));
+    r.j.tool(called(), at("t1"));
+    await r.j.close();
+    expect(r.time.due.size).toBe(0);
+    expect(await r.kv.get("turn/t1")).toMatchObject({ steps: [{}] });
+    r.j.tool(called(), at("t1"));
+    expect(r.time.due.size).toBe(0);
+    await r.j.flush();
+    expect(await r.kv.get("turn/t1")).toMatchObject({ steps: [{}, {}] });
+  });
+
+  test("flushMs 0 stores each step at once", async () => {
+    const r = rig({ flushMs: 0 });
+    r.j.run(started("t1"));
+    r.j.tool(called(), at("t1"));
+    r.j.tool(called(), at("t1"));
+    await r.j.flush();
+    expect(r.writes).toEqual(["index", "turn/t1", "turn/t1", "turn/t1"]);
+  });
+
+  test("a resend goes on in the same record, as the newest", async () => {
+    const r = rig();
+    r.j.run(started("t1"));
+    r.j.tool(called(), at("t1"));
+    r.j.run(ended("t1", { resend: true, delayMs: 1 }));
+    r.j.run(started("t2"));
+    r.j.run(ended("t2"));
+    r.j.run(started("t1", { attempt: 2 }));
+    r.j.tool(called(), at("t1"));
+    r.j.run(ended("t1"));
+    const list = await r.j.list();
+    expect(list.map((x) => [x.turn, x.attempt, x.steps.length])).toEqual([
+      ["t1", 2, 2],
+      ["t2", 1, 0],
+    ]);
+  });
+});
+
+describe("what the journal keeps", () => {
+  test("the newest `keep` turns; the records of the others go too", async () => {
+    const r = rig({ keep: 2 });
+    for (const id of ["t1", "t2", "t3", "t4"]) {
+      r.j.run(started(id));
+      r.j.run(ended(id));
+    }
+    expect((await r.j.list()).map((x) => x.turn)).toEqual(["t4", "t3"]);
+    expect((await r.kv.list("turn/")).map((x) => x.key).sort()).toEqual([
+      "turn/t3",
+      "turn/t4",
+    ]);
+    const none = rig({ keep: 0 });
+    none.j.run(started("t1"));
+    none.j.run(ended("t1"));
+    none.j.run({ kind: "screened", results: [] });
+    await none.j.flush();
+    expect(await none.kv.list("")).toEqual([]);
+  });
+
+  test("two that write at once lose none of each other's turns or screenings", async () => {
+    const kv = memoryKv();
+    const all = [rig({}, kv), rig({}, kv), rig({}, kv)];
+    all.forEach((r, n) => {
+      for (let i = 0; i < 8; i++) {
+        r.j.run(started(`w${n}-${i}`));
+        r.j.run({ kind: "screened", results: [] });
+        r.j.run(ended(`w${n}-${i}`));
+      }
+    });
+    await Promise.all(all.map((r) => r.j.flush()));
+    const reader = createJournal(kv);
+    expect(await reader.list()).toHaveLength(24);
+    expect(await reader.screens()).toHaveLength(24);
+  });
+
+  test("a turn whose start was not stored is in the index at its end", async () => {
+    const kv = memoryKv();
+    let down = true;
+    const r = rig(
+      {},
+      {
+        ...kv,
+        update: (k, fn) =>
+          down ? Promise.reject(new Error("down")) : kv.update(k, fn),
+      },
+    );
+    r.j.run(started("t1"));
+    await r.j.flush();
+    down = false;
+    r.j.run(ended("t1"));
+    expect((await r.j.list()).map((x) => x.turn)).toEqual(["t1"]);
+  });
+
+  test("what an earlier version stored is read; what is no record is left out", async () => {
+    const kv = memoryKv();
+    await kv.put("index", ["old", 3, "bad", "gone"]);
+    await kv.put("turn/old", {
+      turn: "old",
+      reason: "person",
+      focus: [],
+      attempt: 1,
+      startedAt: "2026-12-25T10:00:00.000Z",
+      steps: [],
+    });
+    await kv.put("turn/bad", "text");
+    await kv.put("screens", { not: "a list" });
+    const r = rig({}, kv);
+    expect((await r.j.list()).map((x) => x.turn)).toEqual(["old"]);
+    expect(await r.j.get("bad")).toBeNull();
+    expect(await r.j.screens()).toEqual([]);
+    r.j.run({ kind: "screened", results: [] });
+    expect(await r.j.screens()).toHaveLength(1);
+  });
+
+  test("a store that cannot update is refused", () => {
+    const { update: _, ...lacks } = memoryKv();
+    expect(() => createJournal(lacks as unknown as KeyValue)).toThrow(
+      "`update`",
+    );
+  });
+});

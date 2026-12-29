@@ -89,6 +89,8 @@ export const kitDefaults = {
     keep: 50,
     /** Steps kept per turn. */
     maxSteps: 200,
+    /** A running turn's steps are stored at most this long after the first unsaved one, together; its start and its end at once. */
+    flushMs: 1_000,
   },
   /** MCP servers the kit serves (`mcpPlugin`, `loadPlugin`; `ServerPolicy`). */
   mcp: {
