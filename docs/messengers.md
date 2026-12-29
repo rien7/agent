@@ -44,6 +44,7 @@ What both share is `@rien7/agent/bridges/messenger`.
 - When the platform refuses it (Telegram 401, iLink -14), the session is `expired`, `connect` rejects once, and the bridge asks again only after `expiredPauseMs` (an hour).
 - **`use(account)`** gives the bridge another account, or the same signed in anew. It takes effect at once: a poll under way is dropped, and the agent need not be restarted.
 - The bot token and the WeChat token are secrets, and the host's to keep. Neither goes into the bridge's `kv` or into an error's text.
+- **WeChat's answers need one more, the token that came with their last message.** It goes to the port's `secrets`, where the host gives a place for them (`createAgent({ secrets })`, `runBridges({ secrets })`), and never to `kv`. Without that place it is in memory only: after a restart the bot can answer once they write again, and until then a send fails `window_closed`. A place that fails is told to `onError`, and costs no message. What an earlier version kept in `kv` moves there at the first connection, or is taken into memory, and is deleted from `kv`.
 - `telegramBot(token)` says whose token it is, for a host that is given one.
 
 ### Signing in to WeChat

@@ -261,7 +261,7 @@ describe("the sign-in", () => {
 
 describe("out", () => {
   test("an answer, with what came with their last message; kept over a restart", async () => {
-    const { bridge, say, place } = await greeted();
+    const { bridge, say, place, secret } = await greeted();
     await say("**hello**");
     expect(wx.state.sent).toEqual([
       {
@@ -281,9 +281,74 @@ describe("out", () => {
     ).toMatchObject({ retryable: true });
     const h = await home(restarted, CHAT);
     for (const [k, v] of place) h.place.set(k, v);
+    for (const [k, v] of secret) h.secret.set(k, v);
     open.push(h.run());
     await h.say("again");
     expect(wx.state.sent.at(-1)?.context).toBe("ctx-1");
+  });
+
+  test("the token is in the place for secrets only; without one, in memory only", async () => {
+    const { place, secret } = await greeted();
+    expect(JSON.stringify([...secret])).toContain("ctx-1");
+    expect(JSON.stringify([...place])).not.toContain("ctx-1");
+
+    const bridge = make();
+    const h = await home(bridge, CHAT);
+    const run = h.run(bridge, null);
+    wx.say("hi");
+    await until(async () => (await h.texts()).length === 1, "hi");
+    await h.say("an answer");
+    const { context } = wx.state.sent.at(-1) as { context: string };
+    expect(JSON.stringify([...h.place])).not.toContain(context);
+    await run.close();
+    // After a restart they have to write first.
+    const restarted = make();
+    open.push(h.run(restarted, null));
+    const why = () =>
+      restarted.send(CHAT, { text: "x" }, { key: "k" }).then(
+        () => "sent",
+        (e) => String(e.message),
+      );
+    await until(async () => !/^unavailable/.test(await why()), "a connection");
+    expect(await why()).toMatch(/^window_closed: /);
+  });
+
+  test("what an earlier version kept in `kv` moves to the secrets, or is used from memory; it is in `kv` no more", async () => {
+    const old = {
+      of: `${wx.account.botId}\n${wx.account.ownerUserId}`,
+      token: "ctx-old",
+      at: Date.now(),
+    };
+    for (const secrets of [undefined, null]) {
+      const bridge = make();
+      const h = await home(bridge, CHAT);
+      h.place.set("context", old);
+      open.push(h.run(bridge, secrets));
+      await until(() => !h.place.has("context"), "it to be gone");
+      expect(h.secret.get("context")).toEqual(
+        secrets === null ? undefined : old,
+      );
+      await h.say("again");
+      expect(wx.state.sent.at(-1)?.context).toBe("ctx-old");
+    }
+  });
+
+  test("a place for secrets that fails costs no message, and is told of", async () => {
+    const errors: unknown[] = [];
+    const bridge = make({ onError: (e) => errors.push(e) });
+    const h = await home(bridge, CHAT);
+    const down = async () => {
+      throw new Error("the keychain is locked");
+    };
+    h.place.set("context", { of: "x", token: "ctx-old", at: 1 });
+    open.push(h.run(bridge, { get: down, set: down }));
+    wx.say("hi");
+    await until(async () => (await h.texts()).length === 1, "hi");
+    await h.say("an answer");
+    expect(wx.state.sent).toHaveLength(1);
+    expect(String(errors[0])).toContain("the keychain is locked");
+    // Not moved, so not dropped either: the next connection tries again.
+    expect(h.place.has("context")).toBe(true);
   });
 
   test("not before they wrote, and not long after", async () => {

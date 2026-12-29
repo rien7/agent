@@ -55,6 +55,8 @@ The inbox already keeps the conversation as one record and syncs it with outside
      status(target: BridgeTarget, state: "working" | "idle" | "gone"): void;
      /** The bridge's own place in the outside platform: a namespace of the kit's one store, `kv/<agent>/bridge/<id>`. */
      kv: { get(key: string): Promise<unknown>; set(key: string, value: unknown): Promise<void> };
+     /** The same, for tokens: the host's storage for secrets. Absent: a bridge has them in memory only. */
+     secrets?: { get(key: string): Promise<unknown>; set(key: string, value: unknown): Promise<void> };
    }
    ```
 

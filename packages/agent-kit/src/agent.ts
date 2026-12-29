@@ -98,6 +98,7 @@ import {
   isAgentPeers,
 } from "./plugins/agent-peers.ts";
 import { createReceipts, hasReceipts, type Receipts } from "./receipts.ts";
+import type { SecretStore } from "./secrets.ts";
 import {
   combineSkills,
   inlineSkills,
@@ -160,6 +161,13 @@ export interface KitOptions {
    * jobs). Default in memory. `sqliteKv` / `pgKv` beside the inbox.
    */
   store?: KeyValue;
+  /**
+   * Where what is secret goes, by the host's own means (the system's keychain,
+   * a secrets service, `sealedSecrets` over a store): tokens its bridges need
+   * again after a restart, under `<agent>/bridge/<id>/`. Absent: they are in
+   * memory only, and never in `store`.
+   */
+  secrets?: SecretStore;
   /** A context store per conversation, over `store`'s. */
   contextStore?: (conversation: string) => ContextStore;
   /** The recall index; default in memory. */
@@ -857,6 +865,15 @@ export async function assemble(
   };
 }
 
+/** Each bridge's part of the host's secret storage. */
+const secretsOf = (all: SecretStore, agent: string) => (bridge: string) => {
+  const at = `${keySegment(agent)}/bridge/${keySegment(bridge)}/`;
+  return {
+    get: (k: string) => all.get(at + k),
+    set: (k: string, v: unknown) => all.set(at + k, v),
+  };
+};
+
 const flushed = (t: Telemetry): Promise<void> => {
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
@@ -1306,6 +1323,7 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
             const kv = kvOf(o, `${keySegment(o.id)}/bridge/${keySegment(id)}`);
             return { get: (k) => kv.get(k), set: (k, v) => kv.put(k, v) };
           },
+          ...(o.secrets ? { secrets: secretsOf(o.secrets, o.id) } : {}),
           ...a.hooks,
         });
     },
