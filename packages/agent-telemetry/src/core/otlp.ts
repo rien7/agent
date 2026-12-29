@@ -19,7 +19,13 @@
  */
 
 import type { SpanNode } from "./tree.ts";
-import { type PointEvent, spanTypes, type Value } from "./types.ts";
+import {
+  type PointEvent,
+  type SpanBegin,
+  spanTypes,
+  type TelemetryEvent,
+  type Value,
+} from "./types.ts";
 
 type AnyValue =
   | { stringValue: string }
@@ -182,6 +188,52 @@ export function otlpPoint(p: PointEvent): OtlpSpan {
     points: [],
     children: [],
   });
+}
+
+/**
+ * Turns events, in order, into OTLP spans: `take` gives the span an event
+ * completes. That is an end's, with the points made inside it, or a point's
+ * own when it is in no open span. Holds at most `max` open spans; past it the
+ * oldest is let go, and its end gives nothing.
+ */
+export function otlpSpans(max = Number.POSITIVE_INFINITY): {
+  take(e: TelemetryEvent): OtlpSpan | null;
+} {
+  const open = new Map<string, { begin: SpanBegin; points: PointEvent[] }>();
+  return {
+    take(e) {
+      if (e.kind === "begin") {
+        open.set(e.span, { begin: e, points: [] });
+        if (open.size > max) open.delete(open.keys().next().value as string);
+        return null;
+      }
+      const s = e.span ? open.get(e.span) : undefined;
+      if (e.kind === "point") {
+        if (!s) return otlpPoint(e);
+        s.points.push(e);
+        return null;
+      }
+      if (!s) return null;
+      open.delete(e.span);
+      const b = s.begin;
+      return otlpSpan({
+        trace: b.trace,
+        span: b.span,
+        ...(b.parent ? { parent: b.parent } : {}),
+        type: b.type,
+        name: b.name,
+        ...(b.agent ? { agent: b.agent } : {}),
+        start: b.at,
+        end: e.at,
+        status: e.status,
+        ...(e.error === undefined ? {} : { error: e.error }),
+        ...(b.links ? { links: b.links } : {}),
+        attrs: { ...b.attrs, ...e.attrs },
+        points: s.points,
+        children: [],
+      });
+    },
+  };
 }
 
 export function otlpRequest(

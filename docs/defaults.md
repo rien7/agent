@@ -771,14 +771,23 @@ Every value a package uses when an option is not given, by package. Each package
 | `maxEvents` | `2000` | Events kept per trace; later spans and points are counted as dropped (the ends of spans kept are kept). |
 | `segment` | `50` | Events per stored key: a write stores only the keys it changed. |
 
-### `otlp`: `otlpSink` (`OtlpSinkOptions`).
+### `otlp`: `otlpSink` (`OtlpSinkOptions`), and `otlpExport` where it says so.
 
 | Key | Default | What |
 | --- | --- | --- |
-| `service` | `"agent"` | `service.name` of the resource. |
-| `batch` | `128` | Spans per request. |
-| `intervalMs` | `5000` | Milliseconds a span waits for its batch at most. |
+| `service` | `"agent"` | `service.name` of the resource (`otlpExport` too). |
+| `batch` | `128` | Spans per request (`otlpExport` too). |
+| `intervalMs` | `5000` | Milliseconds a span waits for its batch at most; for `otlpExport`, from an event to the look at the store. |
 | `openSpans` | `10_000` | Spans begun and not ended that are held; past it the oldest are let go. |
+
+### `otlpExport`: `otlpExport` (`OtlpExportOptions`): what it does not share with `otlpSink`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `name` | `"default"` | Its cursor is kept under `otlp/<name>`. |
+| `timeoutMs` | `30_000` | Milliseconds a request may take before it counts as failed. |
+| `retryMs` | `1000` | Milliseconds before a failed request is sent again; doubled with each failure in a row. |
+| `retryMaxMs` | `300_000` | The longest wait between two tries, whatever the collector asks for. |
 
 ## @rien7/agent/tools: `toolDefaults`
 

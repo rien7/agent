@@ -5,24 +5,19 @@
  * - `jsonlSink({ write })`: one JSON line per event, through the host's
  *   writer (`fileSink` in `/fs` appends to a file);
  * - `otlpSink({ send })`: ended spans as OTLP/JSON requests, through the
- *   host's transport.
+ *   host's transport, from memory (`otlpExport` in `export.ts` sends a
+ *   store's events at least once).
  * And `kvBlobs(kv)`, blobs in a key-value store.
  */
 
 import {
   type OtlpRequest,
   type OtlpSpan,
-  otlpPoint,
   otlpRequest,
-  otlpSpan,
+  otlpSpans,
 } from "./core/otlp.ts";
 import { type Tree, tree } from "./core/tree.ts";
-import type {
-  PointEvent,
-  SpanBegin,
-  SpanStatus,
-  TelemetryEvent,
-} from "./core/types.ts";
+import type { SpanStatus, TelemetryEvent } from "./core/types.ts";
 import { telemetryDefaults } from "./defaults.ts";
 import type { BlobStore, TelemetrySink } from "./recorder.ts";
 
@@ -373,7 +368,9 @@ export interface OtlpSinkOptions {
  * Ended spans, with the points made inside them, as OTLP requests; a point
  * on its own goes as a span of no duration, and so does one that comes after
  * its span was sent (in it, as its child). Sent when `batch` spans are
- * ready, `intervalMs` after the first one waiting, and on `flush`.
+ * ready, `intervalMs` after the first one waiting, and on `flush`. From
+ * memory: what fails to send, or waits when the process ends, is lost.
+ * `otlpExport` sends stored events, at least once.
  */
 export function otlpSink(o: OtlpSinkOptions): TelemetrySink & {
   flush(): Promise<void>;
@@ -382,7 +379,7 @@ export function otlpSink(o: OtlpSinkOptions): TelemetrySink & {
   const batch = o.batch ?? telemetryDefaults.otlp.batch;
   const interval = o.intervalMs ?? telemetryDefaults.otlp.intervalMs;
   const max = o.openSpans ?? telemetryDefaults.otlp.openSpans;
-  const open = new Map<string, { begin: SpanBegin; points: PointEvent[] }>();
+  const spans = otlpSpans(max);
   let ready: OtlpSpan[] = [];
   let chain: Promise<void> = Promise.resolve();
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -399,10 +396,10 @@ export function otlpSink(o: OtlpSinkOptions): TelemetrySink & {
       timer = null;
     }
     if (ready.length === 0) return;
-    const spans = ready;
+    const batched = ready;
     ready = [];
     chain = chain
-      .then(() => o.send(otlpRequest(spans, { service })))
+      .then(() => o.send(otlpRequest(batched, { service })))
       .catch(failed);
   };
   const later = () => {
@@ -413,39 +410,9 @@ export function otlpSink(o: OtlpSinkOptions): TelemetrySink & {
   };
   return {
     write(e) {
-      if (e.kind === "begin") {
-        open.set(e.span, { begin: e, points: [] });
-        if (open.size > max) open.delete(open.keys().next().value as string);
-        return;
-      }
-      if (e.kind === "point") {
-        const s = e.span ? open.get(e.span) : undefined;
-        if (s) s.points.push(e);
-        else ready.push(otlpPoint(e));
-      } else {
-        const s = open.get(e.span);
-        if (!s) return;
-        open.delete(e.span);
-        const b = s.begin;
-        ready.push(
-          otlpSpan({
-            trace: b.trace,
-            span: b.span,
-            ...(b.parent ? { parent: b.parent } : {}),
-            type: b.type,
-            name: b.name,
-            ...(b.agent ? { agent: b.agent } : {}),
-            start: b.at,
-            end: e.at,
-            status: e.status,
-            ...(e.error === undefined ? {} : { error: e.error }),
-            ...(b.links ? { links: b.links } : {}),
-            attrs: { ...b.attrs, ...e.attrs },
-            points: s.points,
-            children: [],
-          }),
-        );
-      }
+      const span = spans.take(e);
+      if (!span) return;
+      ready.push(span);
       if (ready.length >= batch) send();
       else later();
     },
