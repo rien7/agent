@@ -26,6 +26,7 @@
 
 import {
   type Attachment,
+  type Carried,
   hasAgents,
   type Inbox,
   type InboxItem,
@@ -398,6 +399,11 @@ export interface RunOptions {
    * (`quietMs` and `maxWaitMs` from runDefaults.chat unless `wake` says otherwise).
    */
   chat?: string;
+  /** What goes with the chat's new messages, after them in the turn's text or the steered one. `turn`: as it is then (`starting`, or running when they are steered in). */
+  carry?: (
+    entries: readonly ViewEntry[],
+    turn: Turn,
+  ) => Promise<readonly Pick<Carried, "text">[]>;
   /** An attachment as an image for the runtime; null: not one. Default: an image media type whose uri is an absolute path. */
   image?: (
     attachment: Attachment,
@@ -970,7 +976,7 @@ export function createRun(options: RunOptions): Run {
       through: number;
     } | null = null;
     if (chat && t.attempt === 1 && !t.note && t.focus.includes(chat))
-      said = await heard().catch((e) => {
+      said = await heard(turn).catch((e) => {
         report(e);
         return null;
       });
@@ -1282,7 +1288,7 @@ export function createRun(options: RunOptions): Run {
   }
 
   /** The chat's unread messages as text and images, not yet marked read. */
-  async function heard() {
+  async function heard(t: Turn) {
     if (!chat) return null;
     const page = await inbox.read(reader, chat, {
       peek: true,
@@ -1299,12 +1305,15 @@ export function createRun(options: RunOptions): Run {
         const img = await toImage(a);
         if (img) images.push(img);
       }
+    const more = (await options.carry?.(entries, { ...t })) ?? [];
     return {
-      text:
-        words.chat(entries) +
-        (hasAgents(entries, reader) && words.fromAgents()
-          ? `\n\n${words.fromAgents()}`
-          : ""),
+      text: [
+        words.chat(entries),
+        ...(hasAgents(entries, reader) && words.fromAgents()
+          ? [words.fromAgents()]
+          : []),
+        ...more.map((c) => c.text),
+      ].join("\n\n"),
       images,
       from: (entries[0] as ViewEntry).seq,
       through: page.through,
@@ -1324,7 +1333,7 @@ export function createRun(options: RunOptions): Run {
     notices.clear();
     if (chat && streams.includes(chat)) {
       streams.splice(streams.indexOf(chat), 1);
-      const said = await heard();
+      const said = await heard(t);
       if (said && turn?.id === t.id) {
         const read = [{ stream: chat, from: said.from, to: said.through }];
         const steered = await steerIn(t, said, {

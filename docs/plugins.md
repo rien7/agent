@@ -46,6 +46,16 @@
    - **What it does not cover**: what the named files load in turn (`import`, `node_modules`), files outside the plugin's directory (the program itself, what is in `${PLUGIN_DATA}`) or named only in the environment, and what a command fetches (`npx`). A plugin that ships one bundled file, or names its directory, is covered whole. A file changed between the look and the start is not noticed until the next one. A store or file that cannot be read is no approval: the server is `failed`.
    - Servers over HTTP run nothing here; code plugins, and servers handed to the runtime (`mcp`), are the host's own.
 12. **Marketplaces, installing and updating are the host's.** The kit reads a directory that is there. Where it came from and at which revision is not its business; whether a person lets it run is (decision 11).
+13. **A skill says on what terms it is used, and none of them grants anything.** What a skill's frontmatter says is read into `SkillMeta` (`SkillTerms`), for a plugin's skills and the host's alike.
+   - **Who may use it** (`invocation`: `model`, `user` or `both`). Each of `disable-model-invocation`, `user-invocable` and `policy.allow_implicit_invocation` (in `agents/openai.yaml`) can take one side away, and none gives it back. A skill that leaves nobody is not one (`skill_invalid`). One that is only for people is not in the model's catalog, and `skill_read` refuses it (`denied`) unless a person asked for it in this turn.
+   - **A person asks through the record, not a tool.** The host puts `data.skill: { name, args? }` on the entry the person writes; how they typed it is the host's. The turn that is given the entry gets the skill's text with it: at its start, steered in, or with the page `inbox_read` gives. It is sent once and in full, outside the turn's context budget, as the message itself is (`Block.whole`, `context.md`). What cannot be given is said, with why.
+   - **Only a person's entry counts**, in code: the author has to be a person, and so has whoever last edited it (`ViewEntry.editedBy`), since any member can write an edit. What was retracted or wiped asks for nothing.
+   - **Arguments**: `$ARGUMENTS` is all of them, `$0` and `$ARGUMENTS[0]` the first word, `$name` the one the skill declares (`arguments`). A text with no place for them has them after it. `args` is a line, or an object by the declared names. Nothing in the text is run.
+   - **`paths`**: such a skill is in the catalog once the conversation's trace has a file they match (`Trace.paths`: what calls that did not fail named as `path` or `file_path`). It reaches the session as drift, like an edited skill. This decides what is told, not what may be read: `skill_read` gives it by name before that.
+   - **The catalog's budget** is a share of the window, at most 16,000 characters (`kitDefaults.skillsCatalog`).
+   - **`allowed-tools` only narrows.** In a turn a person asked for the skill, and in those that follow it up, the kit's tools outside the list are denied. With several such skills, a tool has to be on the list of one of them. The tools for the inbox (every set on `inboxScope`), `skill_read` and the context's are never taken away, so the agent can read what it was given and answer. Names are the kit's, `*` stands for anything, and what follows in brackets (`Bash(git *)`) is not looked at; `mcp__<server>__<tool>` of the plugin's own servers is read as the kit's name for it. The runtime's own tools are not the kit's to deny, and a skill the model reads by itself holds it to nothing.
+   - **Where a runtime finds skills itself**, `writeSkills` keeps the frontmatter as written, so the runtime reads its own keys, but for `allowed-tools` and `hooks`: there the one approves tools beforehand and the other runs commands, and both are a person's to allow. A skill only for people is marked so in every form there is, because a runtime reads only its own. `paths` works there as far as the runtime knows the key.
+   - `agent.skills()` lists them all, with who gave each, for a host to offer.
 
 ## States
 
@@ -94,7 +104,6 @@ loadPlugins(dir, {
 
 In the order they build on each other:
 
-1. **Skills.** Who may use one (`model`, `user`, both), arguments, paths that make it relevant, and a catalog budget relative to the window. A skill's tool list only narrows what the agent may do.
-2. **Elicitation and resources.** A server's question during a call goes to `approve` (`kind: "question"`), its timeout paused while a person answers; resources as refs the context resolves.
+1. **Elicitation and resources.** A server's question during a call goes to `approve` (`kind: "question"`), its timeout paused while a person answers; resources as refs the context resolves.
 
 Hooks stay out until there is a way to run them that keeps "constraints in code": as tool and turn policies, under the same trust as any command a plugin runs (decision 11).

@@ -30,12 +30,29 @@ export interface ViewEntry {
   /** The writer's idempotency key (unique per stream). */
   key?: string;
   edited?: true;
+  /** Who last edited it, when that is not its author: what it says now (`text`, `data`) is theirs. */
+  editedBy?: Member;
   retracted?: true;
   /** What it said is no longer kept (`Inbox.wipe`): the text is empty for that reason. */
   wiped?: true;
   /** The text was cut to fit; the whole is at `ref`. */
   cut?: true;
 }
+
+/** What goes to a reader with an entry, beside what it says: something its author asked for that the host has. */
+export interface Carried {
+  /** Of this one occasion (it names the entry): a session is not given it twice. */
+  key: string;
+  text: string;
+}
+
+/**
+ * What goes with unread entries a reader is about to be given. Not to throw:
+ * the entries would not be given either.
+ */
+export type Carry = (
+  entries: readonly ViewEntry[],
+) => Promise<readonly Carried[]>;
 
 export function view(e: Entry): ViewEntry {
   const v: ViewEntry = {
@@ -70,6 +87,8 @@ export function project(entries: readonly Entry[]): ViewEntry[] {
         if (e.kind === "edit") {
           t.text = e.body.text;
           t.edited = true;
+          if (e.author.id === t.author.id) delete t.editedBy;
+          else t.editedBy = e.author;
           delete t.wiped;
           if (e.wiped) {
             // What it was before is not what it says now, and that is gone.

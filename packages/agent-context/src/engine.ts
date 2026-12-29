@@ -881,9 +881,11 @@ export function createContext(options: ContextOptions): ContextEngine {
     observed: Observed,
     strict: boolean,
   ) {
+    const budget = budgetOf(observed);
     const scope: ContextScope = {
       conversation,
       now: now(),
+      window: budget.window,
       ...(opening ? { opening } : {}),
     };
     const g = await gather(sources, scope);
@@ -896,7 +898,6 @@ export function createContext(options: ContextOptions): ContextEngine {
         failed: g.failed,
         error: g.errors.get((missing[0] as { source: string }).source),
       };
-    const budget = budgetOf(observed);
     const pack = (blocks: readonly Block[], tokens: number) =>
       packStable(present(blocks), {
         budget: tokens,
@@ -1289,7 +1290,11 @@ export function createContext(options: ContextOptions): ContextEngine {
         const at = now();
         const observed = host.observed(st.session);
         const budget = budgetOf(observed);
-        const g = await gather(sources, { conversation, now: at });
+        const g = await gather(sources, {
+          conversation,
+          now: at,
+          window: budget.window,
+        });
 
         // The current stable context; a failed source keeps what the session opened with.
         const failed = new Set(g.failed.map((f) => f.source));
@@ -1358,6 +1363,8 @@ export function createContext(options: ContextOptions): ContextEngine {
         const images = message.images?.length
           ? message.images.map((i) => ({ ...i }))
           : undefined;
+        // Part of the message, like its text: not context the epoch's limit is for.
+        const tokens = packed.tokens - packed.outside;
         const record: StoredTurn = {
           messageId: message.id,
           at,
@@ -1365,7 +1372,7 @@ export function createContext(options: ContextOptions): ContextEngine {
           ...(images ? { images } : {}),
           blocks: deliveredBlocks,
           session: st.session,
-          tokens: packed.tokens,
+          tokens,
         };
         await store.put(key.turn(conversation, message.id), record);
         await prune(conversation, message.id);
@@ -1378,7 +1385,7 @@ export function createContext(options: ContextOptions): ContextEngine {
             messageId: message.id,
             at,
             delivered: deliveredBlocks,
-            tokens: packed.tokens,
+            tokens,
             resolvable: false,
             ...(db && !deltaDeferred ? { deltaComplete: db.complete } : {}),
           },

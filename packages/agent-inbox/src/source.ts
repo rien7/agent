@@ -2,7 +2,8 @@
  * The inbox as a context source (`@rien7/agent/context`), at turn delivery:
  *
  * - each stream the turn is about: its unread entries in full, oldest
- *   first, within a budget, then how many are left;
+ *   first, within a budget, then how many are left, and what goes with them
+ *   (`carry`);
  * - before them, once per session, its last entries already read: a new
  *   session or a compaction voids what the context held, so the stream's
  *   recent past goes out again then, and not every turn;
@@ -21,6 +22,7 @@ import type {
 } from "@rien7/agent-context/core";
 import { inboxDefaults } from "./defaults.ts";
 import type { Inbox } from "./inbox.ts";
+import type { Carried, ViewEntry } from "./project.ts";
 import {
   entryLine,
   hasAgents,
@@ -46,6 +48,11 @@ export interface InboxSourceOptions {
   recentChars?: number;
   /** Streams whose unread entries the turn's own text carries (a chat): no unread block for them, the read ones still repeat. */
   inline?: (conversation: string) => readonly string[];
+  /** What goes with the unread entries shown, each in full (`Block.whole`). */
+  carry?: (
+    entries: readonly ViewEntry[],
+    conversation: string,
+  ) => Promise<readonly Carried[]>;
   /** The tool names the text points at; default `inboxText()` (no prefix). */
   text?: InboxText;
   /** Default: inboxDefaults.inboxSource.id. */
@@ -127,6 +134,18 @@ export function inboxSource(options: InboxSourceOptions): InboxSource {
             through: String(page.through),
           },
         });
+        const more = await options.carry?.(page.entries, scope.conversation);
+        for (const [j, c] of (more ?? []).entries())
+          blocks.push({
+            id: `${id}.with.${i}.${j}`,
+            source: id,
+            delivery: "once",
+            key: `${id}.with:${c.key}`,
+            text: c.text,
+            whole: true,
+            priority: 10,
+            attrs: { stream },
+          });
       }
       shown.set(scope.conversation, marks);
       const items = (await options.inbox.list(reader)).filter(

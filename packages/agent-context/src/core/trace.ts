@@ -3,7 +3,8 @@
  * happen. It holds the latest todo list (`plan.ts`), the last actions (tool
  * calls, failed ones marked) and the agent's last words of each turn. The
  * trace sources turn it into opening blocks, so a new session sees where its
- * predecessor was without anyone writing a handoff.
+ * predecessor was without anyone writing a handoff. It also keeps which files
+ * the calls were about, for what depends on them.
  *
  * Only the root agent's events belong here; sub-agents are their own.
  * Every function returns a new trace; it is plain JSON.
@@ -37,6 +38,8 @@ export interface Trace {
   plan: { steps: PlanStep[]; at: string; session: string } | null;
   actions: TraceAction[];
   notes: TraceNote[];
+  /** What calls that did not fail named as `path` or `file_path`: each once, the latest last. Absent: none yet. */
+  paths?: string[];
   /** Calls started and not ended: id → call. */
   open: Record<string, { at: string; tool: string; input?: string }>;
   /** Text of the current turn since its last tool call. */
@@ -61,6 +64,8 @@ export type TraceEvent =
 
 export const TRACE_ACTIONS = 60;
 export const TRACE_NOTES = 4;
+export const TRACE_PATHS = 200;
+const PATH_CHARS = 1024;
 const DETAIL_CHARS = 120;
 
 export function openTrace(conversation: string, session: string): Trace {
@@ -129,6 +134,7 @@ export function applyTrace(trace: Trace, event: TraceEvent): Trace {
         ...trace,
         open,
         actions: [...trace.actions, action].slice(-TRACE_ACTIONS),
+        ...(event.failed ? {} : withPaths(trace.paths, pathsOf(call.input))),
       };
     }
     case "text":
@@ -161,6 +167,38 @@ function withPlan(
   return steps
     ? { ...trace, plan: { steps, at, session: trace.session } }
     : trace;
+}
+
+function withPaths(had: string[] | undefined, more: readonly string[]) {
+  return more.length === 0
+    ? {}
+    : {
+        paths: [
+          ...(had ?? []).filter((p) => !more.includes(p)),
+          ...new Set(more),
+        ].slice(-TRACE_PATHS),
+      };
+}
+
+const PATH_KEYS = ["file_path", "path"];
+
+/** The files a call's input names. */
+function pathsOf(input: string | undefined): string[] {
+  let json: unknown;
+  try {
+    json = JSON.parse(input ?? "null");
+  } catch {
+    return [];
+  }
+  if (!json || typeof json !== "object" || Array.isArray(json)) return [];
+  const r = json as Record<string, unknown>;
+  return PATH_KEYS.flatMap((k) => r[k]).filter(
+    (p): p is string =>
+      typeof p === "string" &&
+      p.trim() !== "" &&
+      p.length <= PATH_CHARS &&
+      !p.includes("\n"),
+  );
 }
 
 const DETAIL_KEYS = [

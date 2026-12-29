@@ -79,6 +79,8 @@ export const inboxDefaults = {
     prefix: "",
     /** Characters per read page. */
     pageChars: 8000,
+    /** Most characters a read may give when something can go with the entries (`carry`). */
+    carryChars: 1_000_000,
   },
   /** Conversations with other agents. */
   agents: {

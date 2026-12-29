@@ -8,7 +8,8 @@
  * - `writeSkills(dir, skills)`: puts skills where a runtime finds them
  *   itself. Only what it wrote is ever changed or removed: a manifest
  *   (`.agent-skills.json`) records it; a folder of someone else's with the
- *   same name is left alone and reported.
+ *   same name is left alone and reported. Their frontmatter goes along, but
+ *   for what would have the runtime allow or run something (`nativeSkill`).
  */
 
 import {
@@ -22,13 +23,14 @@ import {
 } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 import {
+  nativeSkill,
   parseSkillMd,
   type SkillDoc,
-  type SkillMeta,
   type SkillSource,
   skillDoc,
   skillLimits,
   skillMd,
+  skillMeta,
 } from "./skills.ts";
 
 const TEXT =
@@ -62,6 +64,7 @@ async function readSkill(folder: string): Promise<SkillDoc | null> {
     name: parsed.name,
     description: parsed.description,
     body: parsed.body,
+    ...(parsed.frontmatter ? { frontmatter: parsed.frontmatter } : {}),
     ...(Object.keys(files).length ? { files } : {}),
   });
 }
@@ -134,14 +137,7 @@ export function dirSkills(
     return out;
   };
   return {
-    list: async () =>
-      [...(await load()).values()].map(
-        (d): SkillMeta => ({
-          name: d.name,
-          description: d.description,
-          hash: d.hash,
-        }),
-      ),
+    list: async () => [...(await load()).values()].map(skillMeta),
     async read(name) {
       // Its own folder, if it is still that skill; else everything again.
       const folder = folders.get(name);
@@ -163,7 +159,13 @@ export interface WriteSkillsResult {
   skipped: string[];
 }
 
-/** Make `dir` hold exactly `skills` among the folders this has written there. */
+/** Part of what the manifest keeps of each: another way of writing them writes them again. */
+const FORM = "2";
+
+/**
+ * Make `dir` hold exactly `skills` among the folders this has written there,
+ * each as a runtime is to read it (`nativeSkill`).
+ */
 export async function writeSkills(
   dir: string,
   skills: readonly SkillDoc[],
@@ -182,7 +184,9 @@ export async function writeSkills(
       delete ours[name];
       out.removed.push(name);
     }
-  for (const s of skills) {
+  for (const own of skills) {
+    const s = nativeSkill(own);
+    const is = `${FORM}:${s.hash}`;
     const folder = join(dir, s.name);
     const exists = await stat(folder).then(
       () => true,
@@ -192,7 +196,7 @@ export async function writeSkills(
       out.skipped.push(s.name);
       continue;
     }
-    if (exists && ours[s.name] === s.hash) continue;
+    if (exists && ours[s.name] === is) continue;
     // Written beside it, then swapped in: a reader never sees half a skill.
     const tmp = join(dir, `.${s.name}.${process.pid}.tmp`);
     await rm(tmp, { recursive: true, force: true });
@@ -205,7 +209,7 @@ export async function writeSkills(
     }
     await rm(folder, { recursive: true, force: true });
     await rename(tmp, folder);
-    ours[s.name] = s.hash;
+    ours[s.name] = is;
     out.written.push(s.name);
   }
   if (out.written.length || out.removed.length || !before.skills)

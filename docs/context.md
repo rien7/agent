@@ -28,7 +28,7 @@ Discussed and built in this order; each depends only on the ones above it.
 1. **Turn context is part of the record.** What goes with a user message is stored with it (`TurnRecord`: message id, the exact text, the ledger entries) and replayed verbatim, never recomputed; on retry the first record wins. Nothing is attached without being stored: context that disappears from earlier messages changes the cached prefix and hides what the model's earlier answers relied on.
 2. **Stable context is not rewritten mid-session.** A session keeps the stable context it opened with (`StableSnapshot`). `stableDelta` gives the cumulative change since then, line by line and order-insensitive; it is delivered as a once block. Drift beyond `budget.drift` recycles the session at the next idle point.
 3. **Blocks carry content and delivery, not wording.** Framing is the host's renderer; the default renderer is a neutral tag format. A renderer keeps each block's text inside its frame: the default escapes the `<` of `<context` and `</context` in text and summaries (`framedText`), so content quoting the format cannot close its block or open another.
-4. **Lower levels, never cut text.** A block has up to three levels: full text, a one-line `summary` (≤ 80 tokens), or a count shared with the other blocks of its source. With a `ref` the full text is one tool call away, so lowering loses nothing; the model never sees half a list it could take for the whole. Without a resolve tool, lowered blocks are reported as not retrievable.
+4. **Lower levels, never cut text.** A block has up to three levels: full text, a one-line `summary` (≤ 80 tokens), or a count shared with the other blocks of its source. With a `ref` the full text is one tool call away, so lowering loses nothing; the model never sees half a list it could take for the whole. Without a resolve tool, lowered blocks are reported as not retrievable. A `whole` block is the exception: part of what was asked (something a person attached to the message), it always goes out in full.
 5. **Budgets are shares of the context window** (`deriveContextBudget`), calibrated later from measured `TurnRecord` sizes.
 6. **What the context still holds is not re-sent.** A once key already delivered, or a turn block whose content is unchanged since its last delivery, is skipped, as long as the message carrying it is still in context (piece 4 voids entries whose carrier was compacted away, so they go out again). A message is in context once its turn starts, not when it is sent (decision 14).
 7. **Tools are never text.** Tool definitions go through the runtime's tool registration (piece 3), not into context blocks. The tool set is fixed when a session opens; changes the runtime cannot take wait for the next open.
@@ -50,7 +50,9 @@ Discussed and built in this order; each depends only on the ones above it.
 | `turnTotal` | 12% of window | 15k | Turn + once tokens of one epoch (reset by compaction); when spent, recycle at the next idle point. A trigger, not a budget |
 | `drift` | 50% of `turnCap` | 0.77k | Stable drift that calls for a recycle; the delta still fits one turn |
 
-A turn always packs within `turnCap`; `turnTotal` never starves a turn.
+A turn always packs within `turnCap`; `turnTotal` never starves a turn. `whole` blocks are outside both, as the message is: they take nothing from the others, and do not bring a recycle closer (`Packed.outside`).
+
+A source with a limit of its own can make it relative too: `ContextScope.window` is the window as far as it is known at that moment.
 
 A host with limits of its own gives them in tokens (`limits: { stable, turnCap, turnTotal, drift }`, each in place of its share; `policy.coldTokens` and `compactTokens` likewise). `Infinity` is no limit: with it on `stable` and `turnCap` nothing is ever lowered or left out. `drift` is a share of `turnCap`, so without a cap it needs a limit of its own for drift to recycle.
 
@@ -106,7 +108,7 @@ A block may carry `standing` (`live` state read now, the agent's `own` earlier n
 | `traceSource({ read })` | `/sources` | opening, on a recycle: the replaced session's last actions (`record`, failed ones `!`); when warm, the open steps of its todo list if written within 2 h (`own`) and its last words of its last turns (`own`) |
 | the host's own | the host | e.g. its work items, open questions, running workers, as `live` blocks |
 
-The trace (`core/trace`) is recorded from the runtime's events as they happen: tool calls with a one-line detail and failure, the text after a turn's last tool call, and the todo list (`core/plan`: `TodoWrite`, `update_plan`, codex `turn/plan/updated`, ACP `plan`; each call replaces the list).
+The trace (`core/trace`) is recorded from the runtime's events as they happen: tool calls with a one-line detail and failure, the text after a turn's last tool call, and the todo list (`core/plan`: `TodoWrite`, `update_plan`, codex `turn/plan/updated`, ACP `plan`; each call replaces the list). It also keeps which files the calls were about (`paths`: what those that did not fail named as `path` or `file_path`, the last 200).
 
 ## Engine
 
@@ -194,5 +196,5 @@ Chosen: per-turn context stored and replayed verbatim, first record wins; once s
 - Memory lines the agent wrote in this session (and epoch) need not come back in the delta: lineage knows the writer, the memory source does not use it yet.
 - Opening priorities across sources (memory vs. conversation vs. trace vs. the host's) are set per source; calibrate on real openings.
 - `refresh_at_compaction` runtimes: the engine does not yet resume with the current opening ahead of a compaction, so their drift recycles.
-- Files the agent touched need a filesystem source; not built.
+- What is in the files the agent touched needs a filesystem source; not built. Which they were is in the trace (`paths`).
 - Calibrating token rates from measured usage (`observe`): record first, adjust later.

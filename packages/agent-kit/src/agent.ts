@@ -97,6 +97,7 @@ import {
   isAgentPeers,
 } from "./plugins/agent-peers.ts";
 import { createReceipts, hasReceipts, type Receipts } from "./receipts.ts";
+import { onList, skillUse } from "./skill-use.ts";
 import {
   combineSkills,
   inlineSkills,
@@ -126,6 +127,7 @@ import type {
   RuntimeDecision,
   RuntimeWants,
   SkillEntry,
+  SkillListing,
   ToolEntry,
   ToolSet,
   TurnScope,
@@ -394,8 +396,10 @@ export async function assemble(
 
   // What the runtime itself must do.
   const runtime = spec.runtime ?? kit.runtime;
-  const skillSources = parts.flatMap((p) =>
-    p.skills?.length ? [{ source: skillsOf(p.skills) }] : [],
+  const skillSources = parts.flatMap((p, i) =>
+    p.skills?.length
+      ? [{ source: skillsOf(p.skills), by: givers[i] ?? "plugin" }]
+      : [],
   );
   const skills = skillSources.length ? combineSkills(skillSources) : null;
   // Two skills with one name fail here, not in a turn.
@@ -420,12 +424,23 @@ export async function assemble(
     servers.add(m.name);
   }
 
+  // What people ask for, with the entries they ask in.
+  const use = skills
+    ? skillUse({
+        skills,
+        inbox,
+        ...(nativeSkills ? {} : { tool: kitDefaults.skillRead.name }),
+      })
+    : null;
   const words = wordsOf(spec);
   const inboxCtx = inboxSource({
     inbox,
     reader: () => spec.agent,
     focus: () => spec.focus?.() ?? [],
     ...(spec.chat ? { inline: () => [spec.chat as string] } : {}),
+    ...(use
+      ? { carry: (entries) => use.carry(entries, spec.turn()?.turn ?? null) }
+      : {}),
     text: words,
   });
 
@@ -457,7 +472,13 @@ export async function assemble(
   const sources: ContextSource[] = [
     ...(said.length ? [instructionsSource(said)] : []),
     inboxCtx,
-    ...(skills && !nativeSkills ? [skillsCatalogSource(skills)] : []),
+    ...(skills && !nativeSkills
+      ? [
+          skillsCatalogSource(skills, {
+            paths: async (c) => (await engine?.trace(c))?.paths ?? [],
+          }),
+        ]
+      : []),
     ...parts.flatMap((p) => p.sources ?? []),
     ...(receipts ? [receipts.source(spec.turn)] : []),
   ];
@@ -500,6 +521,12 @@ export async function assemble(
           ...(prefix ? { prefix } : {}),
           ...(spec.files ? { files: spec.files } : {}),
           text: words,
+          ...(use
+            ? {
+                carry: (entries) =>
+                  use.carry(entries, spec.turn()?.turn ?? null),
+              }
+            : {}),
           answered: spec.answered ?? settleAnswered(inbox),
         }),
         scope: inboxScope,
@@ -512,7 +539,20 @@ export async function assemble(
       addSet(set, givers[i] ?? "plugin");
   });
   if (skills && !nativeSkills)
-    addSet({ tools: [skillReadTool(skills)], scope: () => ({}) }, "skills");
+    addSet(
+      {
+        tools: [
+          skillReadTool<TurnScope>(skills, {
+            given: async (name, turn) =>
+              (await use?.given(turn))
+                ?.filter((g) => g.doc.name === name)
+                .at(-1) ?? null,
+          }),
+        ],
+        scope: (t) => t,
+      },
+      "skills",
+    );
   if (theEngine.tools)
     addSet(
       {
@@ -523,8 +563,31 @@ export async function assemble(
     );
 
   // The one call path: scope, policies, approval, events.
+  /** Reading what the turn was given and answering it: no skill takes these away. */
+  const always = (name: string) => {
+    const set = given.get(name)?.set;
+    return (
+      !set ||
+      set.scope === inboxScope ||
+      ["inbox", "skills", "context"].includes(setFrom.get(set) ?? "")
+    );
+  };
+  /** A skill a person asked for holds the turn to the tools it names. */
+  const asSkillsAllow: ToolPolicy<TurnScope> = {
+    id: "skill-tools",
+    async before(call, _tool, turn) {
+      if (!use || always(call.tool)) return { allow: true };
+      const held = (await use.given(turn)).filter((g) => g.doc.allowedTools);
+      const names = held.flatMap((g) => g.doc.allowedTools ?? []);
+      if (held.length === 0 || onList(names, call.tool)) return { allow: true };
+      return {
+        deny: `the skill a person asked for (${held.map((g) => g.doc.name).join(", ")}) does not use this tool; it uses: ${names.join(", ") || "none"}`,
+      };
+    },
+  };
   const policies: ToolPolicy<TurnScope>[] = [
     holdWidening(kit.calls?.widening),
+    ...(use ? [asSkillsAllow] : []),
     ...(kit.calls?.policies ?? []),
     ...(spec.toolPolicies ?? []),
     ...parts.flatMap((p) => p.toolPolicies ?? []),
@@ -784,6 +847,14 @@ export async function assemble(
     untrustIn: live.untrustIn,
     on: live.on,
     plugins: () => live.plugins.list(),
+    async skills() {
+      const out: SkillListing[] = [];
+      for (const { source, by } of skillSources)
+        for (const m of await source.list())
+          out.push({ ...m, invocation: m.invocation ?? "both", source: by });
+      return out;
+    },
+    ...(use ? { carry: use.carry } : {}),
     mayWrite: (stream, to) => mayWrite(spec, parts, stream, to),
     observeRun: (e) => {
       // Its calls end after everyone heard that the turn does.
@@ -970,6 +1041,12 @@ export interface Agent {
   /** Its plugins and how each of their parts stands (`plugin` events tell each change). */
   plugins(): PluginStatus[];
   /**
+   * Its skills as they are now, with who gave each and on what terms. Those
+   * whose `invocation` is not `model` a person may ask for: the host puts
+   * `data.skill` (`SkillRequest`) on the entry they write.
+   */
+  skills(): Promise<SkillListing[]>;
+  /**
    * Connect to a part `plugins()` lists as `reconnectable` now (an MCP
    * server that failed, say), instead of when it is next tried. One that is
    * connected is left as it is. `agent`: whose part it is, when it is told of
@@ -1128,6 +1205,14 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
     words,
     ...(o.chat ? { chat: o.chat } : {}),
     ...(a.screen && !o.run?.screen ? { screen: a.screen } : {}),
+    ...(a.carry && !o.run?.carry
+      ? {
+          // Steered in, they are the turn's once the runtime took them: its `read` says so.
+          carry: async (entries, t) =>
+            (await a.carry?.(entries, t.state === "starting" ? t.id : null)) ??
+            [],
+        }
+      : {}),
     ...(o.files?.open && !o.run?.image
       ? { image: imageOf(o.id, o.files.open) }
       : {}),
@@ -1276,6 +1361,7 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
       await a.close();
     },
     plugins: () => a.plugins(),
+    skills: () => a.skills(),
     reconnect: async (part, { agent } = {}) =>
       closed
         ? "not_found"

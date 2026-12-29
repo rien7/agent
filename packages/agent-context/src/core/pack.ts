@@ -12,6 +12,9 @@
  * raised back, highest priority first, while they still fit. Every lowered
  * block is reported in `omitted`, with whether the model can fetch the rest.
  *
+ * A `whole` block is part of the message rather than context beside it: it is
+ * never lowered nor left out, and what it takes is not the others' budget.
+ *
  * `packTurn` also skips what the session's context still holds (`Held`,
  * from the ledger): a once key already delivered, a turn block whose content
  * is unchanged since its last delivery.
@@ -74,6 +77,8 @@ export interface Packed {
   /** Exactly what to send. */
   text: string;
   tokens: number;
+  /** Of these, what `whole` blocks take: outside the budget. */
+  outside: number;
   /** Blocks that went out, in output order, with their level. */
   placed: { block: Block; level: Level }[];
   omitted: Omission[];
@@ -198,9 +203,16 @@ function pack(
     return parts.join(renderer.separator);
   };
   const size = () => estimateTokens(render(), rates);
-  const fits = () => size() <= options.budget;
+  const outside = estimateTokens(
+    order
+      .filter((it) => it.block.whole)
+      .map((it) => renderer.full(it.block))
+      .join(renderer.separator),
+    rates,
+  );
+  const fits = () => size() - outside <= options.budget;
 
-  const lowest = [...order].reverse();
+  const lowest = order.filter((it) => !it.block.whole).reverse();
   for (const target of ["summary", "count", "out"] as const) {
     for (const it of lowest) {
       if (fits()) break;
@@ -251,6 +263,7 @@ function pack(
   return {
     text,
     tokens: estimateTokens(text, rates),
+    outside,
     placed,
     omitted,
     unchanged,

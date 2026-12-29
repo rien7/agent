@@ -162,11 +162,14 @@ inbox.unattached(uris, use)                                   // use(free): no k
   - Messages by other agents are marked as such, and what shows them (a page, the context, a chat's text) ends with `fromAgents()`: replying is optional. Pass the replaced text as `text`; an empty one says nothing.
   - `inbox_done({ target, through?, reason?, answer? })` marks done up to an entry, and keeps why.
   - `message_post({ answers })` names entries of other streams the post answers. The post keeps them (`data.answers`), and the record concludes nothing from it. `inboxTools({ answered })` is told; `settleAnswered(inbox)` marks those streams done up to them, which the kit does by default.
+  - A view shows an edited entry as it reads now, under its author. When somebody else edited it last, `editedBy` says who: any member can.
   - A held post fails `held`, with the newer entries and a proposal id to `resend`.
   - A post within a turn is keyed by turn, stream and text.
-- **Context** (`@rien7/agent/context`): `inboxSource({ inbox, reader, focus, inline?, recent?, text? })` puts each focused stream's unread entries in full, then one line per other inbox item. It reads only. `commit(conversation)` marks what it showed as seen once the turn has started, and returns those unread entries as `ReadSpan { stream, from, to }`s (the run's `read`).
+  - `inboxTools({ carry })` gives what goes with the unread entries a read shows (`Carry`: entries in, `{ key, text }[]` out), after the page. History paged back to has nothing with it.
+- **Context** (`@rien7/agent/context`): `inboxSource({ inbox, reader, focus, inline?, recent?, carry?, text? })` puts each focused stream's unread entries in full, then one line per other inbox item. It reads only. `commit(conversation)` marks what it showed as seen once the turn has started, and returns those unread entries as `ReadSpan { stream, from, to }`s (the run's `read`).
   - Before a focused stream's unread entries, its last `recent` (default 6) entries already read go out as a `once` block keyed by the stream. A new session, or a compaction that voids what the context held, sends them again; otherwise they go once. This is how a recycled agent still knows what "the second one" refers to, without the model having to notice it is missing context.
   - `inline` streams carry their unread entries in the turn's own text (a chat, `inboxText().chat(entries)`): no unread block for them.
+  - `carry` gives what goes with the unread entries shown: one `once` block each, sent in full (`whole`). `inline` streams have theirs from the run (`carry` of `createRun`).
   - Farther back: `inbox_read({ before })` for one stream, recall (`context_search` / `context_read` over `inboxArchive`) across streams.
 - **Recall:** `inboxArchive(inbox, { reader, streams })` is a `ConversationArchive` over the record, with refs `inbox:entry/<id>`.
 - **Bridges** (`/bridges`; the design is in `bridges.md`):

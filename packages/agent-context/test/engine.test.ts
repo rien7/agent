@@ -663,3 +663,55 @@ describe("engine: observe", () => {
     expect((await engine.trace("c"))?.open.x?.tool).toBe("Read");
   });
 });
+
+describe("engine: limits relative to the window, and what is part of a message", () => {
+  test("sources are told the window: the surface's, then what the runtime reports", async () => {
+    const seen: (number | undefined)[] = [];
+    const { host, say } = setup(undefined, {
+      sources: [
+        scriptedSource("probe", {
+          blocks: (scope) => {
+            seen.push(scope.window);
+            return [];
+          },
+        }),
+      ],
+    });
+    const r = await say("m1", "hello");
+    host.usage.set(r.session, { window: 32_000 });
+    await say("m2", "again");
+    expect([...new Set(seen)]).toEqual([128_000, 32_000]);
+  });
+
+  test("a whole block goes once, past the turn's cap, and does not use up the epoch", async () => {
+    const text = "word ".repeat(20_000);
+    let asked = true;
+    const { engine, say } = setup(undefined, {
+      sources: [
+        scriptedSource("asked", {
+          blocks: () =>
+            asked
+              ? [
+                  {
+                    id: "asked.text",
+                    source: "asked",
+                    delivery: "once",
+                    key: "asked:1",
+                    text,
+                    whole: true,
+                  },
+                ]
+              : [],
+        }),
+      ],
+    });
+    expect((await say("m1", "do it")).text).toContain(text);
+    expect((await engine.ledger("c"))?.used.tokens).toBe(0);
+    expect((await say("m2", "more")).text).toBe("more");
+    asked = false;
+    // A retry says the same again.
+    expect((await engine.send("c", { id: "m1", text: "" })).text).toContain(
+      text,
+    );
+  });
+});
