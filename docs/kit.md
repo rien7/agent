@@ -356,18 +356,19 @@ INSTRUCTIONS.md
 
 ## Persistence
 
-What must outlive the process is the inbox (its own SQLite or Postgres store) and one key-value table beside it: `createAgent({ store })` with `sqliteKv({ db })` or `pgKv({ client })` (`memoryKv()` by default). The kit splits it by key prefix (`prefixKv`):
+What must outlive the process is the inbox (its own SQLite or Postgres store) and one key-value table beside it: `createAgent({ store })` with `sqliteKv({ db })` or `pgKv({ client })` (`memoryKv()` by default). The kit splits it by key prefix (`prefixKv`). Every key, who writes it and what a restart does to work under way is in `stores.md`:
 
 | Prefix | What | Lost, it would mean |
 | --- | --- | --- |
-| `run/<agent>` | the turn in flight and the wake counts | a message already marked read never answered |
+| `run/<agent>` | the turn in flight, the one due next, the wake counts, background work that ran or is owed a turn | a message already marked read never answered |
 | `ctx/<conversation>/` | the context: sessions, compaction, blocks sent once, turn records | the summaries and hand-over gone; the context rebuilt from scratch |
 | `kv/<agent>/<plugin>/…` | plugins' storage: reminders, jobs, contacts and their budgets | reminders never fire; an agent waits for a job forever |
+| `kv/<agent>/receipts/turn` | what the turn wrote | a turn sent again does its writes twice |
 | `kv/<agent>/bridge/<id>/…` | a bridge's own place in its outside platform | it reads back further than needed (each message is still taken once), or misses what came while down |
 
 Pass `inboxApprove` a part of it too (`prefixKv(store, "approvals/")`) for lasting grants and for the calls to run on their answer. It reads replies through an inbox consumer (`approvals/<member>`, decision 12 in `inbox.md`), so an answer given while no process ran is acted on at the next start, before the asks still open are closed. Hosts that run several processes on one record create the inbox with `pollMs`, so runs and crews hear entries the other processes wrote. Spawned agents (workers) share the store under their own ids.
 
-Not kept, since it ends with the process: the runtime's session, a runtime's wait for an approval, timers, inbox listeners. A restart recovers from the record: the run resends an interrupted turn (`recover`), the context sends its blocks again to a new session, jobs left running are written as interrupted, and `inboxApprove` closes the runtime asks an earlier process left open (`ready`).
+Not kept, since it ends with the process: a runtime's wait for an approval, timers, inbox listeners. A restart recovers from the record: the run resends an interrupted turn (`recover`), the context resumes its session where the runtime still has it and otherwise sends its blocks again to a new one, jobs left running are written as interrupted, and `inboxApprove` closes the runtime asks an earlier process left open (`ready`).
 
 **What is kept, and how it changes.** Each thing that is one of several has a key of its own, so writers of different ones never meet, and what several change is changed with `update`:
 

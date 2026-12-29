@@ -27,7 +27,7 @@ Every default value, by package: [docs/defaults.md](docs/defaults.md) (generated
 
 Example: [examples/personal-agent](examples/personal-agent), a personal agent you text, on the kit (about 110 lines, tested end to end over oar). [examples/bridge-relay](examples/bridge-relay), a relay that stores and forwards for agents that are not always online.
 
-Design notes: [docs/memory.md](docs/memory.md), [docs/context.md](docs/context.md), [docs/tools.md](docs/tools.md), [docs/inbox.md](docs/inbox.md), [docs/bridges.md](docs/bridges.md), [docs/bridge-protocol.md](docs/bridge-protocol.md), [docs/messengers.md](docs/messengers.md), [docs/run.md](docs/run.md), [docs/kit.md](docs/kit.md), [docs/plugins.md](docs/plugins.md), [docs/judge.md](docs/judge.md), [docs/telemetry.md](docs/telemetry.md).
+Design notes: [docs/memory.md](docs/memory.md), [docs/context.md](docs/context.md), [docs/tools.md](docs/tools.md), [docs/inbox.md](docs/inbox.md), [docs/bridges.md](docs/bridges.md), [docs/bridge-protocol.md](docs/bridge-protocol.md), [docs/messengers.md](docs/messengers.md), [docs/run.md](docs/run.md), [docs/kit.md](docs/kit.md), [docs/plugins.md](docs/plugins.md), [docs/judge.md](docs/judge.md), [docs/telemetry.md](docs/telemetry.md), [docs/stores.md](docs/stores.md).
 
 ```sh
 bun install
