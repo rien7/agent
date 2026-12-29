@@ -57,7 +57,8 @@ export function server(name = "fx", shelf: unknown = {}) {
   closing(() => rm(dir, { recursive: true, force: true }));
   const SHELF = join(dir, "shelf.json");
   const READS = join(dir, "reads");
-  writeFileSync(SHELF, JSON.stringify(shelf));
+  const shelve = (now: unknown) => writeFileSync(SHELF, JSON.stringify(now));
+  shelve(shelf);
   writeFileSync(READS, "");
   const spec: McpServerSpec = {
     name,
@@ -67,6 +68,8 @@ export function server(name = "fx", shelf: unknown = {}) {
   };
   return {
     spec,
+    /** Have other lists, and say nothing. */
+    shelve,
     /** What was read of it, and which prompts were made. */
     reads: () => readFileSync(READS, "utf8").split("\n").filter(Boolean),
   };

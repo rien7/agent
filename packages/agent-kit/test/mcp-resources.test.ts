@@ -163,7 +163,8 @@ describe("the resolver", () => {
     while (page?.more) page = await at(page.more);
     expect(reads).toEqual(["x:1"]);
     await at();
-    expect(reads).toEqual(["x:1", "x:1"]);
+    await at();
+    expect(reads).toEqual(["x:1", "x:1", "x:1"]);
   });
 });
 
@@ -291,6 +292,24 @@ describe("a server's resources", () => {
           expect(s.reads()).toEqual([]);
         },
       ),
+    );
+  });
+
+  test("a server that may not be read beside one that may", async () => {
+    const [yes, no] = [server("yes", SHELF), server("no", SHELF)];
+    const { agent } = await agentWith([yes.spec, no.spec], {
+      policy: { servers: { no: { resources: false } } },
+    });
+    expect(await card(agent, "mcp:m/yes")).toHaveProperty("text");
+    const ref = REF.replace("/fx/", "/no/");
+    for (const none of ["mcp:m/no", ref])
+      expect(await card(agent, none)).toMatchObject({
+        failed: { code: "not_found" },
+      });
+    expect(no.reads()).toEqual([]);
+    // Nor is there a reference to it.
+    expect((await agent.call("no-links", {})).text).toBe(
+      `[resource a text/markdown] ${DOC}`,
     );
   });
 

@@ -132,7 +132,7 @@ export function formAsker(o: {
       const newest = mine.at(-1)?.call;
       if (!newest) return done(DECLINE, "no_call");
       const { approve } = o;
-      if (!approve || o.waitMs <= 0) return done(DECLINE, "nobody");
+      if (!approve) return done(DECLINE, "nobody");
 
       for (const c of mine) c.until ??= began + o.waitMs;
       const until = Math.min(...mine.map((c) => c.until ?? began));

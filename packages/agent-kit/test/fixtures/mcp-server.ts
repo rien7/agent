@@ -5,10 +5,10 @@
 //   read at each listing; `retool` writes it and says that the list changed;
 // - SHELF: a JSON file with its resources, templates and prompts
 //   (`{ resources, templates, prompts }`), read at each request; `reshelve`
-//   writes it and says that both lists changed;
+//   writes it and says that the lists it gives changed;
 // - READS: a file it adds a line to for each resource read or prompt made.
 // - ASKS: it has `ask`, which sends `requests` as elicitations, one after
-//   the other (`at: "once"`: all at once), and returns what each got; `waitMs`: it goes on that long after.
+//   the other (`at: "once"`: all at once; "after": once the call is over, to READS), and returns what each got; `waitMs`: it goes on that long after.
 import {
   appendFileSync,
   existsSync,
@@ -183,6 +183,13 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       at?: string;
       waitMs?: number;
     };
+    if (o.at === "after") {
+      setTimeout(async () => {
+        for (const r of o.requests ?? [])
+          noted(JSON.stringify(await elicit(r)));
+      }, 50);
+      return { content: [{ type: "text", text: "[]" }] };
+    }
     const got: unknown[] = [];
     if (o.at === "once")
       got.push(...(await Promise.all((o.requests ?? []).map(elicit))));
@@ -193,8 +200,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   }
   if (req.params.name === "reshelve") {
     writeFileSync(SHELF as string, JSON.stringify(req.params.arguments?.shelf));
-    await server.sendResourceListChanged();
-    await server.sendPromptListChanged();
+    const now = shelf();
+    if (now.resources) await server.sendResourceListChanged();
+    if (now.prompts) await server.sendPromptListChanged();
     return { content: [{ type: "text", text: "reshelved" }] };
   }
   if (req.params.name === "links")

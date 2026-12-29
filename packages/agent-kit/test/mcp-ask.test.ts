@@ -4,6 +4,8 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import {
   CallToolRequestSchema,
   ElicitResultSchema,
+  ErrorCode,
+  ListRootsResultSchema,
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import { createInbox, createMemoryStore } from "@rien7/agent-inbox";
@@ -20,6 +22,7 @@ import {
   memoryKv,
   type QuestionAnswer,
 } from "../src/index.ts";
+import { formAsker } from "../src/mcp-ask.ts";
 import { fillForm, formFields, formQuestions } from "../src/mcp-form.ts";
 import {
   agentWith,
@@ -519,13 +522,39 @@ describe("a server that asks during a call", () => {
       );
     });
     const { ask } = await connect(server().spec, { approve, timeoutMs: 400 });
+    // Longer than it may take, but for the time the form is open.
     const [idle, asking] = await Promise.all([
-      ask([], { waitMs: 250 }),
+      ask([], { waitMs: 1_750 }),
       pause(100).then(() => ask([NAME])),
     ]);
     expect(idle.got).toEqual([]);
     expect(asking.got).toMatchObject([{ action: "accept" }]);
     expect(asked[0]?.form).not.toHaveProperty("call");
+    // Those are over: the next one is of the call that asks.
+    await ask([NAME]);
+    expect(asked[1]?.form?.call).toEqual({ id: "call-1", tool: "ask" });
+  });
+
+  test("outside a call nobody is asked", async () => {
+    const { approve, asked } = person();
+    const s = server();
+    const { ask } = await connect(s.spec, { approve });
+    await ask([NAME], { at: "after" });
+    await until(() => s.reads().length === 1, "its answer");
+    expect(s.reads()).toEqual(['{"action":"decline"}']);
+    const told: unknown[] = [];
+    const alone = formAsker({
+      server: "s",
+      approve,
+      waitMs: 1_000,
+      tell: (e) => told.push(e),
+      secret: () => undefined,
+    });
+    expect(await alone.ask(NAME, new AbortController().signal)).toEqual({
+      action: "decline",
+    });
+    expect(told).toMatchObject([{ reason: "no_call" }]);
+    expect(asked).toEqual([]);
   });
 
   test("over a shared connection a form goes to whoever's call it is; with calls of two, to neither", async () => {
@@ -570,8 +599,9 @@ describe("a server that asks during a call", () => {
       content: "full",
       blobs: kvBlobs(blobs),
     });
+    const s = server("fx", { resources: [{ uri: "x:0", name: "x" }] });
     const { agent } = await agentWith(
-      [server().spec],
+      [s.spec],
       { onStderr: (_, t) => stderr.push(t) },
       {
         approve,
@@ -605,7 +635,14 @@ describe("a server that asks during a call", () => {
     expect(facts).toContain("mcp.form_answered");
     expect(facts).toContain("visible");
     const all = JSON.stringify([text, result, events, stderr, facts]);
-    for (const s of [PASSWORD, TOKEN, PIN]) expect(all).not.toContain(s);
+    for (const x of [PASSWORD, TOKEN, PIN]) expect(all).not.toContain(x);
+
+    // Nor in what it has to be read later.
+    s.shelve({
+      resources: [{ uri: "x:1", name: "x", text: `is ${PASSWORD}` }],
+    });
+    const read = await agent.call("context_resolve", { ref: "mcp:m/fx/x_3A1" });
+    expect(read.text).toContain("is •••");
   });
 });
 
@@ -619,6 +656,11 @@ test("over HTTP: asked on the call's own stream, and nothing listed but a resour
   }));
   mcp.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
     const [params] = req.params.arguments?.requests as [never];
+    const roots = await extra
+      .sendRequest({ method: "roots/list" }, ListRootsResultSchema)
+      .catch((e) => e);
+    // The kit declares forms, and answers nothing else.
+    if (roots.code !== ErrorCode.MethodNotFound) throw new Error("roots");
     const got = await extra.sendRequest(
       { method: "elicitation/create", params },
       ElicitResultSchema,

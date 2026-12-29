@@ -12,6 +12,7 @@ import { loadPlugin } from "../src/external.ts";
 import {
   type AgentOptions,
   checkSkill,
+  combineSkills,
   createAgent,
   fillSkill,
   inboxScope,
@@ -893,6 +894,19 @@ describe("a skill whose text is made when it is asked for", () => {
     const before = await skillUse(o).given(turn);
     // As it was made: the arguments are the source's to put in.
     expect(before.map((g) => g.body)).toEqual(["for me $0"]);
+    // Another skill's name is that one's, for a person too; of two live ones, the first's.
+    const taken = await skillUse({
+      ...o,
+      skills: inlineSkills([skill("made", { body: "MINE" })]),
+    }).given(turn);
+    expect(taken.map((g) => g.body)).toEqual(["MINE\n\nArguments: me"]);
+    const two = combineSkills([
+      { source: live },
+      { source: { ...live, read: async () => null } },
+    ]);
+    expect(two.live).toBe(true);
+    expect(await two.list()).toHaveLength(1);
+    expect((await two.read("made", "x"))?.body).toBe("for x $0");
     up = false;
     // After a restart nothing of it is remembered.
     expect(await skillUse(o).given(turn)).toEqual([]);

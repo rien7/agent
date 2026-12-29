@@ -419,7 +419,7 @@ class Link {
   private idle: ReturnType<typeof setTimeout> | null = null;
   private relist: ReturnType<typeof setTimeout> | null = null;
   /** The calls that are out, and whose each is. */
-  private readonly out = new Map<object, { user: LinkUser; conn: Conn }>();
+  private readonly out = new Map<object, LinkUser>();
 
   constructor(
     private readonly launch: McpLaunch,
@@ -590,19 +590,17 @@ class Link {
     client.fallbackRequestHandler = async (request, { signal }) => {
       if (request.method !== "elicitation/create")
         throw new McpError(ErrorCode.MethodNotFound, "Method not found");
-      return { ...(await this.asked(conn, request.params, signal)) };
+      return { ...(await this.asked(request.params, signal)) };
     };
     return conn;
   }
 
-  /** The server asks for something: of whoever has a call out on this connection, if that is one user. It is nobody else's to see. */
+  /** The server asks for something: of whoever has a call out, if that is one user. It is nobody else's to see. */
   private async asked(
-    conn: Conn,
     params: unknown,
     signal: AbortSignal,
   ): Promise<FormAnswer> {
-    const users = new Set<LinkUser>();
-    for (const c of this.out.values()) if (c.conn === conn) users.add(c.user);
+    const users = new Set(this.out.values());
     const [user] = users;
     if (users.size !== 1 || !user?.ask) return { action: "decline" };
     return user.ask(params, signal);
@@ -836,7 +834,7 @@ class Link {
       throw new McpCallError("not connected", "not_sent", { lost: true });
     const params = { name, arguments: input };
     const call = conn.calls.of(params);
-    this.out.set(call, { user, conn });
+    this.out.set(call, user);
     try {
       return await conn.client.callTool(params, undefined, {
         signal: AbortSignal.any([o.signal, o.ended]),
