@@ -9,7 +9,6 @@ import {
   createMemoryStore,
   type Stream,
 } from "@rien7/agent-inbox";
-import { holdWhen } from "@rien7/agent-tools";
 import {
   loadPlugin,
   type McpPluginOptions,
@@ -17,10 +16,7 @@ import {
 } from "../src/external.ts";
 import {
   type AgentPlugin,
-  answerAsk,
-  asksIn,
   createAgent,
-  inboxApprove,
   type MountPoint,
   withPrefix,
 } from "../src/index.ts";
@@ -245,53 +241,71 @@ describe("MCP servers by mount point", () => {
     await r.agent.close();
   });
 
-  test("the parameter has a name that none of their servers uses, whichever comes first", async () => {
+  test("a tool or a prompt with a field called as the parameter at any of its servers is left out, and the parts say so", async () => {
     const dir = await temp();
-    const put = async (name: string, inputSchema: object) => {
-      const f = join(dir, name);
-      await writeFile(f, JSON.stringify([{ name: "put", inputSchema }]));
-      return { EXTRAS: f };
+    const put = async (name: string, field: string) => {
+      const extras = join(dir, `${name}.tools`);
+      const shelf = join(dir, `${name}.shelf`);
+      await writeFile(
+        extras,
+        JSON.stringify([
+          {
+            name: "put",
+            inputSchema: {
+              type: "object",
+              properties: { [field]: { type: "string" } },
+            },
+          },
+        ]),
+      );
+      await writeFile(
+        shelf,
+        JSON.stringify({
+          prompts: [{ name: "plan", arguments: [{ name: field }] }],
+        }),
+      );
+      return { EXTRAS: extras, SHELF: shelf };
     };
-    const without = await put("1.json", {
-      type: "object",
-      properties: {},
-      additionalProperties: false,
-    });
-    const has = await put("2.json", {
-      type: "object",
-      properties: { mount: { type: "string" } },
-      required: ["mount"],
-      additionalProperties: false,
-    });
-    for (const values of [
-      { "1": without, "2": has },
-      { "1": has, "2": without },
-    ] as Record<string, Record<string, string>>[]) {
-      const r = await rig(served(join(dir, "log"), values), [
-        point("1"),
-        point("2"),
-      ]);
-      const own = values["2"] === has ? "2" : "1";
-      const other = own === "2" ? "1" : "2";
-      expect(await r.call("s-put", { at_mount: other })).toMatchObject({
-        text: "ran put",
+    const points = [point("1"), point("2")];
+    const r = await rig(
+      served(join(dir, "log"), {
+        "1": await put("1", "of"),
+        "2": await put("2", "mount"),
+      }),
+      points,
+    );
+    const names = () => r.agent.tools().map((t) => t.tool.name);
+    const prompts = async () => (await r.agent.skills()).map((x) => x.name);
+    const parts = () =>
+      r.agent.plugins().find((p) => p.plugin === "fx")?.parts ?? [];
+    expect(names()).not.toContain("s-put");
+    expect(await prompts()).not.toContain("s-plan");
+    expect(parts().map((p) => p.id)).toEqual(["server:s@1", "server:s@2"]);
+    for (const p of parts())
+      expect(p).toMatchObject({
+        state: "ready",
+        reason: "field_clash",
+        message:
+          "left out, for they have a field named mount, as the parameter for mount points is: put, plan".replace(
+            "put",
+            "s-put",
+          ),
       });
-      // Its own field reaches it, also where the other server knows none.
-      expect(
-        await r.call("s-put", { at_mount: own, mount: "x" }),
-      ).toMatchObject({ text: "ran put" });
-      // Each call is checked as its own server has it.
-      for (const wrong of [{ at_mount: own }, { at_mount: other, mount: "x" }])
-        expect(await r.call("s-put", wrong)).toMatchObject({
-          error: { code: "invalid_input" },
-        });
-      await r.agent.close();
-    }
+    expect(await r.call("s-echo", { mount: "2", text: "x" })).toMatchObject({
+      ok: true,
+    });
+    // Without that server there is no clash.
+    points.pop();
+    await r.agent.mountsChanged();
+    expect(names()).toContain("s-put");
+    expect(await prompts()).toContain("s-plan");
+    expect(parts()[0]?.reason).toBeUndefined();
+    await r.agent.close();
   });
 
-  test("a call held before the parameter got another name is run as it was allowed", async () => {
+  test("an input that only one of the servers knows gets to that one, checked as it has it", async () => {
     const dir = await temp();
-    const put = async (name: string, properties: object) => {
+    const put = async (name: string, field: string) => {
       const f = join(dir, name);
       await writeFile(
         f,
@@ -300,7 +314,8 @@ describe("MCP servers by mount point", () => {
             name: "put",
             inputSchema: {
               type: "object",
-              properties,
+              properties: { [field]: { type: "string" } },
+              required: [field],
               additionalProperties: false,
             },
           },
@@ -308,49 +323,71 @@ describe("MCP servers by mount point", () => {
       );
       return { EXTRAS: f };
     };
-    const inbox = createInbox({ store: createMemoryStore() });
-    const { approve } = inboxApprove({ inbox });
     const r = await rig(
       served(join(dir, "log"), {
-        "1": await put("1.json", { text: { type: "string" } }),
-        "2": await put("2.json", { mount: { type: "string" } }),
+        "1": await put("1", "a"),
+        "2": await put("2", "b"),
       }),
-      [point("1"), point("3")],
+      [point("1"), point("2")],
+    );
+    for (const [mount, field, fine] of [
+      ["1", "a", true],
+      ["2", "b", true],
+      ["1", "b", false],
+      ["2", "a", false],
+    ] as const)
+      expect(await r.call("s-put", { mount, [field]: "x" })).toMatchObject(
+        fine ? { text: "ran put" } : { error: { code: "invalid_input" } },
+      );
+    await r.agent.close();
+  });
+
+  test("a call that waits for a person is run by the server its mount point has then, and keeps only that one", async () => {
+    const pids = join(await temp(), "pids");
+    const values: Record<string, Record<string, string>> = {
+      "2": { GREETING: "old ", PIDS: pids },
+    };
+    let allow: () => void = () => undefined;
+    const r = await rig(
+      served(join(await temp(), "log"), values, {
+        policy: { allServers: { ask: "always" } },
+        idleMs: 100,
+      }),
+      [point("1"), point("2")],
       {
-        inbox,
-        approve,
-        calls: {
-          policies: [
-            holdWhen({
-              match: (t) => t.name === "s-put",
-              reason: "it writes",
-              apply: "on_answer",
-            }),
-          ],
-        },
+        approve: () =>
+          new Promise((done) => {
+            allow = () => done("allow");
+          }),
       },
     );
-    expect(await r.call("s-put", { mount: "1", text: "x" })).toMatchObject({
-      error: { code: "held" },
-    });
-    r.points.push(point("2"));
+    const alive = (n: number) => {
+      const pid = readFileSync(pids, "utf8").trim().split("\n")[n];
+      try {
+        process.kill(Number(pid), 0);
+        return pid !== undefined;
+      } catch {
+        return false;
+      }
+    };
+    const call = r.call("s-echo", { mount: "2", text: "x" });
+    await new Promise((x) => setTimeout(x, 300));
+    // Not idle: a call waits for it.
+    expect(alive(0)).toBe(true);
+    values["2"] = { GREETING: "new ", PIDS: pids };
     await r.agent.mountsChanged();
-    expect(await r.call("s-put", { mount: "1", text: "x" })).toMatchObject({
-      error: { code: "invalid_input" },
-    });
-    const [open] = await asksIn(inbox, "chat");
-    if (!open) throw new Error("nothing asked");
-    await answerAsk(inbox, "chat", {
-      ask: open.ask,
-      seq: open.seq,
-      by: "p",
-      choice: "allow",
-    });
-    const history = () => inbox.history("chat", { after: 0, limit: 50 });
     const end = Date.now() + 4_000;
-    const text = async () => (await history()).map((e) => e.text).join("\n");
-    while (!(await text()).includes("ran put")) {
-      if (Date.now() > end) throw new Error(`not run: ${await text()}`);
+    while (alive(0)) {
+      if (Date.now() > end) throw new Error("the old one is still kept");
+      await new Promise((x) => setTimeout(x, 5));
+    }
+    await new Promise((x) => setTimeout(x, 300));
+    expect(alive(1)).toBe(true);
+    allow();
+    expect(await call).toMatchObject({ text: "new x" });
+    // Then it may be idle.
+    while (alive(1)) {
+      if (Date.now() > end) throw new Error("the new one is still kept");
       await new Promise((x) => setTimeout(x, 5));
     }
     await r.agent.close();
@@ -499,23 +536,35 @@ describe("MCP servers by mount point", () => {
         "1": await shelf("one"),
         "2": await shelf("two"),
       }),
-      [point("1"), point("2")],
+      [point("1"), point("2", { name: "second" })],
     );
     const read = (mount: string) =>
       r.call("context_resolve", {
         ref: `mcp:fx/s_40${mount}/file_3A_2F_2F/docs/a.md`,
       });
-    expect(r.opening()).toContain("mcp:fx/s_402");
-    expect(JSON.stringify(await read("2"))).toContain("two");
-    expect(JSON.stringify(await r.call("s-links", { mount: "2" }))).toContain(
-      "mcp:fx/s_402/",
+    // The reference has the id; what it is called stands beside it.
+    expect(r.opening()).toContain(
+      "Resources of s (mount: second): the reference mcp:fx/s_402 lists them",
     );
+    expect(JSON.stringify(await read("2"))).toContain("two");
+    expect(
+      JSON.stringify(await r.call("s-links", { mount: "second" })),
+    ).toContain("mcp:fx/s_402/");
     const plan = async () =>
       (await r.agent.skills()).find((x) => x.name === "s-plan");
     expect((await plan())?.arguments).toMatchObject([
       { name: "mount", required: true },
       { name: "of" },
     ]);
+    // A reference is not another's that is called as its one was.
+    r.points.splice(
+      0,
+      2,
+      point("1", { name: "second" }),
+      point("2", { name: "1" }),
+    );
+    expect(JSON.stringify(await read("2"))).toContain("two");
+    expect(JSON.stringify(await read("1"))).toContain("one");
     r.points[1] = point("2", { open: false });
     // A closed one's cannot be read.
     await r.call("s-echo", { text: "x" });
@@ -556,7 +605,7 @@ describe("MCP servers by mount point", () => {
         ),
         points,
         {},
-        { skill: { name: "s-plan", args: { mount: "2" } } },
+        { skill: { name: "s-plan", args: { mount: "second" } } },
       );
       const text = r.sent();
       await r.agent.close();
@@ -564,9 +613,10 @@ describe("MCP servers by mount point", () => {
     };
     const ref = "mcp:fx/s_402/file_3A_2F_2F/docs/a.md";
     // Asked of one of several, and of the only one.
-    expect(await words(true, [point("1"), point("2")])).toContain(ref);
-    expect(await words(true, [point("2")])).toContain(ref);
-    expect(await words(false, [point("2")])).not.toContain("mcp:fx/");
+    const two = point("2", { name: "second" });
+    expect(await words(true, [point("1"), two])).toContain(ref);
+    expect(await words(true, [two])).toContain(ref);
+    expect(await words(false, [two])).not.toContain("mcp:fx/");
   });
 
   test("a plugin's directory: values for its variables, also where the plugin itself has none", async () => {

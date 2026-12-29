@@ -184,11 +184,6 @@ export interface ToolSet<S = unknown> {
     as?: "one" | "label" | "none";
     /** Whether a mount point the plugin is at has this tool now. Default: each has all. */
     has?(tool: string, mount: string): boolean;
-    /**
-     * Fields a tool's input has at some mount point, besides those its
-     * schema names: the parameter is not called as one of them.
-     */
-    fields?(tool: string): readonly string[];
   };
 }
 
@@ -383,6 +378,12 @@ export type ApprovalRequest = ApprovalRouting &
         turn: TurnScope;
         tool: Tool<unknown>;
         call: CallInfo;
+        /**
+         * The field of `call.input` that says which mount point the call is
+         * for, by its name now. What is kept for the call goes by
+         * `turn.mount`: a name may be another's later.
+         */
+        mountParam?: string;
         reason: string;
         details?: unknown;
         /** No lasting grant answers it. */
@@ -446,8 +447,6 @@ export interface HeldCall {
   input: unknown;
   /** The scope it was made in, and is run in. */
   turn: TurnScope;
-  /** The field of `input` that said which mount point (`turn.mount`) it is for. */
-  param?: string;
 }
 
 /**

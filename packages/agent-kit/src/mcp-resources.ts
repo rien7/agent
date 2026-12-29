@@ -20,7 +20,10 @@ import { readResourceId, resourceRef, templateRef } from "./mcp-refs.ts";
 
 /** A server, as far as its resources go. */
 export interface ResourceServer {
+  /** As references have it. */
   name: string;
+  /** What it is called, where that is not its `name`. */
+  label?: string;
   resources: readonly McpResource[];
   templates: readonly McpResourceTemplate[];
   /** What a resource has in it; null: the server has none by this URI. */
@@ -97,7 +100,7 @@ export function resourceResolver(o: {
         return {
           ref: ref.text,
           kind: o.kind,
-          title: `resources of ${oneLine(s.name)}`,
+          title: `resources of ${oneLine(s.label ?? s.name)}`,
           ...pageText(text, budget, cursor),
           refs,
         };

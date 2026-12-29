@@ -277,11 +277,8 @@ export interface AddedField {
   json(): JsonSchema | undefined;
   /** Whether it is printed as required. What is refused is `check`'s to say. */
   required(): boolean;
-  /** Of what was given, also `undefined` for nothing; a value of `undefined` leaves the field out. `rest`: the other fields as given. */
-  check(
-    value: unknown,
-    rest: Readonly<Record<string, unknown>>,
-  ): Checked<unknown>;
+  /** Of what was given, also `undefined` for nothing; a value of `undefined` leaves the field out. */
+  check(value: unknown): Checked<unknown>;
 }
 
 /**
@@ -313,7 +310,7 @@ export function withField<T>(
       if (v === null || typeof v !== "object" || Array.isArray(v))
         return input.check(v, p);
       const { [name]: given, ...rest } = v as Record<string, unknown>;
-      const mine = field.check(given, rest);
+      const mine = field.check(given);
       const others = input.check(rest, p);
       if (mine.ok && others.ok)
         return {

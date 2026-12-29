@@ -14,7 +14,7 @@
    - a resolver called on every call.
 
    A resolver that returns `null` means no turn is running, and the call is denied. Identity never comes from the model's input.
-   - A tool with an input that says what the call is for gives the call's own scope: `scopeFor(input, scope)`, after the input is checked and before any policy. The policies, the ask, the handler, `observe` and the calls it makes have that one; a `ToolFailure` it throws is the call's error. `withField(input, field)` adds such a field to an object schema, which itself never sees it; the field's `check` is given the other fields too.
+   - A tool with an input that says what the call is for gives the call's own scope: `scopeFor(input, scope)`, after the input is checked and before any policy. The policies, the ask, the handler, `observe` and the calls it makes have that one; a `ToolFailure` it throws is the call's error. `withField(input, field)` adds such a field to an object schema, which itself never sees it.
 6. **Budgets are part of the definition.** Each tool has two limits:
    - `maxChars` on the text the model reads, default 24 000. Over it the call fails with `too_large` and is not truncated, so the model can ask for less.
    - `timeoutMs`, default 45 s, under the shortest common MCP client timeout.

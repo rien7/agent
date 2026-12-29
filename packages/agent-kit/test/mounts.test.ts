@@ -11,12 +11,14 @@ import {
   answerAsk,
   asksIn,
   createAgent,
+  createReceipts,
   type DomainInfo,
   domainsText,
   inboxApprove,
   type MountPoint,
   type Mounts,
   memoryKv,
+  prefixKv,
   type ToolSet,
   type TurnScope,
   withPrefix,
@@ -51,7 +53,7 @@ const point = (
   more: Partial<MountPoint> = {},
 ): MountPoint => ({ id, plugins, open: true, ...more });
 
-/** Notes of each mount point; `mine` has a field named as the parameter. */
+/** Notes of each mount point. */
 const notes = (extra: Partial<ToolSet> = {}) => {
   const data = new Map<string, string[]>();
   const plugin: AgentPlugin = {
@@ -72,11 +74,11 @@ const notes = (extra: Partial<ToolSet> = {}) => {
             }) as Tool<never>,
             defineTool({
               name: "note_mine",
-              description: "Has a field of that name.",
-              input: s.object({ mount: s.string() }),
+              description: "Says it back.",
+              input: s.object({ own: s.string() }),
               effect: "read",
               run: (input, c: { scope: { of: string } }) =>
-                ok(input, `${c.scope.of}: ${input.mount}`),
+                ok(input, `${c.scope.of}: ${input.own}`),
             }) as Tool<never>,
           ],
           scope: (t: TurnScope) => {
@@ -173,13 +175,12 @@ describe("tools by mount point", () => {
       "garden",
     ]);
     expect(add?.inputSchema.required).toEqual(["mount", "text"]);
-    // One that has a field of that name keeps it.
     expect(Object.keys(mine?.inputSchema.properties ?? {})).toEqual([
-      "at_mount",
       "mount",
+      "own",
     ]);
     expect(
-      await r.call("note_mine", { at_mount: "garden", mount: "own" }),
+      await r.call("note_mine", { mount: "garden", own: "own" }),
     ).toMatchObject({ text: "2: own" });
 
     expect(
@@ -359,7 +360,6 @@ describe("tools by mount point", () => {
     const { plugin } = notes({
       mounts: {
         has: (tool, mount) => tool !== "note_add" || mount === "2",
-        fields: (tool) => (tool === "note_add" ? ["mount"] : []),
       },
     });
     const r = await rig([point("1", ["notes"]), point("2", ["notes"])], {
@@ -367,7 +367,7 @@ describe("tools by mount point", () => {
     });
     await r.turn();
     const [add] = (await r.open("notes")).value.tools;
-    expect(add?.inputSchema.properties.at_mount?.enum).toEqual(["2"]);
+    expect(add?.inputSchema.properties.mount?.enum).toEqual(["2"]);
     expect(await r.call("x_note_add", { text: "x" })).toMatchObject({
       value: { at: "2" },
     });
@@ -455,51 +455,83 @@ describe("tools by mount point", () => {
     await r.agent.close();
   });
 
-  test("the parameter gets another name when the tool gets a field of that one: sessions are given it, and the old one is not taken for the field", async () => {
-    const taken = new Set<string>();
-    const { plugin, data } = notes({
-      exposure: "always",
-      mounts: { fields: () => [...taken] },
-    });
-    const r = await rig([point("1", ["notes"]), point("2", ["notes"])], {
-      plugins: [plugin],
-    });
-    await r.turn();
-    const fields = () => {
-      const t = r.conv().tools.find((x) => x.tool.name === "note_add");
-      return Object.keys((t?.tool.input.json().properties as object) ?? {});
-    };
-    const call = async (input: object) =>
-      (await r.agent.call("note_add", input)).result;
-    expect(fields()).toEqual(["mount", "text"]);
-    taken.add("mount");
-    // One left, so that it may be left out: what names the other does not become this one's.
-    r.points.splice(0, 1);
-    r.agent.domains();
-    expect(await call({ mount: "1", text: "x" })).toMatchObject({
-      error: {
-        code: "invalid_input",
-        issues: [
-          { path: "at_mount", message: expect.stringContaining("not mount") },
-          expect.anything(),
-        ],
-      },
-    });
-    expect(data.size).toBe(0);
-    await until(() => fields().includes("at_mount"), "given to the session");
-    expect(await call({ text: "x" })).toMatchObject({ value: { at: "2" } });
-    // And back.
-    taken.clear();
-    r.points.push(point("3", ["notes"], { open: false }));
-    r.agent.domains();
-    expect(await call({ at_mount: "3", text: "x" })).toMatchObject({
-      error: { code: "invalid_input" },
-    });
-    await until(() => fields().includes("mount"), "given again");
-    expect(await call({ mount: "2", text: "x" })).toMatchObject({
-      value: { at: "2" },
-    });
-    await r.agent.close();
+  test("a tool with a field called as the parameter is left out, its plugin's parts say why, and the others go on", async () => {
+    for (const exposure of ["discover", "always"] as const) {
+      const { plugin } = notes({ exposure });
+      const extra: Tool<unknown>[] = [];
+      const more: AgentPlugin = {
+        name: "more",
+        setup: (ctx) => {
+          changed = async () => ctx.toolsChanged?.();
+          return {
+            tools: [{ tools: () => extra, scope: () => ({}), exposure }],
+          };
+        },
+      };
+      let changed = async () => {};
+      const own = (name: string) =>
+        defineTool({
+          name: "look",
+          description: "Looks.",
+          input: s.object({ [name]: s.string().optional() }),
+          effect: "read",
+          run: () => ok(null, "looked"),
+        }) as Tool<unknown>;
+      extra.push(own("own"));
+      const r = await rig(
+        [point("1", ["notes", "more"])],
+        { plugins: [plugin, more] },
+        { plugins: ["notes", "more"], param: "place" },
+      );
+      await r.turn();
+      const names = () => r.agent.plugins().find((p) => p.plugin === "more");
+      const has = async () => {
+        const all = await r.agent
+          .call("look", {})
+          .catch((e: Error) => e.message);
+        return typeof all === "string" ? all : all.text;
+      };
+      expect(names()?.parts).toEqual([]);
+      expect(await has()).toBe("looked");
+      extra.splice(0, 1, own("place"));
+      await changed();
+      expect(names()?.parts).toMatchObject([
+        {
+          id: "tool:look",
+          kind: "tool",
+          state: "failed",
+          reason: "field_clash",
+          message: expect.stringContaining("a field named place"),
+        },
+      ]);
+      expect(await has()).toBe("no tool look");
+      expect((await r.agent.call("note_add", { text: "x" })).result).toEqual(
+        expect.objectContaining({ ok: true }),
+      );
+      extra.splice(0, 1, own("own"));
+      await changed();
+      expect(names()?.parts).toEqual([]);
+      expect(await has()).toBe("looked");
+      await r.agent.close();
+    }
+    // The host's own has no part to say it.
+    await expect(
+      rig(
+        [],
+        {
+          tools: [
+            defineTool({
+              name: "look",
+              description: "Looks.",
+              input: s.object({ mount: s.string() }),
+              effect: "read",
+              run: () => ok(null),
+            }),
+          ],
+        },
+        { plugins: ["host"] },
+      ),
+    ).rejects.toThrow("tool look: its input has a field named mount");
   });
 
   test("what cannot be is refused: a plugin nobody installed, two of one name", async () => {
@@ -638,6 +670,67 @@ describe("policies and approvals by mount point", () => {
     );
     expect([...r.data.values()].flat()).toEqual([]);
     await r.close();
+  });
+
+  test("what is kept of a call is its mount point's, whatever that is called: names that change places", async () => {
+    // A yes to one is none to the other that has its name now.
+    const r = await ask(false, [
+      point("2", ["notes"], { name: "garden" }),
+      point("3", ["notes"], { name: "attic" }),
+    ]);
+    const swap = () =>
+      r.points.splice(
+        0,
+        2,
+        point("2", ["notes"], { name: "attic" }),
+        point("3", ["notes"], { name: "garden" }),
+      );
+    const call = async (mount: string) =>
+      r.call("note_add", { mount, text: "x" });
+    expect(await call("garden")).toMatchObject({ error: { code: "held" } });
+    await r.answer("allow");
+    await r.end();
+    await until(() => r.agent.run.current()?.state === "active", "woken");
+    swap();
+    expect(await call("garden")).toMatchObject({ error: { code: "held" } });
+    expect(r.data.get("3")).toBeUndefined();
+    expect(await call("attic")).toMatchObject({ value: { at: "2" } });
+    await r.close();
+
+    // And a write that was done for one was not done for the other.
+    const { plugin, data } = notes();
+    const points = [
+      point("2", ["notes"], { name: "garden" }),
+      point("3", ["notes"], { name: "attic" }),
+    ];
+    const store = memoryKv();
+    const w = await rig(points, { plugins: [plugin], store });
+    await w.turn();
+    const write = (mount: string) => w.call("note_add", { mount, text: "x" });
+    await write("garden");
+    points.splice(
+      0,
+      2,
+      point("2", ["notes"], { name: "attic" }),
+      point("3", ["notes"], { name: "garden" }),
+    );
+    expect(await write("attic")).toMatchObject({
+      text: expect.stringContaining("already ran in this turn"),
+    });
+    expect(data.get("3")).toBeUndefined();
+    expect(await write("garden")).toMatchObject({ value: { at: "3" } });
+    expect([data.get("2"), data.get("3")]).toEqual([["x"], ["x"]]);
+    // A session that opens in the turn is told by the names of now.
+    const receipts = createReceipts(prefixKv(store, "kv/a/receipts/"), {
+      agent: "a",
+      mountName: (id) => (id === "2" ? "attic" : id),
+    });
+    const turn = (await receipts.read())?.turn as string;
+    const [block] = await receipts
+      .source(() => ({ turn }) as TurnScope)
+      .blocks({ opening: {} } as never);
+    expect(block?.text).toContain("note_add (attic) ");
+    await w.agent.close();
   });
 
   test("the same write for two mount points in one turn is done for both", async () => {

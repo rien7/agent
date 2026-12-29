@@ -403,19 +403,26 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
   // Each name is a segment, so a key says one thing: what is granted to one
   // principal for one tool is nobody else's and nothing else's.
   const keyOf = (...names: string[]) => names.map(keySegment).join("|");
+  /** What a call is of: for a mount point, by its id and not by the name the input has. */
+  const inputOf = (r: ToolRequest) => {
+    const { mount } = r.turn;
+    if (mount === undefined) return stable(r.call.input);
+    const { [r.mountParam ?? ""]: _, ...rest } = r.call.input as Record<
+      string,
+      unknown
+    >;
+    return stable([mount, r.mountParam === undefined ? r.call.input : rest]);
+  };
   /** `held|<principal>|<tool>|<input>`; one run on the answer is that agent's alone: `apply|<agent>|<principal>|<tool>|<input>`. */
   const heldKey = (r: ToolRequest) => {
-    const of = [
-      r.principal ?? r.agent,
-      r.tool.name,
-      digest(stable(r.call.input)),
-    ];
+    const of = [r.principal ?? r.agent, r.tool.name, digest(inputOf(r))];
     return r.apply ? keyOf("apply", r.agent, ...of) : keyOf("held", ...of);
   };
   /** The same as an earlier version wrote it, names as they are; null: it may be another's as well. */
   const heldKeyBefore = (r: ToolRequest) => {
     const names = [r.principal ?? r.agent, r.tool.name, r.agent];
-    return single(...names)
+    // It had none for a mount point.
+    return r.turn.mount === undefined && single(...names)
       ? `held|${names[0]}|${names[1]}|${hashBefore(stable(r.call.input))}${r.apply ? `|${r.agent}` : ""}`
       : null;
   };

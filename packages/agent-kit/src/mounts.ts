@@ -29,41 +29,21 @@ type AnyTool = Tool<any>;
 
 export const mountName = (p: MountPoint) => p.name ?? p.id;
 
-/** A parameter's name among these: `name`, else `at_<name>`, with `_` behind it as long as that is taken. */
-export function freeName(name: string, taken: Iterable<string>): string {
-  const has = new Set(taken);
-  if (!has.has(name)) return name;
-  let out = `at_${name}`;
-  while (has.has(out)) out += "_";
-  return out;
-}
-
-const fieldsOf = (tool: AnyTool) =>
-  Object.keys((tool.input.json().properties as object | undefined) ?? {});
+/** Whether a tool has a field of this name: as the parameter's, it cannot be used by mount point. */
+export const hasField = (tool: AnyTool, name: string) =>
+  Object.hasOwn(
+    (tool.input.json().properties as object | undefined) ?? {},
+    name,
+  );
 
 const list = (points: readonly MountPoint[]) =>
   points.map(mountName).join(", ");
 
-/** The parameter that says which mount point a call is for, as this tool has it. */
-export const mountParam = (
-  tool: AnyTool,
-  param: string,
-  /** Fields it has beside those its schema names (`ToolSet.mounts`). */
-  more: readonly string[] = [],
-) => freeName(param, [...fieldsOf(tool), ...more]);
-
-/** Whether the parameter is called this for some tool (`freeName`), or for this one before its fields changed. */
-const aParam = (name: string, param: string) =>
-  name === param ||
-  (name.startsWith(`at_${param}`) && /^_*$/.test(name.slice(3 + param.length)));
-
-/** `tool` with the parameter: it is taken off before the tool sees its input, and the call's scope has it (`mount`). */
+/** `tool`, which has no field of the parameter's name, with the parameter: it is taken off before the tool sees its input, and the call's scope has it (`mount`). */
 export function mountedTool(
   tool: AnyTool,
   o: {
     param: string;
-    /** Fields it has beside those its schema names. */
-    fields?: readonly string[] | undefined;
     about: string;
     /** `one`: every call is for one; `label`: a call may name one. */
     as: "one" | "label";
@@ -73,8 +53,7 @@ export function mountedTool(
     carried: boolean;
   },
 ): AnyTool {
-  const { choices } = o;
-  const param = mountParam(tool, o.param, o.fields);
+  const { choices, param } = o;
   const own = (input: Record<string, unknown>) => {
     const { [param]: _, ...rest } = input;
     return rest;
@@ -95,29 +74,11 @@ export function mountedTool(
       ? undefined
       : { type: "string", enum: names, description: o.about };
   };
-  const check = (
-    given: unknown,
-    others: Readonly<Record<string, unknown>>,
-  ): Checked<unknown> => {
+  const check = (given: unknown): Checked<unknown> => {
     const all = choices();
     // Without any, a policy says so (`mountPolicy`), whatever was given.
     if (o.as === "one" && all.length === 0)
       return { ok: true, value: undefined };
-    // Named as it was before the tool's fields changed, or as another's is: it is not left out.
-    const stray =
-      given === undefined && o.as === "one"
-        ? Object.keys(others).find((k) => aParam(k, o.param))
-        : undefined;
-    if (stray !== undefined)
-      return {
-        ok: false,
-        issues: [
-          {
-            path: "",
-            message: `required: this field, not ${stray}, says which ${o.param} the call is for; one of ${list(all)}`,
-          },
-        ],
-      };
     if (given === undefined)
       return o.as === "label" || all.length === 1
         ? {
@@ -156,8 +117,9 @@ export function mountedTool(
       const mount = at(input);
       // No policy sees one that dispatches.
       if (mount === undefined && o.as === "one" && tool.dispatches)
-        throw new ToolFailure("denied", noMount(o.param));
-      return mount === undefined ? rest : { ...rest, mount };
+        throw new ToolFailure("denied", noMount(param));
+      const now = mount === undefined ? rest : { ...rest, mount };
+      return tool.scopeFor ? tool.scopeFor(own(input), now) : now;
     },
     ...(typeof leeway === "function"
       ? { leeway: (input: Record<string, unknown>) => leeway(own(input)) }
@@ -167,7 +129,7 @@ export function mountedTool(
       ? {
           callKey: (input: Record<string, unknown>, scope: unknown) =>
             JSON.stringify([
-              input[param] ?? null,
+              (scope as TurnScope).mount ?? null,
               callKey(own(input), scope as never),
             ]),
         }

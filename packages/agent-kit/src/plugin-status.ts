@@ -53,6 +53,8 @@ export type PartReason =
   | "connect_failed"
   /** Its tools' names are taken by another part. On a part that is not `failed`: only those are left out (`message`). */
   | "name_clash"
+  /** Used by mount point, a tool or a prompt of it has a field called as the parameter for them: it is left out (`message`). */
+  | "field_clash"
   /** A skill folder that could not be read as a skill. */
   | "skill_invalid"
   /** No person approved what it would run, as it is now (`TrustStore`). */
@@ -64,7 +66,7 @@ export type PartReason =
 
 /** A part as its plugin says it is now (`PluginContext.status`). */
 export interface PartFacts {
-  /** What kind of part: `mcp`, `skill`, `instructions`, `manifest`, or the component's own (`hooks`, `commands`…). */
+  /** What kind of part: `mcp`, `tool`, `skill`, `instructions`, `manifest`, or the component's own (`hooks`, `commands`…). */
   kind: string;
   state: PartState;
   /** The part's own name (a server's, a skill's), when it has one. */

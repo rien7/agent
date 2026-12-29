@@ -41,12 +41,10 @@ export function withPrefix<P extends AgentPlugin>(
       };
       const mountsOf = ({
         has,
-        fields,
         ...rest
       }: NonNullable<ToolSet["mounts"]>): NonNullable<ToolSet["mounts"]> => ({
         ...rest,
         ...(has ? { has: (tool, mount) => has(own(tool), mount) } : {}),
-        ...(fields ? { fields: (tool) => fields(own(tool)) } : {}),
       });
       const entry = (set: ToolEntry): ToolEntry => {
         if ("run" in set) return rename(set);
