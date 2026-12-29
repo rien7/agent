@@ -536,6 +536,58 @@ describe("an agent's asks, at a peer", () => {
         await r.close();
       });
 
+  test("a worker's question: its words and options as data, answered from there, and the worker has it", async () => {
+    const runtime = scriptedAdapter();
+    const team = crew({
+      profiles: { any: { description: "x", runtime } },
+      run: { wake: { quietMs: 2, maxWaitMs: 10 }, noticeMs: 3, tickMs: 0 },
+    });
+    const r = await rig({ agent: () => ({ plugins: [team] }) });
+    await r.say("go");
+    await r.active();
+    await r.agent.call("task_start", {
+      title: "look",
+      brief: "look",
+      profile: "any",
+    });
+    const [task] = await team.crew().list();
+    const w = () => runtime.conversations.get(`task:${task?.id}`);
+    await until(() => w()?.sent().length === 1, "the worker's turn");
+    await w()?.call("task_report", {
+      status: "question",
+      text: "Which?",
+      options: ["Red", "Blue"],
+      recommended: "Blue",
+    });
+    w()?.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(async () => (await theAsk(r)) !== undefined, "the ask");
+    const got = await theAsk(r);
+    expect(got?.ask).toEqual({
+      kind: "worker",
+      title: "Which?",
+      task: { ref: task?.ref as string, title: "look" },
+      options: [
+        { id: "1", label: "Red" },
+        { id: "2", label: "Blue" },
+      ],
+      recommended: "2",
+      text: true,
+      mayAnswer: true,
+    });
+    await until(() => r.now()?.work?.[0]?.status === "waiting", "waiting");
+    await r.bridge.answer?.({ chat: "c" }, got?.id ?? "", "2", { key: "k" });
+    await until(() => w()?.sent().length === 2, "the worker is woken");
+    expect(w()?.sent()[1]).toContain("Blue");
+    await until(
+      async () => (await theAsk(r))?.ask?.done === "answered",
+      "done",
+    );
+    await expect(
+      r.bridge.answer?.({ chat: "c" }, got?.id ?? "", "1", { key: "k2" }),
+    ).rejects.toThrow("no answer any more");
+    await r.close();
+  });
+
   test("who may answer is `mayAnswer`: neither an agent nor who was not asked", async () => {
     const r = await rig();
     const port = servedAsks(r.inbox);

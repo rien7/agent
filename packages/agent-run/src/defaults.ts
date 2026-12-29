@@ -73,7 +73,7 @@ export const runDefaults = {
   },
   /** `taskClassify`. */
   taskClassify: {
-    /** Task reports that wake the lead now; `cancelled`: someone else stopped it. */
+    /** What of a task wakes the lead now (`TaskNews`): its worker's reports; `cancelled`: someone else stopped it. Not here: `asked` and `answered` (a question people were asked), `instruction` (someone else told the worker something). */
     on: ["question", "done", "failed", "cancelled"],
   },
 } as const;

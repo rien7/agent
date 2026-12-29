@@ -3,8 +3,9 @@
  * it keeps talking. Built from the inbox and runs; nothing else is stored.
  *
  * - A task is a stream (`kind: "task"`) of two members, the lead and its
- *   worker. Nobody else is in it: a worker reaches people only through the
- *   lead. The lead's messages there are the worker's instructions.
+ *   worker. Nobody else is in it. The lead's messages there are the worker's
+ *   instructions, and so is what someone else says to it (`send` with `by`):
+ *   the crew writes that, in their name and their words.
  * - A worker is another agent with its own run in chat mode on the task
  *   stream: the brief and later instructions are its turns' text, steered
  *   in while it works. The host starts it (`start`: the kit builds an
@@ -14,11 +15,17 @@
  * - The worker reports with `task_report`: `progress`, `question`, `done`
  *   with the result, `failed`. Reports are events, so they never wait on
  *   anyone (any `awaits` works); `taskClassify` wakes the lead for the last
- *   three, and for a stop that was not its own. What to tell the person, if anything, is the lead's call, and an
- *   open question stays in its task list until answered. A report other
- *   than progress is held when the lead wrote since the worker last read.
+ *   three, and for a stop that was not its own. What to tell the person, if
+ *   anything, is the lead's call. A report other than progress is held when
+ *   someone wrote to the worker since it last read.
+ * - A question goes to the people of the task's origin, as the worker wrote
+ *   it, where the host says how (`questions`) and somebody there may answer;
+ *   the task is `waiting` until it has an answer. Else it is the lead's to
+ *   answer, and stays in its task list until it does. Either way one answer
+ *   settles it, the first written in the task's stream: it has the
+ *   question's key (`answer:<id>`), and the inbox takes a key once.
  * - A worker whose turns end without a report is reminded once, then the
- * *   task is failed for it. Not while it waits on a person's answer asked
+ *   task is failed for it. Not while it waits on a person's answer asked
  *   for it elsewhere (`taskWaiting` in its stream, until `taskResumed`):
  *   the task is `waiting` meanwhile. Done, failed and stopped tasks release their
  *   worker; at most `max` run at once, the rest queue.
@@ -38,7 +45,10 @@ import type {
   ContextSource,
 } from "@rien7/agent-context/core";
 import {
+  type AppendResult,
   type Attachment,
+  type Binding,
+  type Delivery,
   type Entry,
   entryText,
   type Inbox,
@@ -77,14 +87,14 @@ import type { RunStore } from "./store.ts";
 import { defaultWakePolicy, type WakeClass } from "./wake.ts";
 
 export const TASK_KIND = "task";
-/** The crew itself, a system member of every task: it writes restarts, failures it saw, and stops that are not the lead's. */
+/** The crew itself, a system member of every task: it writes restarts, failures it saw, and what others than the lead said or stopped. */
 export const CREW: Member = { id: "crew", kind: "system", name: "crew" };
 
 export type Report = "progress" | "question" | "done" | "failed";
 export type TaskStatus =
   | "queued"
   | "running"
-  /** Running, its work waiting on a person's answer (an approval asked for it). */
+  /** Running, its work waiting on a person's answer (an approval asked for it, a question of its own). */
   | "waiting"
   | "question"
   | "done"
@@ -106,7 +116,114 @@ export interface Task {
   profile?: string;
   /** The stream the lead started it from (where people are asked on its behalf). */
   origin?: string;
+  /** Its worker's questions that people were asked and nobody answered yet. */
+  asked?: { id: string; text: string }[];
+  /** What others than the lead said to its worker since the lead last wrote there, oldest first. */
+  told?: Told[];
 }
+
+/** Who said something to a worker. `name`: as the task's origin knows them. */
+export interface Teller {
+  id: string;
+  name?: string;
+}
+
+/** Something said to a worker by someone other than the lead. */
+export interface Told {
+  seq: number;
+  by: Teller;
+  /** Their words, as written. */
+  text: string;
+  /** The question it answers. */
+  question?: string;
+}
+
+/** A worker's question, for people to answer. */
+export interface TaskQuestion {
+  /** Names it within its task. */
+  id: string;
+  /** The task's stream id. */
+  task: string;
+  /** The task's title. */
+  title: string;
+  /** What goes above the question where it is read as text: whose it is (`CrewText.asking`). */
+  heading: string;
+  worker: string;
+  /** Where people are asked: the task's origin. */
+  origin: string;
+  /** How far the origin went when it was asked: the ask comes after. */
+  since: number;
+  /** The worker's words. */
+  text: string;
+  /** Labels to choose from; none: an answer is free text. */
+  options: readonly string[];
+  /** The one of `options` the worker would choose. */
+  recommended?: string;
+  /** Own words answer it too. */
+  freeText: boolean;
+}
+
+/** What a person answered to a question. */
+export interface TaskAnswer {
+  by: Teller;
+  /** The option's label, or their words as written. */
+  text: string;
+  attachments?: readonly Attachment[];
+  /** The entry it was given in. */
+  from?: { stream: string; seq: number };
+}
+
+/**
+ * How a worker's question is put to people (`CrewOptions.questions`): the
+ * host's, since the crew knows no asks. The kit's is `questionAsks`. The crew
+ * decides what is asked, and which answer counts.
+ */
+export interface AskPeople {
+  /** Ask in `q.origin`. Asked again, it is the same ask. False: nobody there can be asked. */
+  ask(q: TaskQuestion): Promise<boolean>;
+  /** The answer to `q` that is given there already, if one is. */
+  answer(q: TaskQuestion): Promise<TaskAnswer | null>;
+  /**
+   * What an entry of any stream replies to, if that is a question asked here
+   * and a person wrote it. `answer`: absent when it is none (words where
+   * only an option is one).
+   */
+  read(
+    entry: Entry,
+  ): Promise<{ task: string; question: string; answer?: TaskAnswer } | null>;
+  /**
+   * `q` is over: answered, or nobody waits for it any more (`closed`); `line`
+   * says how. `elsewhere`: who answered, when not by a reply to the ask.
+   * Nothing asked, or closed before: nothing to do.
+   */
+  close(
+    q: TaskQuestion,
+    end: { done: "answered" | "closed"; line: string; elsewhere?: string },
+  ): Promise<void>;
+  /**
+   * The question whose end an outside chat could not be shown (a delivery
+   * that failed: a bridge that cannot edit, say), if people there do not see
+   * it otherwise.
+   */
+  unshown(d: Delivery): Promise<{ task: string; question: string } | null>;
+  /**
+   * Say how `q` ended: in reply to `to`, an entry that came too late, or to
+   * the ask, in the one chat `only`. Said once per `key`.
+   */
+  say(
+    q: TaskQuestion,
+    line: string,
+    how: { key: string } & (
+      | { to: { seq: number; author: string } }
+      | { only: Binding }
+    ),
+  ): Promise<void>;
+}
+
+/** How a question people were asked ended. `relayed`: the lead was asked instead. */
+export type QuestionEnd =
+  | { why: "answered"; by: Teller; text: string }
+  | { why: "done" | "failed" | "cancelled" | "relayed" };
 
 /** What the crew says; every text can be replaced. */
 export interface CrewText {
@@ -120,6 +237,24 @@ export interface CrewText {
   worker(task: Task, names: CrewToolNames): string;
   /** What was said in `stream`, as written, after a brief or an instruction; `left`: older entries left out. */
   quoted(stream: string, entries: readonly ViewEntry[], left: number): string;
+  /** What a worker reads when someone other than the lead tells it something. */
+  instruction(by: Teller, said: string): string;
+  /** What a worker reads when its question is answered: by the lead (null), or by someone else. */
+  answer(by: Teller | null, said: string, question: string): string;
+  /** A question's options, under it, where it is read as text in the task's stream. */
+  options(labels: readonly string[], recommended: string | undefined): string;
+  /** Above a question where people are asked it: which task asks. Empty: nothing. */
+  asking(task: { ref: string; title: string }): string;
+  /** An ask's last line once its question was answered. */
+  answered(by: Teller, said: string): string;
+  /** An ask's last line when nobody waits for its answer any more: its task ended so, or the lead was asked instead (`relayed`). */
+  unanswered(why: "done" | "failed" | "cancelled" | "relayed"): string;
+  /** To a person who replied to a question that was over. */
+  late(end: QuestionEnd): string;
+  /** In the lead's task list: a question people were asked, with the id by which it can answer it. */
+  listAsked(question: { id: string; text: string }): string;
+  /** In the lead's task list: what someone told the worker, or answered (`question`). */
+  listTold(by: Teller, said: string, question: string | undefined): string;
 }
 
 /** Entries of a stream (by seq) to go with a brief or an instruction as written, with their files. */
@@ -161,7 +296,7 @@ export const defaultCrewText: CrewText = {
   reopened:
     "This task had ended and was reopened. The turn that was to answer the message below was dropped before it was finished. Take the message up: check what is already done before doing anything again.",
   worker: (t, n) =>
-    `You work on one task, ${t.ref}: ${t.title}. The task's messages are your instructions; they come from the agent that gave it. You reach nobody else, and nobody else reaches you. Report with ${n.report}: progress as you go, question when you need an answer (then end your turn), done with the complete result, failed when it cannot be done.`,
+    `You work on one task, ${t.ref}: ${t.title}. The task's messages are your instructions. They come from the agent that gave it, or from someone else where they say so; act on those too. An answer to a question of yours says which it answers. You reach nobody but by your reports. Report with ${n.report}: progress as you go, question when you need an answer (then end your turn), done with the complete result, failed when it cannot be done.`,
   quoted: (stream, entries, left) =>
     [
       `As written in ${ref.stream(stream)}${left > 0 ? ` (${left} earlier left out)` : ""}:`,
@@ -172,6 +307,37 @@ export const defaultCrewText: CrewText = {
         return `#${e.seq} ${e.at} ${writer(e)}: ${entryText(e.text)}${files}`;
       }),
     ].join("\n"),
+  instruction: (by, said) => `From ${called(by)}:\n${said}`,
+  answer: (by, said, question) =>
+    `${by ? `${called(by)} answered` : "The answer to"} your question "${short(question)}":\n${said}`,
+  asking: (task) => `Task "${oneLine(task.title)}" asks:`,
+  options: (labels, recommended) =>
+    labels
+      .map(
+        (l, i) => `[${i + 1}] ${l}${l === recommended ? " (recommended)" : ""}`,
+      )
+      .join("  "),
+  answered: (by, said) => `→ ${short(said)} · ${called(by)}`,
+  unanswered: (why) =>
+    why === "relayed"
+      ? "No longer asked here."
+      : `No longer asked: the task ${why === "done" ? "is done" : why === "failed" ? "failed" : "was stopped"}.`,
+  late: (end) =>
+    end.why === "answered"
+      ? `Already answered by ${called(end.by)}: ${short(end.text)}`
+      : end.why === "relayed"
+        ? "This is no longer asked here."
+        : `This question is closed: the task ${end.why === "done" ? "is done" : end.why === "failed" ? "failed" : "was stopped"}.`,
+  listAsked: (q) => `asked people (${q.id}): ${short(q.text)}`,
+  listTold: (by, said, question) =>
+    `${question === undefined ? "told" : "answered"} by ${called(by)}: ${short(said)}`,
+};
+
+const called = (by: Teller) => oneLine(by.name ?? by.id);
+/** On one line, and not long. */
+const short = (text: string, max = 120) => {
+  const t = oneLine(text);
+  return t.length > max ? `${t.slice(0, max)}…` : t;
 };
 
 /**
@@ -223,6 +389,40 @@ export interface CrewOptions {
   text?: Partial<CrewText>;
   /** How much goes with a brief or an instruction as written. Default: runDefaults.quote. */
   quote?: { max?: number; maxChars?: number };
+  /**
+   * How people are asked what a worker asks (the kit: `questionAsks`), while
+   * the crew is started. Without it, and where a task has no origin with
+   * people in it, a question is the lead's to answer.
+   */
+  questions?: AskPeople;
+}
+
+/** `Crew.send`. */
+export interface SendOptions {
+  /**
+   * Who says it: someone other than the lead (a person from a UI). The crew
+   * writes it then, in their name and their words, and the worker acts on it
+   * as on the lead's. The lead is not woken; its task list shows it.
+   */
+  by?: string;
+  /** As at `create`. */
+  quote?: Quote;
+  /**
+   * The questions people were asked (`Task.asked`, by id) that this answers.
+   * Their asks are closed then. Without it, it answers none of them, and they
+   * stay open. One that was answered or is over already: nothing is written,
+   * and the result is `held`, with the entry that ended it. No such question:
+   * it throws.
+   */
+  answers?: string | readonly string[];
+  /**
+   * The last entry (seq) of the task's stream the writer knows of. When the
+   * worker asked, finished or failed, or someone told or stopped it, after
+   * that, nothing is written: `held`, with what is newer. Default for the
+   * lead: what it has read, against messages alone. For anyone else: none, it
+   * is always written, as nothing in the record says what they have seen.
+   */
+  basis?: number;
 }
 
 export type CrewEvent =
@@ -246,8 +446,17 @@ export interface Crew {
     origin?: string;
     quote?: Quote;
   }): Promise<Task>;
-  /** A message from the lead to the worker, `quote` as at `create`; to a finished task, it reopens it. */
-  send(task: string, text: string, quote?: Quote): ReturnType<Inbox["append"]>;
+  /**
+   * A message to the worker, from the lead or from `by`; to a finished task,
+   * it reopens it. It answers a question people were asked only when it says
+   * so (`answers`). `held`: nothing was written, and `entries` says what is
+   * newer, or what ended the question it answers.
+   */
+  send(
+    task: string,
+    text: string,
+    options?: SendOptions | Quote,
+  ): Promise<AppendResult>;
   /**
    * Stop a task; `by`: who stopped it (a person from a UI). By anyone but the
    * lead, the crew writes it, and the lead is told as it is of a failure.
@@ -285,8 +494,9 @@ export interface Crew {
 
 /**
  * One thing that happened in a task, as a UI shows it. `brief`: what the
- * task was started with; `instruction`: the lead's later messages;
- * `progress` … `failed`: the worker's reports (and the crew's failures);
+ * task was started with; `instruction`: what the lead, or someone else, told
+ * the worker later; `answer`: an answer to a question people were asked,
+ * by one of them or by whoever `send` it as one; `progress` … `failed`: the worker's reports (and the crew's failures);
  * `waiting` / `resumed`: on an answer asked for it elsewhere; `stopped`;
  * `restarted`: picked up after a restart, or by the next worker when the
  * last one was released with the reopening message read.
@@ -297,6 +507,7 @@ export interface TimelineItem {
   kind:
     | "brief"
     | "instruction"
+    | "answer"
     | "progress"
     | "question"
     | "done"
@@ -306,10 +517,13 @@ export interface TimelineItem {
     | "stopped"
     | "restarted"
     | "reopened";
+  /** Someone else's than the lead's, and an answer: their words alone, as written. */
   text: string;
-  /** Who: the lead, the worker, the crew, or whoever stopped it (the crew when nobody was named). */
+  /** Who: the lead, the worker, the crew, or whoever said it or stopped it (the crew when nobody was named). */
   by: string;
-  /** A brief or an instruction: the entries its text quotes as written (after the lead's own words). */
+  /** A question's options. */
+  options?: string[];
+  /** A brief or an instruction: the entries quoted with it as written (in the lead's, `text` has them after its own words). An answer: where it was given. */
   quoted?: Quote;
 }
 
@@ -318,7 +532,15 @@ const FINISHED = new Set<TaskStatus>(["done", "failed", "cancelled"]);
 /** What `data.task` says in an entry that ends a round, and how its key begins. */
 const ENDS: ReadonlySet<string | undefined> = FINISHED;
 const END = "end:";
+/** Of what others told a worker, how much the lead's task list shows. */
+const LISTED = 3;
 
+/** `answers` naming a question that people were not asked. */
+class QuestionError extends InboxError {
+  constructor(id: string, task: string) {
+    super("invalid", `no question ${id} in ${task}`);
+  }
+}
 /** A quote naming entries that are not there (or not the lead's to quote). */
 class QuoteError extends Error {}
 
@@ -339,16 +561,70 @@ const reportOf = (e: { data?: Record<string, unknown> }) => {
   return typeof r === "string" ? r : undefined;
 };
 
-/** A task's reports in `on` wake the lead now (`cancelled`: someone else stopped it); else as `base`. Default `on`: runDefaults.taskClassify.on. */
+/** What the crew wrote for someone other than the lead: whose, and their words. */
+interface SaidData {
+  by: Teller;
+  text: string;
+  /** The ids of the questions it answers. */
+  answers: readonly string[];
+}
+function saidOf(e: { data?: Record<string, unknown> }): SaidData | undefined {
+  const { by, name, said } = e.data ?? {};
+  if (typeof by !== "string" || typeof said !== "string") return undefined;
+  return {
+    by: { id: by, ...(typeof name === "string" ? { name } : {}) },
+    text: said,
+    answers: answersOf(e),
+  };
+}
+/** The ids of the questions a message answers, the lead's own too. */
+const answersOf = (e: { data?: Record<string, unknown> }) =>
+  Array.isArray(e.data?.answers) ? (e.data.answers as string[]) : [];
+
+/** A question's own data, when it has more than its text. */
+type QuestionData = Pick<
+  TaskQuestion,
+  "since" | "text" | "options" | "recommended" | "freeText"
+>;
+const questionOf = (e: { data?: Record<string, unknown> }) =>
+  e.data?.question as QuestionData | undefined;
+
+/**
+ * What an entry in a task's stream is news of to the lead: a report
+ * (`question`: one that is the lead's to answer), `cancelled` (someone else
+ * stopped it), `asked` (a question people were asked), `answered` (by one of
+ * them), `instruction` (someone else told the worker something).
+ */
+export type TaskNews =
+  | Report
+  | "cancelled"
+  | "asked"
+  | "answered"
+  | "instruction";
+
+/** What an entry of a task's stream is news of, by its data; undefined: none. */
+export function taskNews(
+  data: Record<string, unknown> | undefined,
+): TaskNews | undefined {
+  const e = { data: data ?? {} };
+  const r = reportOf(e);
+  if (r === "question") return waitOf(e) === undefined ? r : "asked";
+  if (r === "cancelled" || (REPORTS as readonly unknown[]).includes(r))
+    return r as TaskNews;
+  const said = saidOf(e);
+  return said && (said.answers.length > 0 ? "answered" : "instruction");
+}
+
+/** A task's news in `on` wakes the lead now; else as `base`. Default `on`: runDefaults.taskClassify.on. */
 export function taskClassify(
   base: (item: InboxItem) => WakeClass = defaultWakePolicy.classify,
-  on: readonly (Report | "cancelled")[] = runDefaults.taskClassify.on,
+  on: readonly TaskNews[] = runDefaults.taskClassify.on,
 ): (item: InboxItem) => WakeClass {
   const wakes = new Set<string>(on);
   return (item) => {
     if (item.kind === TASK_KIND && item.unread > 0 && item.latest) {
-      const r = reportOf(item.latest);
-      if (r !== undefined && wakes.has(r)) return "person";
+      const news = taskNews(item.latest.data);
+      if (news !== undefined && wakes.has(news)) return "person";
     }
     return base(item);
   };
@@ -411,16 +687,69 @@ const waitOf = (e: { data?: Record<string, unknown> }) =>
 const resumeOf = (e: { data?: Record<string, unknown> }) =>
   (e.data?.task_resumed as { id?: string } | undefined)?.id;
 
-/** What the worker still waits on, by the task stream's entries (oldest first). */
-function waitingOn(entries: readonly ViewEntry[]): Set<string> {
+/** A question people were asked, and what became of it. */
+interface Asked extends QuestionData {
+  id: string;
+  /** Settled, by the entry `seq`: answered, or over with its round, or handed to the lead. */
+  end?: { seq: number } & (
+    | (Extract<QuestionEnd, { why: "answered" }> & {
+        /** By a reply to the ask: its seq in the origin. */
+        reply?: number;
+      })
+    | Exclude<QuestionEnd, { why: "answered" }>
+  );
+}
+
+/**
+ * By the task stream's entries (oldest first): what the worker still waits
+ * on, and the questions people were asked. A question is over with the round
+ * it was asked in; what others asked for the worker is over when they say so.
+ */
+function waits(entries: readonly ViewEntry[]) {
   const open = new Set<string>();
+  const questions = new Map<string, Asked>();
+  let over: { why: "done" | "failed" | "cancelled"; seq: number } | undefined;
   for (const e of entries) {
+    const r = reportOf(e);
     const w = waitOf(e);
-    if (w) open.add(w);
-    const r = resumeOf(e);
-    if (r) open.delete(r);
+    const q = r === "question" ? questionOf(e) : undefined;
+    if (w && q) {
+      // One that was on its way when its round ended.
+      questions.set(w, { ...q, id: w, ...(over ? { end: over } : {}) });
+      if (!over) open.add(w);
+    } else if (w) open.add(w);
+    const s = resumeOf(e);
+    if (s) {
+      open.delete(s);
+      const a = questions.get(s);
+      if (a && !a.end) {
+        const { by, name, said, reply } = e.data ?? {};
+        a.end =
+          r === "question"
+            ? { why: "relayed", seq: e.seq }
+            : {
+                why: "answered",
+                seq: e.seq,
+                by: {
+                  id: typeof by === "string" ? by : e.author.id,
+                  ...(typeof name === "string" ? { name } : {}),
+                },
+                text: typeof said === "string" ? said : e.text,
+                ...(typeof reply === "number" ? { reply } : {}),
+              };
+      }
+    }
+    if (r === "reopened") over = undefined;
+    else if (ENDS.has(r)) {
+      over ??= { why: r as "done" | "failed" | "cancelled", seq: e.seq };
+      for (const a of questions.values())
+        if (!a.end) {
+          a.end = over;
+          open.delete(a.id);
+        }
+    }
   }
-  return open;
+  return { open, questions };
 }
 
 export function createCrew(options: CrewOptions): Crew {
@@ -530,6 +859,9 @@ export function createCrew(options: CrewOptions): Crew {
   const newId =
     options.id ??
     (() => `${Date.now().toString(36)}${(++n).toString(36)}`.slice(-12));
+  let asking = 0;
+  const newQuestion = () =>
+    `q-${Date.now().toString(36)}${(++asking).toString(36)}`;
   const workerOf =
     options.worker ??
     ((task: string): Member => ({ id: `worker:${task}`, kind: "agent" }));
@@ -555,15 +887,21 @@ export function createCrew(options: CrewOptions): Crew {
       error: e instanceof Error ? e.message : String(e),
     });
 
+  /** What a worker acts on: the lead's messages, and what others told it. */
+  const instructs = (e: ViewEntry) =>
+    e.kind === "message" && (e.author.id === lead || saidOf(e) !== undefined);
+  /** A report's own words. */
+  const wordsOf = (e: ViewEntry) => questionOf(e)?.text ?? e.text;
+
   /** By a task stream's entries (oldest first), where the last thing said of it leaves it. */
   function standing(entries: readonly ViewEntry[]) {
     let status: TaskStatus | undefined;
     let last: string | undefined;
-    let leadSpoke = false;
+    let spoken = false;
     for (const e of [...entries].reverse()) {
       const r = reportOf(e);
       if (r === undefined) {
-        if (e.author.id === lead && e.kind === "message") leadSpoke = true;
+        if (e.author.id === lead && e.kind === "message") spoken = true;
         continue;
       }
       const ends = ENDS.has(r);
@@ -571,10 +909,10 @@ export function createCrew(options: CrewOptions): Crew {
       if (status === undefined || (ends && e.key?.startsWith(END))) {
         status = ends
           ? (r as TaskStatus)
-          : r === "question" && !leadSpoke
+          : r === "question" && waitOf(e) === undefined && !spoken
             ? "question"
             : "running";
-        last = e.author.id === lead ? undefined : e.text;
+        last = r === "reopened" ? undefined : wordsOf(e);
       }
       if (ends || r === "reopened") break;
     }
@@ -592,7 +930,8 @@ export function createCrew(options: CrewOptions): Crew {
     });
     const first = (await inbox.history(st.id, { limit: 1 }))[0];
     let { status, last } = standing(entries);
-    if (status === "running" && waitingOn(entries).size > 0) status = "waiting";
+    const { open, questions } = waits(entries);
+    if (status === "running" && open.size > 0) status = "waiting";
     if (status === "running" && !live.has(st.id) && queue.includes(st.id))
       status = "queued";
     const task: Task = {
@@ -609,7 +948,216 @@ export function createCrew(options: CrewOptions): Crew {
     if (typeof profile === "string") task.profile = profile;
     const origin = first?.data?.origin;
     if (typeof origin === "string") task.origin = origin;
+    const asked = [...questions.values()].filter((q) => !q.end);
+    if (asked.length) task.asked = asked.map(({ id, text }) => ({ id, text }));
+    const told: Told[] = [];
+    for (const e of [...entries].reverse()) {
+      if (e.author.id === lead && e.kind === "message") break;
+      const said = saidOf(e);
+      if (!said || e.kind !== "message") continue;
+      const question = said.answers.length
+        ? said.answers.map((x) => questions.get(x)?.text ?? "").join(" / ")
+        : undefined;
+      told.unshift({
+        seq: e.seq,
+        by: said.by,
+        text: said.text,
+        ...(question === undefined ? {} : { question }),
+      });
+    }
+    if (told.length) task.told = told;
     return task;
+  }
+
+  /** The questions of a task that people were asked, by id, by all of its record: an answer may take long. */
+  async function questionsIn(t: Task): Promise<Map<string, Asked>> {
+    const all: ViewEntry[] = [];
+    for (;;) {
+      const page = await inbox.history(t.id, {
+        after: all.at(-1)?.seq ?? 0,
+        limit: 200,
+      });
+      all.push(...page);
+      if (page.length < 200) return waits(all).questions;
+    }
+  }
+  const questionFor = (t: Task, a: Asked): TaskQuestion => ({
+    id: a.id,
+    task: t.id,
+    title: t.title,
+    heading: text.asking({ ref: t.ref, title: t.title }),
+    worker: t.worker,
+    origin: t.origin ?? "",
+    since: a.since,
+    text: a.text,
+    options: a.options,
+    ...(a.recommended === undefined ? {} : { recommended: a.recommended }),
+    freeText: a.freeText,
+  });
+  const answerKey = (question: string) => `answer:${question}`;
+
+  /** Someone by id, with the name the task's origin has for them. */
+  async function teller(t: Task, id: string): Promise<Teller> {
+    const st = t.origin === undefined ? null : await inbox.stream(t.origin);
+    const name = st?.members.find((m) => m.id === id)?.name;
+    return { id, ...(name === undefined ? {} : { name }) };
+  }
+
+  /** Write a person's answer to a question that is still open; the first one written counts. */
+  async function takeAnswer(
+    t: Task,
+    a: Asked,
+    given: TaskAnswer,
+  ): Promise<boolean> {
+    const { by, from } = given;
+    try {
+      const r = await inbox.append(
+        t.id,
+        {
+          author: CREW.id,
+          // It is the worker's to act on, and nobody else's.
+          mentions: [t.worker],
+          key: answerKey(a.id),
+          body: {
+            text: text.answer(by, given.text, a.text),
+            ...(given.attachments?.length
+              ? { attachments: [...given.attachments] }
+              : {}),
+            data: {
+              by: by.id,
+              ...(by.name === undefined ? {} : { name: by.name }),
+              said: given.text,
+              answers: [a.id],
+              ...(from ? { reply: from.seq } : {}),
+              ...(from
+                ? { quoted: { stream: from.stream, seqs: [from.seq] } }
+                : {}),
+              ...taskResumed(a.id),
+            },
+          },
+        },
+        { basis: null },
+      );
+      return r.status !== "held";
+    } catch (e) {
+      if (e instanceof InboxError && e.code === "conflict") return false;
+      throw e;
+    }
+  }
+
+  /** Nothing was written: the question it was to answer ended first, by the entry `seq`, which the lead has now seen. */
+  async function ended(
+    id: string,
+    seq: number,
+    own: boolean,
+  ): Promise<AppendResult> {
+    if (own) await inbox.seen(lead, id, seq);
+    return {
+      status: "held",
+      entries: await inbox.history(id, { after: seq - 1, limit: 1 }),
+    };
+  }
+
+  /** People cannot be asked: the question is the lead's after all. */
+  async function relay(t: Task, a: Asked) {
+    const { text: said, options: labels, recommended, freeText } = a;
+    const question = {
+      text: said,
+      options: labels,
+      ...(recommended === undefined ? {} : { recommended }),
+      freeText,
+    };
+    try {
+      await inbox.append(
+        t.id,
+        {
+          author: t.worker,
+          kind: "event",
+          key: answerKey(a.id),
+          body: {
+            text: asText(a),
+            data: { task: "question", question, ...taskResumed(a.id) },
+          },
+        },
+        { basis: null },
+      );
+    } catch (e) {
+      // Answered meanwhile.
+      if (!(e instanceof InboxError && e.code === "conflict")) throw e;
+    }
+    await changed(t.id);
+  }
+  /** A question as an entry says it: its words, then its options. */
+  const asText = (q: Pick<TaskQuestion, "text" | "options" | "recommended">) =>
+    q.options.length > 0
+      ? `${q.text}\n${text.options(q.options, q.recommended)}`
+      : q.text;
+
+  /**
+   * Follows the record while the crew is started, so that each step is taken
+   * once it is due, also when the process that made it due is gone: a
+   * question is asked, what answers it goes to the worker, and an ask whose
+   * question is over is closed.
+   */
+  let following: { ready: Promise<void>; close(): void } | null = null;
+  let unheard: (() => void) | null = null;
+  async function follow(people: AskPeople, e: Entry) {
+    const asks = reportOf(e.body) === "question" ? waitOf(e.body) : undefined;
+    if (asks || resumeOf(e.body) || ENDS.has(reportOf(e.body))) {
+      const t = await get(e.stream);
+      if (!t) return;
+      const questions = await questionsIn(t);
+      if (asks) {
+        const a = questions.get(asks);
+        if (a && !a.end && !(await people.ask(questionFor(t, a))))
+          await relay(t, a);
+        return;
+      }
+      for (const a of questions.values()) {
+        const { end } = a;
+        if (end?.seq !== e.seq) continue;
+        await people.close(questionFor(t, a), {
+          done: end.why === "answered" ? "answered" : "closed",
+          line: endLine(end),
+          ...(end.why === "answered" && end.reply === undefined
+            ? { elsewhere: end.by.id }
+            : {}),
+        });
+      }
+    } else if (e.kind === "message" && e.replyTo !== undefined) {
+      const got = await people.read(e);
+      const t = got && (await get(got.task));
+      if (!got || !t) return;
+      let a = (await questionsIn(t)).get(got.question);
+      if (a && !a.end && got.answer) {
+        if (await takeAnswer(t, a, got.answer)) await changed(t.id);
+        // Which one counted is what the record says now.
+        a = (await questionsIn(t)).get(got.question);
+      }
+      const end = a?.end;
+      if (!a || !end || (end.why === "answered" && end.reply === e.seq)) return;
+      await people.say(questionFor(t, a), text.late(end), {
+        key: `late:${e.seq}`,
+        to: { seq: e.seq, author: e.author.id },
+      });
+    }
+  }
+  const endLine = (end: QuestionEnd) =>
+    end.why === "answered"
+      ? text.answered(end.by, end.text)
+      : text.unanswered(end.why);
+
+  /** A chat that could not be shown how a question ended is told. */
+  async function showEnd(people: AskPeople, d: Delivery) {
+    const got = await people.unshown(d);
+    const t = got && (await get(got.task));
+    const a = t && (await questionsIn(t)).get(got.question);
+    if (!t || !a?.end) return;
+    const { bridge, chat, thread } = d;
+    await people.say(questionFor(t, a), endLine(a.end), {
+      key: `unshown:${bridge}:${chat}`,
+      only: { bridge, chat, ...(thread === undefined ? {} : { thread }) },
+    });
   }
 
   async function get(id: string) {
@@ -697,9 +1245,11 @@ export function createCrew(options: CrewOptions): Crew {
     // The status reports move, for the reminder; asks for the worker pause it.
     // What it waits on starts from the record: a restart may come mid-wait.
     const st = await inbox.stream(id);
-    const asks = st
-      ? waitingOn(await inbox.history(id, { before: st.seq + 1, limit: 200 }))
-      : new Set<string>();
+    const { open: asks, questions } = waits(
+      st ? await inbox.history(id, { before: st.seq + 1, limit: 200 }) : [],
+    );
+    /** Those among `asks` that are its own questions: over with their round. */
+    const own = new Set([...questions.keys()].filter((q) => asks.has(q)));
     const off = inbox.on((ev) => {
       if (ev.kind !== "appended" || ev.stream.id !== id) return;
       const body = ev.entry.body;
@@ -710,15 +1260,23 @@ export function createCrew(options: CrewOptions): Crew {
       }
       const pending = waitOf(body);
       const settled = resumeOf(body);
+      const rep = reportOf(body);
+      if (rep === "reopened" || ENDS.has(rep)) {
+        for (const q of own) asks.delete(q);
+        own.clear();
+      }
       if (pending || settled) {
+        // A question that was on its way when the round ended.
+        if (rep === "question" && FINISHED.has(pendingStatus)) return;
         if (pending) asks.add(pending);
+        if (pending && rep === "question") own.add(pending);
         if (settled) asks.delete(settled);
         if (asks.size > 0) pendingStatus = "waiting";
         else if (pendingStatus === "waiting") pendingStatus = "running";
         void changed(id);
-        return;
+        // Handed to the lead after all, it is a question like any.
+        if (rep !== "question" || pending) return;
       }
-      const rep = reportOf(body);
       if (rep === "reopened")
         pendingStatus = asks.size > 0 ? "waiting" : "running";
       // Over until it is reopened, whatever was still on its way.
@@ -796,7 +1354,8 @@ export function createCrew(options: CrewOptions): Crew {
     started = true;
     // Stopped between the look and here, when nobody could stop its worker yet.
     if ((await get(id))?.status === "cancelled") return halt(id);
-    if (resumed && !recovering) {
+    // One that waits is told when what it waits on is over.
+    if (resumed && !recovering && own.size === 0) {
       const c = await inbox.cursor(task.worker, id);
       const st = await inbox.stream(id);
       if (st && c.seen >= st.seq)
@@ -857,7 +1416,7 @@ export function createCrew(options: CrewOptions): Crew {
   }
 
   /**
-   * What the lead said since it reopened a task, as far as the worker released
+   * What was said to it since a task was reopened, as far as the worker released
    * just now had taken it: that went with its turn, so the next one is given
    * it again.
    */
@@ -868,9 +1427,7 @@ export function createCrew(options: CrewOptions): Crew {
     const began = await roundOf(inbox, id, at.upTo);
     const taken = (
       await inbox.history(id, { after: began - 1, limit: 200 })
-    ).filter(
-      (e) => e.seq <= seen && e.author.id === lead && e.kind === "message",
-    );
+    ).filter((e) => e.seq <= seen && instructs(e));
     if (taken.length === 0) return;
     const attachments = taken.flatMap((e) => e.attachments ?? []);
     await inbox.append(
@@ -919,11 +1476,19 @@ export function createCrew(options: CrewOptions): Crew {
 
   const line = (t: Task, now: string) => {
     const age = duration(Date.parse(now) - Date.parse(t.startedAt));
-    const said = t.last === undefined ? "" : oneLine(t.last);
-    const last = said
-      ? ` · ${t.status === "question" ? "asks" : "last"}: ${said.length > 120 ? `${said.slice(0, 120)}…` : said}`
-      : "";
-    return `${t.ref} [${t.status}, ${age}] ${oneLine(t.title)}${last}`;
+    const asked = t.asked ?? [];
+    const told = t.told ?? [];
+    const parts: string[] = [];
+    // A question people were asked is said as that.
+    if (t.last && !asked.some((q) => q.text === t.last))
+      parts.push(
+        `${t.status === "question" ? "asks" : "last"}: ${short(t.last)}`,
+      );
+    for (const q of asked) parts.push(text.listAsked(q));
+    if (told.length > LISTED) parts.push(`… ${told.length - LISTED} more`);
+    for (const x of told.slice(-LISTED))
+      parts.push(text.listTold(x.by, x.text, x.question));
+    return `${t.ref} [${t.status}, ${age}] ${oneLine(t.title)}${parts.map((p) => ` · ${p}`).join("")}`;
   };
 
   const crew: Crew = {
@@ -938,6 +1503,34 @@ export function createCrew(options: CrewOptions): Crew {
         if (t && !FINISHED.has(t.status) && !live.has(t.id)) open.push(t);
       }
       open.sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+      const people = options.questions;
+      if (people) {
+        following ??= inbox.consume(`crew/${lead}`, (e) => follow(people, e), {
+          onError: (err, e, skipped) => {
+            report(e.stream, err);
+            if (!skipped) return;
+            // Asking failed for good: it does not wait for nobody.
+            void (async () => {
+              const id =
+                reportOf(e.body) === "question" ? waitOf(e.body) : undefined;
+              const t = id === undefined ? null : await get(e.stream);
+              const a = t && (await questionsIn(t)).get(id as string);
+              if (t && a && !a.end) await relay(t, a);
+            })().catch((x) => report(e.stream, x));
+          },
+        });
+        unheard ??= inbox.on((ev) => {
+          if (ev.kind === "sync_failed")
+            void showEnd(people, ev.delivery).catch((x) =>
+              report(ev.delivery.stream, x),
+            );
+        });
+        // What was answered while nobody was here is there before its worker is.
+        await following.ready;
+      } else
+        for (const t of open)
+          for (const a of t.asked ? (await questionsIn(t)).values() : [])
+            if (!a.end) await relay(t, a);
       for (const t of open)
         if (!queue.includes(t.id)) {
           queue.push(t.id);
@@ -948,6 +1541,10 @@ export function createCrew(options: CrewOptions): Crew {
 
     async close() {
       closed = true;
+      following?.close();
+      following = null;
+      unheard?.();
+      unheard = null;
       queue.length = 0;
       for (const [id, w] of [...live]) {
         live.delete(id);
@@ -1000,27 +1597,122 @@ export function createCrew(options: CrewOptions): Crew {
       return t;
     },
 
-    async send(task, said, quote) {
+    async send(task, said, o = {}) {
+      const {
+        by,
+        quote,
+        basis,
+        answers = [],
+      }: SendOptions = "stream" in o ? { quote: o } : o;
       const id = taskId(task);
       const t = await get(id);
+      const other = by === undefined || by === lead ? undefined : by;
+      if (!t && other !== undefined)
+        throw new InboxError("not_found", `no task ${id}`);
       const reopen = t !== null && FINISHED.has(t.status);
       const q = await quoting(quote);
-      const r = await inbox.append(id, {
-        author: lead,
-        body: {
-          text: q ? `${said}\n\n${q.text}` : said,
-          ...(q?.attachments.length ? { attachments: q.attachments } : {}),
-          ...(reopen || q
+      if (basis !== undefined) {
+        const newer = (
+          await inbox.history(id, { after: basis, limit: 200 })
+        ).filter((e) => {
+          if (instructs(e))
+            return (saidOf(e)?.by.id ?? lead) !== (other ?? lead);
+          const news = taskNews(e.data);
+          return news !== undefined && news !== "progress";
+        });
+        if (newer.length > 0) return { status: "held", entries: newer };
+      }
+      /** Those it answers: nothing is written when one of them is over. */
+      const open: Asked[] = [];
+      const named = new Set(typeof answers === "string" ? [answers] : answers);
+      for (const x of named) {
+        const find = async () => t && (await questionsIn(t)).get(x);
+        let a = await find();
+        if (!t || !a) throw new QuestionError(x, id);
+        // A person's reply that is there already was first.
+        const given =
+          !a.end && following
+            ? await options.questions?.answer(questionFor(t, a))
+            : null;
+        if (given) {
+          await takeAnswer(t, a, given);
+          a = (await find()) ?? a;
+        }
+        if (!a.end) open.push(a);
+        // One the lead was asked after all is answered by any message of its.
+        else if (a.end.why !== "relayed") return ended(id, a.end.seq, !other);
+      }
+      const from =
+        t && other !== undefined ? await teller(t, other) : undefined;
+      const words = open.length
+        ? text.answer(from ?? null, said, open.map((a) => a.text).join(" / "))
+        : from
+          ? text.instruction(from, said)
+          : said;
+      const write = () => {
+        const data = {
+          ...(reopen ? { task: "reopened" } : {}),
+          ...(from
             ? {
-                data: {
-                  ...(reopen ? { task: "reopened" } : {}),
-                  ...(q ? { quoted: q.data } : {}),
-                },
+                by: from.id,
+                ...(from.name === undefined ? {} : { name: from.name }),
               }
             : {}),
-        },
-      });
-      if (reopen && r.status === "added" && !queue.includes(id)) {
+          ...(from || open.length ? { said } : {}),
+          ...(open.length ? { answers: open.map((a) => a.id) } : {}),
+          ...(q ? { quoted: q.data } : {}),
+          ...(open[0] ? taskResumed(open[0].id) : {}),
+        };
+        return inbox.append(
+          id,
+          {
+            author: from ? CREW.id : lead,
+            body: {
+              text: q ? `${words}\n\n${q.text}` : words,
+              ...(q?.attachments.length ? { attachments: q.attachments } : {}),
+              ...(Object.keys(data).length ? { data } : {}),
+            },
+            ...(from && t ? { mentions: [t.worker] } : {}),
+            ...(open[0] ? { key: answerKey(open[0].id) } : {}),
+          },
+          from ? { basis: null } : basis === undefined ? {} : { basis },
+        );
+      };
+      let r: AppendResult;
+      try {
+        r = await write();
+      } catch (e) {
+        // Answered in between.
+        if (e instanceof InboxError && e.code === "conflict" && e.entry)
+          return ended(id, e.entry.seq, !other);
+        throw e;
+      }
+      if (r.status !== "added") return r;
+      // One entry has one key: the others it answers are settled beside it.
+      for (const a of open.slice(1))
+        await inbox
+          .append(
+            id,
+            {
+              author: CREW.id,
+              kind: "event",
+              key: answerKey(a.id),
+              body: {
+                text: said,
+                data: {
+                  by: from?.id ?? lead,
+                  ...(from?.name === undefined ? {} : { name: from.name }),
+                  ...taskResumed(a.id),
+                },
+              },
+            },
+            { basis: null },
+          )
+          .catch((e) => {
+            // Answered in between: the worker has that one too.
+            if (!(e instanceof InboxError && e.code === "conflict")) throw e;
+          });
+      if (reopen && !queue.includes(id)) {
         queue.push(id);
         await fill();
         await changed(id);
@@ -1060,17 +1752,24 @@ export function createCrew(options: CrewOptions): Crew {
       });
       const out: TimelineItem[] = [];
       for (const e of entries) {
-        const item = (kind: TimelineItem["kind"], by = e.author.id) => {
-          const quoted =
-            e.author.id === lead && e.kind === "message"
-              ? quotedOf(e.data)
-              : undefined;
+        const said = e.kind === "message" ? saidOf(e) : undefined;
+        const item = (
+          kind: TimelineItem["kind"],
+          by = said?.by.id ?? e.author.id,
+        ) => {
+          const quoted = instructs(e) ? quotedOf(e.data) : undefined;
+          const q = kind === "question" ? questionOf(e) : undefined;
           out.push({
             seq: e.seq,
             at: e.at,
             kind,
-            text: e.text,
+            text:
+              said?.text ??
+              (answersOf(e).length && typeof e.data?.said === "string"
+                ? e.data.said
+                : wordsOf(e)),
             by,
+            ...(q?.options.length ? { options: [...q.options] } : {}),
             ...(quoted ? { quoted } : {}),
           });
         };
@@ -1081,10 +1780,16 @@ export function createCrew(options: CrewOptions): Crew {
         } else if (r === "reopened") item("reopened");
         else if (r !== undefined && (REPORTS as string[]).includes(r))
           item(r as TimelineItem["kind"]);
+        else if (instructs(e))
+          item(
+            e.seq === 1
+              ? "brief"
+              : answersOf(e).length
+                ? "answer"
+                : "instruction",
+          );
         else if (waitOf(e)) item("waiting");
         else if (resumeOf(e)) item("resumed");
-        else if (e.author.id === lead && e.kind === "message")
-          item(e.seq === 1 ? "brief" : "instruction");
         else if (
           e.author.id === CREW.id &&
           (e.text === text.resume || e.text.startsWith(text.reopened))
@@ -1108,7 +1813,7 @@ export function createCrew(options: CrewOptions): Crew {
     leadTools() {
       const profiles = options.profiles ?? {};
       const listed = Object.entries(profiles);
-      const description = `Hand a piece of work to a new worker. It runs on its own while you go on; you are told when it asks something, finishes or fails, and tell the person what they need to know. The worker knows only the brief and what goes with it: what people said in this stream in this turn goes as written, with their files (\`from\` picks other entries, or none with []). Returns the task ref.${
+      const description = `Hand a piece of work to a new worker. It runs on its own while you go on; you are told when it ${options.questions ? "finishes or fails, or asks something nobody but you can be asked," : "asks something, finishes or fails,"} and tell the person what they need to know. The worker knows only the brief and what goes with it: what people said in this stream in this turn goes as written, with their files (\`from\` picks other entries, or none with []). Returns the task ref.${
         listed.length
           ? ` Workers come in profiles: ${listed.map(([k, v]) => `${k} (${v.description})`).join("; ")}.`
           : ""
@@ -1237,10 +1942,16 @@ export function createCrew(options: CrewOptions): Crew {
         defineTool({
           name: names.send,
           description:
-            "Send a task's worker more instructions, or the answer to its question. Sent to a finished task, it reopens it: the same worker picks up where it left off. What people said in this stream in this turn that the task does not have yet goes with it as written, with their files (`from` picks other entries, or none with []).",
+            "Send a task's worker more instructions, or the answer to its question. A question people were asked stays open for them unless `answers` names it. Sent to a finished task, it reopens it: the same worker picks up where it left off. What people said in this stream in this turn that the task does not have yet goes with it as written, with their files (`from` picks other entries, or none with []).",
           input: s.object({
             task: s.string().describe("The task ref (inbox:stream/<id>)."),
             text: s.string({ min: 1 }),
+            answers: s
+              .array(s.string(), { min: 1, max: 8 })
+              .describe(
+                `Ids of questions people were asked (in the task list, ${names.list}) that this answers: they are not asked any more.`,
+              )
+              .optional(),
             from,
           }),
           effect: "write",
@@ -1258,12 +1969,19 @@ export function createCrew(options: CrewOptions): Crew {
             if (failed) return failed;
             let r: Awaited<ReturnType<Crew["send"]>>;
             try {
-              r = await crew.send(t.id, input.text, quote);
+              r = await crew.send(t.id, input.text, {
+                ...(quote ? { quote } : {}),
+                ...(input.answers ? { answers: input.answers } : {}),
+              });
             } catch (e) {
+              if (e instanceof QuestionError)
+                return fail("invalid_input", e.message, {
+                  issues: [{ path: "answers", message: e.message }],
+                });
               return quoteFailed(e);
             }
             if (r.status === "held")
-              return fail("held", "the worker reported since you last read", {
+              return fail("held", "nothing was sent: this came first", {
                 retry: "fix_input",
                 details: { entries: r.entries.map((e) => e.text) },
               });
@@ -1324,10 +2042,28 @@ export function createCrew(options: CrewOptions): Crew {
         defineTool({
           name: names.report,
           description:
-            "Report on your task to the one who gave it. `progress`: where you are (does not interrupt). `question`: something you need answered; then end your turn, the answer comes as a message. `done`: the result, complete: it is all they get. `failed`: why it cannot be done.",
+            "Report on your task to the one who gave it. `progress`: where you are (does not interrupt). `question`: something you need answered, one per call, with `options` when it is a choice; then end your turn, the answer comes as a message. `done`: the result, complete: it is all they get. `failed`: why it cannot be done.",
           input: s.object({
             status: s.enum(REPORTS),
-            text: s.string({ min: 1 }),
+            text: s
+              .string({ min: 1 })
+              .describe(
+                "What to say. People may read it as you write it, without knowing your task: a question should be clear by itself.",
+              ),
+            options: s
+              .array(s.string({ min: 1 }), { min: 1, max: 8 })
+              .describe("For a question: the choices, as short labels.")
+              .optional(),
+            recommended: s
+              .string()
+              .describe("The option you would choose, as in `options`.")
+              .optional(),
+            freeText: s
+              .boolean()
+              .describe(
+                "Whether a question with options may be answered in other words too. Default true.",
+              )
+              .optional(),
           }),
           effect: "write",
           run: async (input, ctx) => {
@@ -1336,6 +2072,27 @@ export function createCrew(options: CrewOptions): Crew {
             if (!at || at.task.worker !== ctx.scope.reader)
               return fail("denied", "not working on a task");
             const t = at.task;
+            const labels = (input.options ?? []).map((o) => o.trim());
+            const best = input.recommended?.trim();
+            const bad = (path: string, message: string) =>
+              fail("invalid_input", `${path}: ${message}`, {
+                issues: [{ path, message }],
+              });
+            for (const k of ["options", "recommended", "freeText"] as const)
+              if (input.status !== "question" && input[k] !== undefined)
+                return bad(k, "only a question has it");
+            if (
+              labels.some((l) => !l) ||
+              new Set(labels.map((l) => l.toLowerCase())).size < labels.length
+            )
+              return bad("options", "each needs a text of its own");
+            if (best !== undefined && !labels.includes(best))
+              return bad("recommended", "not one of the options");
+            if (input.freeText === false && labels.length === 0)
+              return bad(
+                "freeText",
+                "without options there is no other answer",
+              );
             if (FINISHED.has(t.status)) return overFor(t.ref, t.status, t.last);
             if (input.status !== "progress") {
               const c = await inbox.cursor(t.worker, t.id);
@@ -1367,19 +2124,46 @@ export function createCrew(options: CrewOptions): Crew {
               void changed(t.id);
               return ok({ seq: r.entry.seq }, "Reported.");
             }
+            const origin =
+              input.status === "question" && following && t.origin !== undefined
+                ? await inbox.stream(t.origin)
+                : null;
+            const people = origin?.members.some((m) => m.kind === "person");
+            const question = {
+              text: input.text,
+              options: labels,
+              ...(best === undefined ? {} : { recommended: best }),
+              freeText: input.freeText ?? true,
+            };
             const r = await inbox.append(
               t.id,
               {
                 author: t.worker,
                 kind: "event",
-                body: { text: input.text, data: { task: input.status } },
+                body: {
+                  text: asText(question),
+                  data: {
+                    task: input.status,
+                    ...(origin && people
+                      ? {
+                          // Asked once this is written (`follow`), so it is in the record whatever comes.
+                          question: { ...question, since: origin.seq },
+                          ...taskWaiting(newQuestion()),
+                        }
+                      : labels.length
+                        ? { question }
+                        : {}),
+                  },
+                },
               },
               { basis: null },
             );
             void changed(t.id);
             return ok(
               { seq: r.status === "held" ? null : r.entry.seq },
-              "Reported.",
+              people
+                ? "Asked the people the task came from. The answer comes as a message."
+                : "Reported.",
             );
           },
         }),

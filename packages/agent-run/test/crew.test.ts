@@ -1230,3 +1230,210 @@ describe("reopened while its worker is still being released", () => {
     await r.crew.close();
   });
 });
+
+describe("someone else tells a worker something (send with `by`)", () => {
+  async function working() {
+    const r = rig();
+    await r.inbox.saveStream(CHAT);
+    await r.crew.start();
+    await r.lead.start();
+    const t = await r.crew.create({
+      title: "x",
+      brief: "do x",
+      origin: "chat",
+    });
+    const w = r.workers.get(t.id) as Worker;
+    await until(() => w.sends.length === 1, "worker turn 1");
+    const listed = async () =>
+      (
+        await r.crew.leadSource().blocks({
+          conversation: "lead-main",
+          now: new Date().toISOString(),
+        })
+      )[0]?.text ?? "";
+    const close = async () => {
+      await r.lead.close();
+      await r.crew.close();
+    };
+    return { ...r, t, w, listed, close };
+  }
+
+  test("it reaches the worker in their name and words and wakes it; the lead is not woken, and its list shows it", async () => {
+    const r = await working();
+    const sent = await r.crew.send(r.t.id, "use the blue one\nnot the red", {
+      by: "p",
+    });
+    expect(sent.status).toBe("added");
+    // Steered into the turn that runs, as the lead's would be.
+    await until(() => r.w.driver.steered.length === 1, "steered");
+    const read = r.w.driver.steered[0];
+    expect(read).toContain("From P:");
+    expect(read).toContain("use the blue one");
+
+    const e = (await r.inbox.history(r.t.id, { limit: 20 })).at(-1);
+    expect(e).toMatchObject({
+      author: { id: CREW.id },
+      kind: "message",
+      mentions: [r.t.worker],
+      data: { by: "p", said: "use the blue one\nnot the red" },
+    });
+    expect((await r.crew.timeline(r.t.id)).at(-1)).toMatchObject({
+      kind: "instruction",
+      by: "p",
+      text: "use the blue one\nnot the red",
+    });
+    await sleep(40);
+    expect(r.sends).toHaveLength(0);
+    expect(await r.listed()).toContain(
+      "told by P: use the blue one not the red",
+    );
+    expect((await r.crew.get(r.t.id))?.told).toEqual([
+      {
+        seq: e?.seq as number,
+        by: { id: "p", name: "P" },
+        text: "use the blue one\nnot the red",
+      },
+    ]);
+    await r.close();
+  });
+
+  test("an idle worker is woken by it; what it asked the lead stays the lead's to answer", async () => {
+    const r = await working();
+    await r.workerCall(r.w, { status: "question", text: "which?" });
+    r.w.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    expect((await r.crew.get(r.t.id))?.status).toBe("question");
+    await r.crew.send(r.t.id, "go on", { by: "p" });
+    await until(() => r.w.sends.length === 2, "woken");
+    expect(r.w.sends[1]).toContain("From P:");
+    expect((await r.crew.get(r.t.id))?.status).toBe("question");
+    expect(await r.listed()).toContain("asks: which?");
+    await r.close();
+  });
+
+  test("someone the origin does not know is named by id; no such task is said", async () => {
+    const r = await working();
+    await r.crew.send(r.t.id, "hi", { by: "q" });
+    expect((await r.inbox.history(r.t.id, { limit: 20 })).at(-1)?.text).toBe(
+      "From q:\nhi",
+    );
+    await expect(r.crew.send("nope", "hi", { by: "q" })).rejects.toThrow(
+      "no task",
+    );
+    await r.close();
+  });
+
+  test("never held by default; with `basis`, held with what is newer, and nothing is written", async () => {
+    const r = await working();
+    const seen = (await r.crew.timeline(r.t.id)).at(-1)?.seq as number;
+    await r.workerCall(r.w, { status: "progress", text: "halfway" });
+    // Progress changes nothing for who writes.
+    expect(
+      (await r.crew.send(r.t.id, "one", { by: "p", basis: seen })).status,
+    ).toBe("added");
+    await until(() => r.w.driver.steered.length === 1, "read");
+    await r.workerCall(r.w, { status: "question", text: "which?" });
+    const before = (await r.inbox.history(r.t.id, { limit: 50 })).length;
+    const held = await r.crew.send(r.t.id, "two", { by: "p", basis: seen });
+    expect(held.status).toBe("held");
+    expect(
+      held.status === "held" ? held.entries.map((e) => e.text) : [],
+    ).toEqual(["which?"]);
+    expect((await r.inbox.history(r.t.id, { limit: 50 })).length).toBe(before);
+    // Another's words are newer too, one's own are not.
+    expect(
+      await r.crew.send(r.t.id, "three", { by: "q", basis: seen }),
+    ).toMatchObject({
+      status: "held",
+      entries: [{ text: "From P:\none" }, { text: "which?" }],
+    });
+    expect((await r.crew.send(r.t.id, "two", { by: "p" })).status).toBe(
+      "added",
+    );
+    await r.close();
+  });
+
+  test("the lead's next message is held by it, and says what was said", async () => {
+    const r = await working();
+    await r.crew.send(r.t.id, "use blue", { by: "p" });
+    const sent = await r.leadCall(r.tools.send, {
+      task: r.t.ref,
+      text: "use red",
+    });
+    expect(sent.result).toMatchObject({
+      ok: false,
+      error: { code: "held", details: { entries: ["From P:\nuse blue"] } },
+    });
+    expect(
+      (await r.leadCall(r.tools.send, { task: r.t.ref, text: "blue, then" }))
+        .result.ok,
+    ).toBe(true);
+    // It knows of it now.
+    expect((await r.crew.get(r.t.id))?.told).toBeUndefined();
+    await r.close();
+  });
+
+  test("to a finished task, it reopens it in their name", async () => {
+    const r = await working();
+    await r.workerCall(r.w, { status: "done", text: "did" });
+    r.w.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => r.w.closed, "released");
+    await r.crew.send(r.t.id, "once more", { by: "p" });
+    await until(() => r.workers.get(r.t.id) !== r.w, "a worker again");
+    const again = r.workers.get(r.t.id) as Worker;
+    await until(() => again.sends.length === 1, "its turn");
+    expect(again.sends[0]).toContain("From P:");
+    expect(again.sends[0]).toContain("once more");
+    expect((await r.crew.timeline(r.t.id)).at(-1)).toMatchObject({
+      kind: "reopened",
+      by: "p",
+      text: "once more",
+    });
+    expect((await r.crew.get(r.t.id))?.status).toBe("running");
+    await r.close();
+  });
+
+  test("what it quotes goes with it; the call from before, and `by` the lead, are the lead's", async () => {
+    const r = await working();
+    await r.text("the attached", [{ name: "a.png", uri: "file:///a.png" }]);
+    const quote = { stream: "chat", seqs: [1] };
+    await r.crew.send(r.t.id, "see this", { by: "p", quote });
+    await r.inbox.done("lead", r.t.id);
+    await r.crew.send(r.t.id, "as before", quote);
+    await r.crew.send(r.t.id, "mine", { by: "lead" });
+    const all = (await r.inbox.history(r.t.id, { limit: 20 })).slice(-3);
+    expect(all.map((e) => e.author.id)).toEqual([CREW.id, "lead", "lead"]);
+    for (const e of all.slice(0, 2)) {
+      expect(e.text).toContain("the attached");
+      expect(e.attachments).toHaveLength(1);
+    }
+    expect(all[2]).toMatchObject({ text: "mine" });
+    expect(all[2]?.data).toBeUndefined();
+    expect((await r.crew.timeline(r.t.id)).at(-3)).toMatchObject({
+      text: "see this",
+      quoted: quote,
+    });
+    await r.close();
+  });
+
+  test("the lead is woken by it where the host wants that", () => {
+    const item = (data: Record<string, unknown>) =>
+      ({
+        kind: "task",
+        unread: 1,
+        waitingUnread: 0,
+        waiting: 0,
+        latest: { data },
+      }) as never;
+    const never = () => "never" as const;
+    const told = { by: "p", said: "x" };
+    expect(taskClassify(never)(item(told))).toBe("never");
+    expect(taskClassify(never, ["instruction"])(item(told))).toBe("person");
+    const asked = { task: "question", ...taskWaiting("q") };
+    expect(taskClassify(never)(item(asked))).toBe("never");
+    expect(taskClassify(never)(item({ task: "question" }))).toBe("person");
+    expect(taskClassify(never, ["asked"])(item(asked))).toBe("person");
+    expect(
+      taskClassify(never, ["answered"])(item({ ...told, answers: ["q"] })),
+    ).toBe("person");
+  });
+});

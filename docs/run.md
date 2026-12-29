@@ -92,29 +92,29 @@ Entries not addressed to the agent (outside events, a group's other talk) can be
 
 `@rien7/agent/run/crew`: a lead agent hands work to workers that run on their own, so it keeps talking while they work. It is built from the inbox and runs; it stores nothing else.
 
-- **A task is a stream** (`kind: "task"`): the lead, its worker, and the crew (a `system` member). Nobody else is in it, so a worker reaches people only through the lead. The lead's messages there are the worker's instructions.
+- **A task is a stream** (`kind: "task"`): the lead, its worker, and the crew (a `system` member). Nobody else is in it. The lead's messages there are the worker's instructions. What someone else says to the worker, and what people answer it, the crew writes there in their name and their words; what it asks people, the crew asks where the task came from (below).
 - **A worker is another agent** with its own run, in chat mode on the task stream: the brief and later instructions are its turns' text, steered in while it works. The host starts it: `start({ task, conversation, policy, observe }) → { stop, close(options?) }`, resolved once it runs. The crew says when, and gives the worker its report reminder (`policy`, first among its turn policies) and what it watches (`observe`, every event of the worker's run); it never runs the worker itself. The kit builds a full agent (`createAgent`); without the kit, `startWorkerRun(request, { inbox, engine, driver, source?, store?, run? })` runs a bare one. Its context conversation is `task:<id>`. `workerSource()` tells it its task and how to report (stable).
 - **Its lead is an agent, and not optional to answer.** What waits on a worker wakes it as a person's message would (`workerClassify`), and it is not told that a reply is optional (`workerText`).
 - **One level.** Workers do not start workers: only the lead has the task tools.
-- **Origin.** `task_start` records the stream the lead started the task from (`Task.origin`, in the brief's data). People are asked there on the worker's behalf.
+- **Origin.** `task_start` records the stream the lead started the task from (`Task.origin`, in the brief's data). People are asked there on the worker's behalf: its approvals, and its questions.
 - **Reports** (`task_report`):
 
   | Report | Entry | Wakes the lead |
   | --- | --- | --- |
   | `progress` | event | no: it shows in the lead's task list |
-  | `question` | event | yes |
+  | `question` | event | when it is the lead's to answer ("A worker's question", below); not when people are asked |
   | `done` (the complete result) | event | yes |
   | `failed` | event | yes |
 
   A stop by anyone but the lead is written by the crew as `cancelled`, an event too, and wakes the lead the same way.
 
-  Reports are events, so they never wait on anyone and any inbox `awaits` works; `taskClassify` wakes the lead for the last three and for `cancelled`. A report other than progress is held when the lead wrote since the worker last read. Whether to tell the person, and what, is the lead's call. An open question stays in the lead's task list (`leadSource()`, `[question, …] · asks: …`) until the lead answers it with `task_send`.
+  Reports are events, so they never wait on anyone and any inbox `awaits` works; `taskClassify` wakes the lead for the last three and for `cancelled`. A report other than progress is held when someone wrote to the worker since it last read. Whether to tell the person of a result, and what, is the lead's call. A question that is the lead's stays in its task list (`leadSource()`, `[question, …] · asks: …`) until it answers with `task_send`.
 - **The lead's tools:** `task_start({ title, brief, from? })`, `task_send({ task, text, from? })`, `task_stop({ task, reason? })` and `task_list({ all? })`. A task's whole exchange reads with `inbox_read` on its ref.
 - **People's words go as written.** The worker is not in the origin, so a brief that retells what people asked loses their words and their files. `task_start` and `task_send` add the entries they come from after the lead's text, as written (`text.quoted`), with their attachments:
   - by default, what people said in the turn's stream in this turn (the run's `read`), less what the task was already given from there, so a `task_send` in the same turn does not repeat the brief's;
   - `from: [seq, …]` picks other entries of that stream (messages or events, not retracted), `from: []` none; an entry that is not there fails `invalid_input`;
   - the newest within `quote` (default 10 entries, 4000 characters; one too long alone is cut) go, and the result says how many were left out;
-  - the entry keeps `data.quoted: { stream, seqs }`. `crew.create({ …, quote })` and `crew.send(task, text, quote)` do the same for a host, which names the entries itself.
+  - the entry keeps `data.quoted: { stream, seqs }`. `crew.create({ …, quote })` and `crew.send(task, text, { quote })` do the same for a host, which names the entries itself.
 - **Lifecycle:**
   - At most `max` workers (default 3) run at once; the rest queue.
   - Done, failed and stopped tasks release their worker, for good (`close({ forget: true })`): the turn it was in and what it still had to come (a resend, a follow-up, one a restart brought back) leave its run's record, so none of it is sent when the task is reopened. A worker of a host's own passes the option on to its run's `close`. Closing the crew does not forget: its workers go on at the next start.
@@ -123,17 +123,46 @@ Entries not addressed to the agent (outside events, a group's other talk) can be
   - Stopped from elsewhere: an entry with `taskStopped(by?)` as its data (`task: "cancelled"`) stops the task, whoever writes it except the lead. Its worker is stopped and the timeline shows `stopped` by `by`. Its key is `taskEndKey` ("A round of a task ends once", below). A person's "deny and stop" on a worker's approval writes one, and so can a UI. It wakes the lead, as every stop that is not its own does.
   - `start()` picks up unfinished tasks after a restart. A worker with nothing to wake it is told the task was interrupted.
 
+**Someone else tells a worker something.** `crew.send(task, text, { by })` is a message from `by`, a person in a UI say, and not from the lead:
+
+- **In the record it is theirs.** The crew writes it, as it writes a stop that is not the lead's: a message by `crew` that mentions the worker, with `data: { by, name?, said }` (`said`: their words alone). The worker reads `text.instruction(by, said)`, "From …:" and their words. `name` is the one the task's origin has for that member. The timeline shows `instruction` (or `reopened`) by them, with their words as `text`.
+- **To the worker it is as the lead's:** it wakes it, is steered into a turn that runs, holds a report written without having read it, and reopens a finished task.
+- **The lead is told, not woken.** Its task list shows it (`· told by …: …`, the last three since the lead itself last wrote there), and the task's stream has it. Its next `task_send` there is held once, with what was said, unless it has read it: so it does not contradict it unknowingly. `taskClassify(base, on)` with `instruction` in `on` wakes it.
+- **Written or not, the result says so** (`AppendResult`), as it does for the lead. By default it is always written: a person has no cursor in the task's stream, so nothing in the record tells what they had seen, and what they say is to reach the worker. A host that knows passes `basis`, the seq of the last entry they were shown. If since then the worker asked, finished or failed, or someone else told or stopped it, the result is `held` with those entries, and nothing is written. Progress does not hold it. The crew looks right before it writes; a report written in that very moment is not seen.
+- Without `by`, or with the lead's id, it is the lead's, on what the lead has read, as ever. `crew.send(task, text, quote)` still works. Who may say something to a worker is the host's to check.
+
+**A worker's question** (`task_report({ status: "question", text, options?, recommended?, freeText? })`) goes to the people of the task's origin as the worker wrote it, under a line that says which task asks (`text.asking`), if the crew was given a way to ask them (`createCrew({ questions })`; the kit's `questionAsks(inbox)`, on by default there) and is started. `freeText` says whether other words than the options answer it (default true).
+
+| | In the task's stream | In the origin |
+| --- | --- | --- |
+| Asked | the report, by the worker: `data: { task: "question", question: { text, options, … }, task_waiting }`. The task is `waiting` | the ask, by `crew`, in the worker's words |
+| Answered by a person | by `crew`, mentioning the worker: `text.answer(by, said, question)`, `data: { by, name?, said, answers, reply, quoted, task_resumed }`, with the files they gave. The timeline shows `answer` by them, their words as `text` | their reply; the ask is closed as answered |
+| Answered by the lead (`task_send` with `answers`), or by someone a host speaks for (`crew.send` with `by` and `answers`) | that message, in `text.answer`, with `said`, `answers` and `task_resumed`. The timeline shows `answer` by them | the ask is closed as answered, by them |
+| Its round ends (done, failed, stopped by anyone) | the end | the ask is closed, and says that the task is over and how |
+
+- **An answer says what it answers.** `answers` names questions by id: `task_send({ answers: [id, …] })`, `crew.send(task, text, { answers })`. The ids are in the lead's task list and in `Task.asked`. A message without it is one more instruction, whoever sends it: the worker reads it, and the question stays open and the task `waiting`. One message can answer several, and only those it names.
+- **One answer counts: the first written in the task's stream.** It has the question's key (`answer:<id>`), and the inbox takes a key once. A person's reply that comes second changes nothing. A message that names a question which is over is not written: `held`, with the entry that ended it. An id that no question has is an error. A person's reply that is in the origin already goes before an answer sent after it.
+- **The lead is not woken** by the question or the answer. Its task list shows `· asked people (<id>): …`, then `· answered by …: …`. `asked` and `answered` in `taskClassify`'s `on` wake it.
+- **Where people cannot be asked, the question is the lead's,** with its options in the text, and wakes it: a task without an origin, an origin with no person in it, one that is gone when it comes to asking, and a crew without `questions`. A crew started again without `questions` hands the lead what people were still asked.
+- **What is due is read off the record,** by an inbox consumer (`crew/<lead>`): asking, passing an answer on, closing. A process that went away before one of them leaves it to the next: an answer given while none ran is there before the worker starts. A worker that waits for an answer is not told that it was interrupted.
+- **A question that is over says so where people are.**
+  - The ask's edit says how it ended. In a chat that could not be shown it (its delivery failed: a bridge without `edit` fails it as `unsupported`, and nothing shows there), the crew says the same in reply to the ask, in that chat alone. Not when a person's reply answered it, since that is there to read. This follows `sync_failed`, so it is said by the process that syncs; what a restart lost is still said to whoever replies.
+  - A person who replies to a question that is over is told, in reply: `text.late`, that someone answered already and what, or that the task ended and how. Every such reply is told once, also one made while no process ran. It goes to neither the worker nor the lead.
+- **At the moment of the end:** an answer that was accepted as the task ended can be written after the end. It answers nothing: the ask says closed, the person is told so, and the worker reads it only if the task is reopened.
+- Several questions may be open at once, each with its own ask and id. A question that is the lead's has no id: the lead's next message answers it, and what someone else tells the worker does not.
+
 **Reopening.** A message to a finished task (done, failed or stopped) reopens it. `task_send` to it, or `crew.send`, writes the message with `data.task: "reopened"`. The task queues again, and its worker comes back on the same conversation, so it picks up where it left off and reports as before. A worker that is still being released is waited for, so there is never more than one on a task. When that one had read the message already, the crew gives it to the next again, after the text `reopened` (the timeline shows `restarted`), as its turn is forgotten.
 
-**Watching a task.** The task stream is its record, so a UI reads it without being a member (`history` asks for no reader; who may see a task is the host's rule, such as whoever sees its `origin`). `crew.timeline(task, { before?, limit? })` reads it as items `{ seq, at, kind, text, by, quoted? }` (`quoted`: the entries a brief or instruction quotes): `brief`, `instruction` (the lead's later messages), `progress`, `question`, `done`, `failed`, `waiting` / `resumed`, `stopped`, `restarted`, `reopened`. Metadata and text only, no tool calls. A person stops a task with `crew.stop(task, reason, { by })`, which the timeline shows, and which wakes the lead: it may have told someone the work is under way. It resolves to whether this stopped it: `false` when the task was over already. The crew writes that entry. Without `by` it has no `data.by`, and the timeline shows `crew`: the host did it, and no member is named. The lead's own `task_stop` is written by the lead and wakes nobody. There is no way for people to talk to a worker: what they want goes to the lead, in the origin, and the lead says it with `task_send`.
+**Watching a task.** The task stream is its record, so a UI reads it without being a member (`history` asks for no reader; who may see a task is the host's rule, such as whoever sees its `origin`). `crew.timeline(task, { before?, limit? })` reads it as items `{ seq, at, kind, text, by, options?, quoted? }` (`options`: a question's; `quoted`: the entries a brief or instruction quotes, or where an answer was given): `brief`, `instruction` (what the lead, or someone else, told it later), `answer` (a person's, to a question people were asked), `progress`, `question`, `done`, `failed`, `waiting` / `resumed`, `stopped`, `restarted`, `reopened`. Metadata and text only, no tool calls. A person stops a task with `crew.stop(task, reason, { by })`, which the timeline shows, and which wakes the lead: it may have told someone the work is under way. It resolves to whether this stopped it: `false` when the task was over already. The crew writes that entry. Without `by` it has no `data.by`, and the timeline shows `crew`: the host did it, and no member is named. The lead's own `task_stop` is written by the lead and wakes nobody. A person tells the worker something with `crew.send(task, text, { by })`, or says it to the lead, in the origin.
 
 Options:
 - `profiles` (name → description): the lead picks one at `task_start({ profile })`, and it is kept in the brief's data;
 - `choose`: the profile when the lead names none;
 - `prefix`: the tool names;
-- `text`: the reminder, resume (after a restart), reopened (handed on to the next worker), worker and quoted texts;
+- `text`: the reminder, resume (after a restart), reopened (handed on to the next worker), worker and quoted texts; what a worker reads from others (`instruction`, `answer`), a question's `options`, which task asks (`asking`), how an ask ends (`answered`, `unanswered`) and what a late reply is told (`late`), and the lead's list (`listAsked`, `listTold`);
+- `questions`: how people are asked what a worker asks (`AskPeople`); none: the lead answers;
 - `quote`: `{ max?, maxChars? }`, how much of what people said goes with a brief or an instruction;
-- `taskClassify(base, on)`: which reports wake the lead (default `question`, `done`, `failed`, and `cancelled`: someone else stopped it).
+- `taskClassify(base, on)`: what of a task wakes the lead (`TaskNews`; default `question`, `done`, `failed`, and `cancelled`: someone else stopped it). Off by default: `asked`, `answered`, `instruction`. `taskNews(data)` says which an entry is.
 
 **A round of a task ends once.** A round goes from the brief, or from the message that reopened the task, to its end: the worker's `done` or `failed`, the crew's own `failed`, or a stop by anyone. Every entry that ends it has the same key, `end:<seq the round began at>` (`taskEndKey(inbox, task)`), and an inbox takes a key once. So of a report and a stop at the same moment, the first written is the end. The other finds it there and writes nothing:
 
