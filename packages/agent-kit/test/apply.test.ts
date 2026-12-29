@@ -24,6 +24,7 @@ import {
   type InboxApproveOptions,
   inboxApprove,
   type KeyValue,
+  kitDefaults,
   memoryKv,
   routeApprove,
   type TurnScope,
@@ -71,10 +72,7 @@ function work() {
   const save = defineTool({
     name: "save",
     description: "Save a note.",
-    input: s.object({
-      text: s.string(),
-      token: s.string().secret().optional(),
-    }),
+    input: s.object({ text: s.string() }),
     effect: "write",
     run: async ({ text }, c: { scope: TurnScope; call: { key?: string } }) => {
       ran.push({
@@ -191,13 +189,12 @@ describe("a held call run on its answer", () => {
   test("allowed: run once in the scope it was made in, whatever turn runs by then; the outcome is told and nothing stays kept", async () => {
     const r = setup();
     const p = await r.start();
-    const out = await held(p, { text: "x", token: "hush" });
+    const out = await held(p);
     expect(out.text).toContain("this call is run as you made it");
     expect(out.text).not.toContain("then call it again");
     const first = p.agent.run.current()?.id as string;
     const [ask] = await open(p.inbox);
     expect(ask?.ask.apply).toBe(true);
-    expect(JSON.stringify(ask)).not.toContain("hush");
     await p.agent.call("message_post", { text: "asked" });
     await p.end();
     await p.turn();
@@ -396,6 +393,187 @@ describe("a held call run on its answer", () => {
       expect(r.w.ran).toHaveLength(1);
       await two.stop();
     });
+
+  /** A clock the approver reads; what it waits for by timer is real. */
+  const HOUR = 60 * 60_000;
+  const clock = () => {
+    let ahead = 0;
+    return {
+      now: () => Date.now() + ahead,
+      skip: (ms: number) => {
+        ahead += ms;
+      },
+    };
+  };
+  const expiries = async (inbox: Inbox) =>
+    (await inbox.history("chat", { after: 0, limit: 200 })).filter(
+      (e) => e.data?.expired !== undefined,
+    );
+
+  test("an answer inside `applyMs` runs it; the default is a day", async () => {
+    expect(kitDefaults.approvals.applyMs).toBe(24 * HOUR);
+    const t = clock();
+    const r = setup({ approve: { now: t.now } });
+    const p = await r.start();
+    await held(p);
+    t.skip(23 * HOUR);
+    await reply(p.inbox, "allow");
+    await until(async () => (await told(p.inbox)).length === 1, "told");
+    expect(r.w.ran).toHaveLength(1);
+    expect(await expiries(p.inbox)).toHaveLength(0);
+    await p.stop();
+  });
+
+  test("past it, while a process runs: closed and dropped then; a later answer runs nothing; told once", async () => {
+    const r = setup({ approve: { applyMs: 60 } });
+    const p = await r.start();
+    await held(p);
+    await until(async () => (await expiries(p.inbox)).length === 1, "expired");
+    const [ask] = await asksIn(p.inbox, "chat");
+    expect(ask?.ask.done).toBe("closed");
+    expect(ask?.decision.state).toBe("closed");
+    const [entry] = await expiries(p.inbox);
+    expect(entry).toMatchObject({
+      kind: "message",
+      data: { expired: ask?.ask.id, tool: "save" },
+    });
+    expect(entry?.text).toContain("Call it again if it is still wanted");
+    await until(() => kept(r.kv).length === 0, "dropped");
+    await reply(p.inbox, "always");
+    await sleep(40);
+    expect(r.w.ran).toHaveLength(0);
+    expect(await told(p.inbox)).toHaveLength(0);
+    expect(await expiries(p.inbox)).toHaveLength(1);
+    expect((await asksIn(p.inbox, "chat"))[0]?.ask.done).toBe("closed");
+    // Nothing was granted, and the same call is a new one.
+    expect((await p.agent.call("save", { text: "x" })).result).toMatchObject({
+      error: { code: "held" },
+    });
+    expect(await asksIn(p.inbox, "chat")).toHaveLength(2);
+    await p.stop();
+  });
+
+  for (const answered of ["not answered", "answered in time", "answered late"])
+    test(`past it by the next start (${answered}): closed, told once, not run`, async () => {
+      const t = clock();
+      const r = setup({ approve: { now: t.now } });
+      const one = await r.start();
+      await held(one);
+      await one.stop();
+      if (answered === "answered in time") await reply(one.inbox, "allow");
+      t.skip(25 * HOUR);
+      if (answered === "answered late") await reply(one.inbox, "allow");
+      const two = await r.start();
+      await until(async () => (await expiries(two.inbox)).length === 1, "told");
+      await until(() => kept(r.kv).length === 0, "dropped");
+      await sleep(30);
+      expect((await asksIn(two.inbox, "chat"))[0]?.ask.done).toBe("closed");
+      await two.stop();
+      const three = await r.start();
+      await sleep(30);
+      expect(r.w.ran).toHaveLength(0);
+      expect(await told(three.inbox)).toHaveLength(0);
+      expect(await expiries(three.inbox)).toHaveLength(1);
+      await three.stop();
+    });
+
+  test("past it, and its agent does not come back: the approver alone closes the ask", async () => {
+    const t = clock();
+    const r = setup({ approve: { now: t.now } });
+    const one = await r.start();
+    await held(one);
+    await one.stop();
+    t.skip(25 * HOUR);
+    const alone = inboxApprove({ inbox: one.inbox, store: r.kv, now: t.now });
+    await alone.ready;
+    expect((await asksIn(one.inbox, "chat"))[0]?.ask.done).toBe("closed");
+    expect(await expiries(one.inbox)).toHaveLength(1);
+    expect(kept(r.kv)).toEqual([]);
+    alone.close();
+  });
+
+  test("one that began before it expired is not called expired: it may have taken effect", async () => {
+    const t = clock();
+    const r = setup({ approve: { now: t.now } });
+    r.w.set({ gate: new Promise<void>(() => {}) });
+    const one = await r.start();
+    await held(one);
+    await reply(one.inbox, "allow");
+    await until(() => r.w.ran.length === 1, "running");
+    await one.stop();
+    t.skip(25 * HOUR);
+    const two = await r.start();
+    await until(async () => (await told(two.inbox)).length === 1, "told");
+    expect((await told(two.inbox))[0]?.text).toContain("may have taken effect");
+    expect(await expiries(two.inbox)).toHaveLength(0);
+    expect(r.w.ran).toHaveLength(1);
+    await two.stop();
+  });
+
+  test("a secret is never stored: the hold is an ordinary one", async () => {
+    const secret = "hush-hush";
+    const token = `ghp_${"a1B2".repeat(6)}`;
+    const ran: string[] = [];
+    const tool = (name: string, input: Tool["input"]) =>
+      defineTool({
+        name,
+        description: "Log in.",
+        input: input as never,
+        effect: "write",
+        run: () => {
+          ran.push(name);
+          return ok(null, "in");
+        },
+      }) as Tool<TurnScope>;
+    const r = setup({
+      tools: [
+        tool(
+          "login",
+          s.object({
+            who: s.string(),
+            to: s.object({ key: s.string().secret() }).optional(),
+          }),
+        ),
+        tool("note", s.object({ text: s.string() })),
+      ],
+      policies: [
+        holdWhen({
+          match: (t) => ["login", "note"].includes(t.name),
+          reason: "confirmed",
+          apply: "on_answer",
+        }),
+      ],
+    });
+    const p = await r.start();
+    await p.turn();
+    const calls: [string, Record<string, unknown>][] = [
+      ["login", { who: "me", to: { key: secret } }],
+      // By the tool: this call has none in it.
+      ["login", { who: "me" }],
+      // Not marked, but masked wherever calls are reported.
+      ["note", { text: `use ${token}` }],
+    ];
+    for (const [name, input] of calls) {
+      const out = await p.agent.call(name, input);
+      expect(out.result).toMatchObject({ error: { code: "held" } });
+      expect(out.text).toContain("then call it again");
+      const stored = JSON.stringify([...r.kv.data]);
+      expect(stored).not.toContain(secret);
+      expect(stored).not.toContain(token);
+      const ask = (await open(p.inbox)).at(-1);
+      expect(ask?.ask.apply).toBeUndefined();
+      await reply(p.inbox, "allow");
+      await sleep(20);
+      const before = ran.length;
+      expect((await p.agent.call(name, input)).text).toBe("in");
+      expect(ran).toHaveLength(before + 1);
+    }
+    // With nothing to hide, it is run on the answer.
+    expect((await p.agent.call("note", { text: "plain" })).text).toContain(
+      "this call is run as you made it",
+    );
+    await p.stop();
+  });
 
   test("waitMs: an answer inside the window lets the call itself through, and only it", async () => {
     const r = setup({ approve: { waitMs: 1_000 } });

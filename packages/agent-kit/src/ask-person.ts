@@ -38,14 +38,9 @@ const STREAM_PREFIX = "inbox:stream/";
 
 export function askPersonTool(
   inbox: Inbox,
-  /** Defaults: kitDefaults.askPerson. `lasting`: which labels grant lastingly, in the host's words; one cannot be recommended. */
-  options: {
-    prefix?: string;
-    lasting?: (label: string) => boolean;
-    now?: () => Date;
-  } = {},
+  /** `prefix` default: kitDefaults.askPerson.prefix. */
+  options: { prefix?: string; now?: () => Date } = {},
 ): Tool<AskScope> {
-  const lasting = options.lasting ?? kitDefaults.askPerson.lasting;
   const now = options.now ?? (() => new Date());
   return defineTool({
     name: `${options.prefix ?? kitDefaults.askPerson.prefix}ask_person`,
@@ -58,9 +53,7 @@ export function askPersonTool(
         .describe("The choices, as short labels."),
       recommended: s
         .string()
-        .describe(
-          "The option you would choose, as in `options`; not one that grants something for good.",
-        )
+        .describe("The option you would choose, as in `options`.")
         .optional(),
       text: s.boolean().describe("Their own words answer it too.").optional(),
       to: s
@@ -104,17 +97,14 @@ export function askPersonTool(
       const options = labels.map((label, i) => ({
         id: String(i + 1),
         label,
-        ...(lasting(label) ? { lasting: true } : {}),
       }));
       const best = input.recommended?.trim();
       const recommended = options.find((o) => o.label === best);
-      if (best !== undefined && (!recommended || recommended.lasting))
+      if (best !== undefined && !recommended)
         return fail(
           "invalid_input",
-          recommended
-            ? "an option that grants something for good cannot be recommended"
-            : "the recommended option is not one of the options",
-          { issues: [{ path: "recommended", message: "not allowed" }] },
+          "the recommended option is not one of the options",
+          { issues: [{ path: "recommended", message: "not an option" }] },
         );
       const ask: AskData = {
         id: `a${hashKey(`${reader}\u0000${stream}\u0000${question}\u0000${now().toISOString()}`)}`,

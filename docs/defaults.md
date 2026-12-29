@@ -366,6 +366,7 @@ Every value a package uses when an option is not given, by package. Each package
 | Key | Default | What |
 | --- | --- | --- |
 | `onceMs` | `60 * 60_000` | How long an answer to a held call stays good for its retry. |
+| `applyMs` | `24 * 60 * 60_000` | How long after it was held a call may still be run on its answer (`apply`); then it expires. |
 | `waitMs` | `0` | Wait this long for an answer before a held call fails `held`. |
 | `member` | `{ id: "approvals", kind: "system", name: "approvals" }` | Who writes asks. |
 
@@ -374,7 +375,6 @@ Every value a package uses when an option is not given, by package. Each package
 | Key | Default | What |
 | --- | --- | --- |
 | `prefix` | `""` | Before the tool's name (the inbox tools' prefix). |
-| `lasting` | `(label: string) => /^\s*always\b/i.test(label)` | Which labels grant lastingly, so they cannot be recommended. |
 
 ### `asks`: `askAt` (`scan`) and `asksIn` (`limit`).
 

@@ -301,7 +301,7 @@ export interface HeldCall {
   /** The call's id when it was held. */
   id: string;
   tool: string;
-  /** As given (secrets included). */
+  /** As given. Never of a tool with secret fields, nor with a token-shaped string in it: such a hold is an ordinary one. */
   input: unknown;
   /** The scope it was made in, and is run in. */
   turn: TurnScope;

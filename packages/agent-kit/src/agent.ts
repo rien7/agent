@@ -65,6 +65,7 @@ import {
   fail,
   holdWidening,
   invoke,
+  redact,
   resultText,
   type Tool,
   type ToolEvent,
@@ -210,6 +211,11 @@ function scoped(
     },
   };
 }
+
+/** Whether a held call's input may be stored: nothing in it is ever masked where calls are reported. */
+const keepable = (r: { tool: Tool<TurnScope>; raw: unknown }) =>
+  r.tool.input.secrets().length === 0 &&
+  JSON.stringify(redact(r.tool.input, r.raw)) === JSON.stringify(r.raw);
 
 const quiet = (f: () => void) => {
   try {
@@ -527,7 +533,7 @@ export async function assemble(
             ...(r.details === undefined ? {} : { details: r.details }),
             ...(r.everyTime ? { everyTime: true as const } : {}),
             ...(r.further ? { further: true as const } : {}),
-            ...(r.apply && unapply && carried.has(r.tool)
+            ...(r.apply && unapply && carried.has(r.tool) && keepable(r)
               ? {
                   apply: {
                     id: r.call.id,

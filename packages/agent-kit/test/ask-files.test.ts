@@ -20,7 +20,7 @@ import {
   inboxApprove,
   localFiles,
 } from "../src/index.ts";
-import { askPersonTool, asks } from "../src/plugins/asks.ts";
+import { asks } from "../src/plugins/asks.ts";
 import { scriptedAdapter } from "../src/testing.ts";
 
 const until = async (
@@ -360,7 +360,7 @@ describe("a recommended option", () => {
     }
   });
 
-  test("ask_person: by its label; a lasting one is refused, in the host's words too", async () => {
+  test("ask_person: any of its options, by its label: they grant nothing in code", async () => {
     const r = await rig();
     await r.inbox.append(
       "chat",
@@ -368,35 +368,24 @@ describe("a recommended option", () => {
       { basis: null },
     );
     await until(() => r.agent.run.current()?.state === "active", "turn");
-    const options = ["Once", "Always", "No"];
-    const call = (recommended: string, question = recommended) =>
-      r.agent.call("ask_person", { question, options, recommended });
-    for (const bad of ["Always", "Maybe"])
-      expect((await call(bad)).result).toMatchObject({
-        error: { code: "invalid_input", issues: [{ path: "recommended" }] },
+    const call = (recommended: string) =>
+      r.agent.call("ask_person", {
+        question: "How often?",
+        options: ["Once", "Always"],
+        recommended,
       });
-    expect(await asksIn(r.inbox, "chat")).toHaveLength(0);
-    expect((await call("Once")).result.ok).toBe(true);
-    const [a] = await asksIn(r.inbox, "chat");
-    expect(a?.ask).toMatchObject({
-      recommended: "1",
-      options: [{ id: "1" }, { id: "2", lasting: true }, { id: "3" }],
+    expect((await call("Maybe")).result).toMatchObject({
+      error: { code: "invalid_input", issues: [{ path: "recommended" }] },
     });
+    expect(await asksIn(r.inbox, "chat")).toHaveLength(0);
+    expect((await call("Always")).result.ok).toBe(true);
+    const [a] = await asksIn(r.inbox, "chat");
+    expect(a?.ask.recommended).toBe("2");
+    expect(a?.ask.options).toEqual([
+      { id: "1", label: "Once" },
+      { id: "2", label: "Always" },
+    ]);
     await r.agent.close();
-
-    const tool = askPersonTool(r.inbox, { lasting: (l) => l === "Toujours" });
-    const out = await tool.run(
-      { question: "?", options: ["Oui", "Toujours"], recommended: "Toujours" },
-      {
-        call: { id: "1", tool: tool.name },
-        scope: { reader: "a", stream: "chat" },
-        signal: new AbortController().signal,
-        invoke: async () => {
-          throw new Error("unused");
-        },
-      },
-    );
-    expect(out).toMatchObject({ error: { code: "invalid_input" } });
   });
 
   test("approvals recommend nothing; their lasting option says it is one", async () => {
