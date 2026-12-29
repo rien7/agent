@@ -36,17 +36,18 @@ Every request has `Authorization: Bearer <token>`. Paths are under a base URL (`
 
 | Request | Answer |
 | --- | --- |
-| `GET /bridge` | who this is, `limits`, and what it can do (`can`: `edit`, `retract`, `read`, `open`, `events`) |
+| `GET /bridge` | who this is, `limits`, and what it can do (`can`: `edit`, `retract`, `read`, `open`, `events`; and `activity`, `asks` where it does) |
 | `POST /messages` `{ chat, thread?, key, text, attachments?, actions?, replyTo? }` | `{ externalId }` |
 | `PATCH /messages/<id>` `{ chat, thread?, text, attachments?, actions? }` | 204 |
 | `DELETE /messages/<id>?chat=&thread=` | 204 |
 | `POST /messages/<id>/read` `{ chat, thread? }` | 204: the peer read up to this message |
+| `POST /messages/<id>/answer` `{ chat, thread?, key, option }` | `{ externalId }`: the peer chose an option of the ask that message is |
 | `POST /chats` `{ peer, title? }` | `{ chat }` |
-| `GET /events?after=<cursor>` | server-sent events: `message`, `edit`, `retract`, `read`, `status` |
+| `GET /events?after=<cursor>` | server-sent events: `message`, `edit`, `retract`, `read`, `status`, `activity` |
 
 - **A message's id is the key its sender gave it.** A send that is repeated is the same message; the same key with another text is refused (409).
 - **An edit says what the message says now**, so repeating one changes nothing. Taking back a message twice is once.
-- **The cursor** is in each `message`, `edit` and `retract` (the event's `id:`, so a browser's `Last-Event-ID` works too). An `id:` alone moves it past what was not for this peer, or was wiped from the record (`docs/inbox.md`, decision 13). `read` and `status` have none: how far everyone has read is said again at each connection, and status is live.
+- **The cursor** is in each `message`, `edit` and `retract` (the event's `id:`, so a browser's `Last-Event-ID` works too). An `id:` alone moves it past what was not for this peer, or was wiped from the record (`docs/inbox.md`, decision 13). `read`, `status` and `activity` have none: how far everyone has read and what is going on are said again at each connection, and status is live.
 - **Failures** are `{ error, message }`. 408, 425, 429 and 5xx may succeed later (`Retry-After` in seconds); others will not.
 
 ## The handler
@@ -55,7 +56,7 @@ Every request has `Authorization: Bearer <token>`. Paths are under a base URL (`
 - **Membership is permission.** A peer reads and writes only streams it is a member of, through its own bindings (`Binding.bridge` is the peer's `bridge`, by default its member id). It changes only its own messages. A chat not bound goes to the inbox's `route`; without a stream for it, 404.
 - **The record is the only state.** Events are read from the record in its order, after the cursor. What goes to a peer gets its id there through `inbox.sync`, over a bridge that only says yes. So nothing is kept per connection, and several connections of one peer each get everything.
 - A peer gets what the inbox sends to its chat (`createInbox({ deliver })`). By default that leaves out events of the record; one that is sent arrives as a message. Entries from before the peer's chat was bound are not sent.
-- Quick replies come in as `data.actions` of the entry, and go out from there unless `actions` says otherwise. No other data crosses.
+- Quick replies come in as `data.actions` of the entry, and go out from there unless `actions` says otherwise. An ask crosses too, where the host says so (below). No other data does.
 - **What a peer says it read moves its `seen`,** forward only, in a chat it is a member of. The members of the stream hear of it as of any reader's.
 - `status(stream, state)` tells the peers connected now. `bridge(peer)` is the peer as a bridge of this inbox, for an agent's `bridges` and for a host that syncs all its bridges alike.
 - A host whose server ends quiet connections lets these be quiet longer than `heartbeatMs`.
@@ -67,7 +68,75 @@ Every request has `Authorization: Bearer <token>`. Paths are under a base URL (`
 - **`read` tells the other side what was read here.** The host names whose reading that is: `inbox.sync(bridges, { reader })`. The other way, how far everyone there has read comes with the events.
 - `connect` keeps its cursor in `port.kv`, and rejects when the stream ends or is silent for `silenceMs`; `runBridges` connects it again. A conversation the other side starts needs a stream: the kit's `contacts` makes one for a contact, otherwise the inbox's `route` does. Without one, its messages are passed over for good.
 
+## What is going on
+
+A peer can be told what an agent on the serving side is doing in its chats, and what became of the messages it sent there. These are the facts of `agent.activity()` (`kit.md`, "Activity") and of the reader's cursor (`inbox.md`, decision 3), nothing else.
+
+```ts
+const served = serveBridge({
+  …,
+  activity: (peer) => (peer.kind === "person" ? true : ["turn", "messages"]),   // default: nothing
+})
+const unfollow = served.follow(agent)     // the kit's Agent as it is, once there is one
+```
+
+```
+data: {"type":"activity","chat":"c1","by":{"id":"b","kind":"agent"},
+       "turn":{"state":"active","since":"2026-01-02T03:04:05.000Z"},
+       "calls":[{"tool":"fetch","title":"Fetch a page","since":"2026-01-02T03:04:06.000Z"}],
+       "messages":[{"id":"m1","state":"shown"},{"id":"m2","state":"steered"}]}
+```
+
+(One line on the wire.) Each event is all that `by` is doing about that chat, and takes the place of the one before. A field is there only while it is so; an event with none says that nothing is going on.
+
+| Field | What | Part |
+| --- | --- | --- |
+| `turn` | `state` (`starting`, `active`, `stopping`, `ending`), `since`, and `stalled { quietMs }` once the watchdog stops it. Only a turn whose focus has this chat | `turn` |
+| `calls` | that turn's tool calls in flight: `tool`, the tool's own `title`, `since`, and `asked` while a person is asked about one | `calls` |
+| `approvals` | what the runtime waits for a person to answer in that turn: `id`, `kind`, `since` | `approvals` |
+| `held` | what is unread here starts no turn now: the rule (`by`), and `until` when time alone ends it | `held` |
+| `work` | what goes on beside turns, when its result comes to this chat or it was started from it: an async tool's job, a crew's task, with `status`, `agent`, and `cancellable` or `stopping` | `work` |
+| `messages` | the peer's own messages under way, by their ids: `unread`, `told`, `shown`, `steered` | `messages` |
+
+- **An event of its own, beside `status`.** `status` is one word a host says for itself, and stays. Being whole each time, an activity needs no cursor and no order: it is said for each chat when a peer connects, also when it is nothing, and again when it changed.
+- **What became of a message.** `unread`: the agent was not given it (with a `turn`, it is behind that; with `held`, that rule holds it). `told`: it was told in its turn that there is more. `shown`: the turn there is was begun with it. `steered`: it was put into the turn while it ran. After the turn, `read` says all that is left to say. Of what is unread and of what the turn was given, the newest `messages` entries (50) are looked through.
+- **Steering is not in the record.** `seen` is: the agent was given it. Which way it got into a turn matters while that turn runs, and there it is told, to whoever connects meanwhile too. Kept, it would be one more position beside `seen` that nothing decides by. The run says it in its `notice` event (`read`), and the handler keeps it until the turn ends.
+- **Never on the wire:** what a call was given or gave, a turn's text, what a memory holds. A tool's name and title are the `calls` part, also for the job a tool began: without that part its job has neither.
+- **What a peer may see is the host's.** `activity` is `true`, `false` or the parts, for all or by peer; it is asked again while a stream is open, and what is taken back is said to be over. `can.activity` is there for a peer that may see something. Nothing is said of agents that are not followed, nor of one in a stream it is not a member of. A followed agent's workers speak for themselves, in streams they and the peer are both in.
+- **Do not add a peer to a crew's task stream to show it the task.** With a third member the lead's messages there wait on nobody (`awaits`), and the worker is not woken. The task is told in the chat it was started from.
+- A turn that is about no stream (the runtime's own) is told to nobody, and so is a request asked between turns. A turn about other streams that a chat's message was steered into shows at that message only.
+
+**The client.** `protocolBridge` gives `activity()`, all of it now, and `on(listener)`, each change. `by` is who their messages name here, and the ids in `messages` are those of our record (`inbox.find`). When the connection ends, everything is said to be over. None of it reaches the inbox. A client that does not know the event passes over it.
+
+## Asks
+
+An ask (`kit.md`, "Approvals through the inbox") reads as text, options included. A peer can have it as data as well, to show it as a card:
+
+```ts
+serveBridge({ …, asks: servedAsks(inbox) })     // servedAsks: @rien7/agent/kit
+```
+
+```json
+{ "type": "message", "chat": "c1", "id": "m7", "text": "Which?\n[1] Red  [2] Blue", …,
+  "ask": { "kind": "agent", "title": "Which?", "options": [{ "id": "1", "label": "Red" }, { "id": "2", "label": "Blue" }],
+           "recommended": "2", "mayAnswer": true } }
+```
+
+- `ask` has `kind`, `title`, `options` (`lasting` on one that grants for good), `recommended?`, `text?` (free text answers it), `who?`, `mayAnswer` (whether the peer that gets it may) and `done?`. When it ends, the edit of the message has it with `done`. What the kit keeps for itself in `data.ask` (the tool, where the asker waits) stays there.
+- `POST /messages/<id>/answer` chooses an option by its id. It becomes the peer's message in reply to the ask, with the option's label as text, as `answerAsk` writes it, so the record decides as ever. Refused: 403 when the peer may not answer (`mayAnswer`), 409 `over` when it was answered or closed, 400 for no such option. The same `key` again is the same answer.
+- A plain message in reply to the ask, with the option's label, is the same answer; free text is only that.
+- **An ask has to be sent at all.** Those of approvals are events, which by default go nowhere outside: `createInbox({ deliver })` says that they do.
+
+  ```ts
+  deliver: (d) => (d.entry.kind === "event" && askOf(d.entry.body) ? d.stream.bindings : defaultDeliver(d))
+  ```
+- **The title is what the person has to judge,** and for a held call the default text has its masked input. That was so in the text already; `inboxApprove({ text })` words it.
+- **The client** keeps it with the entry as `data.peerAsk` (`peerAskOf`), not as `data.ask`: it is no ask of this record, and nothing here takes it for one. `bridge.answer(target, id, option, { key })` answers for a host that keeps no record. One that does replies to the entry with the option's label.
+
 ## Not in it
 
+- What a client's own agent is doing: only the serving side tells. So a relay, whose agents are all clients, has nothing to pass on.
+- A turn due by itself (`next` in the snapshot: a resend, say); a message behind it is `unread`. The runtime's background tasks and idle work, which belong to no stream.
+- Cancelling: `cancellable` says that the host there can.
 - Mentions: ids are each side's own.
 - The bytes of attachments: an attachment is its `uri`, which the other side must be able to open.

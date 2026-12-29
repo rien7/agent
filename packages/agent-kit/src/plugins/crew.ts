@@ -343,6 +343,7 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
             title: t.title,
             status: t.status,
             stream: t.id,
+            ...(t.origin === undefined ? {} : { origin: t.origin }),
             agent: t.worker,
             ...(Number.isNaN(startedAt) ? {} : { startedAt }),
           },

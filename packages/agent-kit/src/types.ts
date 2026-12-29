@@ -369,6 +369,8 @@ export interface WorkFacts {
   tool?: string;
   /** The stream it is in, or its result goes to. */
   stream?: string;
+  /** The stream it was started from, when it has one of its own (a crew's task). */
+  origin?: string;
   /** The agent that does it, when another one does. */
   agent?: string;
   /** Epoch milliseconds. Default: when it was first told of. */

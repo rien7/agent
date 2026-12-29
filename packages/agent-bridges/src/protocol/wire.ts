@@ -10,6 +10,7 @@
  * | `PATCH /messages/<id>` (`WireEdit`) | 204 |
  * | `DELETE /messages/<id>?chat=&thread=` | 204 |
  * | `POST /messages/<id>/read` (`BridgeTarget`) | 204: the peer read up to it |
+ * | `POST /messages/<id>/answer` (`WireAnswer`) | `{ externalId }`: the peer chose an option of the ask it is |
  * | `POST /chats` (`WireOpen`) | `BridgeTarget` |
  * | `GET /events?after=<cursor>` | server-sent events, each a `WireEvent` |
  *
@@ -19,8 +20,9 @@
  * - **Cursor.** Messages, edits and retractions carry a cursor (the event's
  *   `id:`). `after` it, the stream goes on with what came next; without
  *   one, from the start. An `id:` alone moves the cursor past what was not
- *   for this peer. `read` and `status` carry none: where everyone has read
- *   to is said again at each connection, and status is live.
+ *   for this peer. `read`, `status` and `activity` carry none: where
+ *   everyone has read to and what is going on are said again at each
+ *   connection, and status is live.
  * - **Edits** set what a message now says, so repeating one changes
  *   nothing. Only a message's sender's side edits it or takes it back.
  * - **Failures** are `{ error, message }`. 408, 425, 429 and 5xx may
@@ -49,6 +51,10 @@ export interface WireAbout {
     read: boolean;
     open: boolean;
     events: boolean;
+    /** It says what goes on in the peer's chats (`activity` events). Absent: it does not. */
+    activity?: boolean;
+    /** Its asks come as data too (`WireAsk`), and are answered by option. Absent: as text only. */
+    asks?: boolean;
   };
 }
 
@@ -81,6 +87,97 @@ export interface WireOpen {
   title?: string;
 }
 
+/** Answers an ask by an option's id. It becomes a message of the peer's: the option's label, in reply to the ask. */
+export interface WireAnswer extends BridgeTarget {
+  /** The id of that message from now on; sent again, it is the same answer. */
+  key: string;
+  /** The option's id. */
+  option: string;
+}
+
+/**
+ * A question someone is to answer by choosing. The message's text says the
+ * same, options included, for whoever does not read this.
+ */
+export interface WireAsk {
+  /** What is asked, as that side names it: whether a tool call or a runtime's request may go ahead, a runtime's question, an agent's own. */
+  kind: string;
+  title: string;
+  options: {
+    id: string;
+    label: string;
+    /** Choosing it grants beyond this once. */
+    lasting?: true;
+  }[];
+  /** The option (its id) whoever asks would choose. It decides nothing. */
+  recommended?: string;
+  /** Free text answers it too: a message in reply to it. */
+  text?: true;
+  /** Who may answer, by member id there. Absent: the people of the chat. */
+  who?: string[];
+  /** Whether the peer that gets this may. */
+  mayAnswer: boolean;
+  /** It is over: answered, or nobody waits for it any more. Absent: open when this was sent. */
+  done?: "answered" | "closed";
+}
+
+/**
+ * What became of a message of the peer's that is still under way. `unread`:
+ * the agent was not given it; `told`: nor that, but it was told in its turn
+ * that there is more; `shown`: the turn there is now was begun with it;
+ * `steered`: it was put into that turn while it ran. Once the turn is over
+ * only `read` tells of it.
+ */
+export type WireMessageState = "unread" | "told" | "shown" | "steered";
+
+/**
+ * What an agent is doing about one chat: facts, each there only while it is
+ * so. None of them: nothing. Times are ISO 8601, by that side's clock.
+ */
+export interface WireDoing {
+  /** The turn it is in, if that is about this chat. */
+  turn?: {
+    /** Being sent to the runtime, running, being stopped, or over but for what follows from it. */
+    state: "starting" | "active" | "stopping" | "ending";
+    since?: string;
+    /** Nothing was heard from the runtime for so long that the turn is being stopped. */
+    stalled?: { quietMs: number };
+  };
+  /** Tool calls in flight in that turn. */
+  calls?: {
+    tool: string;
+    /** The tool's own title. */
+    title?: string;
+    since?: string;
+    /** A person is being asked about it since then. */
+    asked?: string;
+  }[];
+  /** What the runtime waits for a person to answer in that turn. */
+  approvals?: { id: string; kind: string; since?: string }[];
+  /** What is unread here starts no turn now: the rule that holds it, and until when if time alone ends that. */
+  held?: { by: string; until?: string };
+  /** What goes on beside turns for this chat: its result comes here, or it was started from here. */
+  work?: {
+    id: string;
+    /** What runs it; with `id` it names the work. */
+    plugin: string;
+    title?: string;
+    /** Where it stands, in that plugin's words. */
+    status?: string;
+    /** The tool that began it. */
+    tool?: string;
+    /** The agent that does it, when another one does. */
+    agent?: string;
+    since?: string;
+    /** The host there can cancel it. */
+    cancellable?: true;
+    /** It was told to stop and has not yet. */
+    stopping?: true;
+  }[];
+  /** The peer's own messages that are under way, oldest first, by their ids. */
+  messages?: { id: string; state: WireMessageState }[];
+}
+
 export type WireEvent =
   | ({
       type: "message";
@@ -90,6 +187,7 @@ export type WireEvent =
       text: string;
       attachments?: Attachment[];
       actions?: OutAction[];
+      ask?: WireAsk;
       replyTo?: string;
     } & BridgeTarget)
   | ({
@@ -101,6 +199,8 @@ export type WireEvent =
       text: string;
       attachments?: Attachment[];
       actions?: OutAction[];
+      /** The ask as it is now. Absent: as it was. */
+      ask?: WireAsk;
     } & BridgeTarget)
   | ({
       type: "retract";
@@ -114,7 +214,9 @@ export type WireEvent =
       id: string;
       by: WireAuthor;
     } & BridgeTarget)
-  | ({ type: "status"; state: BridgeState } & BridgeTarget);
+  | ({ type: "status"; state: BridgeState } & BridgeTarget)
+  /** What `by` is doing about this chat now, all of it: it takes the place of what was said of `by` here before. */
+  | ({ type: "activity"; by: WireAuthor } & WireDoing & BridgeTarget);
 
 // ---------------------------------------------------------------- reading
 
@@ -216,17 +318,116 @@ export function readContent(o: Fields): {
   };
 }
 
-/** The body of a message or an edit; its quick replies as `data.actions`, for a host that shows them. */
+/**
+ * The body of a message or an edit; its quick replies as `data.actions` and
+ * its ask as `data.peerAsk`, for a host that shows them.
+ */
 export function bodyOf(said: {
   text: string;
   attachments?: Attachment[];
   actions?: OutAction[];
+  ask?: WireAsk;
 }): EntryBody {
   return {
     text: said.text,
     ...(said.attachments ? { attachments: said.attachments } : {}),
-    ...(said.actions ? { data: { actions: said.actions } } : {}),
+    ...(said.actions || said.ask
+      ? {
+          data: {
+            ...(said.actions ? { actions: said.actions } : {}),
+            ...(said.ask ? { peerAsk: said.ask } : {}),
+          },
+        }
+      : {}),
   };
+}
+
+function readAsk(v: unknown): { ask?: WireAsk } {
+  if (v === undefined || v === null) return {};
+  const o = fields(v, "ask");
+  const options = (listOf(o, "options", (x) => x) ?? []).map((x) => ({
+    id: text(x, "id"),
+    label: text(x, "label"),
+    ...(flag(x, "lasting") ? { lasting: true as const } : {}),
+  }));
+  const best = options.find((x) => x.id === o.recommended && !x.lasting);
+  const who = o.who;
+  if (
+    who !== undefined &&
+    !(Array.isArray(who) && who.every((x) => typeof x === "string"))
+  )
+    throw new WireError("who: a list of ids is needed");
+  return {
+    ask: {
+      kind: text(o, "kind"),
+      title: text(o, "title", true),
+      options,
+      ...(best ? { recommended: best.id } : {}),
+      ...(flag(o, "text") ? { text: true as const } : {}),
+      ...(who === undefined ? {} : { who: who as string[] }),
+      mayAnswer: flag(o, "mayAnswer"),
+      ...(o.done === undefined
+        ? {}
+        : { done: oneOf(o, "done", ["answered", "closed"]) }),
+    },
+  };
+}
+
+/** The optional string fields `keys` that are there. */
+function texts<K extends string>(o: Fields, keys: readonly K[]) {
+  const out: { [P in K]?: string } = {};
+  for (const k of keys) {
+    const v = optionalText(o, k);
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
+}
+
+function readDoing(o: Fields): WireDoing {
+  const out: WireDoing = {};
+  if (o.turn !== undefined) {
+    const t = fields(o.turn, "turn");
+    const quietMs =
+      t.stalled === undefined
+        ? undefined
+        : fields(t.stalled, "stalled").quietMs;
+    if (quietMs !== undefined && typeof quietMs !== "number")
+      throw new WireError("quietMs: a number is needed");
+    out.turn = {
+      state: oneOf(t, "state", ["starting", "active", "stopping", "ending"]),
+      ...texts(t, ["since"]),
+      ...(quietMs === undefined ? {} : { stalled: { quietMs } }),
+    };
+  }
+  if (o.held !== undefined) {
+    const h = fields(o.held, "held");
+    out.held = { by: text(h, "by"), ...texts(h, ["until"]) };
+  }
+  const calls = listOf(o, "calls", (c) => ({
+    tool: text(c, "tool"),
+    ...texts(c, ["title", "since", "asked"]),
+  }));
+  if (calls) out.calls = calls;
+  const approvals = listOf(o, "approvals", (a) => ({
+    id: text(a, "id"),
+    kind: text(a, "kind"),
+    ...texts(a, ["since"]),
+  }));
+  if (approvals) out.approvals = approvals;
+  const work = listOf(o, "work", (w) => ({
+    id: text(w, "id"),
+    plugin: text(w, "plugin"),
+    ...texts(w, ["title", "status", "tool", "agent", "since"]),
+    ...(flag(w, "cancellable") ? { cancellable: true as const } : {}),
+    ...(flag(w, "stopping") ? { stopping: true as const } : {}),
+  }));
+  if (work) out.work = work;
+  const messages = listOf(o, "messages", (m) => ({
+    id: text(m, "id"),
+    state: oneOf(m, "state", ["unread", "told", "shown", "steered"]),
+  }));
+  if (messages) out.messages = messages;
+  return out;
 }
 
 export function readAbout(v: unknown): WireAbout {
@@ -248,6 +449,8 @@ export function readAbout(v: unknown): WireAbout {
       read: flag(can, "read"),
       open: flag(can, "open"),
       events: flag(can, "events"),
+      ...(flag(can, "activity") ? { activity: true } : {}),
+      ...(flag(can, "asks") ? { asks: true } : {}),
     },
   };
 }
@@ -266,6 +469,7 @@ export function readEvent(v: unknown): WireEvent | null {
         author: readAuthor(o.author, "author"),
         at: text(o, "at"),
         ...readContent(o),
+        ...readAsk(o.ask),
         ...(replyTo === undefined ? {} : { replyTo }),
       };
     }
@@ -277,6 +481,7 @@ export function readEvent(v: unknown): WireEvent | null {
         author: readAuthor(o.author, "author"),
         at: text(o, "at"),
         ...readContent(o),
+        ...readAsk(o.ask),
       };
     case "retract":
       return {
@@ -298,6 +503,13 @@ export function readEvent(v: unknown): WireEvent | null {
         type: "status",
         ...target,
         state: oneOf(o, "state", ["working", "idle", "gone"]),
+      };
+    case "activity":
+      return {
+        type: "activity",
+        ...target,
+        by: readAuthor(o.by, "by"),
+        ...readDoing(o),
       };
     default:
       return null;

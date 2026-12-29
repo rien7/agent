@@ -64,6 +64,7 @@ The inbox has no approvals (see decision 11 in `inbox.md`). An ask is an ordinar
 - **`recommended`** is the id of the option the asker would choose, for a host to show so. It decides nothing. `askActions` puts it first; the text is unchanged, since how to say it is the renderer's.
   - An option that grants for good can never be it: one marked `lasting`, or with the id `always`. `askBody`, through which every ask is written, throws (and also when there is no such option). An entry written some other way is read without the field (`askOf`, and so `askAt`, `asksIn` and `askActions`).
   - Approvals recommend nothing. A call is held because someone wanted a person's judgement on it, and the kit has none of its own to offer.
+- `servedAsks(inbox)` gives them to peers of the bridge protocol as data (`serveBridge({ asks })`, `bridge-protocol.md`, "Asks").
 - Who may answer: the ask's `who`, else the stream's people (`mayAnswer`). Agents never answer.
 - `decisionOf(ask, after, members)` is the first reply, in stream order, that is an answer by someone who may give it; else `closed` when the ask was edited closed, else `open`. Since the stream is ordered, the first answer wins without anyone holding a lock. `askAt(inbox, stream, seq)` and `asksIn(inbox, stream)` read it from an inbox.
 - The asker edits the ask when it ends: `done: "closed"` when nobody waits for it any more, `done: "answered"` with the outcome as its last line (display only). The edit takes the buttons away.
@@ -144,7 +145,7 @@ interface AgentPlugin { name: string; requires?: string[]; setup(ctx: PluginCont
 | `poke()` | decide again whether to wake: something `classify` reads changed |
 | `signal` | aborts at close |
 | `telemetry` | facts about its own work for the kit's telemetry: `point(type, attrs)`, `span(type, name, attrs)` (`point`, `end`), `blob(text)`, `content`. Types get the plugin's name as a prefix. A record goes into the running turn, else the running idle work, else stands alone. Without `KitOptions.telemetry` it does nothing |
-| `work(id, facts, cancel?)` | work of its own under way beside turns, for whoever watches the agent (see "Activity"): what is the case now (`{ title?, status?, tool?, stream?, agent?, startedAt? }`), said again when it changes, `null` once it is over. With `cancel({ by?, reason? })` the host can cancel it: stop the work, record its end with `by` the way its other ends are, and return true; false when it was over already; throw when it could not be done or recorded, and it may be tried again. Said again without `cancel`, it can no longer be. `asyncTool` and `crew` do it for theirs |
+| `work(id, facts, cancel?)` | work of its own under way beside turns, for whoever watches the agent (see "Activity"): what is the case now (`{ title?, status?, tool?, stream?, origin?, agent?, startedAt? }`; `origin`: the stream it was started from, when it has its own), said again when it changes, `null` once it is over. With `cancel({ by?, reason? })` the host can cancel it: stop the work, record its end with `by` the way its other ends are, and return true; false when it was over already; throw when it could not be done or recorded, and it may be tried again. Said again without `cancel`, it can no longer be. `asyncTool` and `crew` do it for theirs |
 | `spawn(options)` | another agent on the same kit (stores, runtime, kv, tool policies, `approve`), not started; `runtime` may be its own. A crew's workers are spawned agents |
 
 `PluginParts`, every part optional: the capabilities above, and
@@ -361,7 +362,7 @@ Facts only: what is the case, and since when (epoch milliseconds). Nothing is sc
 | `work` | what plugins have under way beside turns: an async tool's job, a crew's task with its `status` and the `agent` that does it; `cancellable`, or `stopping` once it was cancelled | `work`: `started`, `changed`, `ended` |
 | `workers` | the agents it spawned and did not close, each as its own `activity()` | `worker`: `{ agent, event }`, where `event` is `opened`, `closed`, or any event of that agent's |
 
-The part of the run is `Run.activity()` (`run.md`, "What it is doing now").
+The part of the run is `Run.activity()` (`run.md`, "What it is doing now"). A peer of the bridge protocol gets what concerns its chats, as far as the host shows it (`serveBridge({ activity })` and `follow(agent)`, `bridge-protocol.md`, "What is going on").
 
 - **`agent.on` is the one stream.** It was the run's events (`RunEvent`), and it still is: they are the turn, the holds, the requests. What goes on beside the run is added to it (`AgentEvent`) instead of on a bus of its own. A worker's events come inside `worker`, so a `turn_started` that is not is the agent's own. A throwing listener is ignored.
 - **A call the runtime makes to a kit tool** is seen from both sides. By one id it is one call (`started` is said again when the kit takes it over). Under a name and an id of the runtime's own (an MCP host tool), the kit's call has the runtime's as `parent`, but only when a single open call can be it; between two alike, nothing says which.

@@ -204,7 +204,18 @@ export type RunEvent =
   | { kind: "turn_stopping"; turn: Turn }
   /** The runtime is done with it; the engine's idle point (a compaction, a new session) and what comes next are being settled. `turn_ended` follows. */
   | { kind: "turn_ending"; turn: Turn }
-  | { kind: "notice"; turn: Turn; streams: string[]; steered: boolean }
+  /**
+   * New entries during the turn, by stream. `read`: they were steered in as
+   * they are (chat mode), and these are they; without it, the turn was only
+   * told that there is more, if `steered`.
+   */
+  | {
+      kind: "notice";
+      turn: Turn;
+      streams: string[];
+      steered: boolean;
+      read?: ReadSpan[];
+    }
   | { kind: "turn_ended"; end: TurnEnd; next: FollowUp | null }
   /**
    * The watchdog stops the turn: the runtime was not heard for `quietMs`
@@ -1254,14 +1265,18 @@ export function createRun(options: RunOptions): Run {
         const steered = await driver
           .steer(said.text, said.images)
           .catch(() => false);
+        const read = [{ stream: chat, from: said.from, to: said.through }];
         if (steered) {
           await inbox.seen(reader, chat, said.through);
-          if (turn?.id === t.id)
-            turn.read = addRead(turn.read, [
-              { stream: chat, from: said.from, to: said.through },
-            ]);
+          if (turn?.id === t.id) turn.read = addRead(turn.read, read);
         }
-        emit({ kind: "notice", turn: { ...t }, streams: [chat], steered });
+        emit({
+          kind: "notice",
+          turn: { ...t },
+          streams: [chat],
+          steered,
+          ...(steered ? { read } : {}),
+        });
       }
     }
     if (streams.length === 0) return;

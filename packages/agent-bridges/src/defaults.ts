@@ -14,6 +14,8 @@ export const bridgesDefaults = {
     page: 100,
     /** Entries looked back through for the last one the peer knows, for a read receipt. */
     readScan: 50,
+    /** Entries looked through, of what is unread and of what the turn was given, for the peer's messages in an activity. */
+    messages: 50,
   },
   /** `protocolBridge` (`ProtocolBridgeOptions`). */
   protocolClient: {

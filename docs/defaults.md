@@ -14,6 +14,7 @@ Every value a package uses when an option is not given, by package. Each package
 | `everyMs` | `5_000` | How often an event stream looks for entries without being told (other processes). |
 | `page` | `100` | Entries read from the record at a time. |
 | `readScan` | `50` | Entries looked back through for the last one the peer knows, for a read receipt. |
+| `messages` | `50` | Entries looked through, of what is unread and of what the turn was given, for the peer's messages in an activity. |
 
 ### `protocolClient`: `protocolBridge` (`ProtocolBridgeOptions`).
 

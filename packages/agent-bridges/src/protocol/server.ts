@@ -12,6 +12,9 @@
  *   record's order, from the cursor the peer gives, so nothing is kept per
  *   connection and a peer that was away catches up. What it was given is
  *   marked sent through the record's own sync.
+ * - What an agent here is doing is told only of agents the host follows
+ *   (`follow`), only to peers it shows it to (`activity`), and live: it is
+ *   read from the agent's snapshot and the record each time.
  *
  * No server is started here: `fetch` answers a request, for whatever the
  * host serves HTTP with. An event stream stays open, so a host whose
@@ -26,6 +29,7 @@ import {
   InboxError,
   type Member,
   type Stream,
+  type StreamState,
 } from "@rien7/agent-inbox";
 import type {
   Bridge,
@@ -35,6 +39,15 @@ import type {
 } from "@rien7/agent-inbox/bridges";
 import { bridgesDefaults } from "../defaults.ts";
 import {
+  type ActivityPart,
+  type ActivityShare,
+  type ActivitySource,
+  follower,
+  partsOf,
+  type SourceActivity,
+  streamsOf,
+} from "./activity.ts";
+import {
   bodyOf,
   fields,
   frame,
@@ -43,15 +56,32 @@ import {
   readTarget,
   text,
   type WireAbout,
+  type WireAsk,
   type WireAuthor,
+  type WireDoing,
   WireError,
   type WireEvent,
+  type WireMessageState,
 } from "./wire.ts";
 
 /** Someone who may speak: a member of streams here. */
 export interface Peer extends Member {
   /** The bridge id its bindings have (`Binding.bridge`). Default: its member id. */
   bridge?: string;
+}
+
+/** The asks in the record, for peers: the kit's `servedAsks`. */
+export interface ServedAsks {
+  /** The ask an entry is, as it goes to `peer` in a stream with these members; undefined: it is none. */
+  of(
+    entry: Entry,
+    peer: Member,
+    members: readonly Member[],
+  ): WireAsk | undefined;
+  /** The text of a reply that chooses `option`; undefined: there is no such option. */
+  reply(entry: Entry, option: string): string | undefined;
+  /** Whether an answer still counts: nobody gave one, and it was not closed. */
+  open(entry: Entry): Promise<boolean>;
 }
 
 export interface ServeBridgeOptions {
@@ -70,6 +100,16 @@ export interface ServeBridgeOptions {
     to: string,
     options: { title?: string; chat: string },
   ) => Stream | null | Promise<Stream | null>;
+  /**
+   * What a peer may see of what the agents followed (`ServedBridge.follow`)
+   * are doing in its chats: all, nothing, or some parts. Asked again now and
+   * then while an event stream is open. Default: nothing.
+   */
+  activity?:
+    | ActivityShare
+    | ((peer: Peer) => ActivityShare | Promise<ActivityShare>);
+  /** Asks go to peers as data too, and can be answered by option. Default: as their text only. */
+  asks?: ServedAsks;
   /** Quick replies an entry offers. Default: `data.actions` of its body, as a peer's come in. */
   actions?: (entry: Entry) => OutAction[] | undefined;
   /** The path everything is under, "" for none. */
@@ -89,6 +129,12 @@ export interface ServedBridge {
   fetch(request: Request): Promise<Response>;
   /** Tell the stream's peers that connect now how this side is doing. Live only. */
   status(stream: string, state: BridgeState): Promise<void>;
+  /**
+   * Tell peers what this agent is doing in their chats, and the agents it
+   * spawns in theirs, as far as `activity` lets them see it. It is told of
+   * streams the agent is a member of too. Returns how to stop.
+   */
+  follow(agent: ActivitySource): () => void;
   /**
    * The peer as a bridge of this inbox, for a host that starts
    * conversations with it or syncs all its bridges alike. Sending is
@@ -135,6 +181,10 @@ const targetOf = (b: Binding): BridgeTarget => ({
   ...(b.thread === undefined ? {} : { thread: b.thread }),
 });
 
+/** By a chat and who it is said of. */
+const chatKey = (t: BridgeTarget, who: string) =>
+  JSON.stringify([t.chat, t.thread ?? null, who]);
+
 const isMember = (st: Stream, p: Peer) => st.members.some((m) => m.id === p.id);
 
 /** The quick replies in an entry's `data.actions`, where a peer's come in. */
@@ -156,10 +206,18 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
   const connections = new Set<{
     peer: Peer;
     say(e: WireEvent): void;
+    /** What a followed agent does changed. */
+    stir(): void;
     end(): void;
   }>();
+  const agents = follower(() => {
+    for (const c of connections) c.stir();
+  });
+  const { activity: share = false, asks } = options;
+  const partsFor = async (peer: Peer): Promise<ReadonlySet<ActivityPart>> =>
+    partsOf(typeof share === "function" ? await share(peer) : share);
 
-  const about: WireAbout = {
+  const about = async (peer: Peer): Promise<WireAbout> => ({
     protocol: 1,
     ...memberOf(self),
     limits: { maxChars, attachments: maxAttachments > 0 },
@@ -169,8 +227,10 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
       read: true,
       open: options.open !== undefined,
       events: true,
+      ...((await partsFor(peer)).size > 0 ? { activity: true } : {}),
+      ...(asks ? { asks: true } : {}),
     },
-  };
+  });
 
   // ------------------------------------------------------------ requests
 
@@ -247,19 +307,35 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
   async function send(peer: Peer, request: Request) {
     const o = await bodyFields(request);
     const target = readTarget(o);
-    const key = text(o, "key");
-    if (key.length > MAX_KEY)
-      throw new WireError(`key: at most ${MAX_KEY} characters`);
+    const key = keyOf(o);
     const said = content(o);
     const replyTo = optionalText(o, "replyTo");
     await streamAt(peer, target);
+    return write(peer, target, key, bodyOf(said), replyTo);
+  }
+
+  function keyOf(o: Record<string, unknown>) {
+    const key = text(o, "key");
+    if (key.length > MAX_KEY)
+      throw new WireError(`key: at most ${MAX_KEY} characters`);
+    return key;
+  }
+
+  /** A message of the peer's, once per key. */
+  async function write(
+    peer: Peer,
+    target: BridgeTarget,
+    key: string,
+    body: Entry["body"],
+    replyTo?: string,
+  ) {
     const r = await inbox.ingest(
       {
         bridge: bridgeOf(peer),
         ...target,
         externalId: key,
         author: memberOf(peer),
-        body: bodyOf(said),
+        body,
         ...(replyTo === undefined ? {} : { replyTo }),
       },
       KNOWN,
@@ -311,6 +387,36 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
       throw new Refusal(404, "not_found", "no such message in this chat");
     await inbox.seen(peer.id, st.id, entry.seq);
     return new Response(null, { status: 204 });
+  }
+
+  /** The peer chooses an option of an ask: its message, in reply to it. */
+  async function choose(peer: Peer, id: string, request: Request) {
+    if (!asks)
+      throw new Refusal(404, "unsupported", "no asks are answered here");
+    const o = await bodyFields(request);
+    const target = readTarget(o);
+    const key = keyOf(o);
+    const option = text(o, "option");
+    const st = await streamAt(peer, target);
+    const at = { bridge: bridgeOf(peer), chat: target.chat };
+    const entry = await inbox.find({ ...at, externalId: id });
+    const ask =
+      st && entry?.stream === st.id
+        ? asks.of(entry, memberOf(peer), st.members)
+        : undefined;
+    if (!entry || !ask)
+      throw new Refusal(404, "not_found", "no such ask in this chat");
+    if (!ask.mayAnswer)
+      throw new Refusal(403, "not_yours", "someone else is to answer it");
+    const said = asks.reply(entry, option);
+    if (said === undefined) throw new WireError("option: not one of the ask's");
+    const before = await inbox.find({ ...at, externalId: key });
+    if (before && before.replyTo !== entry.seq)
+      throw new Refusal(409, "conflict", "the key is another message's");
+    // Sent again, it is the answer it was.
+    if (!before && !(await asks.open(entry)))
+      throw new Refusal(409, "over", "it needs no answer any more");
+    return write(peer, target, key, { text: said }, id);
   }
 
   async function openChat(peer: Peer, request: Request) {
@@ -387,11 +493,13 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
         continue;
       }
       const actions = actionsOf(e);
+      const ask = asks?.of(e, memberOf(peer), st.members);
       const said = {
         ...base,
         text: e.body.text,
         ...(e.body.attachments ? { attachments: e.body.attachments } : {}),
         ...(actions ? { actions } : {}),
+        ...(ask ? { ask } : {}),
       };
       if (e.kind === "edit") {
         out.push({ type: "edit", ...said });
@@ -418,8 +526,9 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
     /** Wakes the loop, and a write waiting for the reader. */
     let wake = () => {};
     let drained = () => {};
-    /** Something changed since the loop last looked. */
+    /** Something changed since the loop last looked: in the record, or only in what an agent does. */
     let again = true;
+    let stirred = false;
     const nudge = () => {
       again = true;
       wake();
@@ -452,6 +561,10 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
     const connection = {
       peer,
       say: (e: WireEvent) => put(frame({ data: JSON.stringify(e) })),
+      stir: () => {
+        stirred = true;
+        wake();
+      },
       end,
     };
 
@@ -459,6 +572,13 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
     let moved: Set<string> | null = null;
     /** The last receipt given, by chat and reader. */
     const told = new Map<string, string>();
+    /** Streams where the peer's messages may be under way, or stand elsewhere now; null: any. */
+    let touched: Set<string> | null = null;
+    /** What was last said of each agent in each chat. */
+    const doing = new Map<
+      string,
+      { stream: string; at: BridgeTarget; by: WireAuthor; said: string }
+    >();
     let cursor = after;
 
     async function catchUp() {
@@ -501,7 +621,7 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
           const { seen } = await inbox.cursor(m.id, st.id);
           for (const b of chats) {
             const id = await lastKnown(st.id, b.chat, seen);
-            const key = JSON.stringify([b.chat, b.thread ?? null, m.id]);
+            const key = chatKey(targetOf(b), m.id);
             if (id === undefined || told.get(key) === id) continue;
             told.set(key, id);
             await write(
@@ -519,6 +639,89 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
       }
     }
 
+    /**
+     * What the agents followed are doing in the peer's chats, where that is
+     * not what was said last. Said once for each chat and agent when the
+     * peer connects, also when it is nothing.
+     */
+    async function activities() {
+      const look = touched;
+      touched = new Set();
+      const parts = await partsFor(peer);
+      const now = parts.size > 0 ? agents.now() : [];
+      const ids = look && new Set([...look, ...now.flatMap(streamsOf)]);
+      if (ids)
+        for (const d of doing.values()) if (d.said !== "{}") ids.add(d.stream);
+      const here =
+        now.length === 0
+          ? []
+          : ids
+            ? await Promise.all([...ids].map((id) => inbox.stream(id)))
+            : await inbox.streams(peer.id);
+      const kept = new Set<string>();
+      for (const st of here) {
+        if (!st || !isMember(st, peer)) continue;
+        for (const b of chatsOf(st, peer))
+          for (const a of now) {
+            const m = st.members.find((x) => x.id === a.agent);
+            if (!m || m.id === peer.id) continue;
+            const at = targetOf(b);
+            const by = memberOf(m) as WireAuthor;
+            const is = agents.doing(a, st.id, parts);
+            if (parts.has("messages")) {
+              const messages = await underWay(a, st, b.chat);
+              if (messages.length > 0) is.messages = messages;
+            }
+            const key = chatKey(at, m.id);
+            kept.add(key);
+            const said = JSON.stringify(is);
+            if (doing.get(key)?.said === said) continue;
+            doing.set(key, { stream: st.id, at, by, said });
+            await tell({ type: "activity", ...at, by, ...is });
+          }
+      }
+      // Those not here any more (closed, not followed, not shown) do nothing.
+      for (const [key, d] of [...doing]) {
+        // One that was not looked at stands as it was said.
+        if (kept.has(key) || (ids && !ids.has(d.stream))) continue;
+        doing.delete(key);
+        if (d.said !== "{}")
+          await tell({ type: "activity", ...d.at, by: d.by });
+      }
+    }
+
+    const tell = (e: WireEvent) => write(frame({ data: JSON.stringify(e) }));
+
+    /** The peer's messages that `a` was not given yet, or has in its turn. */
+    async function underWay(a: SourceActivity, st: StreamState, chat: string) {
+      const { seen, told } = await inbox.cursor(a.agent, st.id);
+      const out: NonNullable<WireDoing["messages"]> = [];
+      const look = async (
+        before: number,
+        state: (seq: number) => WireMessageState | undefined,
+      ) => {
+        for (const e of await inbox.history(st.id, {
+          before,
+          limit: defaults.messages,
+        })) {
+          if (e.author.id !== peer.id || e.kind !== "message" || e.retracted)
+            continue;
+          const is = state(e.seq);
+          const id = is && (await wireId(peer, chat, st.id, e.seq));
+          if (is && id !== undefined) out.push({ id: id as string, state: is });
+        }
+      };
+      const read = a.turn?.read?.find((r) => r.stream === st.id);
+      if (read)
+        await look(Math.min(read.to, seen) + 1, (seq) =>
+          agents.given(a, st.id, seq),
+        );
+      await look(st.seq + 1, (seq) =>
+        seq <= seen ? undefined : seq <= told ? "told" : "unread",
+      );
+      return out;
+    }
+
     /** The peer's id of the last message at or before `seen`. */
     async function lastKnown(stream: string, chat: string, seen: number) {
       const from = Math.max(0, seen - defaults.readScan);
@@ -531,27 +734,36 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
     }
 
     const off = inbox.on((e) => {
-      if (e.kind === "appended") nudge();
-      else if (e.kind === "seen") {
+      if (e.kind === "appended") {
+        touched?.add(e.entry.stream);
+        nudge();
+      } else if (e.kind === "seen") {
         moved?.add(e.stream);
+        touched?.add(e.stream);
         nudge();
       }
     });
     const beat = setInterval(() => put(": \n\n"), heartbeatMs);
     const tick = setInterval(() => {
       moved = null;
+      touched = null;
       nudge();
     }, everyMs);
 
     async function run() {
       while (!ended) {
         const all = moved === null;
+        const news = again;
         again = false;
+        stirred = false;
         // A token taken back ends what it opened.
         if (all && (await options.peer(token))?.id !== peer.id) break;
-        await catchUp();
-        await receipts();
-        if (again || ended) continue;
+        if (news) {
+          await catchUp();
+          await receipts();
+        }
+        await activities();
+        if (again || stirred || ended) continue;
         await new Promise<void>((ok) => {
           wake = ok;
         });
@@ -589,7 +801,8 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
     const peer = token === undefined ? null : await options.peer(token);
     if (token === undefined || !peer)
       throw new Refusal(401, "unauthorized", "a known bearer is needed");
-    const [, one, last] = /^\/messages\/([^/]+)(\/read)?$/.exec(path) ?? [];
+    const [, one, last] =
+      /^\/messages\/([^/]+)(\/read|\/answer)?$/.exec(path) ?? [];
     if (one !== undefined) {
       let id: string;
       try {
@@ -598,13 +811,16 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
         throw new WireError("the id is not well encoded");
       }
       if (last) {
-        if (request.method === "POST") return read(peer, id, request);
+        if (request.method === "POST")
+          return last === "/read"
+            ? read(peer, id, request)
+            : choose(peer, id, request);
       } else if (request.method === "PATCH") return edit(peer, id, request);
       else if (request.method === "DELETE") return retract(peer, id, url);
     }
     switch (`${request.method} ${path}`) {
       case "GET /bridge":
-        return json(about);
+        return json(await about(peer));
       case "POST /messages":
         return send(peer, request);
       case "POST /chats":
@@ -651,6 +867,8 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
           for (const b of chatsOf(st, c.peer))
             c.say({ type: "status", ...targetOf(b), state });
     },
+
+    follow: agents.follow,
 
     bridge,
 

@@ -731,7 +731,10 @@ describe("chat mode", () => {
   });
 
   test("a text during a turn is steered in as it is and marked read; without steer it waits", async () => {
-    const { inbox, driver, run, sends, say, ends } = setup({ chat: true });
+    const { inbox, driver, run, sends, say, ends, events } = setup({
+      chat: true,
+    });
+    const notices = () => events.filter((e) => e.kind === "notice");
     await inbox.saveStream(S1);
     await run.start();
     await say("一");
@@ -745,6 +748,12 @@ describe("chat mode", () => {
     await say("三");
     await sleep(40);
     expect((await inbox.cursor("a", "s1")).seen).toBe(2);
+    // What was steered in is named; what was not has nothing to name.
+    expect(notices()).toMatchObject([
+      { steered: true, read: [{ stream: "s1", from: 2, to: 2 }] },
+      { steered: false },
+    ]);
+    expect(notices()[1]).not.toHaveProperty("read");
     // The held check still guards a reply written before "三" was seen.
     const [, , post] = inboxTools(inbox);
     const held = await invoke(

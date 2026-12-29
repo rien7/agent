@@ -236,17 +236,61 @@ export async function asksIn(
   return out;
 }
 
+/** The reply that chooses an option: its label, or its id where another option reads the same. Undefined: no such option. */
+function choiceText(ask: AskData, id: string): string | undefined {
+  const option = ask.options.find((o) => o.id === id);
+  return (
+    option && [option.label, id].find((t) => readChoice(ask, t)?.choice === id)
+  );
+}
+
+/**
+ * The asks of a record, for peers of the bridge protocol
+ * (`serveBridge({ asks: servedAsks(inbox) })`): what they are told of one,
+ * and what an answer by option comes to. Who may answer is `mayAnswer`.
+ */
+export function servedAsks(inbox: Inbox) {
+  return {
+    of(entry: Entry, peer: Member, members: readonly Member[]) {
+      const ask = askOf(entry.body);
+      if (!ask) return undefined;
+      const { kind, title, recommended, text, who, done } = ask;
+      return {
+        kind,
+        title,
+        options: ask.options.map(({ id, label, lasting }) => ({
+          id,
+          label,
+          ...(lasting ? { lasting: true as const } : {}),
+        })),
+        ...(recommended === undefined ? {} : { recommended }),
+        ...(text ? { text: true as const } : {}),
+        ...(who ? { who: [...who] } : {}),
+        mayAnswer: mayAnswer(ask, peer, members),
+        ...(done ? { done } : {}),
+      };
+    },
+    reply(entry: Entry, option: string) {
+      const ask = askOf(entry.body);
+      return ask && choiceText(ask, option);
+    },
+    async open(entry: Entry) {
+      const at = await askAt(inbox, entry.stream, entry.seq);
+      return at?.decision.state === "open" && at.ask.done === undefined;
+    },
+  };
+}
+
 /** Answer an ask as `by` (a button press, a host's UI): a reply with the option's label. */
 export function answerAsk(
   inbox: Inbox,
   stream: string,
   input: { ask: AskData; seq: number; by: string; choice: string },
 ) {
-  const label =
-    input.ask.options.find((o) => o.id === input.choice)?.label ?? input.choice;
+  const text = choiceText(input.ask, input.choice) ?? input.choice;
   return inbox.append(
     stream,
-    { author: input.by, body: { text: label }, replyTo: input.seq },
+    { author: input.by, body: { text }, replyTo: input.seq },
     { basis: null },
   );
 }
