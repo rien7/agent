@@ -2,10 +2,17 @@
  * SQLite store over an injected connection, so the same code runs on
  * `bun:sqlite` and `node:sqlite` (`DatabaseSync`): pass either. Every
  * capability; `commit` is one transaction. Several agents can share one
- * database file by using different `space` names.
+ * database file by using different `space` names. Every call waits for the
+ * connection's queue (`sqlQueue`), so it can share a connection with other
+ * stores.
  */
 
-import type { SqlDatabase } from "@rien7/agent-index";
+import {
+  type SqlDatabase,
+  sqlQueue,
+  sqlSetup,
+  sqlTransaction,
+} from "@rien7/agent-index";
 import type { Attribution, LineMeta } from "../core/lineage.ts";
 import { writtenAt } from "../core/time.ts";
 import { memoryDefaults } from "../defaults.ts";
@@ -70,9 +77,13 @@ export function createSqliteStore({
   space,
   clock = () => new Date(),
 }: SqliteStoreOptions): MemoryStore {
-  // Other processes may hold the write lock for a moment: wait, do not fail.
-  db.exec(`PRAGMA busy_timeout = ${memoryDefaults.sqliteStore.busyTimeoutMs}`);
-  db.exec(SCHEMA);
+  sqlSetup(db, () => {
+    // Other processes may hold the write lock for a moment: wait, do not fail.
+    db.exec(
+      `PRAGMA busy_timeout = ${memoryDefaults.sqliteStore.busyTimeoutMs}`,
+    );
+    db.exec(SCHEMA);
+  });
   const q = {
     list: db.prepare(
       "SELECT key, version, updated_at, deleted, content FROM memory_doc WHERE space = ? ORDER BY key",
@@ -169,17 +180,8 @@ export function createSqliteStore({
     };
   };
 
-  const tx = <T>(fn: () => T): T => {
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      const out = fn();
-      db.exec("COMMIT");
-      return out;
-    } catch (err) {
-      db.exec("ROLLBACK");
-      throw err;
-    }
-  };
+  const tx = <T>(fn: () => T): Promise<T> => sqlTransaction(db, fn);
+  const queued = <T>(fn: () => T): Promise<T> => sqlQueue(db, fn);
 
   const saveMeta = (all: readonly LineMeta[]) => {
     q.metaClear.run(space);
@@ -189,10 +191,10 @@ export function createSqliteStore({
   return {
     id: `sqlite:${space}`,
     async list() {
-      return (q.list.all(space) as DocRow[]).map(info);
+      return ((await queued(() => q.list.all(space))) as DocRow[]).map(info);
     },
     async read(key) {
-      const r = row(key);
+      const r = await queued(() => row(key));
       return r
         ? { ...info(r), content: r.deleted === 1 ? "" : r.content }
         : null;
@@ -224,7 +226,7 @@ export function createSqliteStore({
       });
     },
     async history(key, { limit }) {
-      const rows = q.history.all(space, key, limit) as {
+      const rows = (await queued(() => q.history.all(space, key, limit))) as {
         key: string;
         version: number;
         at: string;
@@ -251,7 +253,7 @@ export function createSqliteStore({
     async search(text, { limit }) {
       const needle = text.toLowerCase();
       const hits: SearchHit[] = [];
-      for (const r of q.list.all(space) as DocRow[]) {
+      for (const r of (await queued(() => q.list.all(space))) as DocRow[]) {
         if (r.deleted === 1) continue;
         r.content.split("\n").forEach((line, i) => {
           if (line.toLowerCase().includes(needle))
@@ -262,23 +264,23 @@ export function createSqliteStore({
     },
     meta: {
       async load() {
-        return (q.metaAll.all(space) as { meta: string }[]).map(
-          (r) => JSON.parse(r.meta) as LineMeta,
-        );
+        return (
+          (await queued(() => q.metaAll.all(space))) as { meta: string }[]
+        ).map((r) => JSON.parse(r.meta) as LineMeta);
       },
       async save(all) {
-        tx(() => saveMeta(all));
+        await tx(() => saveMeta(all));
       },
     },
     state: {
       async get(name) {
-        const r = (q.stateGet.get(space, name) ?? null) as {
+        const r = (await queued(() => q.stateGet.get(space, name) ?? null)) as {
           value: string;
         } | null;
         return r ? JSON.parse(r.value) : undefined;
       },
       async set(name, value) {
-        q.stateSet.run(space, name, JSON.stringify(value));
+        await queued(() => q.stateSet.run(space, name, JSON.stringify(value)));
       },
     },
   };
