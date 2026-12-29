@@ -25,6 +25,10 @@
  * - A message to a finished task reopens it (`data.task: "reopened"`): it
  *   queues again, and its worker comes back on the same conversation, so it
  *   picks up where it left off.
+ * - A round of a task (from its brief, or from what reopened it) ends once:
+ *   every entry that ends it (`done`, `failed`, a stop) has the round's key
+ *   (`taskEndKey`), so of two at the same moment the inbox takes the first,
+ *   and the other finds it there.
  * - After a restart, `start` picks up every unfinished task from the record.
  */
 
@@ -35,8 +39,10 @@ import type {
 } from "@rien7/agent-context/core";
 import {
   type Attachment,
+  type Entry,
   entryText,
   type Inbox,
+  InboxError,
   type InboxItem,
   type InboxScope,
   inboxText,
@@ -108,6 +114,8 @@ export interface CrewText {
   reminder(names: CrewToolNames): string;
   /** A worker resumes after a restart. */
   resume: string;
+  /** A task was reopened before its last worker was gone: that one had read the lead's message, and its turn was dropped. What the lead said follows (`quoted`). */
+  reopened: string;
   /** A worker's stable context: its task and how to report. */
   worker(task: Task, names: CrewToolNames): string;
   /** What was said in `stream`, as written, after a brief or an instruction; `left`: older entries left out. */
@@ -150,6 +158,8 @@ export const defaultCrewText: CrewText = {
     `The turn ended without a report. Report with ${n.report}: done with the result, failed if it cannot be done, question if you need an answer, or progress and go on.`,
   resume:
     "This task was interrupted (a restart). Continue it: check what is already done before doing anything again.",
+  reopened:
+    "This task had ended and was reopened. The turn that was to answer the message below was dropped before it was finished. Take the message up: check what is already done before doing anything again.",
   worker: (t, n) =>
     `You work on one task, ${t.ref}: ${t.title}. The task's messages are your instructions; they come from the agent that gave it. You reach nobody else, and nobody else reaches you. Report with ${n.report}: progress as you go, question when you need an answer (then end your turn), done with the complete result, failed when it cannot be done.`,
   quoted: (stream, entries, left) =>
@@ -241,9 +251,14 @@ export interface Crew {
   /**
    * Stop a task; `by`: who stopped it (a person from a UI). By anyone but the
    * lead, the crew writes it, and the lead is told as it is of a failure.
-   * Without `by` it names nobody: the host did it.
+   * Without `by` it names nobody: the host did it. False: the task was over
+   * already, or ended before this was written; nothing was written then.
    */
-  stop(task: string, reason?: string, options?: { by?: string }): Promise<void>;
+  stop(
+    task: string,
+    reason?: string,
+    options?: { by?: string },
+  ): Promise<boolean>;
   /** What happened in a task, oldest first: for a UI (metadata and text, no tool calls). */
   timeline(
     task: string,
@@ -273,7 +288,8 @@ export interface Crew {
  * task was started with; `instruction`: the lead's later messages;
  * `progress` … `failed`: the worker's reports (and the crew's failures);
  * `waiting` / `resumed`: on an answer asked for it elsewhere; `stopped`;
- * `restarted`: picked up after a restart.
+ * `restarted`: picked up after a restart, or by the next worker when the
+ * last one was released with the reopening message read.
  */
 export interface TimelineItem {
   seq: number;
@@ -299,6 +315,9 @@ export interface TimelineItem {
 
 const REPORTS: readonly Report[] = ["progress", "question", "done", "failed"];
 const FINISHED = new Set<TaskStatus>(["done", "failed", "cancelled"]);
+/** What `data.task` says in an entry that ends a round, and how its key begins. */
+const ENDS: ReadonlySet<string | undefined> = FINISHED;
+const END = "end:";
 
 /** A quote naming entries that are not there (or not the lead's to quote). */
 class QuoteError extends Error {}
@@ -344,11 +363,48 @@ const conversationOf = (task: string) => `task:${task}`;
  */
 export const taskWaiting = (id: string) => ({ task_waiting: { id } });
 export const taskResumed = (id: string) => ({ task_resumed: { id } });
-/** Data for an entry that stops the task (a person refused and stopped it from an ask elsewhere); `by` names who. */
+/**
+ * Data for an entry that stops the task (a person refused and stopped it from
+ * an ask elsewhere); `by` names who. Write it with `taskEndKey` as its key.
+ */
 export const taskStopped = (by?: string) => ({
   task: "cancelled",
   ...(by ? { by } : {}),
 });
+
+/** The seq a task's round began at (its brief, or what reopened it), as of `upTo`. */
+async function roundOf(
+  inbox: Inbox,
+  task: string,
+  upTo: number,
+): Promise<number> {
+  let began: number | undefined;
+  for (let before = upTo + 1; before > 1; ) {
+    const page = await inbox.history(task, { before, limit: 200 });
+    for (const e of [...page].reverse()) {
+      const r = reportOf(e);
+      // Reopened twice at once, it is one round: from the first.
+      if (r === "reopened") began = e.seq;
+      // By its key as well: a wiped entry no longer says what it was.
+      else if (began !== undefined && (ENDS.has(r) || e.key?.startsWith(END)))
+        return began;
+    }
+    before = page[0]?.seq ?? 1;
+  }
+  return began ?? 1;
+}
+
+/**
+ * The key of the entry that ends the task's present round (the last one, when
+ * it is over). Whoever ends a task by writing in its stream (`taskStopped`)
+ * gives the entry this key, read when it decides to: one that comes after
+ * another end of the round is then a `conflict`, and one meant for an earlier
+ * round does not end a later one.
+ */
+export async function taskEndKey(inbox: Inbox, task: string): Promise<string> {
+  const st = await inbox.stream(task);
+  return `${END}${await roundOf(inbox, task, st?.seq ?? 0)}`;
+}
 
 const waitOf = (e: { data?: Record<string, unknown> }) =>
   (e.data?.task_waiting as { id?: string } | undefined)?.id;
@@ -480,8 +536,13 @@ export function createCrew(options: CrewOptions): Crew {
   const listeners = new Set<(e: CrewEvent) => void>();
   const live = new Map<string, WorkerHandle>();
   const queue: string[] = [];
+  /** Workers on their way out, and in: one at a time on a task. */
   const retiring = new Set<string>();
-  const halting = new Map<string, Promise<void>>();
+  const launching = new Set<string>();
+  const halting = new Map<
+    string,
+    { worker: WorkerHandle | undefined; over: Promise<void> }
+  >();
   let closed = false;
 
   const emit = (e: CrewEvent) => {
@@ -494,6 +555,32 @@ export function createCrew(options: CrewOptions): Crew {
       error: e instanceof Error ? e.message : String(e),
     });
 
+  /** By a task stream's entries (oldest first), where the last thing said of it leaves it. */
+  function standing(entries: readonly ViewEntry[]) {
+    let status: TaskStatus | undefined;
+    let last: string | undefined;
+    let leadSpoke = false;
+    for (const e of [...entries].reverse()) {
+      const r = reportOf(e);
+      if (r === undefined) {
+        if (e.author.id === lead && e.kind === "message") leadSpoke = true;
+        continue;
+      }
+      const ends = ENDS.has(r);
+      // A report that was on its way when the round ended does not undo its end.
+      if (status === undefined || (ends && e.key?.startsWith(END))) {
+        status = ends
+          ? (r as TaskStatus)
+          : r === "question" && !leadSpoke
+            ? "question"
+            : "running";
+        last = e.author.id === lead ? undefined : e.text;
+      }
+      if (ends || r === "reopened") break;
+    }
+    return { status: status ?? "running", last };
+  }
+
   async function load(st: StreamState): Promise<Task | null> {
     if (st.kind !== TASK_KIND || !st.members.some((m) => m.id === lead))
       return null;
@@ -504,23 +591,7 @@ export function createCrew(options: CrewOptions): Crew {
       limit: 200,
     });
     const first = (await inbox.history(st.id, { limit: 1 }))[0];
-    let status: TaskStatus | undefined;
-    let last: string | undefined;
-    let leadSpoke = false;
-    for (let i = entries.length - 1; i >= 0 && !status; i--) {
-      const e = entries[i] as ViewEntry;
-      const r = reportOf(e);
-      if (r === undefined) {
-        if (e.author.id === lead && e.kind === "message") leadSpoke = true;
-        continue;
-      }
-      if (r === "cancelled") status = "cancelled";
-      else if (r === "question") status = leadSpoke ? "running" : "question";
-      else if (r === "done" || r === "failed") status = r;
-      else status = "running";
-      if (e.author.id !== lead) last = e.text;
-    }
-    status ??= "running";
+    let { status, last } = standing(entries);
     if (status === "running" && waitingOn(entries).size > 0) status = "waiting";
     if (status === "running" && !live.has(st.id) && queue.includes(st.id))
       status = "queued";
@@ -546,6 +617,41 @@ export function createCrew(options: CrewOptions): Crew {
     return st ? load(st) : null;
   }
 
+  /** A task, and how far its record went then: what is decided on it is about the round it was in there. */
+  async function look(id: string) {
+    const st = await inbox.stream(id);
+    const task = st && (await load(st));
+    return task ? { task, upTo: st.seq } : null;
+  }
+
+  /**
+   * End the round a task was in at `upTo`. `added`: this did it; `same`: this
+   * very end was written before; `over`: it had ended otherwise, by `entry`,
+   * and nothing was written.
+   */
+  async function end(
+    id: string,
+    upTo: number,
+    author: string,
+    text: string,
+    data: Record<string, unknown>,
+  ): Promise<{ how: "added" | "same" | "over"; entry: Entry }> {
+    const key = `${END}${await roundOf(inbox, id, upTo)}`;
+    try {
+      const r = await inbox.append(
+        id,
+        { author, kind: "event", body: { text, data }, key },
+        { basis: null },
+      );
+      if (r.status === "held") throw new Error("an event was held");
+      return { how: r.status === "added" ? "added" : "same", entry: r.entry };
+    } catch (e) {
+      if (e instanceof InboxError && e.code === "conflict" && e.entry)
+        return { how: "over", entry: e.entry };
+      throw e;
+    }
+  }
+
   async function changed(id: string) {
     const t = await get(id).catch(() => null);
     if (t) emit({ kind: "task", task: t });
@@ -561,8 +667,26 @@ export function createCrew(options: CrewOptions): Crew {
   }
 
   async function launch(id: string, resumed = false) {
-    const task = await get(id);
-    if (!task || FINISHED.has(task.status) || live.has(id)) return;
+    const at = await look(id);
+    if (!at || FINISHED.has(at.task.status)) return;
+    // Still there from before it was reopened: `retire` queues it again.
+    if (live.has(id) || retiring.has(id) || launching.has(id)) return;
+    launching.add(id);
+    try {
+      await begin(id, at, resumed);
+    } finally {
+      launching.delete(id);
+    }
+    // It failed to start, and was stopped and reopened meanwhile: a new round.
+    if (!live.has(id)) await requeue(id);
+  }
+
+  async function begin(
+    id: string,
+    at: { task: Task; upTo: number },
+    resumed: boolean,
+  ) {
+    const { task } = at;
     let pendingStatus: TaskStatus = task.status;
     const policy: TurnPolicy = (end) =>
       end.outcome === "completed" &&
@@ -595,6 +719,10 @@ export function createCrew(options: CrewOptions): Crew {
         return;
       }
       const rep = reportOf(body);
+      if (rep === "reopened")
+        pendingStatus = asks.size > 0 ? "waiting" : "running";
+      // Over until it is reopened, whatever was still on its way.
+      if (rep === "reopened" || FINISHED.has(pendingStatus)) return;
       if (asks.size > 0 && (rep === undefined || rep === "progress")) return;
       if (rep === undefined) {
         if (ev.entry.author.id === lead && ev.entry.kind === "message")
@@ -614,22 +742,27 @@ export function createCrew(options: CrewOptions): Crew {
         recovering = true;
       if (e.kind !== "turn_ended" || e.next) return;
       void (async () => {
-        const t = await get(id);
-        if (!t) return;
-        if (FINISHED.has(t.status)) return retire(id);
+        const now = await look(id);
+        // One being stopped is released by that; what it still says is not about the round now.
+        if (!now || live.get(id) !== handle) return;
+        if (halting.get(id)?.worker === handle) return;
+        const t = now.task;
+        if (FINISHED.has(t.status)) return retire(id, handle);
         if (
           t.status === "running" &&
           (e.end.turn.reason === "follow_up" || e.end.outcome !== "completed")
         ) {
-          await fileReport(
+          await failRound(
             id,
-            "failed",
+            now.upTo,
             e.end.outcome === "completed"
               ? "the worker stopped without a report"
               : `the worker's turn ${e.end.outcome}${e.end.reason ? `: ${e.end.reason}` : ""}`,
             { reason: e.end.outcome === "completed" ? "no_report" : "turn" },
           );
-          await retire(id);
+          // Ended by someone else meanwhile, and perhaps reopened: then it goes on.
+          const after = await get(id);
+          if (!after || FINISHED.has(after.status)) await retire(id, handle);
         }
       })().catch((err) => report(id, err));
     };
@@ -641,25 +774,28 @@ export function createCrew(options: CrewOptions): Crew {
       observe,
     });
     pending.catch(() => undefined);
-    live.set(id, {
+    const handle: WorkerHandle = {
       stop: async () => (await pending).stop(),
       close: async (o) => {
         off();
         await (await pending).close(o);
       },
-    });
+    };
+    live.set(id, handle);
     try {
       await pending;
     } catch (e) {
       off();
       live.delete(id);
-      await fileReport(id, "failed", `could not start: ${e}`, {
+      await failRound(id, at.upTo, `could not start: ${e}`, {
         reason: "spawn",
       });
       await changed(id);
       return;
     }
     started = true;
+    // Stopped between the look and here, when nobody could stop its worker yet.
+    if ((await get(id))?.status === "cancelled") return halt(id);
     if (resumed && !recovering) {
       const c = await inbox.cursor(task.worker, id);
       const st = await inbox.stream(id);
@@ -673,59 +809,108 @@ export function createCrew(options: CrewOptions): Crew {
     await changed(id);
   }
 
-  /** Stop a task's live worker, after the record says it is stopped: once, for all who ask meanwhile. */
+  /** Stop a task's live worker, after the record says it is stopped: once per worker, for all who ask meanwhile. */
   function halt(id: string): Promise<void> {
-    const now =
-      halting.get(id) ?? release(id).finally(() => halting.delete(id));
-    halting.set(id, now);
-    return now;
+    const worker = live.get(id);
+    const now = halting.get(id);
+    // Another one's may still be under way: it waits for the reopened task's to start.
+    if (now && now.worker === worker) return now.over;
+    const mine = {
+      worker,
+      over: release(id, worker).finally(() => {
+        if (halting.get(id) === mine) halting.delete(id);
+      }),
+    };
+    halting.set(id, mine);
+    return mine.over;
   }
-  async function release(id: string) {
+  async function release(id: string, w: WorkerHandle | undefined) {
     const qi = queue.indexOf(id);
     if (qi >= 0) queue.splice(qi, 1);
-    const w = live.get(id);
     if (w) {
       await w.stop().catch((e) => report(id, e));
-      await retire(id);
+      await retire(id, w);
     } else await changed(id);
   }
 
-  async function retire(id: string) {
-    if (retiring.has(id)) return;
-    const w = live.get(id);
-    if (!w) return;
+  /** Release this worker of a task, unless it is no longer the one there. */
+  async function retire(id: string, w: WorkerHandle) {
+    if (retiring.has(id) || live.get(id) !== w) return;
     retiring.add(id);
     try {
       live.delete(id);
       await w.close({ forget: true }).catch((e) => report(id, e));
+      await handOn(id).catch((e) => report(id, e));
     } finally {
       retiring.delete(id);
     }
+    await requeue(id).catch((e) => report(id, e));
     await changed(id);
     await fill();
   }
 
-  async function fileReport(
-    id: string,
-    status: Report,
-    text: string,
-    extra: Record<string, unknown> = {},
-  ) {
+  /** Queue a task that was reopened while nobody could be started on it. */
+  async function requeue(id: string) {
+    const t = await get(id);
+    if (!t || FINISHED.has(t.status) || closed) return;
+    if (!live.has(id) && !queue.includes(id)) queue.push(id);
+  }
+
+  /**
+   * What the lead said since it reopened a task, as far as the worker released
+   * just now had taken it: that went with its turn, so the next one is given
+   * it again.
+   */
+  async function handOn(id: string) {
+    const at = await look(id);
+    if (!at || FINISHED.has(at.task.status)) return;
+    const { seen } = await inbox.cursor(at.task.worker, id);
+    const began = await roundOf(inbox, id, at.upTo);
+    const taken = (
+      await inbox.history(id, { after: began - 1, limit: 200 })
+    ).filter(
+      (e) => e.seq <= seen && e.author.id === lead && e.kind === "message",
+    );
+    if (taken.length === 0) return;
+    const attachments = taken.flatMap((e) => e.attachments ?? []);
     await inbox.append(
       id,
       {
         author: CREW.id,
-        kind: "event",
-        body: { text, data: { task: status, ...extra } },
+        body: {
+          text: `${text.reopened}\n\n${text.quoted(id, taken, 0)}`,
+          ...(attachments.length ? { attachments } : {}),
+        },
       },
       { basis: null },
     );
   }
 
+  /** The crew fails a round, unless it ended otherwise. */
+  const failRound = (
+    id: string,
+    upTo: number,
+    text: string,
+    extra: Record<string, unknown>,
+  ) => end(id, upTo, CREW.id, text, { task: "failed", ...extra });
+
   const leadOnly = (scope: InboxScope) =>
     scope.reader === lead
       ? null
       : fail("denied", "only the lead agent manages tasks");
+
+  /** For a worker whose report came after its round ended: how it did, and that nothing was sent. */
+  const overFor = (
+    task: string,
+    how: string | undefined,
+    said: string | undefined,
+  ) =>
+    fail(
+      "conflict",
+      how === "cancelled"
+        ? `${task} was stopped; this report was not sent${said ? ` (${oneLine(said)})` : ""}`
+        : `${task} is ${how}; this report was not sent`,
+    );
 
   const taskId = (target: string) =>
     target.startsWith("inbox:stream/")
@@ -845,27 +1030,24 @@ export function createCrew(options: CrewOptions): Crew {
 
     async stop(task, reason, o = {}) {
       const id = taskId(task);
-      const qi = queue.indexOf(id);
-      if (qi >= 0) queue.splice(qi, 1);
+      const at = await look(id);
+      if (!at) throw new InboxError("not_found", `no task ${id}`);
       const own = o.by === lead;
       const by = own ? undefined : o.by;
-      // Held posts do not cover this: an event is not checked against a
-      // `basis`, nor counted as newer. A report that lands after the caller
-      // looked is followed by this one.
-      await inbox.append(
-        id,
-        {
+      const did =
+        !FINISHED.has(at.task.status) &&
+        (await end(
+          id,
+          at.upTo,
           // What is the lead's own is not news to it.
-          author: own ? lead : CREW.id,
-          kind: "event",
-          body: {
-            text: `stopped${by ? ` by ${by}` : ""}${reason ? `: ${reason}` : ""}`,
-            data: { task: "cancelled", ...(by ? { by } : {}) },
-          },
-        },
-        { basis: null },
-      );
-      await halt(id);
+          own ? lead : CREW.id,
+          `stopped${by ? ` by ${by}` : ""}${reason ? `: ${reason}` : ""}`,
+          taskStopped(by),
+        ).then((r) => r.how === "added"));
+      if (did) await halt(id);
+      // Someone else's stop: over once its worker is.
+      else await halting.get(id)?.over;
+      return did;
     },
 
     async timeline(task, o = {}) {
@@ -903,7 +1085,10 @@ export function createCrew(options: CrewOptions): Crew {
         else if (resumeOf(e)) item("resumed");
         else if (e.author.id === lead && e.kind === "message")
           item(e.seq === 1 ? "brief" : "instruction");
-        else if (e.author.id === CREW.id && e.text === text.resume)
+        else if (
+          e.author.id === CREW.id &&
+          (e.text === text.resume || e.text.startsWith(text.reopened))
+        )
           item("restarted");
       }
       return out;
@@ -1102,9 +1287,13 @@ export function createCrew(options: CrewOptions): Crew {
             if (denied) return denied;
             const t = await crew.get(input.task);
             if (!t) return fail("not_found", `no task ${input.task}`);
-            if (!FINISHED.has(t.status))
-              await crew.stop(t.id, input.reason, { by: lead });
-            return ok({ task: t.ref }, "Stopped.");
+            if (await crew.stop(t.id, input.reason, { by: lead }))
+              return ok({ task: t.ref }, "Stopped.");
+            const now = await crew.get(t.id);
+            return ok(
+              { task: t.ref },
+              `Nothing to stop: it had ended already. ${t.ref} is ${now?.status ?? t.status}.`,
+            );
           },
         }),
         defineTool({
@@ -1143,11 +1332,11 @@ export function createCrew(options: CrewOptions): Crew {
           effect: "write",
           run: async (input, ctx) => {
             const stream = ctx.scope.stream;
-            const t = stream ? await crew.get(stream) : null;
-            if (!t || t.worker !== ctx.scope.reader)
+            const at = stream ? await look(taskId(stream)) : null;
+            if (!at || at.task.worker !== ctx.scope.reader)
               return fail("denied", "not working on a task");
-            if (FINISHED.has(t.status))
-              return fail("conflict", `${t.ref} is ${t.status}`);
+            const t = at.task;
+            if (FINISHED.has(t.status)) return overFor(t.ref, t.status, t.last);
             if (input.status !== "progress") {
               const c = await inbox.cursor(t.worker, t.id);
               const newer = (
@@ -1164,6 +1353,19 @@ export function createCrew(options: CrewOptions): Crew {
                   },
                 );
               }
+            }
+            if (ENDS.has(input.status)) {
+              const r = await end(t.id, at.upTo, t.worker, input.text, {
+                task: input.status,
+              });
+              if (r.how === "over")
+                return overFor(
+                  t.ref,
+                  reportOf(r.entry.body),
+                  r.entry.body.text,
+                );
+              void changed(t.id);
+              return ok({ seq: r.entry.seq }, "Reported.");
             }
             const r = await inbox.append(
               t.id,

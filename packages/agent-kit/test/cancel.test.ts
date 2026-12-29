@@ -447,6 +447,54 @@ describe("cancel: a crew's task", () => {
     await r.agent.close();
   });
 
+  for (const first of ["cancelled", "done"] as const)
+    test(`done and a cancel at once, ${first} written first: one end, and the other is told`, async () => {
+      const go = new Map<string, () => void>();
+      const plugin = team();
+      const r = await rig({ plugins: [plugin] }, (inbox) => ({
+        ...inbox,
+        append: async (...a) => {
+          const kind = a[1].body.data?.task;
+          if (kind === "done" || kind === "cancelled")
+            await new Promise<void>((x) => go.set(kind, x));
+          return inbox.append(...a);
+        },
+      }));
+      const t = await plugin.crew().create({ title: "one", brief: "x" });
+      await until(
+        () => r.agent.activity().workers[0]?.turn?.state === "active",
+        "the worker's turn",
+      );
+      const cancel = r.agent.cancel({ plugin: "crew", id: t.id }, { by: "p" });
+      const report = r.runtime.conversations
+        .get(`task:${t.id}`)
+        ?.call("task_report", { status: "done", text: "found" });
+      // Both have found it running.
+      await until(() => go.size === 2, "both decided");
+      go.get(first)?.();
+      await (first === "done" ? report : cancel);
+      go.get(first === "done" ? "cancelled" : "done")?.();
+      expect(await cancel).toBe(
+        first === "done" ? "already_over" : "cancelled",
+      );
+      const told = await report;
+      expect(told?.result.ok).toBe(first === "done");
+      if (first === "cancelled") expect(told?.text).toContain("was stopped");
+      expect((await plugin.crew().timeline(t.id)).map((x) => x.kind)).toEqual([
+        "brief",
+        first === "done" ? "done" : "stopped",
+      ]);
+
+      // The lead is woken for the one end, once.
+      await until(() => r.agent.run.current()?.state === "active", "woken");
+      const st = await r.inbox.stream(t.id);
+      await r.inbox.seen("a", t.id, st?.seq ?? 0);
+      await r.end();
+      await new Promise((x) => setTimeout(x, 60));
+      expect(r.c.sent()).toHaveLength(1);
+      await r.agent.close();
+    });
+
   test("a resend its worker had to come goes with it, also when it is reopened", async () => {
     const plugin = team({
       run: {

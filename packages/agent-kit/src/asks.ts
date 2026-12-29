@@ -63,6 +63,8 @@ export interface AskData {
     resumed?: Record<string, unknown>;
     /** Data for the entry that stops the requester's work there, on a "deny and stop" (`by` is set to who answered). */
     stopped?: Record<string, unknown>;
+    /** That entry's key. Taken by another: the work it was asked for is over already, and the refusal is only that. */
+    stopKey?: string;
   };
 }
 

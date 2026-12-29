@@ -119,22 +119,36 @@ Entries not addressed to the agent (outside events, a group's other talk) can be
   - Done, failed and stopped tasks release their worker, for good (`close({ forget: true })`): the turn it was in and what it still had to come (a resend, a follow-up, one a restart brought back) leave its run's record, so none of it is sent when the task is reopened. A worker of a host's own passes the option on to its run's `close`. Closing the crew does not forget: its workers go on at the next start.
   - A worker whose turn ends without a report is reminded once; if it still has not reported, or its turn failed for good, the crew fails the task (an event by `crew`).
   - Not while it waits on a person: an entry with `taskWaiting(id)` as its data in the task stream makes the task `waiting` (no reminder, no failure, `[waiting, …]` in the lead's list) until one with `taskResumed(id)` arrives there. Whoever asks for the worker writes them (the kit's approvals do); the crew only reads them.
-  - Stopped from elsewhere: an entry with `taskStopped(by?)` as its data (`task: "cancelled"`) stops the task, whoever writes it except the lead. Its worker is stopped and the timeline shows `stopped` by `by`. A person's "deny and stop" on a worker's approval writes one, and so can a UI. It wakes the lead, as every stop that is not its own does.
+  - Stopped from elsewhere: an entry with `taskStopped(by?)` as its data (`task: "cancelled"`) stops the task, whoever writes it except the lead. Its worker is stopped and the timeline shows `stopped` by `by`. Its key is `taskEndKey` ("A round of a task ends once", below). A person's "deny and stop" on a worker's approval writes one, and so can a UI. It wakes the lead, as every stop that is not its own does.
   - `start()` picks up unfinished tasks after a restart. A worker with nothing to wake it is told the task was interrupted.
 
-**Reopening.** A message to a finished task (done, failed or stopped) reopens it. `task_send` to it, or `crew.send`, writes the message with `data.task: "reopened"`. The task queues again, and its worker comes back on the same conversation, so it picks up where it left off and reports as before.
+**Reopening.** A message to a finished task (done, failed or stopped) reopens it. `task_send` to it, or `crew.send`, writes the message with `data.task: "reopened"`. The task queues again, and its worker comes back on the same conversation, so it picks up where it left off and reports as before. A worker that is still being released is waited for, so there is never more than one on a task. When that one had read the message already, the crew gives it to the next again, after the text `reopened` (the timeline shows `restarted`), as its turn is forgotten.
 
-**Watching a task.** The task stream is its record, so a UI reads it without being a member (`history` asks for no reader; who may see a task is the host's rule, such as whoever sees its `origin`). `crew.timeline(task, { before?, limit? })` reads it as items `{ seq, at, kind, text, by, quoted? }` (`quoted`: the entries a brief or instruction quotes): `brief`, `instruction` (the lead's later messages), `progress`, `question`, `done`, `failed`, `waiting` / `resumed`, `stopped`, `restarted`, `reopened`. Metadata and text only, no tool calls. A person stops a task with `crew.stop(task, reason, { by })`, which the timeline shows, and which wakes the lead: it may have told someone the work is under way. The crew writes that entry. Without `by` it has no `data.by`, and the timeline shows `crew`: the host did it, and no member is named. The lead's own `task_stop` is written by the lead and wakes nobody. There is no way for people to talk to a worker: what they want goes to the lead, in the origin, and the lead says it with `task_send`.
+**Watching a task.** The task stream is its record, so a UI reads it without being a member (`history` asks for no reader; who may see a task is the host's rule, such as whoever sees its `origin`). `crew.timeline(task, { before?, limit? })` reads it as items `{ seq, at, kind, text, by, quoted? }` (`quoted`: the entries a brief or instruction quotes): `brief`, `instruction` (the lead's later messages), `progress`, `question`, `done`, `failed`, `waiting` / `resumed`, `stopped`, `restarted`, `reopened`. Metadata and text only, no tool calls. A person stops a task with `crew.stop(task, reason, { by })`, which the timeline shows, and which wakes the lead: it may have told someone the work is under way. It resolves to whether this stopped it: `false` when the task was over already. The crew writes that entry. Without `by` it has no `data.by`, and the timeline shows `crew`: the host did it, and no member is named. The lead's own `task_stop` is written by the lead and wakes nobody. There is no way for people to talk to a worker: what they want goes to the lead, in the origin, and the lead says it with `task_send`.
 
 Options:
 - `profiles` (name → description): the lead picks one at `task_start({ profile })`, and it is kept in the brief's data;
 - `choose`: the profile when the lead names none;
 - `prefix`: the tool names;
-- `text`: the reminder, resume, worker and quoted texts;
+- `text`: the reminder, resume (after a restart), reopened (handed on to the next worker), worker and quoted texts;
 - `quote`: `{ max?, maxChars? }`, how much of what people said goes with a brief or an instruction;
 - `taskClassify(base, on)`: which reports wake the lead (default `question`, `done`, `failed`, and `cancelled`: someone else stopped it).
 
-**A report and a stop at the same moment** can both be written: a worker's `done` that lands after `task_stop` or a cancel looked at the task, and before its `cancelled` is written, is followed by it, and the task counts as cancelled. The report stays in the record and the lead reads both. The inbox's held posts cannot prevent it: `basis` holds a message for newer messages, and both of these are events, which are neither held nor counted.
+**A round of a task ends once.** A round goes from the brief, or from the message that reopened the task, to its end: the worker's `done` or `failed`, the crew's own `failed`, or a stop by anyone. Every entry that ends it has the same key, `end:<seq the round began at>` (`taskEndKey(inbox, task)`), and an inbox takes a key once. So of a report and a stop at the same moment, the first written is the end. The other finds it there and writes nothing:
+
+| Came second | What it gets |
+| --- | --- |
+| `crew.stop` | `false` (`agent.cancel`: `already_over`). Nobody is stopped, and the lead is not woken again |
+| `task_stop` | ok, and the text says that the task had ended, and how |
+| `task_report` with `done` or `failed` | `conflict`: the worker reads that the task was stopped and that its report was not sent |
+| the crew's own `failed` | nothing: the worker is released as after any end |
+| "Deny and stop" on a worker's approval | the refusal is told in the task's stream, as a plain "Deny" is |
+
+- **The round is the one that was looked at.** The key comes from the record as it was when the end was decided on ("Deny and stop": when the approval was asked). A stop meant for a round that has ended does not end the next one, and a reopened task has a key of its own. Reopened twice at once, it is one round, from the first.
+- **What does not end a round has no such key:** progress, questions, waiting and resumed notes. One that was on its way when the round ended is in the record after the end, and the task stays over.
+- **A host that writes `taskStopped()` itself** gives the entry `key: await taskEndKey(inbox, task)`, read when it decides to stop, and takes an `InboxError` `conflict` as "over already". Without the key the entry still stops the task, and can come after another end.
+- **Records from before** have ends without a key and read as they did.
+- `basis` could not do this: it holds a message for newer messages, and ends are events, which are neither held nor counted.
 
 Wiring: give the lead's run `wake: { classify: taskClassify() }`, its tools `crew.leadTools()`, its context `crew.leadSource()`, and each worker, in `start`, `crew.workerTools()` with `crew.workerSource()`, `chat: task.id` and the request's `policy` and `observe`.
 

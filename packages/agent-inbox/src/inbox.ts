@@ -154,10 +154,13 @@ export type InboxErrorCode =
 
 export class InboxError extends Error {
   readonly code: InboxErrorCode;
-  constructor(code: InboxErrorCode, message: string) {
+  /** `conflict`: the entry that has the key. */
+  readonly entry?: Entry;
+  constructor(code: InboxErrorCode, message: string, entry?: Entry) {
     super(message);
     this.name = "InboxError";
     this.code = code;
+    if (entry) this.entry = entry;
   }
 }
 
@@ -1394,6 +1397,7 @@ export function createInbox(options: InboxOptions): Inbox {
               throw new InboxError(
                 "conflict",
                 `key ${input.key} was used for other content`,
+                prior,
               );
             }
           }

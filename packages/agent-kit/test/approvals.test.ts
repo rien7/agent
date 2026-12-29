@@ -453,8 +453,10 @@ describe("inboxApprove: the runtime's own requests", () => {
 });
 
 describe("workers' approvals go to people", () => {
-  async function crewRig(mode?: "owner" | "deny") {
-    const inbox = createInbox({ store: createMemoryStore() });
+  async function crewRig(
+    mode?: "owner" | "deny",
+    inbox: Inbox = createInbox({ store: createMemoryStore() }),
+  ) {
     await inbox.saveStream(chat("lead"));
     const approvals = inboxApprove({ inbox });
     const runtime = scriptedAdapter();
@@ -573,6 +575,94 @@ describe("workers' approvals go to people", () => {
     expect(r.w?.sent()).toHaveLength(1);
     await r.lead.close();
     r.approvals.close();
+  });
+
+  const endsOf = async (inbox: Inbox, task: string) =>
+    (await inbox.history(task, { limit: 100 }))
+      .map((e) => e.data?.task as string)
+      .filter((k) => ["done", "failed", "cancelled"].includes(k));
+
+  for (const first of ["cancelled", "done"] as const)
+    test(`deny and stop, and done at once, ${first} written first: the task ends once`, async () => {
+      const go = new Map<string, () => void>();
+      const plain = createInbox({ store: createMemoryStore() });
+      const r = await crewRig(undefined, {
+        ...plain,
+        append: async (...a) => {
+          const kind = a[1].body.data?.task;
+          if (kind === "done" || kind === "cancelled")
+            await new Promise<void>((x) => go.set(kind, x));
+          return plain.append(...a);
+        },
+      });
+      await r.w?.call("save", { text: "x" });
+      const [a] = await openAsks(r.inbox, "chat");
+      const report = r.w?.call("task_report", { status: "done", text: "did" });
+      await answerAsk(r.inbox, "chat", {
+        ask: a?.ask as never,
+        seq: a?.seq as number,
+        by: "p",
+        choice: "stop",
+      });
+      await until(() => go.size === 2, "both decided");
+      const ended = async () => (await endsOf(r.inbox, r.t.id)).length > 0;
+      go.get(first)?.();
+      await until(ended, "the first");
+      go.get(first === "done" ? "cancelled" : "done")?.();
+      const told = await report;
+      expect(told?.result.ok).toBe(first === "done");
+      if (first === "cancelled") expect(told?.text).toContain("was stopped");
+      // The refusal is told as any other, where there was nothing to stop.
+      else
+        await until(
+          async () =>
+            (await r.inbox.history(r.t.id, { limit: 100 })).some((e) =>
+              e.text.includes("was refused"),
+            ),
+          "told of the refusal",
+        );
+      await sleep(30);
+      expect(await endsOf(r.inbox, r.t.id)).toEqual([first]);
+      expect((await r.team.crew().get(r.t.id))?.status).toBe(first);
+      await r.lead.close();
+      r.approvals.close();
+    });
+
+  test("deny and stop on an ask from before the task was reopened, and after a restart: refused, and the task goes on", async () => {
+    const store = createMemoryStore();
+    const r = await crewRig(undefined, createInbox({ store }));
+    await r.w?.call("save", { text: "x" });
+    const [a] = await openAsks(r.inbox, "chat");
+    await r.w?.call("task_report", { status: "done", text: "did" });
+    r.w?.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => r.lead.activity().workers.length === 0, "released");
+    await r.lead.close();
+    r.approvals.close();
+
+    const inbox = createInbox({ store });
+    const approvals = inboxApprove({ inbox });
+    await approvals.ready;
+    await inbox.done("lead", r.t.id);
+    await inbox.append(
+      r.t.id,
+      { author: "lead", body: { text: "more", data: { task: "reopened" } } },
+      { basis: null },
+    );
+    await answerAsk(inbox, "chat", {
+      ask: a?.ask as never,
+      seq: a?.seq as number,
+      by: "p",
+      choice: "stop",
+    });
+    await until(
+      async () =>
+        (await inbox.history(r.t.id, { limit: 100 })).some((e) =>
+          e.text.includes("was refused"),
+        ),
+      "told of the refusal",
+    );
+    expect(await endsOf(inbox, r.t.id)).toEqual(["done"]);
+    approvals.close();
   });
 
   test("approvals: deny refuses without asking", async () => {
