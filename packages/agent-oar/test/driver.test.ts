@@ -254,6 +254,10 @@ describe("oar driver: inputs", () => {
           sinks.set(id, l);
           return () => sinks.delete(id);
         },
+        records: () => [
+          { kind: "request", id: "p", body: { kind: "prompt", inputId: "ip" } },
+          { kind: "request", id: "c1", body: { kind: "compact" } },
+        ],
         steer: async (_text: string, o: { inputId: string }) => {
           inputs.push(o.inputId);
           await answer;
@@ -381,6 +385,63 @@ describe("oar driver: inputs", () => {
     r.end(["p3"]);
     await grace();
     expect(r.lost()).toEqual([]);
+  });
+
+  test("a prompt the runtime took and then dropped ends the turn, once", async () => {
+    const r = await steering();
+    const ends = () => r.heard.filter((e) => e.kind === "turn_ended");
+    const drop = (body: Record<string, unknown>) =>
+      r.say({ kind: "input_dropped", ...body });
+    // Another input's loss, a steer's too, is not the turn's end.
+    await r.driver.steer("a", undefined, "a");
+    drop({ reason: "runtime_refused", requestId: "r1" });
+    drop({ reason: "runtime_refused", requestId: "other", inputId: "io" });
+    drop({ reason: "turn_interrupted", inputId: "c1" });
+    expect(ends()).toEqual([]);
+
+    drop({
+      reason: "runtime_refused",
+      requestId: "p",
+      inputId: "ip",
+      failure: "auth",
+      message: "not signed in",
+    });
+    expect(ends()).toEqual([
+      {
+        kind: "turn_ended",
+        outcome: "failed",
+        failure: "auth",
+        reason: "not signed in",
+      },
+    ]);
+    // The runtime's own late end of it is not another turn's.
+    r.end();
+    drop({ reason: "runtime_refused", requestId: "p", inputId: "ip" });
+    expect(ends()).toHaveLength(1);
+
+    // Named by its input only; dropped by an abort.
+    r.say({ kind: "turn_started", requestId: "p", input: "go" });
+    drop({ reason: "turn_interrupted", inputId: "ip" });
+    expect(ends().slice(1)).toEqual([
+      { kind: "turn_ended", outcome: "aborted" },
+    ]);
+
+    // A turn that runs is ended by its own end.
+    r.say({ kind: "turn_started", requestId: "p", input: "go" });
+    r.say({ kind: "turn_active" });
+    drop({ reason: "runtime_refused", requestId: "p", inputId: "ip" });
+    expect(ends()).toHaveLength(2);
+    r.end();
+    expect(ends()).toHaveLength(3);
+  });
+
+  test("a prompt the runtime rejected leaves no turn open: a drop said of it later ends nothing", async () => {
+    const r = await steering();
+    r.say({ kind: "control_rejected", requestId: "p", action: "prompt" });
+    r.say({ kind: "input_dropped", reason: "runtime_refused", requestId: "p" });
+    r.say({ kind: "turn_active" });
+    expect(r.heard.map((e) => e.kind)).not.toContain("turn_ended");
+    expect(r.heard.map((e) => e.kind)).toContain("runtime_turn");
   });
 
   test("those a session is left with, or exits with, are lost", async () => {
