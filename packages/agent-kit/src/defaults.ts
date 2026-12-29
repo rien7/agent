@@ -106,6 +106,14 @@ export const kitDefaults = {
     relistMs: 100,
     /** What the call path allows a call over its own limit (`timeoutMs`), so that the failure says whether it was sent. */
     timeoutGraceMs: 1_000,
+    /** How long a person has to complete a login (`McpLoginOptions.loginMs`). */
+    loginMs: 10 * 60_000,
+    /** Where a login leads back to when the host does not say (`McpLoginOptions.redirectUrl`): nothing need listen there, the person copies the address. */
+    redirectUrl: "http://127.0.0.1/callback",
+    /** What the kit registers as with an authorization server (`McpLoginOptions.clientName`). */
+    clientName: "agent-kit",
+    /** Most one request to an authorization server may take. */
+    authTimeoutMs: 30_000,
   },
   /** `skillsCatalogSource`. */
   skillsCatalog: {

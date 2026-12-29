@@ -16,6 +16,7 @@
  * - `disconnected`: was ready, went away; the next use tries again.
  * - `failed`: could not be started or read. What is known of it stays: a server's tools are listed, and calls to them fail at once until `retryAt`.
  * - `off`: the host's policy turned it off.
+ * - `needs_login`: the server wants a login (OAuth) and there is none it takes: a person logs in through the host (`Agent.login`). Calls to its tools fail until then.
  * - `needs_setup`: something the host has to give is missing (`missing`).
  * - `unsupported`: the plugin has it; the kit does not run it.
  */
@@ -26,6 +27,7 @@ export type PartState =
   | "disconnected"
   | "failed"
   | "off"
+  | "needs_login"
   | "needs_setup"
   | "unsupported";
 
@@ -78,6 +80,8 @@ export interface PartStatus extends PartFacts {
   since: number;
   /** The host can have it connected to now (`Agent.reconnect`). */
   reconnectable?: true;
+  /** A person can log in to it (`Agent.login`), and out (`Agent.logout`). */
+  loginable?: true;
 }
 
 /** A part, as what names it. */
@@ -89,6 +93,64 @@ export interface PartRef {
 
 /** What came of `Agent.reconnect`: `ready`; `failed` (the part says why); `not_found`: no such part, or one that has no connection. */
 export type ReconnectOutcome = "ready" | "failed" | "not_found";
+
+/** A login a person has begun: they open `url`; where that leads them back to goes to `Agent.completeLogin`, with `state`. */
+export interface LoginStart {
+  url: string;
+  /** Names this login. */
+  state: string;
+  /** Until when it can be completed (epoch milliseconds). */
+  expiresAt: number;
+}
+
+export interface LoginOptions {
+  /** Where the person's browser is sent back to, over the host's (`McpLoginOptions.redirectUrl`). */
+  redirectUrl?: string;
+}
+
+/** What the host can have done to a part, as its plugin does it. */
+export interface PartActions {
+  /** Connect to it now. Rejects when it cannot be. */
+  reconnect?: (() => Promise<void>) | undefined;
+  /** Begin a login. `complete` takes where the browser was sent back to (or the code alone), and rejects with a `LoginError`. */
+  login?:
+    | ((
+        o: LoginOptions,
+      ) => Promise<LoginStart & { complete(given: string): Promise<void> }>)
+    | undefined;
+  logout?: (() => Promise<void>) | undefined;
+}
+
+/**
+ * Why a login did not come about.
+ * - `not_found`: no such part, one with no login (or no store to keep it in), or no login of this `state`.
+ * - `not_offered`: the server asks for no login, or for none the kit can do.
+ * - `no_client`: its authorization server registers no clients: the host has to give one (`OAuthClient`).
+ * - `expired`: it was not completed in time.
+ * - `mismatch`: what was given is of another login. This one goes on.
+ * - `refused`: the person, or the authorization server, said no.
+ * - `failed`: something could not be reached or written.
+ * - `host_only`: a plugin asked. Logins are a person's, through the host.
+ */
+export type LoginProblem =
+  | "not_found"
+  | "not_offered"
+  | "no_client"
+  | "expired"
+  | "mismatch"
+  | "refused"
+  | "failed"
+  | "host_only";
+
+/** A login that did not come about. The message has no token, code or secret. */
+export class LoginError extends Error {
+  constructor(
+    readonly reason: LoginProblem,
+    message: string,
+  ) {
+    super(message);
+  }
+}
 
 /** What a plugin says about itself (`AgentPlugin.about`). */
 export interface PluginAbout {
@@ -120,9 +182,12 @@ export interface PluginWatch {
     plugin: string,
     id: string,
     facts: PartFacts | null,
-    reconnect?: () => Promise<void>,
+    actions?: PartActions | PartActions["reconnect"],
   ): void;
   reconnect(part: PartRef): Promise<ReconnectOutcome>;
+  login(part: PartRef, options?: LoginOptions): Promise<LoginStart>;
+  completeLogin(state: string, given: string): Promise<void>;
+  logout(part: PartRef): Promise<void>;
   list(): PluginStatus[];
 }
 
@@ -135,7 +200,12 @@ export function watchPlugins(
     string,
     { about?: PluginAbout; parts: Map<string, PartStatus> }
   >();
-  const reconnects = new Map<string, () => Promise<void>>();
+  const actionsOf = new Map<string, PartActions>();
+  /** Logins begun and not completed, by `state`. */
+  const logins = new Map<
+    string,
+    { expiresAt: number; complete(given: string): Promise<void> }
+  >();
   const refKey = (plugin: string, id: string) => JSON.stringify([plugin, id]);
   const of = (plugin: string) => {
     let p = plugins.get(plugin);
@@ -150,10 +220,12 @@ export function watchPlugins(
       const p = of(plugin);
       if (about) p.about = about;
     },
-    set(plugin, id, facts, reconnect) {
+    set(plugin, id, facts, given) {
       const p = of(plugin);
-      if (facts && reconnect) reconnects.set(refKey(plugin, id), reconnect);
-      else reconnects.delete(refKey(plugin, id));
+      const actions =
+        typeof given === "function" ? { reconnect: given } : given;
+      if (facts && actions) actionsOf.set(refKey(plugin, id), actions);
+      else actionsOf.delete(refKey(plugin, id));
       const had = p.parts.get(id);
       if (!facts) {
         if (!had) return;
@@ -164,7 +236,8 @@ export function watchPlugins(
       const { since: _, id: __, ...was } = had ?? ({} as Partial<PartStatus>);
       const is = {
         ...facts,
-        ...(reconnect ? { reconnectable: true as const } : {}),
+        ...(actions?.reconnect ? { reconnectable: true as const } : {}),
+        ...(actions?.login ? { loginable: true as const } : {}),
       };
       if (had && JSON.stringify(was) === JSON.stringify(is)) return;
       const part: PartStatus = { id, ...is, since: now() };
@@ -172,7 +245,7 @@ export function watchPlugins(
       emit({ kind: "plugin", plugin, id, part: { ...part } });
     },
     async reconnect({ plugin, id }) {
-      const reconnect = reconnects.get(refKey(plugin, id));
+      const reconnect = actionsOf.get(refKey(plugin, id))?.reconnect;
       if (!reconnect) return "not_found";
       try {
         await reconnect();
@@ -180,6 +253,44 @@ export function watchPlugins(
       } catch {
         return "failed";
       }
+    },
+    async login({ plugin, id }, options = {}) {
+      const login = actionsOf.get(refKey(plugin, id))?.login;
+      if (!login)
+        throw new LoginError("not_found", `${plugin} ${id} has no login`);
+      const { url, state, expiresAt, complete } = await login(options);
+      // Those over for as long as they were open are forgotten; until then a late one is told so.
+      for (const [s, l] of logins)
+        if (now() - l.expiresAt > expiresAt - now()) logins.delete(s);
+      logins.set(state, { expiresAt, complete });
+      return { url, state, expiresAt };
+    },
+    async completeLogin(state, given) {
+      const l = logins.get(state);
+      if (!l) throw new LoginError("not_found", "no login of this state");
+      if (now() >= l.expiresAt) {
+        logins.delete(state);
+        throw new LoginError("expired", "the login was not completed in time");
+      }
+      try {
+        await l.complete(given);
+        logins.delete(state);
+      } catch (e) {
+        // What may still go well can be tried again.
+        if (
+          e instanceof LoginError &&
+          e.reason !== "mismatch" &&
+          e.reason !== "failed"
+        )
+          logins.delete(state);
+        throw e;
+      }
+    },
+    async logout({ plugin, id }) {
+      const logout = actionsOf.get(refKey(plugin, id))?.logout;
+      if (!logout)
+        throw new LoginError("not_found", `${plugin} ${id} has no login`);
+      await logout();
     },
     list: () =>
       [...plugins].map(([plugin, p]) => ({

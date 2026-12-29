@@ -20,13 +20,24 @@
    - **The list is read at every connection**, and again when the server says it changed (`tools/list_changed`). The agent's tools, the part's count and what is kept follow. A new name that is taken is left out, and the part says which. A call that was judged by what was kept is not run when the tool turns out to do more than that: it fails, unsent, to be made again on the terms it has now.
    - **After a connect failed**, calls fail at once for `failFastMs`, with the last error and when it is tried again (`retryAt`). The host can have it tried now: `agent.reconnect({ plugin, id })`. A server that never started has no tools, so no call tries it again; `reconnect` does.
    - **With no call in flight for `idleMs`** it is closed (`idle`). A call is in flight from when the policies see it, so a person who takes long to answer `approve` does not lose the server under it. A call `approve` left `pending` is over: made again, or run on the answer, it starts the server again.
-   - **Agents may share connections**, when the host gives them one pool (`pool: mcpPool()`). Those whose server is started the same way (the hash above, so with the same working directory) have one connection, closed when the last of them closes or none has called it for the pool's `idleMs`. What a server remembers between calls is shared with it, which is why it is the host's choice. Tool policies, approvals, names and status are each agent's own. Without a pool every agent connects on its own.
+   - **Agents may share connections**, when the host gives them one pool (`pool: mcpPool()`). Those whose server is started the same way (the hash above, so with the same working directory), and that have the same credential store, have one connection, closed when the last of them closes or none has called it for the pool's `idleMs`. What a server remembers between calls is shared with it, which is why it is the host's choice. Tool policies, approvals, names and status are each agent's own. Without a pool every agent connects on its own.
 9. **A failed call says whether it may have run** (`details.delivery`).
    - `not_sent`: it never went out (no connection, the connection was gone, the server's HTTP session was over). It is sent once more on a new connection.
    - `may_have_run`: it went out and no answer says what became of it (a timeout, a connection closed after the send, a 5xx). It is not sent again. Unless the tool is a read or `idempotent`, the failure is `retry: "never"` and says to check the effect first, and the turn's receipt is of a call that may have run, as after a restart.
    - `server_error`: the server answered with a protocol error, or refused the request over HTTP (4xx).
    - It is read off the transport (was the request handed over, did an answer to it come), not off the error: a server may answer with the codes the SDK gives a closed connection and a timeout.
-10. **Marketplaces, installing and updating are the host's.** The kit reads a directory that is there. Where it came from, at which revision, and whether a person trusts it, are not its business yet (see "Not yet").
+10. **A person logs in; the kit only says that a login is needed.** Signing in widens what the agent may do.
+   - **Tokens live in a store the host gives** (`credentials`, a `CredentialStore`: `get`, `put`, `delete` by the server's canonical URL), and nowhere else: not in the kit's kv, telemetry, the journal, receipts, events or a part's message. An error that says one back has it masked. One login serves every agent with that store. Whose it is (one per person, say) is the host's to decide; the store object is the identity.
+   - **On the call path nothing logs in.** A connection sends the stored token and refreshes it. When the server answers 401 or 403 with a Bearer challenge, and there is no token it takes, its part is `needs_login` and calls fail, unsent, with `details.reason: "needs_login"` and `retry: "later"`. No browser is opened and no client registered. They fail at once for `failFastMs`, unless the store has another login by then.
+   - **Only a server that a login can be made to needs one.** Without a token, the challenge has to lead to an authorization server's metadata (by the server's resource metadata, else at its own origin). A server that just answers 401 is `failed`. So is one with `auth: false` (in its spec or the policy), or with an `Authorization` header of its own.
+   - **The host starts a login, because a person asked**: `agent.login({ plugin, id })` gives the `url` to open, `agent.completeLogin(state, callback)` takes the address the browser was sent back to, received or pasted, or the code alone. PKCE (S256); an attempt is good for `loginMs`, in the memory of the process that began it. The client is one the host or the spec gives, else it is registered then. Tools and plugins have no way to it: `PluginContext` has none, and an agent a plugin spawned refuses (`host_only`); the host logs in for a worker through the agent that spawned it (`{ agent }`).
+   - **After it** a server whose tools are known is `idle` and the next call connects; one whose tools are not is connected to. A call under way is not cut off by a new login. `agent.logout` deletes the stored login for everyone with the store and closes their connections. It does not revoke the token at its provider: whoever has it can use it until it ends there.
+   - **A refresh is one request**, however many calls and agents in the process wait for it, and the new tokens are written before anyone uses them. Only `invalid_grant` deletes a login, and only if the store still has the token that was refused. When no answer comes, or one that says nothing of the login (5xx, 429, no JSON), it is kept and the server is `failed` for now. A client the authorization server no longer knows needs a new login, and what is stored stays until then.
+   - **Tokens are asked for this server alone** (RFC 8707). `resource` is what its metadata calls it, taken only when that is the server's URL or a parent of it on its origin; without metadata, its URL. A refresh goes to the authorization server that gave the login, wherever the MCP server points now.
+   - **A server's headers and token go to its own origin only.** A redirect elsewhere is not followed, not even from http to https on the same host: give the https URL. The authorization server does not get the configured headers. There is no fallback to the older HTTP+SSE transport.
+   - **A pooled connection is of one store** (decision 8): agents with different stores, or none, never share one.
+   - **A call that needs more scopes than were granted** is `needs_login` too, while the other tools go on. The next login asks for those on top, unless the host names the `scopes`.
+11. **Marketplaces, installing and updating are the host's.** The kit reads a directory that is there. Where it came from, at which revision, and whether a person trusts it, are not its business yet (see "Not yet").
 
 ## States
 
@@ -38,12 +49,13 @@
 | `disconnected` | was ready, went away; the next call connects again |
 | `failed` | could not be started or read. A server whose tools are known keeps them, and calls fail at once until `retryAt`; one that is not has none |
 | `off` | the host's policy turned it off |
+| `needs_login` | the server wants a login and there is none it takes, or a call needs more than it allows; a person logs in through the host (`loginable`: `agent.login`) |
 | `needs_setup` | something the host has to give is missing (`missing`: the names) |
 | `unsupported` | the plugin has it; the kit does not run it |
 
 Reasons: `manifest_unreadable`, `name_invalid`, `path_outside`, `spec_invalid`, `transport_unsupported`, `missing_env`, `connect_failed`, `name_clash` (another server has a tool of that name; on a part that is not `failed`, only the tools in `message` are left out), `skill_invalid`, `policy`, `unsupported`. Messages are masked of token-shaped strings.
 
-Part ids: `server:<name>`, `skill:<name>` (the plugin's own name for it), `instructions`, `mcp` (the servers file), `skills:<path>`, `manifest` (a folder that is not a plugin), and the component's kind for what is unsupported. A part's `since` is when it last changed. `reconnectable`: the host can have it connected to now (`agent.reconnect`; for a worker's part, with `{ agent }`).
+Part ids: `server:<name>`, `skill:<name>` (the plugin's own name for it), `instructions`, `mcp` (the servers file), `skills:<path>`, `manifest` (a folder that is not a plugin), and the component's kind for what is unsupported. A part's `since` is when it last changed. `reconnectable`: the host can have it connected to now (`agent.reconnect`; for a worker's part, with `{ agent }`). `loginable`: a person can log in to it (`agent.login`), whether or not someone has.
 
 ## Policy
 
@@ -65,6 +77,7 @@ loadPlugins(dir, {
 | `ask: never \| writes \| always` | the strictest. `writes` holds every call that is not `read`, `always` every call, on top of every other policy (a hold goes to `approve` like any other) |
 | `exposure` | `discover` if any says so |
 | `timeoutMs` | the least |
+| `auth: false` | no login, if any says so |
 
 `effects` and `timeoutMs` as options of `loadPlugin` and `mcpPlugin` are one more layer.
 
@@ -72,9 +85,8 @@ loadPlugins(dir, {
 
 In the order they build on each other:
 
-1. **Credentials.** A store the host gives, and an OAuth provider that only says that a login is needed (`needs_login`): the host owns the browser and the callback; one login per server URL for every agent. Signing in widens what the agent may do, so a person starts it, never a tool.
-2. **Trust.** What a plugin runs (a stdio command, later anything else) is run once a person approved that exact content; an edit needs approving again; what is not approved is skipped and listed, not queued.
-3. **Skills.** Who may use one (`model`, `user`, both), arguments, paths that make it relevant, and a catalog budget relative to the window. A skill's tool list only narrows what the agent may do.
-4. **Elicitation and resources.** A server's question during a call goes to `approve` (`kind: "question"`), its timeout paused while a person answers; resources as refs the context resolves.
+1. **Trust.** What a plugin runs (a stdio command, later anything else) is run once a person approved that exact content; an edit needs approving again; what is not approved is skipped and listed, not queued.
+2. **Skills.** Who may use one (`model`, `user`, both), arguments, paths that make it relevant, and a catalog budget relative to the window. A skill's tool list only narrows what the agent may do.
+3. **Elicitation and resources.** A server's question during a call goes to `approve` (`kind: "question"`), its timeout paused while a person answers; resources as refs the context resolves.
 
 Hooks stay out until there is a way to run them that keeps "constraints in code": as tool and turn policies, under the same trust as any command a plugin runs.

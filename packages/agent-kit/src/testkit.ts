@@ -5,13 +5,15 @@
  *
  * Every kit store passes it (`memoryKv`, `sqliteKv`, `pgKv`, or a host's
  * own): JSON values by key, copies out, `undefined` deletes.
- * `skillStoreContract` for skill stores; `runtimeAdapterContract` for
+ * `credentialsContract` for credential stores; `skillStoreContract` for
+ * skill stores; `runtimeAdapterContract` for
  * runtime adapters.
  */
 
 import { createInbox, createMemoryStore } from "@rien7/agent-inbox";
 import { defineTool, denyNames, ok, s } from "@rien7/agent-tools";
 import { createAgent } from "./agent.ts";
+import type { CredentialStore, ServerCredentials } from "./credentials.ts";
 import { SkillConflict, type SkillStore } from "./skills.ts";
 import { prefixKv } from "./stores.ts";
 import type { KeyValue, RuntimeAdapter } from "./types.ts";
@@ -65,6 +67,86 @@ export function kvContract(
     eq(await a.get("k"), "A", "a");
     eq(await b.get("k"), "B", "b");
     eq(await kv.get("a/k"), "A", "under the prefix");
+  });
+}
+
+/**
+ * For credential stores (`memoryCredentials`, or a host's own):
+ *
+ *   credentialsContract((name, fn) => test(name, fn), () => myCredentials(db));
+ */
+export function credentialsContract(
+  test: Register,
+  make: () => CredentialStore | Promise<CredentialStore>,
+) {
+  const url = "https://tools.example/mcp";
+  const login = (accessToken: string): ServerCredentials => ({
+    issuer: "https://login.example/",
+    client: { id: "c", secret: "s", method: "client_secret_basic" },
+    resource: url,
+    accessToken,
+    refreshToken: `refresh-${accessToken}`,
+    expiresAt: 1_700_000_000_000,
+    scope: "read write",
+  });
+  /** By content: a store may order the fields as it likes. */
+  const same = (
+    actual: ServerCredentials | undefined,
+    expected: ServerCredentials,
+    what: string,
+  ) => {
+    const flat = (c: ServerCredentials | undefined) =>
+      c && [
+        c.issuer,
+        c.client.id,
+        c.client.secret,
+        c.client.method,
+        c.resource,
+        c.accessToken,
+        c.refreshToken,
+        c.expiresAt,
+        c.scope,
+      ];
+    eq(flat(actual), flat(expected), what);
+  };
+
+  test("credentials: none is undefined; a login comes back whole, with nothing added", async () => {
+    const store = await make();
+    eq(await store.get(url), undefined, "none");
+    await store.put(url, login("a"));
+    same(await store.get(url), login("a"), "read back");
+    const least = {
+      issuer: "https://login.example/",
+      client: { id: "c" },
+      resource: url,
+      accessToken: "b",
+    };
+    await store.put(url, least);
+    same(await store.get(url), least, "put replaces the whole of it");
+  });
+
+  test("credentials: what is read is a copy, and the latest that was written", async () => {
+    const store = await make();
+    await store.put(url, login("a"));
+    const got = (await store.get(url)) as ServerCredentials;
+    got.accessToken = "changed";
+    got.client.id = "changed";
+    same(await store.get(url), login("a"), "a copy");
+    for (const n of ["b", "c", "d"]) {
+      await store.put(url, login(n));
+      same(await store.get(url), login(n), "written once put resolves");
+    }
+  });
+
+  test("credentials: each URL has its own; delete is of one, and of none is fine", async () => {
+    const store = await make();
+    const other = `${url}/other?x=1`;
+    await store.delete(url);
+    await store.put(url, login("a"));
+    await store.put(other, login("b"));
+    await store.delete(url);
+    eq(await store.get(url), undefined, "deleted");
+    same(await store.get(other), login("b"), "the other stays");
   });
 }
 
