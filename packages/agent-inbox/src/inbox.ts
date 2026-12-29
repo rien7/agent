@@ -120,8 +120,10 @@ export interface Outgoing {
 
 /**
  * Which outside chats an entry is sent to. Runs inside the transaction that
- * writes the entry: what it throws leaves nothing written, and calling the
- * inbox from it waits forever (`recent` is there for what was said before).
+ * writes the entry: what it throws leaves nothing written. It must not use
+ * the inbox (`recent` is there for what was said before), nor, on SQLite, any
+ * store on the inbox's connection: there the call rejects (`SqlError`,
+ * `nested`). On the other stores a call to the inbox can wait forever.
  */
 export type Deliver = (
   out: Outgoing,
@@ -507,8 +509,8 @@ export interface Inbox {
   /**
    * Hands `use` those of `uris` that are an attachment of no entry here (a
    * wiped one has none), to delete their bytes: no entry is written until it
-   * returns, so none can come to name them meanwhile. It must be quick and must
-   * not call the inbox, which would wait forever.
+   * returns, so none can come to name them meanwhile. It must be quick, and it
+   * runs in the transaction: what it must not use is as for `Deliver`.
    */
   unattached<T>(
     uris: readonly string[],
