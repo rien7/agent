@@ -689,12 +689,8 @@ describe("tool shapes", () => {
       tool: "Edit",
       input: "{}",
     });
-    await until(
-      async () => (await trace?.("agent:a"))?.open["1"]?.tool === "Edit",
-      "the call under way",
-      // Sooner than it is stored.
-      300,
-    );
+    // At once: what the runtime said before is in it.
+    expect((await trace?.("agent:a"))?.open["1"]?.tool).toBe("Edit");
     // Of another conversation it is what is stored.
     expect(await trace?.("agent:b")).toBeNull();
     await r.end();

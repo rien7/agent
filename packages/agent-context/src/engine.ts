@@ -498,6 +498,7 @@ export interface ContextEngine {
   readonly tools?: readonly ContextTool[];
   session(conversation: string): Promise<string | null>;
   ledger(conversation: string): Promise<Ledger | null>;
+  /** With every runtime event told to its sink before this call. */
   trace(conversation: string): Promise<Trace | null>;
 }
 
@@ -1796,10 +1797,15 @@ export function createContext(options: ContextOptions): ContextEngine {
       const st = await load(c);
       return st ? ledgerFromJson(st.ledger) : null;
     },
-    trace: async (c) =>
-      traces.get(c) ??
-      ((await store.get(key.trace(c))) as Trace | undefined) ??
-      null,
+    // After what the runtime said before this, which may still be waiting to be recorded.
+    trace: (c) =>
+      inTrace(
+        c,
+        async () =>
+          traces.get(c) ??
+          ((await store.get(key.trace(c))) as Trace | undefined) ??
+          null,
+      ),
   };
 }
 

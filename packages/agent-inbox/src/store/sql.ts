@@ -54,6 +54,10 @@ export function schema(p: string, dialect: Dialect): string[] {
     `CREATE INDEX IF NOT EXISTS ${p}entry_kept ON ${p}entry (rev) WHERE wiped_at IS NULL`,
     `CREATE INDEX IF NOT EXISTS ${p}entry_wiped ON ${p}entry (wiped_at) WHERE wiped_at IS NOT NULL`,
     `CREATE UNIQUE INDEX IF NOT EXISTS ${p}entry_key ON ${p}entry (stream, key) WHERE key IS NOT NULL`,
+    `CREATE INDEX IF NOT EXISTS ${p}entry_reply ON ${p}entry (stream, reply_to) WHERE reply_to IS NOT NULL`,
+    `CREATE INDEX IF NOT EXISTS ${p}entry_target ON ${p}entry (stream, target) WHERE target IS NOT NULL`,
+    `CREATE TABLE IF NOT EXISTS ${p}mark (
+      name TEXT NOT NULL, stream TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (name, stream, seq))`,
     `CREATE TABLE IF NOT EXISTS ${p}external (
       bridge TEXT NOT NULL, chat TEXT NOT NULL, external_id TEXT NOT NULL,
       stream TEXT NOT NULL, seq INTEGER NOT NULL, n INTEGER NOT NULL,
@@ -325,6 +329,7 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
         "external",
         "delivery",
         "cursor",
+        "mark",
         "binding",
         "member",
       ])
@@ -399,7 +404,7 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
     },
     async purge(wipedBefore) {
       const rows = await q(
-        `SELECT stream, seq FROM ${p}entry e WHERE wiped_at < ? AND NOT EXISTS (
+        `SELECT stream, seq, reply_to, target FROM ${p}entry e WHERE wiped_at < ? AND NOT EXISTS (
           SELECT 1 FROM ${p}entry x WHERE x.stream = e.stream AND x.target = e.seq AND x.wiped_at IS NULL)`,
         [wipedBefore],
       );
@@ -409,7 +414,12 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
             str(r.stream),
             num(r.seq),
           ]);
-      return rows.length;
+      return rows.map((r) => ({
+        stream: str(r.stream),
+        seq: num(r.seq),
+        ...(r.reply_to === null ? {} : { replyTo: num(r.reply_to) }),
+        ...(r.target === null ? {} : { target: num(r.target) }),
+      }));
     },
     async entries(stream, qy) {
       const params: SqlValue[] = [stream, qy.after ?? 0];
@@ -444,6 +454,17 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
         [stream, key],
       );
       return r ? toEntry(r) : null;
+    },
+    async about(stream, seq) {
+      // One query for each index; an entry that does both comes once.
+      const found = new Map<number, Entry>();
+      for (const column of ["reply_to", "target"])
+        for (const r of await q(
+          `SELECT ${ENTRY_COLS} FROM ${p}entry WHERE stream = ? AND ${column} = ?`,
+          [stream, seq],
+        ))
+          found.set(num(r.seq), toEntry(r));
+      return [...found.values()].sort((a, b) => a.seq - b.seq);
     },
     async count(stream, after, notAuthor) {
       const r = await one(
@@ -592,6 +613,28 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
     },
     async removePosition(name) {
       await q(`DELETE FROM ${p}consumer WHERE name = ?`, [name]);
+    },
+    async positions(prefix) {
+      const rows = await q(
+        `SELECT name FROM ${p}consumer WHERE substr(name, 1, ${prefix.length}) = ? ORDER BY name`,
+        [prefix],
+      );
+      return rows.map((r) => str(r.name));
+    },
+    async mark(name, stream, seq, on) {
+      await q(
+        on
+          ? `INSERT INTO ${p}mark (name, stream, seq) VALUES (?, ?, ?) ON CONFLICT (name, stream, seq) DO NOTHING`
+          : `DELETE FROM ${p}mark WHERE name = ? AND stream = ? AND seq = ?`,
+        [name, stream, seq],
+      );
+    },
+    async marked(name) {
+      const rows = await q(
+        `SELECT stream, seq FROM ${p}mark WHERE name = ? ORDER BY stream, seq`,
+        [name],
+      );
+      return rows.map((r) => ({ stream: str(r.stream), seq: num(r.seq) }));
     },
   };
 }

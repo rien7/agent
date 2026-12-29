@@ -571,8 +571,8 @@ export interface PluginContext {
   poke(): void;
   /**
    * A conversation's trace (what its agent did); null: none. This agent's own
-   * is as it is now, with the running turn's calls so far; another's is what
-   * is stored of it, where the kit keeps contexts.
+   * is as it is now, with every call of the running turn the runtime told of
+   * before this; another's is what is stored of it, where the kit keeps contexts.
    */
   trace(conversation: string): Promise<Trace | null>;
   /** Work for idle time: given way to when a turn is due (the agent's run); a worker runs it at once. */

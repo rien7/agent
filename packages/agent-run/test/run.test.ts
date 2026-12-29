@@ -22,6 +22,7 @@ import {
   type RunEvent,
   type RunOptions,
   type RunRecord,
+  retryTransient,
   type ScreenVerdict,
   type WakePolicy,
 } from "../src/index.ts";
@@ -270,6 +271,9 @@ function setup(
     store?: ReturnType<typeof memoryRunStore>;
     chat?: boolean;
     carry?: RunOptions["carry"];
+    watchdogMs?: number;
+    noticeMs?: number;
+    policies?: RunOptions["policies"];
   } = {},
 ) {
   let n = 0;
@@ -323,12 +327,14 @@ function setup(
     source,
     store: opts.store ?? memoryRunStore(),
     wake: { quietMs: 15, maxWaitMs: 100 },
-    noticeMs: 10,
-    watchdogMs: 80,
+    noticeMs: opts.noticeMs ?? 10,
+    // Longer than any test: a machine that stalls is not a turn that does.
+    watchdogMs: opts.watchdogMs ?? 60_000,
     graceMs: 30,
     tickMs: 0,
     ...(opts.chat ? { chat: "s1" } : {}),
     ...(opts.carry ? { carry: opts.carry } : {}),
+    ...(opts.policies ? { policies: opts.policies } : {}),
   });
   run.on((e) => events.push(e));
   const say = (text: string) =>
@@ -624,7 +630,9 @@ describe("run", () => {
   });
 
   test("the watchdog stops a quiet turn as stalled; an approval pauses it", async () => {
-    const { inbox, driver, run, say, ends, events } = setup();
+    const { inbox, driver, run, say, ends, events } = setup({
+      watchdogMs: 80,
+    });
     await inbox.saveStream(S1);
     await run.start();
     await say("hi");
@@ -924,6 +932,486 @@ describe("chat mode", () => {
     await until(() => sends.length === 4, "a fourth turn");
     expect(sends[3]?.text).toMatch(/\] 五\n/);
     expect(events.filter((e) => e.kind === "steer_dropped")).toHaveLength(3);
+    await run.close();
+  });
+
+  test("a text that comes while another is being steered in is steered in alone, after it", async () => {
+    const { inbox, driver, run, say, events } = setup({ chat: true });
+    const steer = driver.steer.bind(driver);
+    const open: (() => void)[] = [];
+    let calls = 0;
+    // The runtime takes its time.
+    driver.steer = async (...a) => {
+      calls++;
+      await new Promise<void>((r) => open.push(r));
+      return steer(...a);
+    };
+    await inbox.saveStream(S1);
+    await run.start();
+    await say("one");
+    await until(() => run.current()?.state === "active", "active");
+    await say("two");
+    await until(() => calls === 1, "steering");
+    await say("three");
+    await say("four");
+    // Well past `noticeMs`.
+    await sleep(60);
+    expect(calls).toBe(1);
+    open.shift()?.();
+    await until(() => calls === 2, "the next");
+    open.shift()?.();
+    await until(async () => (await inbox.cursor("a", "s1")).seen === 4, "read");
+    await sleep(40);
+    expect(calls).toBe(2);
+    expect(driver.steered[0]).toMatch(/\] two\n/);
+    expect(driver.steered[0]).not.toContain("three");
+    expect(driver.steered[1]).toMatch(/\] three\n.*\] four\n/s);
+    expect(driver.steered[1]).not.toContain("two");
+    expect(events.filter((e) => e.kind === "notice")).toMatchObject([
+      { steered: true, read: [{ stream: "s1", from: 2, to: 2 }] },
+      { steered: true, read: [{ stream: "s1", from: 3, to: 4 }] },
+    ]);
+    await run.close();
+  });
+
+  test("a text steered in and not marked read yet is not steered in again", async () => {
+    const { inbox, driver, run, say } = setup({ chat: true });
+    await inbox.saveStream(S1);
+    await run.start();
+    await say("one");
+    await until(() => run.current()?.state === "active", "active");
+    // A record that is slow to write.
+    const seen = inbox.seen.bind(inbox);
+    let mark = () => {};
+    inbox.seen = async (...a) => {
+      await new Promise<void>((r) => {
+        mark = r;
+      });
+      return seen(...a);
+    };
+    await say("two");
+    await until(() => driver.steered.length === 1, "steered");
+    await say("three");
+    await sleep(60);
+    expect(driver.steered).toHaveLength(1);
+    mark();
+    await until(() => driver.steered.length === 2, "the next");
+    mark();
+    expect(driver.steered[1]).toMatch(/\] three\n/);
+    expect(driver.steered[1]).not.toContain("two");
+    await run.close();
+  });
+
+  test("texts that could not be read are tried again, less and less often, without another one coming", async () => {
+    const { inbox, driver, run, say } = setup({ chat: true });
+    await inbox.saveStream(S1);
+    await run.start();
+    await say("one");
+    await until(() => run.current()?.state === "active", "active");
+    await sleep(30);
+    const { read, list } = inbox;
+    let failed = 0;
+    inbox.read = async (...a) => {
+      if (failed++ < 2) throw new Error("busy");
+      return read(...a);
+    };
+    await say("two");
+    await until(() => driver.steered.length === 1, "steered after all");
+    expect(driver.steered[0]).toMatch(/\] two\n/);
+
+    failed = 0;
+    inbox.list = async (...a) => {
+      failed++;
+      if (failed < 3) throw new Error("busy");
+      return list(...a);
+    };
+    await say("three");
+    await until(() => driver.steered.length === 2, "again");
+    // Not as fast as it fails (`noticeMs` is 10 here).
+    failed = -1_000;
+    await say("four");
+    await sleep(200);
+    expect(failed + 1_000).toBeGreaterThan(1);
+    expect(failed + 1_000).toBeLessThan(8);
+    await run.close();
+  });
+
+  test("a turn sent again does not steer in what its first send is still steering in", async () => {
+    const { inbox, driver, run, say, sends } = setup({
+      chat: true,
+      policies: [retryTransient({ backoffMs: [0] })],
+    });
+    const steer = driver.steer.bind(driver);
+    const open: (() => void)[] = [];
+    driver.steer = async (...a) => {
+      await new Promise<void>((r) => open.push(r));
+      return steer(...a);
+    };
+    await inbox.saveStream(S1);
+    await run.start();
+    await say("one");
+    await until(() => run.current()?.state === "active", "active");
+    await say("two");
+    await until(() => open.length === 1, "steering");
+    driver.emit({
+      kind: "turn_ended",
+      outcome: "failed",
+      failure: "overloaded",
+    });
+    await until(
+      () => sends.length === 2 && run.current()?.state === "active",
+      "sent again",
+    );
+    expect(sends[1]?.id).toBe(sends[0]?.id as string);
+    await sleep(60);
+    expect(open).toHaveLength(1);
+    await say("three");
+    open[0]?.();
+    // What came meanwhile follows by itself.
+    await until(() => open.length === 2, "the next");
+    open[1]?.();
+    await until(() => driver.steered.length === 2, "steered");
+    expect(driver.steered[1]).toMatch(/\] three\n/);
+    expect(driver.steered[1]).not.toContain("two");
+    await run.close();
+  });
+
+  for (const when of ["in the turn", "before it is sent again"])
+    test(`a steer to a runtime that exited (${when}) holds nothing back, and its late answer counts for nothing`, async () => {
+      const { inbox, driver, run, say, sends, ends } = setup({
+        chat: true,
+        policies: [retryTransient({ backoffMs: [40] })],
+      });
+      const steer = driver.steer.bind(driver);
+      let late = (_: boolean) => {};
+      driver.steer = () =>
+        new Promise<boolean>((r) => {
+          late = r;
+        });
+      await inbox.saveStream(S1);
+      await run.start();
+      await say("one");
+      await until(() => run.current()?.state === "active", "active");
+      await say("two");
+      await sleep(40);
+      driver.steer = steer;
+      if (when !== "in the turn") {
+        driver.emit({
+          kind: "turn_ended",
+          outcome: "failed",
+          failure: "overloaded",
+        });
+        await until(() => ends().length === 1, "ended");
+      }
+      driver.emit({ kind: "exited", reason: "crash" });
+      await until(
+        () => sends.length === 2 && run.current()?.state === "active",
+        "sent again",
+      );
+      expect(sends[1]?.id).toBe(sends[0]?.id as string);
+      // By itself: nothing else comes.
+      await until(() => driver.steered.length === 1, "steered into the next");
+      expect(driver.steered[0]).toMatch(/\] two\n/);
+      await until(
+        async () => (await inbox.cursor("a", "s1")).seen === 2,
+        "read",
+      );
+      await say("three");
+      late(true);
+      await until(() => driver.steered.length === 2, "and what follows");
+      expect(driver.steered[1]).toMatch(/\] three\n/);
+      expect(driver.steered[1]).not.toContain("two");
+      await sleep(40);
+      expect(driver.steered).toHaveLength(2);
+      expect(run.scope()?.read).toEqual([{ stream: "s1", from: 1, to: 3 }]);
+      await run.close();
+    });
+
+  test("sent again to a runtime that lives, a turn waits with the chat's texts only, and has what the first steer brought", async () => {
+    const { inbox, driver, run, say, sends } = setup({
+      chat: true,
+      policies: [retryTransient({ backoffMs: [0] })],
+    });
+    const steer = driver.steer.bind(driver);
+    let late = (_: boolean) => {};
+    driver.steer = () =>
+      new Promise<boolean>((r) => {
+        late = r;
+      });
+    await inbox.saveStream(S1);
+    await inbox.saveStream({ ...S1, id: "s2" });
+    await run.start();
+    await say("one");
+    await until(() => run.current()?.state === "active", "active");
+    await say("two");
+    await sleep(40);
+    driver.steer = steer;
+    driver.emit({
+      kind: "turn_ended",
+      outcome: "failed",
+      failure: "overloaded",
+    });
+    await until(
+      () => sends.length === 2 && run.current()?.state === "active",
+      "sent again",
+    );
+    await inbox.append(
+      "s2",
+      { author: "p", body: { text: "elsewhere" } },
+      { basis: null },
+    );
+    await until(() => driver.steered.length === 1, "told of the other");
+    expect(driver.steered[0]).toContain("inbox:stream/s2");
+    expect(driver.steered[0]).not.toContain("two");
+    late(true);
+    await until(
+      async () => (await inbox.cursor("a", "s1")).seen === 2,
+      "read after all",
+    );
+    await sleep(40);
+    expect(driver.steered).toHaveLength(1);
+    expect(run.scope()?.read).toContainEqual({ stream: "s1", from: 1, to: 2 });
+    await run.close();
+  });
+
+  for (const what of ["taken", "not taken", "for a runtime that exited"])
+    test(`a notice still being steered in when its turn is sent again, ${what}: told once, and recorded as it was`, async () => {
+      const { inbox, driver, run, say, sends, events } = setup({
+        chat: true,
+        policies: [retryTransient({ backoffMs: [0] })],
+      });
+      const steer = driver.steer.bind(driver);
+      const open: ((took: boolean) => void)[] = [];
+      const texts: string[] = [];
+      driver.steer = (text) => {
+        texts.push(text);
+        return new Promise<boolean>((r) => open.push(r));
+      };
+      const other = (stream: string) =>
+        inbox.append(
+          stream,
+          { author: "p", body: { text: "elsewhere" } },
+          { basis: null },
+        );
+      const told = async (stream: string) =>
+        (await inbox.cursor("a", stream)).told;
+      await inbox.saveStream(S1);
+      for (const id of ["s2", "s3"]) await inbox.saveStream({ ...S1, id });
+      await run.start();
+      await say("one");
+      await until(() => run.current()?.state === "active", "active");
+      await sleep(30);
+      await other("s2");
+      await until(() => texts.length === 1, "steering");
+      expect(texts[0]).toContain("inbox:stream/s2");
+      const exited = what === "for a runtime that exited";
+      driver.emit(
+        exited
+          ? { kind: "exited", reason: "crash" }
+          : { kind: "turn_ended", outcome: "failed", failure: "overloaded" },
+      );
+      await until(
+        () => sends.length === 2 && run.current()?.state === "active",
+        "sent again",
+      );
+      driver.steer = (text, ...rest) => {
+        texts.push(text);
+        return steer(text, ...rest);
+      };
+      const notices = () => events.filter((e) => e.kind === "notice").length;
+      const before = notices();
+      await other("s2");
+      await other("s3");
+      await sleep(60);
+      if (exited) {
+        // The next runtime is told of both, and the late answer changes nothing.
+        expect(texts).toHaveLength(2);
+        expect(texts[1]).toContain("inbox:stream/s2: 2 new");
+        expect(texts[1]).toContain("inbox:stream/s3");
+        open[0]?.(true);
+        await sleep(40);
+        expect(texts).toHaveLength(2);
+        expect(notices()).toBe(before + 1);
+        await run.close();
+        return;
+      }
+      expect(texts).toHaveLength(1);
+      open[0]?.(what === "taken");
+      await until(() => texts.length === 2, "what came meanwhile");
+      // Of what the first told, nothing more.
+      expect(texts[1]).toContain(
+        `inbox:stream/s2: ${what === "taken" ? 1 : 2} new`,
+      );
+      expect(texts[1]).toContain("inbox:stream/s3: 1 new");
+      await until(
+        async () => (await told("s2")) === 2 && (await told("s3")) === 1,
+        "recorded",
+      );
+      await sleep(40);
+      expect(texts).toHaveLength(2);
+      // The first is not said of the turn as it is now.
+      expect(notices()).toBe(before + 1);
+      await run.close();
+    });
+
+  test("a notice taken as its turn was sent again is not told a second time", async () => {
+    const { inbox, driver, run, say, sends } = setup({
+      chat: true,
+      policies: [retryTransient({ backoffMs: [0] })],
+    });
+    let took = (_: boolean) => {};
+    let calls = 0;
+    driver.steer = () => {
+      calls++;
+      return new Promise<boolean>((r) => {
+        took = r;
+      });
+    };
+    await inbox.saveStream(S1);
+    await inbox.saveStream({ ...S1, id: "s2" });
+    await run.start();
+    await say("one");
+    await until(() => run.current()?.state === "active", "active");
+    await sleep(30);
+    await inbox.append(
+      "s2",
+      { author: "p", body: { text: "elsewhere" } },
+      { basis: null },
+    );
+    await until(() => calls === 1, "steering");
+    driver.emit({
+      kind: "turn_ended",
+      outcome: "failed",
+      failure: "overloaded",
+    });
+    await until(
+      () => sends.length === 2 && run.current()?.state === "active",
+      "sent again",
+    );
+    took(true);
+    await until(
+      async () => (await inbox.cursor("a", "s2")).told === 1,
+      "recorded",
+    );
+    await sleep(60);
+    expect(calls).toBe(1);
+    await run.close();
+  });
+
+  test("while the inbox fails, new entries do not have it tried at every notice", async () => {
+    const { inbox, run, say } = setup({ chat: true, noticeMs: 20 });
+    await inbox.saveStream(S1);
+    await run.start();
+    await say("0");
+    await until(() => run.current()?.state === "active", "active");
+    await sleep(50);
+    let tries = 0;
+    // It takes a moment to fail, and entries come meanwhile.
+    inbox.list = async () => {
+      tries++;
+      await sleep(12);
+      throw new Error("busy");
+    };
+    const end = Date.now() + 600;
+    for (let n = 1; Date.now() < end; n++) {
+      await say(String(n));
+      await sleep(3);
+    }
+    // At every notice it would be some 18.
+    expect(tries).toBeGreaterThan(2);
+    expect(tries).toBeLessThan(11);
+    await run.close();
+  });
+
+  test("a turn does not take over how long the one before it had come to wait", async () => {
+    const { inbox, driver, run, say, sends } = setup({
+      chat: true,
+      noticeMs: 20,
+    });
+    await inbox.saveStream(S1);
+    await run.start();
+    await say("one");
+    await until(() => run.current()?.state === "active", "active");
+    await sleep(50);
+    const list = inbox.list;
+    let tries = 0;
+    const busy = async () => {
+      tries++;
+      throw new Error("busy");
+    };
+    inbox.list = busy;
+    await say("two");
+    // The next would be 640 ms off.
+    await until(() => tries === 5, "slow by now", 3_000);
+    inbox.list = list;
+    // The first look in the next turn fails too.
+    run.on((e) => {
+      if (e.kind !== "turn_started") return;
+      inbox.list = async () => {
+        inbox.list = list;
+        return busy();
+      };
+    });
+    driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => tries === 6, "the next turn, and its first failure");
+    expect(sends).toHaveLength(2);
+    // Said to the record alone: nothing but the wait brings the turn to look.
+    const at = Date.now();
+    let looked = 0;
+    inbox.list = async (...a) => {
+      looked ||= Date.now();
+      return list(...a);
+    };
+    await until(() => looked > 0, "tried again", 3_000);
+    expect(looked - at).toBeLessThan(500);
+    await run.close();
+  });
+
+  test("a new entry has a long wait after failures cut short, once", async () => {
+    const { inbox, driver, run, say } = setup({ chat: true, noticeMs: 40 });
+    await inbox.saveStream(S1);
+    await run.start();
+    await say("one");
+    await until(() => run.current()?.state === "active", "active");
+    await sleep(80);
+    const list = inbox.list;
+    let tries = 0;
+    inbox.list = async () => {
+      tries++;
+      throw new Error("busy");
+    };
+    await say("two");
+    // 40, then 80, 160, 320, 640: the next is 1280 ms off.
+    await until(() => tries === 5, "slow by now", 3_000);
+    inbox.list = list;
+    const at = Date.now();
+    await say("three");
+    await until(() => driver.steered.length === 1, "told");
+    expect(Date.now() - at).toBeLessThan(1_000);
+    expect(driver.steered[0]).toMatch(/\] two\n.*\] three\n/s);
+    await run.close();
+  });
+
+  test("a steer that never returns holds back its own turn's texts only", async () => {
+    const { inbox, driver, run, say, ends, sends } = setup({ chat: true });
+    const steer = driver.steer.bind(driver);
+    driver.steer = () => new Promise<boolean>(() => {});
+    await inbox.saveStream(S1);
+    await run.start();
+    await say("one");
+    await until(() => run.current()?.state === "active", "active");
+    await say("two");
+    await sleep(40);
+    driver.steer = steer;
+    driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => ends().length === 1, "ended");
+    await until(
+      () => sends.length === 2 && run.current()?.state === "active",
+      "a turn for what was not taken",
+    );
+    await say("three");
+    await until(() => driver.steered.length === 1, "steered");
+    expect(driver.steered[0]).toMatch(/\] three\n/);
     await run.close();
   });
 

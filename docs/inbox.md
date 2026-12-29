@@ -113,6 +113,14 @@ The inbox is the list derived from positions. The outbox is the pending deliveri
     - **`firstRev`** (every store): the first rev of a record that has no entries. A reader keeps its place as a rev (decision 12). A record made anew in the place of a lost one would start at 1, and a reader with an old place would skip everything up to it. Starting at the time in milliseconds puts it past any old place. A used record ignores it.
     - Databases from before get two columns when opened (SQLite and Postgres). Versions before this can still open them; they see a wiped entry as an empty one.
 
+14. **What stands open is found without reading the history.**
+    - A host asks "which entries still wait for something", and the newest page does not know: one can wait behind any number of others. What waits is a rule over the record, and the rule is not the inbox's: `marked(rule, of)` takes it, `{ name, may(entry), has({ entry, replies }) }`.
+    - The store keeps, under `set:<name>`, only which entries are in the set (stream and seq). Nothing of what they say is copied: each is read from the record when asked for, and by the rule again. So the set can be thrown away and made again, and a wiped entry is in none.
+    - It is brought up to date when asked for, from the change log and its place there (`mark:<name>`, which no consumer may be called), in one transaction with that place. So it does not matter who wrote, in which process or version, and writing costs nothing more. An entry is looked at again when it is changed or answered, so a rule goes by the entry and its replies: not by who is in the stream, and no clock.
+    - Forgetting writes nothing in the log. So `wipe` and `purge` note for each set what the forgotten entry answered or changed (rows of `mark` under `mark:<name>`), and the next call for that set looks at all of it, whichever streams it asks for. Nobody knows whether a set is still asked for: a rule that changed has another name. So one with more than 500 waiting is let go, place and all, and made anew if it is asked for.
+    - The first call for a name goes through the whole record, a page a transaction. `may`, by the entry as it was written, passes over most of it without a query, and `has` is asked only of what `may` said yes to. What a wiped entry was written as is gone: where a later change still says something, `may` is asked with that, else it is in no set.
+    - `about(stream, seq)` is one entry with the replies to it, by an index: an answer that came a thousand entries later is found as one that came next. An edit or a retraction is part of what it changes, and has none of its own (null).
+
 Notifying people (push, mutes, quiet hours, collapse) is not a bridge. A bridge keeps a conversation faithfully; a notifier interrupts as little as it can. People are readers with cursors too, so whether they have already seen an entry is a fact of the record.
 
 ## API
@@ -124,6 +132,8 @@ inbox.saveStream(stream) / stream(id)
 inbox.ingest({ bridge, chat, thread?, externalId, author, kind?, body, at?, mentions?, replyTo?, target? })
 inbox.append(stream, { author, kind?, body, mentions?, replyTo?, target?, key? }, { basis?, deliver? })
 inbox.get(id) / history(stream, { after?, before?, limit })   // the stream view, edits folded
+inbox.about(stream, seq)                                      // { entry, replies } as they read now, wherever they are; or null
+inbox.marked(rule, { stream } | { member })                   // the entries a rule is for, however old (decision 14)
 inbox.list(reader)                                            // the inbox view
 inbox.read(reader, stream, { limit?, maxChars?, peek? })      // a page after `seen`
 inbox.earlier(reader, stream, { before?, limit?, maxChars? }) // a page back from `seen`; moves nothing

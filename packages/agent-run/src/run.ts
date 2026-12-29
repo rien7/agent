@@ -637,6 +637,12 @@ export function createRun(options: RunOptions): Run {
   const posted = new Set<string>();
   let posts: TurnEnd["posts"] = [];
   const notices = new Set<string>();
+  /** The turn that is being told of them, and how often in a row that failed. */
+  let telling: Turn | null = null;
+  let notTold = 0;
+  /** The timer is for a try after a failure; a new entry had it come early already. */
+  let retrying = false;
+  let hurried = false;
   /** The chat's texts steered into this turn and the one before, by the id the driver was given. */
   const steers = new Map<
     string,
@@ -646,11 +652,18 @@ export function createRun(options: RunOptions): Run {
       /** They were marked read. */
       seen: boolean;
       dropped: boolean;
+      /** Taken by the runtime. */
+      took: boolean;
+      /** Not known yet whether it is taken and marked read. */
+      busy: boolean;
+      settle: () => void;
       /** Resolved once it is known whether the runtime took it. */
       settled: Promise<void>;
     }
   >();
   let steered = 0;
+  /** Notices being steered in. `after`: the streams a later send of the turn is to be told of once it is known what became of this one. */
+  const noticing = new Set<{ turn: string; after: Set<string> }>();
   /** What the turn was given before anything was steered in. */
   let given: readonly ReadSpan[] | undefined;
   /** Of that, what was steered into an earlier send of it. */
@@ -1144,8 +1157,7 @@ export function createRun(options: RunOptions): Run {
     watch("turn_started");
     // Messages that came while the turn was starting are steered in like later ones.
     if (chat) notices.add(chat);
-    if (notices.size > 0 && !timers.notice)
-      arm("notice", noticeMs, () => void notify().catch(report));
+    if (notices.size > 0) tellSoon();
     // `halt` aborted before the runtime had it; closed, that was done above.
     if (stopped && !closed && turn?.id === id)
       void driver.abort().catch(report);
@@ -1270,6 +1282,11 @@ export function createRun(options: RunOptions): Run {
   async function settle(t: Turn, e: DriverEvent, gone: boolean) {
     for (const k of ["watchdog", "notice", "grace"] as const) clear(k);
     notices.clear();
+    telling = null;
+    notTold = 0;
+    retrying = false;
+    hurried = false;
+    if (gone) giveUpSteers();
     let outcome: TurnOutcome;
     let failure: string | undefined;
     let reason: string | undefined;
@@ -1384,12 +1401,16 @@ export function createRun(options: RunOptions): Run {
 
   /** What was steered into the turn is not in its text: unread again, it is steered into the resend. */
   async function unsteer(t: Turn) {
+    // The session they were for is gone.
+    giveUpSteers();
+    const gone = [...(t.steered ?? [])];
     for (const [id, s] of steers) {
       if (s.turn.id !== t.id) continue;
       await s.settled;
       steers.delete(id);
+      // Marked read after the turn had ended.
+      if (s.seen) gone.push(s.read);
     }
-    const gone = t.steered ?? [];
     delete t.steered;
     for (const s of gone) {
       await inbox.unseen(reader, s.stream, s.from);
@@ -1438,21 +1459,73 @@ export function createRun(options: RunOptions): Run {
     };
   }
 
+  /** Tell the turn of what is new, with what comes in the next moment. */
+  function tellSoon() {
+    // While it waits after a failure, one new entry may have it tried early: the inbox may be well again.
+    if (timers.notice) {
+      if (!retrying || hurried) return;
+      hurried = true;
+    }
+    retrying = false;
+    arm("notice", noticeMs, () => void notify().catch(report));
+  }
+
+  /** It could not be told: again later, later each time, whatever was to come sooner. */
+  function tellLater() {
+    retrying = true;
+    arm("notice", noticeMs * 2 ** Math.min(notTold, 5), () => {
+      retrying = false;
+      hurried = false;
+      void notify().catch(report);
+    });
+  }
+
+  /** One at a time in a turn: what is being steered in is not marked read yet, and would be steered in again. */
   async function notify() {
     const t = turn;
-    if (!t || t.state !== "active") return;
+    if (!t || t.state !== "active" || telling === t) return;
+    telling = t;
+    let failed = true;
+    try {
+      await tellNew(t);
+      failed = false;
+    } finally {
+      // Over, or sent again meanwhile: that one tells for itself.
+      if (turn === t) {
+        telling = null;
+        notTold = failed ? notTold + 1 : 0;
+        if (!failed) hurried = false;
+        if (notices.size > 0) {
+          if (failed) tellLater();
+          else tellSoon();
+        }
+      }
+    }
+  }
+
+  async function tellNew(t: Turn) {
     const all = await inbox.list(reader);
-    if (turn?.id !== t.id) return;
+    if (turn !== t) return;
     // Parked streams wait for a later turn; they are not told in this one.
     const parked = new Set(
       all.filter((i) => policy.classify(i) === "parked").map((i) => i.stream),
     );
     const streams = [...notices].filter((s) => !parked.has(s));
     notices.clear();
+    /** They could not be read, so nobody was told of them. */
+    const back = (e: unknown) => {
+      if (turn === t) for (const s of streams) notices.add(s);
+      throw e;
+    };
     if (chat && streams.includes(chat)) {
+      // An earlier send of this turn is still steering texts in: the runtime may take them yet. It says when it is over.
+      const waits = [...steers.values()].some(
+        (s) => s.busy && s.turn.id === t.id,
+      );
+      const said = waits ? null : await heard(t).catch(back);
+      if (turn !== t) return;
       streams.splice(streams.indexOf(chat), 1);
-      const said = await heard(t);
-      if (said && turn?.id === t.id) {
+      if (said) {
         const read = [{ stream: chat, from: said.from, to: said.through }];
         const steered = await steerIn(t, said, {
           stream: chat,
@@ -1468,18 +1541,39 @@ export function createRun(options: RunOptions): Run {
         });
       }
     }
-    if (streams.length === 0) return;
-    const items = (await inbox.list(reader)).filter(
+    if (streams.length === 0 || turn !== t) return;
+    // As with the texts: the runtime may yet take the one an earlier send of this turn is steering in.
+    const earlier = [...noticing].find((n) => n.turn === t.id);
+    if (earlier) {
+      for (const s of streams) earlier.after.add(s);
+      return;
+    }
+    const items = (await inbox.list(reader).catch(back)).filter(
       (i) => streams.includes(i.stream) && i.untold > 0,
     );
-    if (items.length === 0 || turn?.id !== t.id) return;
+    if (items.length === 0 || turn !== t) return;
     const lines = items.map(
       (i) =>
         `${i.ref}: ${i.untold} new${i.waitingUnread > 0 ? `, ${i.waitingUnread} waiting on you` : ""}${i.title ? ` (${i.title})` : ""}`,
     );
-    const steered = await driver.steer(words.notice(lines)).catch(() => false);
-    if (steered)
-      for (const i of items) await inbox.tell(reader, i.stream, i.seq);
+    const mine = { turn: t.id, after: new Set(items.map((i) => i.stream)) };
+    noticing.add(mine);
+    let steered = false;
+    try {
+      steered = await driver.steer(words.notice(lines)).catch(() => false);
+      // The runtime it was for is gone (`giveUpSteers`): nobody was told.
+      if (!noticing.has(mine)) return;
+      // Told, whatever became of the turn meanwhile.
+      if (steered)
+        for (const i of items) await inbox.tell(reader, i.stream, i.seq);
+    } finally {
+      // Sent again meanwhile, the turn waited for this.
+      if (noticing.delete(mine) && turn && turn !== t && turn.id === t.id) {
+        for (const s of mine.after) notices.add(s);
+        tellSoon();
+      }
+    }
+    if (turn !== t) return;
     emit({
       kind: "notice",
       turn: { ...t },
@@ -1501,6 +1595,9 @@ export function createRun(options: RunOptions): Run {
       read,
       seen: false,
       dropped: false,
+      took: false,
+      busy: true,
+      settle: () => settle(),
       settled: new Promise<void>((r) => {
         settle = r;
       }),
@@ -1514,9 +1611,12 @@ export function createRun(options: RunOptions): Run {
         steers.delete(id);
         return false;
       }
+      s.took = true;
       await inbox.seen(reader, read.stream, read.to);
       s.seen = true;
+      // Sent again to the same session meanwhile, the turn has it all the same.
       if (turn?.id === t.id) {
+        s.turn = turn;
         turn.read = addRead(turn.read, [read]);
         turn.steered = addRead(turn.steered, [read]);
         // Marked read, so a restart has to know whose it is.
@@ -1524,8 +1624,25 @@ export function createRun(options: RunOptions): Run {
       }
       return true;
     } finally {
+      s.busy = false;
       settle();
+      // Sent again meanwhile, the turn waited for this.
+      if (turn && turn !== t && turn.id === t.id) {
+        notices.add(read.stream);
+        tellSoon();
+      }
     }
+  }
+
+  /** The runtime they were for is gone, so it takes none it has not taken: they may be steered into the next, and a late answer counts for nothing. */
+  function giveUpSteers() {
+    noticing.clear();
+    for (const s of steers.values())
+      if (s.busy && !s.took) {
+        s.dropped = true;
+        s.busy = false;
+        s.settle();
+      }
   }
 
   /** A turn begins: a steer can still be reported lost for the one before it, not for older ones. */
@@ -1754,7 +1871,10 @@ export function createRun(options: RunOptions): Run {
         return;
       case "turn_ended":
       case "exited":
-        if (e.kind === "exited") loseTasks();
+        if (e.kind === "exited") {
+          loseTasks();
+          giveUpSteers();
+        }
         if (!turn) {
           unasked(null, asked.keys());
           if (e.kind === "exited") void driver.close().catch(report);
@@ -1798,8 +1918,7 @@ export function createRun(options: RunOptions): Run {
           if (!ev.behind.includes(reader)) return;
           if (turn && (turn.state === "active" || turn.id === taken)) {
             notices.add(s);
-            if (!timers.notice)
-              arm("notice", noticeMs, () => void notify().catch(report));
+            tellSoon();
           } else if (!turn) pump();
         }),
       );

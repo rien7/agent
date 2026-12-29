@@ -391,11 +391,10 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `prefix` | `""` | Before the tool's name (the inbox tools' prefix). |
 
-### `asks`: `askAt` (`scan`) and `asksIn` (`limit`).
+### `asks`: `asksIn` (`limit`).
 
 | Key | Default | What |
 | --- | --- | --- |
-| `scan` | `200` | Entries read after an ask for its answer. |
 | `limit` | `200` | Recent entries searched for asks. |
 
 ### `asyncTool`: `asyncTool` (`AsyncToolSpec`).

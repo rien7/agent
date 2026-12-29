@@ -16,6 +16,7 @@ import type {
 import {
   type InboxStore,
   type InboxTx,
+  type Purged,
   revBefore,
   type StoreOptions,
 } from "./types.ts";
@@ -32,6 +33,7 @@ interface State {
   /** Every entry still here, in rev order: [stream, seq]. */
   log: [string, number][];
   positions: Map<string, number>;
+  marks: Map<string, { name: string; stream: string; seq: number }>;
 }
 
 const empty = (rev: number): State => ({
@@ -44,6 +46,7 @@ const empty = (rev: number): State => ({
   rev,
   log: [],
   positions: new Map(),
+  marks: new Map(),
 });
 
 const copy = <T>(v: T): T => structuredClone(v);
@@ -162,6 +165,10 @@ export function createMemoryStore({ firstRev }: StoreOptions = {}): InboxStore {
           "cursors",
           without(s.cursors, (c) => c.stream === id),
         );
+        replace(
+          "marks",
+          without(s.marks, (m) => m.stream === id),
+        );
       },
       async insert(entry) {
         const st = s.streams.get(entry.stream);
@@ -218,7 +225,7 @@ export function createMemoryStore({ firstRev }: StoreOptions = {}): InboxStore {
         e.wiped = copy(wiped);
       },
       async purge(wipedBefore) {
-        let n = 0;
+        const out: Purged[] = [];
         for (const [stream, list] of s.entries) {
           const changed = new Set(
             list.map((e) => (e.wiped ? undefined : e.target)),
@@ -232,9 +239,16 @@ export function createMemoryStore({ firstRev }: StoreOptions = {}): InboxStore {
               .map((e) => e.seq),
           );
           if (gone.size > 0) drop(stream, (seq) => gone.has(seq));
-          n += gone.size;
+          for (const { seq, replyTo, target } of list)
+            if (gone.has(seq))
+              out.push({
+                stream,
+                seq,
+                ...(replyTo === undefined ? {} : { replyTo }),
+                ...(target === undefined ? {} : { target }),
+              });
         }
-        return n;
+        return out;
       },
       async entries(stream, q) {
         const after = q.after ?? 0;
@@ -256,6 +270,13 @@ export function createMemoryStore({ firstRev }: StoreOptions = {}): InboxStore {
       async byKey(stream, key) {
         const e = (s.entries.get(stream) ?? []).find((x) => x.key === key);
         return e ? copy(e) : null;
+      },
+      async about(stream, seq) {
+        return copy(
+          (s.entries.get(stream) ?? []).filter(
+            (e) => e.replyTo === seq || e.target === seq,
+          ),
+        );
       },
       async count(stream, after, notAuthor) {
         return (s.entries.get(stream) ?? []).filter(
@@ -352,6 +373,33 @@ export function createMemoryStore({ firstRev }: StoreOptions = {}): InboxStore {
           "positions",
           without(s.positions, (_, k) => k === name),
         );
+      },
+      async positions(prefix) {
+        return [...s.positions.keys()]
+          .filter((name) => name.startsWith(prefix))
+          .sort();
+      },
+      async mark(name, stream, seq, on) {
+        const key = JSON.stringify([name, stream, seq]);
+        if (s.marks.has(key) === on) return;
+        if (on) put(s.marks, key, { name, stream, seq });
+        else
+          replace(
+            "marks",
+            without(s.marks, (_, k) => k === key),
+          );
+      },
+      async marked(name) {
+        return [...s.marks.values()]
+          .filter((m) => m.name === name)
+          .map(({ stream, seq }) => ({ stream, seq }))
+          .sort((a, b) =>
+            a.stream === b.stream
+              ? a.seq - b.seq
+              : a.stream < b.stream
+                ? -1
+                : 1,
+          );
       },
     };
   };

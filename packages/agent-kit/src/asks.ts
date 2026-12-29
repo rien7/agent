@@ -19,7 +19,9 @@
 import type {
   Entry,
   EntryBody,
+  Exchange,
   Inbox,
+  MarkRule,
   Member,
   ViewEntry,
 } from "@rien7/agent-inbox";
@@ -163,7 +165,9 @@ export type Decision =
 
 /**
  * What was decided on an ask, from its stream: `ask` as seen now (edits
- * folded in), `after`: the entries after it, oldest first.
+ * folded in), `after`: the entries after it, oldest first. Only members
+ * write in a stream, so a reply's author was one when it was given: it
+ * stands when they leave.
  */
 export function decisionOf(
   ask: Pick<ViewEntry, "seq" | "data">,
@@ -171,7 +175,6 @@ export function decisionOf(
     ViewEntry,
     "seq" | "kind" | "text" | "replyTo" | "author" | "at"
   >[],
-  members: readonly Member[],
 ): Decision {
   const data = askOf(ask);
   if (!data) return { state: "closed" };
@@ -180,7 +183,7 @@ export function decisionOf(
     return { state: "closed" };
   for (const e of after) {
     if (e.replyTo !== ask.seq || e.kind !== "message") continue;
-    if (!mayAnswer(data, e.author, members)) continue;
+    if (!mayAnswer(data, e.author, [e.author])) continue;
     const c = readChoice(data, e.text);
     if (c)
       return { ...c, state: "answered", by: e.author.id, seq: e.seq, at: e.at };
@@ -196,30 +199,73 @@ export interface AskState {
   decision: Decision;
 }
 
-/** The ask at `seq` in `stream` and what was decided on it; null: no ask there. `scan` default: kitDefaults.asks.scan. */
+const stateOf = ({ entry, replies }: Exchange): AskState | null => {
+  const ask = askOf(entry);
+  return ask
+    ? {
+        ask,
+        seq: entry.seq,
+        by: entry.author.id,
+        decision: decisionOf(entry, replies),
+      }
+    : null;
+};
+
+/** The ask at `seq` in `stream` and what was decided on it, however long after it; null: no ask there (an edit of one is none). */
 export async function askAt(
   inbox: Inbox,
   stream: string,
   seq: number,
-  scan: number = kitDefaults.asks.scan,
 ): Promise<AskState | null> {
-  const st = await inbox.stream(stream);
-  if (!st) return null;
-  const [entry, ...after] = await inbox.history(stream, {
-    after: seq - 1,
-    limit: scan,
-  });
-  const ask = entry && entry.seq === seq ? askOf(entry) : undefined;
-  if (!entry || !ask) return null;
-  return {
-    ask,
-    seq,
-    by: entry.author.id,
-    decision: decisionOf(entry, after, st.members),
-  };
+  const at = await inbox.about(stream, seq);
+  return at && stateOf(at);
 }
 
-/** The asks in a stream's recent entries, with what was decided on each. `limit` default: kitDefaults.asks.limit. */
+/** An ask nobody has answered, and who asked it has not ended. */
+export interface OpenAsk extends AskState {
+  stream: string;
+  /** When it was asked. */
+  at: string;
+}
+
+/** Entries by others can carry anything as `data.ask`. */
+const wellFormed = (ask: unknown): boolean =>
+  typeof ask === "object" &&
+  ask !== null &&
+  Array.isArray((ask as AskData).options) &&
+  (ask as AskData).options.every(
+    (o) => typeof o?.id === "string" && typeof o.label === "string",
+  );
+
+/** The asks that are open: no answer to it, not ended by its asker, not taken back. */
+const OPEN: MarkRule = {
+  name: "asks/open",
+  may: (e) => wellFormed(e.body.data?.ask),
+  has(at) {
+    const { entry } = at;
+    if (entry.retracted || !wellFormed(entry.data?.ask)) return false;
+    const s = stateOf(at);
+    return s !== null && !s.ask.done && s.decision.state === "open";
+  },
+};
+
+/**
+ * The asks still open in a stream, or in every stream `member` is in, however
+ * old, oldest first. Read from the record; which entries to read is kept by
+ * the inbox (`Inbox.marked`), so it does not go through the history: only the
+ * first call on a record does, once.
+ */
+export async function openAsks(
+  inbox: Inbox,
+  of: { stream: string } | { member: string },
+): Promise<OpenAsk[]> {
+  return (await inbox.marked(OPEN, of)).flatMap((m) => {
+    const s = stateOf(m);
+    return s ? [{ ...s, stream: m.stream.id, at: m.entry.at }] : [];
+  });
+}
+
+/** The asks in a stream's recent entries, answered ones too, with what was decided on each (for those that wait, however old: `openAsks`). `limit` default: kitDefaults.asks.limit. */
 export async function asksIn(
   inbox: Inbox,
   stream: string,
@@ -239,7 +285,7 @@ export async function asksIn(
         ask,
         seq: e.seq,
         by: e.author.id,
-        decision: decisionOf(e, entries.slice(i + 1), st.members),
+        decision: decisionOf(e, entries.slice(i + 1)),
       });
   });
   return out;
