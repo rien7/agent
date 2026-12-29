@@ -30,14 +30,16 @@ Discussed and built in this order; each depends only on the ones above it.
 3. **Blocks carry content and delivery, not wording.** Framing is the host's renderer; the default renderer is a neutral tag format. A renderer keeps each block's text inside its frame: the default escapes the `<` of `<context` and `</context` in text and summaries (`framedText`), so content quoting the format cannot close its block or open another.
 4. **Lower levels, never cut text.** A block has up to three levels: full text, a one-line `summary` (≤ 80 tokens), or a count shared with the other blocks of its source. With a `ref` the full text is one tool call away, so lowering loses nothing; the model never sees half a list it could take for the whole. Without a resolve tool, lowered blocks are reported as not retrievable.
 5. **Budgets are shares of the context window** (`deriveContextBudget`), calibrated later from measured `TurnRecord` sizes.
-6. **What the context still holds is not re-sent.** A once key already delivered, or a turn block whose content is unchanged since its last delivery, is skipped, as long as the message carrying it is still in context (piece 4 voids entries whose carrier was compacted away, so they go out again).
+6. **What the context still holds is not re-sent.** A once key already delivered, or a turn block whose content is unchanged since its last delivery, is skipped, as long as the message carrying it is still in context (piece 4 voids entries whose carrier was compacted away, so they go out again). A message is in context once its turn starts, not when it is sent (decision 14).
 7. **Tools are never text.** Tool definitions go through the runtime's tool registration (piece 3), not into context blocks. The tool set is fixed when a session opens; changes the runtime cannot take wait for the next open.
 8. **Refresh before recycle.** Resuming with the current opening clears stable drift without losing the conversation, where the runtime applies it (at once, or at the next compaction). A new session is only for what refresh cannot fix: no refresh, `turnTotal` spent, too many compactions, cold idle.
 9. **The surface declares, the host acts.** Surface functions say what to do (open with this option, refresh, recycle, defer a tool change); the host does it. Per-turn context needs no capability: it is joined to the user's text, so the runtime's own transcript holds it verbatim. The engine (piece 5) is the host's side done once: it acts through a `ContextHost` port.
 10. **No handoff step.** Nobody writes a brief when a session is retired: a recycled session opens from the same sources as any other, told that it replaces one (`scope.opening`). Where the work was is read from what was written while working: the host's own objects, the conversation, and the runtime's trace (todo list, actions, last words). Nothing depends on a hidden turn, so a crash loses nothing, and the opening carries no announcement (a "you were recycled" header made fresh sessions run recovery rituals instead of answering).
 11. **Sources read, owners write.** A source never writes. Memory is written by the agent's memory tools; the todo list by the runtime's own todo tool, read back as it is written; the host's objects by the host's tools.
 12. **The host owns what is shared; the runtime keeps the scratch.** A host declares what it owns (`owns: { memory, schedule }`) and the runtime's own version is turned off (oar's `nativeMemoryDefault`, else the runtime's known switch; native scheduling tools disallowed). Scratch stays with the runtime (todo lists, sub-agents, in-turn shells) and is only read back.
-13. **Unknown is not empty.** A source that fails is reported, never taken as having nothing. A recycle whose opening cannot be built (or whose open fails) keeps the old session and holds recycles back for `retryMs` (6 h); at a turn, a failed source's stable content is kept out of the delta.
+13. **Unknown is not empty.** A source that fails is reported, never taken as having nothing. A recycle whose opening cannot be built (or whose open fails) keeps the old session and holds recycles back for `retryMs` (6 h); at a turn, a failed source's stable content is kept out of the delta, and once the model was told of a change, nothing about the stable context goes out until every source of it can be read again. A resume that fails for a reason that is not the session's (`ContextHost.gone`, or a source) fails the call and keeps the session. A first session opens without a failed source unless it is `required`.
+14. **Sent is not held.** What a message carries is pending until its turn starts, and pending counts as not held, so a message packed behind it carries the same again. The pending list is stored before the host gets the message, and one an earlier process left counts as withdrawn. Of the two ways to be wrong, sending twice costs tokens; believing that the model has what it never got leaves it without.
+15. **One writer.** Only the engine writes its state, one operation on a conversation at a time. What a host learns about a session (a turn started, a message was dropped, the session has another id) it tells through a call or the session's sink; there is no way to edit the ledger from outside, because an edit during a resume or a send would be lost.
 
 ## Budgets
 
@@ -49,6 +51,8 @@ Discussed and built in this order; each depends only on the ones above it.
 | `drift` | 50% of `turnCap` | 0.77k | Stable drift that calls for a recycle; the delta still fits one turn |
 
 A turn always packs within `turnCap`; `turnTotal` never starves a turn.
+
+A host with limits of its own gives them in tokens (`limits: { stable, turnCap, turnTotal, drift }`, each in place of its share; `policy.coldTokens` and `compactTokens` likewise). `Infinity` is no limit: with it on `stable` and `turnCap` nothing is ever lowered or left out. `drift` is a share of `turnCap`, so without a cap it needs a limit of its own for drift to recycle.
 
 ## What goes where
 
@@ -62,6 +66,8 @@ A turn always packs within `turnCap`; `turnTotal` never starves a turn.
 ## Pack
 
 `packStable(blocks, options)` builds the opening context; `packTurn(blocks, { …options, held })` the context of one message. The pools never lend to each other. Over budget, lowest priority first: blocks become their summary, then counts grouped by source, then leave (a once block is deferred to the next turn, anything else dropped); then blocks are raised back, highest priority first, while they fit. Sizes are measured on the rendered text. The result reports `placed` (with levels), `omitted` (level, ref, retrievable), `unchanged`, `already`, `problems` (malformed blocks are left out), and `delivered`, the ledger entries for the `TurnRecord`. Count-level and summary-level blocks count as delivered: their text is a ref away. When the runtime cannot resolve refs, the ledger treats them as not held.
+
+The stable delta is told again when the content changes back to an earlier state, and when nothing differs from the opening any more a block with the same id says so (`= opening`, key `stable-delta@none`).
 
 The stable delta keeps full priority; if it ever does not fit, removed and changed lines go first and the session recycles after the turn.
 
@@ -104,20 +110,27 @@ The trace (`core/trace`) is recorded from the runtime's events as they happen: t
 
 ## Engine
 
-`createContext({ host, sources, store, owns?, policy?, shares?, renderer?, resolvable?, keepTurns?, observe? })`:
+`createContext({ host, sources, store, owns?, required?, openingBlocks?, policy?, shares?, limits?, renderer?, resolvable?, keepTurns?, observe? })`:
 
 | Call | Does |
 | --- | --- |
 | `open(conversation)` / the first `send` | asks every source for an opening; packs stable + opening blocks; opens through the host with the owned capabilities and a sink for the session's events |
-| `send(conversation, { id, text, images? })` | asks the sources; packs turn and once blocks the context does not hold, plus the stable delta; prepends them; records the exact text (and image paths) with the message (a retry sends both again verbatim); sends, images as the runtime's image input |
+| `send(conversation, { id, text, images? })` | asks the sources; packs turn and once blocks the context does not hold, plus the stable delta; prepends them; records the exact text (and image paths) with the message (a retry sends both again verbatim); sends, images as the runtime's image input. `pending` in the result: its turn has not started |
+| `commit(conversation, messageId)` | the turn of a pending message started: the context holds what it carried |
+| `withdraw(conversation, messageId)` | the model never got the message, or the runtime took it back out: what it carried goes again. Under the same id it is packed anew |
+| `adopt(conversation, session, { lastTurnAt? })` | takes over a session from before the engine, as opened with the stable context as it stands |
 | `idle(conversation, turn_end \| tick)` | `decide`; compacts, refreshes (resume with the current opening) or recycles. A recycle builds the new opening first and keeps the old session when any source fails or the open fails |
 | `recycle(conversation, switch \| restart)` | the host needs a new session now (model or runtime changed, cannot resume) |
 | `record` / `compacted` | the runtime's events; the oar host feeds them through the sink, and late events of a replaced session are ignored |
 | `resolve(ref)` | the first source that has it, for the host's resolve tool |
 
-`observe(event)` sees what the engine did, as `ContextEvent`s: `opened` and `resumed` (with what the opening packed), `open_failed`, `sent` (which blocks went out at which level, which were lowered or skipped, the drift, the budget, failed sources, the exact text), `decided` (an idle point's decision and outcome), `compacted`, `synced`, `sync_failed`, and `recorded` (each runtime event as the trace records it). It sees and does not steer; a throwing observer is ignored. Without one the engine builds no events (the packing facts hash every block). The kit turns these into telemetry (`telemetry.md`).
+`observe(event)` sees what the engine did, as `ContextEvent`s: `opened` and `resumed` (with what the opening packed), `open_failed`, `committed` and `withdrawn`, `sent` (which blocks went out at which level, which were lowered or skipped, the drift, the budget, failed sources, the exact text), `decided` (an idle point's decision and outcome), `compacted`, `synced`, `sync_failed`, and `recorded` (each runtime event as the trace records it). It sees and does not steer; a throwing observer is ignored. Without one the engine builds no events (the packing facts hash every block). The kit turns these into telemetry (`telemetry.md`).
 
-Ports: `ContextHost { surface, open, resume?, holds?, send, compact?, close, observed }` (`oarHost` in `/oar`), `ContextStore { get, put }` (JSON; `put(key, undefined)` removes; `memoryContextStore`). Turn records exist to replay a resend, so only the newest `keepTurns` (default 20) per conversation are kept, and older ones are removed. Operations on one conversation run one at a time. A host whose sessions live in its process says which it `holds` (`oarHost` does): a recorded session it does not hold, after a restart, is resumed with the current opening before it is used, and when that fails (or the host cannot resume) it is replaced by a new one, warm (a `restart` recycle). Without an opening option the opening goes with the first message and again after each compaction.
+Ports: `ContextHost { surface, open, resume?, gone?, holds?, send, compact?, close, observed }` (`oarHost` in `/oar`), `ContextStore { get, put }` (JSON; `put(key, undefined)` removes; `memoryContextStore`). Turn records exist to replay a resend, so only the newest `keepTurns` (default 20) per conversation are kept, and older ones are removed. Operations on one conversation run one at a time. A host whose sessions live in its process says which it `holds` (`oarHost` does): a recorded session it does not hold, after a restart, is resumed with the current opening before it is used, and when that fails (or the host cannot resume) it is replaced by a new one, warm (a `restart` recycle), unless `gone(session, error)` says that the error is not about the session. After a restart nothing delivered earlier counts as held: a compaction may have gone unseen. A resume may return another id for the session. Without an opening option the opening goes with the first message and again after each compaction.
+
+`send` of the host returns when the turn has started, or `{ pending: true }` when the message waits behind a running turn. The host then reports `started` or `withdrawn` through the session's sink, or calls `commit` / `withdraw`; it does not await them inside `send`, which they wait for. A `send` that throws leaves nothing held. `oarHost` prompts, which starts the turn, and withdraws a message whose input the runtime reports dropped (`input_dropped`).
+
+With `openingBlocks: "first_message"`, `opening` blocks do not go into the runtime's opening but once in front of the first message that starts a turn, within what the stable blocks left of the `stable` budget: a resume with a new opening does not lose them, and other people's words are not read as instructions.
 
 ## References and recall
 
@@ -148,14 +161,16 @@ Nothing announces them after a compaction or a recycle; their descriptions say w
 One per session, persisted as JSON (`ledgerToJson` / `ledgerFromJson`) in the host's state store.
 
 - `held(ledger)` for packing: this epoch's once keys and latest turn deliveries the model has in full or can fetch. Lowered blocks the model cannot fetch are not held, so their full text goes out when it fits.
-- `recordTurn`: the turn's `Packed.delivered` and tokens; a message already recorded (a retry) changes nothing. `deltaComplete: false` makes a recycle due.
+- `stageTurn` / `commitTurn` / `withdrawTurn`: a message on its way, its turn's start (in the epoch it starts in), and a message the model does not have. Of a turn block and the stable delta only the latest delivery counts, and not while a pending message carries another one.
+- `recordTurnEnd`: idle time counts from the end of a turn (`turn_ended`, or `idle(turn_end)`). `recordRestart`: nothing delivered counts as held.
+- `recordTurn`: `stageTurn` and `commitTurn` in one: the turn's `Packed.delivered` and tokens; a message already recorded (a retry) changes nothing. `deltaComplete: false` makes a recycle due.
 - `recordCompaction`: a completed compaction starts a new epoch and voids every delivery, since the runtime does not say which messages survive; a pending opening becomes active; turn tokens reset; compactions count up.
 - `recordResume`: the opening supplied on a resume or refresh (`OpeningState`).
 - `deltaBlock(stableDelta(ledger.opening.active, current), { budget })`: the cumulative stable change as a once block in a neutral diff (`@ id`, `- line`, `+ line`), removed lines first; keyed by the whole delta, so a further change sends a new cumulative block.
 
 ## Lifecycle
 
-`decide({ event, ledger, surface, budget, drift, observed })` → `none`, `compact`, `refresh`, `recycle(reason, warm)`, or `wait(due)` when input is queued. Decisions are acted on only at an idle point (a turn ended with nothing queued, or a tick while nothing runs). Nothing is decided on unknown usage. A recycle is `warm` unless the session went cold. After a failed recycle, recycles are held back for `retryMs` (6 h), except the host's own (`switch`, `restart`); a refresh still happens.
+`decide({ event, ledger, surface, budget, drift, observed })` → `none`, `compact`, `refresh`, `recycle(reason, warm)`, or `wait(due)` when input is queued. Decisions are acted on only at an idle point (a turn ended with nothing queued, or a tick while nothing runs). Nothing is decided on unknown usage. A recycle is `warm` unless the session went cold. After a failed recycle, recycles are held back for `retryMs` (6 h), except the host's own (`switch`, `restart`), which stay due until one is done or, for `restart`, the session is resumed after all; the others are decided again from the facts. A refresh still happens.
 
 | Due | When |
 | --- | --- |

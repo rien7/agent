@@ -26,6 +26,7 @@
 
 import {
   type Attachment,
+  hasAgents,
   type Inbox,
   type InboxItem,
   type InboxText,
@@ -109,7 +110,7 @@ export interface TurnEnd {
   reason?: string;
   /** Focused streams the reader posted a message in during the turn. */
   posted: string[];
-  /** Focused streams that waited on the reader when the turn began and got neither a post nor done. */
+  /** Focused streams where someone waited on the reader when the turn began and got neither a post nor done. Not those where only other agents did: replying to an agent is optional. */
   unanswered: string[];
   /** From the send to the end. */
   ms: number;
@@ -151,7 +152,7 @@ export interface FollowUp {
 /** Decides what comes after a turn; the first policy that answers wins. */
 export type TurnPolicy = (end: TurnEnd) => FollowUp | null | undefined;
 
-/** Remind once when a turn ended without answering what waited on the reader. */
+/** Remind once when a turn ended without answering what waited on the reader (`unanswered`: other agents' messages alone are not reminded of). */
 export function answerReminder(options: { text?: InboxText } = {}): TurnPolicy {
   const say = options.text ?? inboxText();
   return (end) => {
@@ -698,7 +699,8 @@ export function createRun(options: RunOptions): Run {
     used = null;
     posted.clear();
     approvals.clear();
-    const fresh = t.reason === "person" || t.reason === "auto";
+    const fresh =
+      t.reason === "person" || t.reason === "agent" || t.reason === "auto";
     if (fresh) {
       const done = new Map<string, number>();
       for (const s of t.focus)
@@ -706,7 +708,10 @@ export function createRun(options: RunOptions): Run {
       atStart = {
         waiting: new Set(
           items
-            .filter((i) => t.focus.includes(i.stream) && i.waiting > 0)
+            .filter(
+              (i) =>
+                t.focus.includes(i.stream) && i.waiting > i.waitingBy.agent,
+            )
             .map((i) => i.stream),
         ),
         done,
@@ -965,7 +970,11 @@ export function createRun(options: RunOptions): Run {
         if (img) images.push(img);
       }
     return {
-      text: words.chat(entries),
+      text:
+        words.chat(entries) +
+        (hasAgents(entries, reader) && words.fromAgents()
+          ? `\n\n${words.fromAgents()}`
+          : ""),
       images,
       from: (entries[0] as ViewEntry).seq,
       through: page.through,
@@ -975,7 +984,13 @@ export function createRun(options: RunOptions): Run {
   async function notify() {
     const t = turn;
     if (!t || t.state !== "active") return;
-    const streams = [...notices];
+    const all = await inbox.list(reader);
+    if (turn?.id !== t.id) return;
+    // Parked streams wait for a later turn; they are not told in this one.
+    const parked = new Set(
+      all.filter((i) => policy.classify(i) === "parked").map((i) => i.stream),
+    );
+    const streams = [...notices].filter((s) => !parked.has(s));
     notices.clear();
     if (chat && streams.includes(chat)) {
       streams.splice(streams.indexOf(chat), 1);
@@ -1001,7 +1016,7 @@ export function createRun(options: RunOptions): Run {
     if (items.length === 0 || turn?.id !== t.id) return;
     const lines = items.map(
       (i) =>
-        `${i.ref}: ${i.untold} new${i.waiting > 0 ? `, ${i.waiting} waiting on you` : ""}${i.title ? ` (${i.title})` : ""}`,
+        `${i.ref}: ${i.untold} new${i.waitingUnread > 0 ? `, ${i.waitingUnread} waiting on you` : ""}${i.title ? ` (${i.title})` : ""}`,
     );
     const steered = await driver.steer(words.notice(lines)).catch(() => false);
     if (steered)

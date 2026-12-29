@@ -24,7 +24,7 @@ const agent = await createPersonalAgent({
   serve: serveMcpTools,
 })
 await agent.start()
-await agent.text("…")            // or ingest from a channel into agent.chat
+await agent.text("…")            // or ingest from a bridge into agent.chat
 ```
 
 Another shape is a different set of streams and plugins, not another package. For example, a team agent is a group stream with no `chat`.

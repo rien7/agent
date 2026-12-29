@@ -6,6 +6,7 @@ export * from "./keys.ts";
 export * from "./lineage.ts";
 export * from "./lines.ts";
 export * from "./links.ts";
+export * from "./retention.ts";
 export * from "./schedule.ts";
 export * from "./time.ts";
 export * from "./upkeep.ts";

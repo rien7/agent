@@ -139,7 +139,12 @@ describe("pi host", () => {
   test("the opening is the system prompt; a new one on resume is appended; usage and window are reported", async () => {
     const m = fauxModel();
     const host = piHost({ options: m.session, tools: () => [] });
-    const sink = { record: () => {}, compacted: () => {} };
+    const sink = {
+      record: () => {},
+      compacted: () => {},
+      started: () => {},
+      withdrawn: () => {},
+    };
     const id = await host.open({
       conversation: "c",
       opening: { kind: "option", mode: "replace", text: "FIRST" },
@@ -179,7 +184,12 @@ describe("pi host", () => {
   test("a session recorded in the store resumes in another process; a replaced one is forgotten", async () => {
     const m = fauxModel();
     const store = memoryKv();
-    const sink = { record: () => {}, compacted: () => {} };
+    const sink = {
+      record: () => {},
+      compacted: () => {},
+      started: () => {},
+      withdrawn: () => {},
+    };
     const opening = {
       kind: "option" as const,
       mode: "replace" as const,
@@ -225,7 +235,12 @@ describe("pi host", () => {
 
   test("usage totals carry over a resume; a failing store is told and the run goes on; a second send while one starts is refused; image types come from the extension", async () => {
     const m = fauxModel();
-    const sink = { record: () => {}, compacted: () => {} };
+    const sink = {
+      record: () => {},
+      compacted: () => {},
+      started: () => {},
+      withdrawn: () => {},
+    };
     const opening = {
       kind: "option" as const,
       mode: "replace" as const,
@@ -310,7 +325,12 @@ describe("pi host", () => {
       }),
       fauxAssistantMessage("all done"),
     ]);
-    const sink = { record: () => {}, compacted: () => {} };
+    const sink = {
+      record: () => {},
+      compacted: () => {},
+      started: () => {},
+      withdrawn: () => {},
+    };
     const host = piHost({
       options: m.session,
       tools: () => [],

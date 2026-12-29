@@ -12,6 +12,7 @@
 
 import type { PgClient, PgQueryable } from "@rien7/agent-index/pg";
 import type { Attribution, LineMeta } from "../core/lineage.ts";
+import { writtenAt } from "../core/time.ts";
 import { memoryDefaults } from "../defaults.ts";
 import type {
   CommitResult,
@@ -122,6 +123,15 @@ export async function createPgStore({
         bad: { ok: false, reason: "conflict", current: cur ? info(cur) : null },
         cur,
       };
+    if (writtenAt(op.at, clock()) === null)
+      return {
+        bad: {
+          ok: false,
+          reason: "rejected",
+          detail: `invalid time ${op.at} for ${op.key}`,
+        },
+        cur,
+      };
     if (op.content === null && (!cur || cur.deleted))
       return {
         bad: {
@@ -141,7 +151,7 @@ export async function createPgStore({
     seq: number,
   ): Promise<DocInfo> => {
     const version = (cur ? Number(cur.version) : 0) + 1;
-    const at = clock().toISOString();
+    const at = writtenAt(op.at, clock()) as string;
     await tx.query(`UPDATE ${t.seq} SET seq = $2 WHERE space = $1`, [
       space,
       seq,

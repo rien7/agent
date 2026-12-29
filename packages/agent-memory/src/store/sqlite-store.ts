@@ -7,6 +7,7 @@
 
 import type { SqlDatabase } from "@rien7/agent-index";
 import type { Attribution, LineMeta } from "../core/lineage.ts";
+import { writtenAt } from "../core/time.ts";
 import { memoryDefaults } from "../defaults.ts";
 import type {
   CommitResult,
@@ -121,6 +122,12 @@ export function createSqliteStore({
     const cur = row(op.key);
     if (op.base !== (cur?.version ?? 0))
       return { ok: false, reason: "conflict", current: cur ? info(cur) : null };
+    if (writtenAt(op.at, clock()) === null)
+      return {
+        ok: false,
+        reason: "rejected",
+        detail: `invalid time ${op.at} for ${op.key}`,
+      };
     if (op.content === null && (!cur || cur.deleted === 1)) {
       return {
         ok: false,
@@ -133,7 +140,7 @@ export function createSqliteStore({
 
   const apply = (op: WriteOp): DocInfo => {
     const version = (row(op.key)?.version ?? 0) + 1;
-    const at = clock().toISOString();
+    const at = writtenAt(op.at, clock()) as string;
     const seq = seqNow() + 1;
     q.seqSet.run(space, seq);
     q.upsert.run(

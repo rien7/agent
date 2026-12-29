@@ -1,7 +1,8 @@
 /**
  * Context budgets, derived from the model's context window so that a larger
  * window scales every limit. The shares are starting points; hosts should
- * calibrate them from measured `TurnRecord` sizes.
+ * calibrate them from measured `TurnRecord` sizes. A host that knows its own
+ * limits gives them in tokens instead (`ContextLimits`).
  *
  * Pure: no IO.
  */
@@ -29,11 +30,18 @@ export interface ContextBudget {
   drift: number;
 }
 
+/**
+ * Limits in tokens, each in place of its share. `Infinity` is no limit: with
+ * it on `stable` and `turnCap`, nothing is ever lowered or left out.
+ */
+export type ContextLimits = Partial<Omit<ContextBudget, "window">>;
+
 export const DEFAULT_WINDOW = contextDefaults.budget.window;
 
 export function deriveContextBudget(
   window: number = DEFAULT_WINDOW,
   shares: Partial<ContextShares> = {},
+  limits: ContextLimits = {},
 ): ContextBudget {
   if (!(window > 0)) throw new Error(`invalid window: ${window}`);
   const s = { ...defaultContextShares, ...shares };
@@ -41,12 +49,16 @@ export function deriveContextBudget(
     if (!(v >= 0 && v <= 1)) throw new Error(`invalid share ${k}: ${v}`);
   if (s.stable + s.turnTotal > 1)
     throw new Error("stable + turnTotal exceed the window");
-  const turnCap = Math.floor(window * s.turnCap);
+  for (const [k, v] of Object.entries(limits))
+    if (v !== undefined && !(v >= 0))
+      throw new Error(`invalid limit ${k}: ${v}`);
+  const turnCap = limits.turnCap ?? Math.floor(window * s.turnCap);
   return {
     window,
-    stable: Math.floor(window * s.stable),
+    stable: limits.stable ?? Math.floor(window * s.stable),
     turnCap,
-    turnTotal: Math.floor(window * s.turnTotal),
-    drift: Math.floor(turnCap * s.drift),
+    turnTotal: limits.turnTotal ?? Math.floor(window * s.turnTotal),
+    // No cap on a turn: a delta always fits, so only a limit of its own recycles.
+    drift: limits.drift ?? Math.floor(turnCap * s.drift),
   };
 }

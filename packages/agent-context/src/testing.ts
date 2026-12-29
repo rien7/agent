@@ -64,6 +64,10 @@ export interface ScriptedHost extends ContextHost {
   sink(session: string): SessionSink;
   /** Make the next open fail with this message. */
   failNextOpen(message: string): void;
+  /** Make the next resume or send fail with this error. */
+  failNext(call: "resume" | "send", error: Error): void;
+  /** While true, sent messages wait: their turn has not started when `send` returns. */
+  waits: boolean;
 }
 
 export function scriptedHost(
@@ -75,6 +79,12 @@ export function scriptedHost(
 ): ScriptedHost {
   let n = 0;
   let failure: string | null = null;
+  const failing = new Map<"resume" | "send", Error>();
+  const failed = (call: "resume" | "send") => {
+    const error = failing.get(call);
+    failing.delete(call);
+    if (error) throw error;
+  };
   const sinks = new Map<string, SessionSink>();
   const host: ScriptedHost = {
     surface,
@@ -88,6 +98,10 @@ export function scriptedHost(
     failNextOpen: (m) => {
       failure = m;
     },
+    failNext: (call, error) => {
+      failing.set(call, error);
+    },
+    waits: false,
     open: async (request) => {
       if (failure !== null) {
         const m = failure;
@@ -100,7 +114,9 @@ export function scriptedHost(
       return session;
     },
     send: async (request) => {
+      failed("send");
       host.sends.push(request);
+      if (host.waits) return { pending: true };
     },
     close: async (session) => {
       host.closed.push(session);
@@ -109,6 +125,7 @@ export function scriptedHost(
   };
   if (capabilities.resume)
     host.resume = async (request) => {
+      failed("resume");
       sinks.set(request.session, request.sink);
       host.resumes.push(request);
     };

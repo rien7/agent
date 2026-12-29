@@ -18,6 +18,8 @@ export interface ViewEntry {
   at: string;
   kind: EntryKind;
   text: string;
+  /** The bridge it came in through; absent: written in the record. */
+  via?: string;
   attachments?: Attachment[];
   refs?: string[];
   data?: Record<string, unknown>;
@@ -27,6 +29,8 @@ export interface ViewEntry {
   target?: number;
   edited?: true;
   retracted?: true;
+  /** What it said is no longer kept (`Inbox.wipe`): the text is empty for that reason. */
+  wiped?: true;
   /** The text was cut to fit; the whole is at `ref`. */
   cut?: true;
 }
@@ -41,12 +45,14 @@ export function view(e: Entry): ViewEntry {
     kind: e.kind,
     text: e.body.text,
   };
+  if (e.via !== undefined) v.via = e.via;
   if (e.body.attachments?.length) v.attachments = e.body.attachments;
   if (e.body.refs?.length) v.refs = e.body.refs;
   if (e.body.data) v.data = e.body.data;
   if (e.mentions?.length) v.mentions = e.mentions;
   if (e.replyTo !== undefined) v.replyTo = e.replyTo;
   if (e.target !== undefined) v.target = e.target;
+  if (e.wiped) v.wiped = true;
   return v;
 }
 
@@ -61,12 +67,21 @@ export function project(entries: readonly Entry[]): ViewEntry[] {
         if (e.kind === "edit") {
           t.text = e.body.text;
           t.edited = true;
+          delete t.wiped;
+          if (e.wiped) {
+            // What it was before is not what it says now, and that is gone.
+            t.wiped = true;
+            delete t.attachments;
+            delete t.refs;
+            delete t.data;
+          }
           if (e.body.attachments) t.attachments = e.body.attachments;
           if (e.body.data) t.data = e.body.data;
         } else {
           t.text = "";
           t.retracted = true;
           delete t.attachments;
+          delete t.wiped;
         }
         continue;
       }

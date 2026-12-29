@@ -2,16 +2,25 @@
  * When to wake the agent, and for which streams: a pure function of the
  * inbox (`InboxItem`s), what this run remembers, and the time.
  *
- * - Each item is `person` (someone waits on the reader), `auto` (something
- *   happened that the product wants handled now) or `never` (it waits in
- *   the inbox for the next turn). Default: waiting → person, else never.
+ * - Each item is `person` (someone waits on the reader), `agent` (only other
+ *   agents do), `auto` (something happened that the product wants handled
+ *   now), `never` (it waits in the inbox for the next turn) or `parked` (as
+ *   `never`, and not told during a turn either). Default: an unread entry
+ *   waiting → person or agent by who wrote it, else never. What was read and
+ *   still waits wakes nobody again.
  * - Person items wait for a burst to end: quiet for `quietMs` after the
- *   newest, at most `maxWaitMs` after the oldest waiting one. They are not
+ *   newest, at most `maxWaitMs` after the oldest unread one that waits. They are not
  *   capped and ignore quiet hours.
+ * - Agent items gather a burst the same way. They honour quiet hours and at
+ *   most `agentPerMinute` turns, and neither meet `autoPerHour` nor use it
+ *   up. Replying to an agent is optional, so what keeps two agents from
+ *   answering each other forever is a budget, not this (the kit's
+ *   `agentPeers`, through `parked`; it sets `agentPerMinute` too).
  * - Auto items honour quiet hours and at most `autoPerHour` wakes.
  * - Loop guard: a stream woken `loopStrikes` times while the reader's
  *   position there did not move is parked until something new arrives.
- * - At most `focus` streams per turn, person ones first, in inbox order.
+ * - At most `focus` streams per turn: person ones first, then agents', then
+ *   auto, each in inbox order.
  * - `screen` items are for a screen to decide (the run's `screen` option):
  *   gathered for `screenWindowMs` from when they were first seen, then
  *   handed over (`WakeDecision.screen`), unless a `later` holds them. Quiet
@@ -24,13 +33,21 @@
 import type { InboxItem } from "@rien7/agent-inbox";
 import { runDefaults } from "./defaults.ts";
 
-export type WakeClass = "person" | "auto" | "never" | "screen";
+export type WakeClass =
+  | "person"
+  | "agent"
+  | "auto"
+  | "never"
+  | "parked"
+  | "screen";
 
 export interface WakePolicy {
   classify(item: InboxItem): WakeClass;
   quietMs: number;
   maxWaitMs: number;
   autoPerHour: number;
+  /** Most turns a minute driven by other agents' messages. */
+  agentPerMinute: number;
   /** When `now` (ms) is inside quiet hours, the end of them (ms); else null. */
   quietHours: (now: number) => number | null;
   loopStrikes: number;
@@ -39,8 +56,16 @@ export interface WakePolicy {
   screenWindowMs: number;
 }
 
+/** Someone waits on the reader with something unread: `person`, unless only other agents do (`agent`). Nobody: `never`. */
+export const defaultClassify = (item: InboxItem): WakeClass =>
+  item.waitingUnread === 0
+    ? "never"
+    : item.waitingUnread > item.waitingUnreadBy.agent
+      ? "person"
+      : "agent";
+
 export const defaultWakePolicy: WakePolicy = {
-  classify: (item) => (item.waiting > 0 ? "person" : "never"),
+  classify: defaultClassify,
   quietHours: () => null,
   ...runDefaults.wake,
 };
@@ -64,6 +89,8 @@ export interface Screened {
 export interface WakeState {
   /** Times (ms) of auto wakes in the last hour. */
   autoWakes: number[];
+  /** Times (ms) of wakes other agents' messages drove in the last minute. */
+  agentWakes?: number[];
   streams: Record<string, StreamMemo>;
   /** Streams with entries waiting for the screen: since when (ms), and not before (`later`). */
   screening?: Record<string, { since: number; notBefore?: number }>;
@@ -74,7 +101,13 @@ export interface WakeState {
 export const emptyWakeState = (): WakeState => ({ autoWakes: [], streams: {} });
 
 export interface WakeDecision {
-  wake?: { focus: string[]; reason: "person" | "auto" };
+  wake?: {
+    focus: string[];
+    /** `person` when any of them is; else `auto` when any is; else `agent`. */
+    reason: "person" | "agent" | "auto";
+    /** Agents' messages are among what drove it, and no person's: it counts for `agentPerMinute`. */
+    agents?: true;
+  };
   /** When to decide again (ms), when something is pending. */
   nextAt?: number;
   /** Streams parked by this decision (record with `park`). */
@@ -86,6 +119,7 @@ export interface WakeDecision {
 }
 
 const HOUR = 3_600_000;
+const MINUTE = 60_000;
 
 export function decide(
   items: readonly InboxItem[],
@@ -99,14 +133,23 @@ export function decide(
       out.nextAt = at;
   };
   const person: string[] = [];
+  const agent: string[] = [];
   const auto: string[] = [];
   const screen: string[] = [];
   const screening: string[] = [];
   const recent = state.autoWakes.filter((t) => t > now - HOUR);
+  const byAgents = (state.agentWakes ?? []).filter((t) => t > now - MINUTE);
   const quietEnd = policy.quietHours(now);
   for (const it of items) {
     const cls = policy.classify(it);
-    if (cls === "never") continue;
+    if (cls === "never" || cls === "parked") continue;
+    // It waits, but was read: a wait is not a new reason each time.
+    if (
+      (cls === "person" || cls === "agent") &&
+      it.waiting > 0 &&
+      it.unread === 0
+    )
+      continue;
     let memo = state.streams[it.stream];
     if (memo?.parkedAt !== undefined) {
       if (it.seq <= memo.parkedAt) continue;
@@ -133,15 +176,19 @@ export function decide(
       else screen.push(it.stream);
       continue;
     }
-    if (cls === "person") {
+    if (cls === "person" || cls === "agent") {
       const newest = Date.parse(it.latest?.at ?? it.newestAt ?? "") || now;
-      const oldest = Date.parse(it.waitingSince ?? "") || newest;
+      const oldest = Date.parse(it.waitingUnreadSince ?? "") || newest;
       const readyAt = Math.min(
         newest + policy.quietMs,
         oldest + policy.maxWaitMs,
       );
-      if (readyAt <= now) person.push(it.stream);
-      else later(readyAt);
+      if (readyAt > now) later(readyAt);
+      else if (cls === "person") person.push(it.stream);
+      else if (quietEnd !== null) later(quietEnd);
+      else if (byAgents.length >= policy.agentPerMinute)
+        later((byAgents[0] ?? now) + MINUTE);
+      else agent.push(it.stream);
     } else {
       if (quietEnd !== null) {
         later(quietEnd);
@@ -154,10 +201,20 @@ export function decide(
       auto.push(it.stream);
     }
   }
-  const focus = [...person, ...auto].slice(0, policy.focus);
-  if (focus.length > 0)
-    out.wake = { focus, reason: person.length > 0 ? "person" : "auto" };
-  else if (screen.length > 0) out.screen = screen;
+  const focus = [...person, ...agent, ...auto].slice(0, policy.focus);
+  if (focus.length > 0) {
+    const agents = person.length === 0 && agent.length > 0;
+    out.wake = {
+      focus,
+      reason:
+        person.length > 0
+          ? "person"
+          : focus.some((s) => auto.includes(s))
+            ? "auto"
+            : "agent",
+      ...(agents ? { agents: true as const } : {}),
+    };
+  } else if (screen.length > 0) out.screen = screen;
   if (screening.length > 0) out.screening = screening;
   return out;
 }
@@ -251,6 +308,10 @@ export function noteWake(
     autoWakes: [
       ...state.autoWakes.filter((t) => t > now - HOUR),
       ...(wake.reason === "auto" ? [now] : []),
+    ],
+    agentWakes: [
+      ...(state.agentWakes ?? []).filter((t) => t > now - MINUTE),
+      ...(wake.agents ? [now] : []),
     ],
     streams,
   };

@@ -15,6 +15,14 @@
         "zod": "^4",
       },
     },
+    "examples/bridge-relay": {
+      "name": "@rien7/example-bridge-relay",
+      "version": "0.0.0",
+      "dependencies": {
+        "@rien7/agent-bridges": "workspace:*",
+        "@rien7/agent-inbox": "workspace:*",
+      },
+    },
     "examples/personal-agent": {
       "name": "@rien7/example-personal-agent",
       "version": "0.0.0",
@@ -34,6 +42,13 @@
       },
       "peerDependencies": {
         "@botiverse/oar": ">=0.159.0",
+      },
+    },
+    "packages/agent-bridges": {
+      "name": "@rien7/agent-bridges",
+      "version": "0.0.0",
+      "dependencies": {
+        "@rien7/agent-inbox": "workspace:*",
       },
     },
     "packages/agent-context": {
@@ -74,6 +89,7 @@
       },
       "devDependencies": {
         "@modelcontextprotocol/sdk": "^1.32.3",
+        "@rien7/agent-bridges": "workspace:*",
         "@rien7/agent-judge": "workspace:*",
         "@rien7/agent-memory": "workspace:*",
       },
@@ -278,6 +294,8 @@
 
     "@protobufjs/utf8": ["@protobufjs/utf8@1.1.2", "", {}, "sha512-b1UQwcEZ4yCnMCD8DAL1VlbvBJE9/IX4FTIp7BG1xYpf29SLazLSrqUkj4w7Y5y7cCVP6E5tcqqcI0xemPkHug=="],
 
+    "@rien7/agent-bridges": ["@rien7/agent-bridges@workspace:packages/agent-bridges"],
+
     "@rien7/agent-context": ["@rien7/agent-context@workspace:packages/agent-context"],
 
     "@rien7/agent-inbox": ["@rien7/agent-inbox@workspace:packages/agent-inbox"],
@@ -299,6 +317,8 @@
     "@rien7/agent-telemetry": ["@rien7/agent-telemetry@workspace:packages/agent-telemetry"],
 
     "@rien7/agent-tools": ["@rien7/agent-tools@workspace:packages/agent-tools"],
+
+    "@rien7/example-bridge-relay": ["@rien7/example-bridge-relay@workspace:examples/bridge-relay"],
 
     "@rien7/example-personal-agent": ["@rien7/example-personal-agent@workspace:examples/personal-agent"],
 

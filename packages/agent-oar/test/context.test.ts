@@ -404,3 +404,66 @@ describe("oarHost with a scripted runtime", () => {
     }
   });
 });
+
+describe("oarHost: an accepted input the runtime drops", () => {
+  test.each(["inputId", "requestId"] as const)(
+    "named by its %s, it is withdrawn: what it carried goes again",
+    async (by) => {
+      let emit: (e: unknown) => void = () => {};
+      const observers = new Set<(e: Event) => void>();
+      emit = (e) => {
+        for (const o of observers)
+          o({
+            agentPath: [],
+            sessionId: "s",
+            receivedAt: 0,
+            ...(e as object),
+          } as unknown as Event);
+      };
+      const ids: { inputId: string; requestId: string }[] = [];
+      const session = {
+        id: "s",
+        events: (o: (e: Event) => void) => {
+          observers.add(o);
+          return () => observers.delete(o);
+        },
+        rawEvents: () => () => {},
+        prompt: async (input: string, o: { inputId: string }) => {
+          const requestId = `r${ids.length}`;
+          ids.push({ inputId: o.inputId, requestId });
+          emit({ kind: "turn_started", requestId, input });
+          return { kind: "accepted" };
+        },
+        contextUsage: () => ({ value: null }),
+        dispose: async () => {},
+      };
+      const host = oarHost({
+        runtime: { id: "x", session: async () => session } as never,
+        installation: {} as never,
+        declaration: { refusedSessionOptions: {} },
+        options: () => ({ cwd: process.cwd() }),
+      });
+      const engine = createContext({
+        host,
+        store: memoryContextStore(),
+        sources: [
+          scriptedSource("notes", {
+            blocks: () => [
+              { id: "notes", source: "notes", delivery: "turn", text: "- x" },
+            ],
+          }),
+        ],
+      });
+      const say = async (id: string) =>
+        (await engine.send("c", { id, text: id })).text;
+      expect(await say("m1")).toContain("- x");
+      expect(await say("m2")).toBe("m2");
+      const dropped = { kind: "input_dropped", reason: "turn_interrupted" };
+      // A child session's input is not ours.
+      emit({ ...dropped, sessionId: "child", [by]: ids[0]?.[by] });
+      expect(await say("m3")).toBe("m3");
+      emit({ ...dropped, [by]: ids[0]?.[by] });
+      expect(await say("m4")).toContain("- x");
+    },
+  );
+});

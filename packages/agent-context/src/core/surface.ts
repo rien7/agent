@@ -18,6 +18,7 @@ import { contextDefaults } from "../defaults.ts";
 import { type Block, contentHash, type StableSnapshot } from "./blocks.ts";
 import {
   type ContextBudget,
+  type ContextLimits,
   type ContextShares,
   DEFAULT_WINDOW,
   deriveContextBudget,
@@ -71,8 +72,9 @@ export function budgetFor(
   surface: Surface,
   observed: Observed = {},
   shares: Partial<ContextShares> = {},
+  limits: ContextLimits = {},
 ): ContextBudget {
-  return deriveContextBudget(windowOf(surface, observed), shares);
+  return deriveContextBudget(windowOf(surface, observed), shares, limits);
 }
 
 /** How the packed stable context gets into a new session. */
@@ -142,7 +144,10 @@ export function resumed(
 ): OpeningState {
   switch (surface.opening?.refresh) {
     case "immediate":
-      return { active: supplied, pending: null };
+      return {
+        active: same(state.active, supplied) ? state.active : supplied,
+        pending: null,
+      };
     case "next_compaction":
       return same(state.active, supplied)
         ? { active: state.active, pending: null }

@@ -1,7 +1,7 @@
 /**
  * The kit: assembling agents, the call path, approvals, stores. Plugins are
- * their own entry points: `/crew`, `/memory`, `/reminders`, `/journal`,
- * `/asks`, `/screen`. Skills on disk: `/skills-fs`.
+ * their own entry points: `/agent-peers`, `/contacts`, `/crew`, `/memory`,
+ * `/reminders`, `/journal`, `/asks`, `/screen`. Skills on disk: `/skills-fs`.
  */
 export * from "./agent.ts";
 export * from "./approvals.ts";

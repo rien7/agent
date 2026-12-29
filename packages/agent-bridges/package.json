@@ -1,0 +1,16 @@
+{
+  "name": "@rien7/agent-bridges",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    "./messenger": "./src/messenger/index.ts",
+    "./protocol": "./src/protocol/index.ts",
+    "./telegram": "./src/telegram/index.ts",
+    "./wechat": "./src/wechat/index.ts"
+  },
+  "dependencies": {
+    "@rien7/agent-inbox": "workspace:*"
+  }
+}

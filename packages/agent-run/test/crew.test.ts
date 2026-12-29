@@ -327,15 +327,14 @@ describe("crew", () => {
     await first.crew.start();
     const t = await first.crew.create({ title: "x", brief: "do x" });
     const done = await first.crew.create({ title: "y", brief: "do y" });
-    // x must have read its brief when the crew goes down, or it was never
-    // interrupted (the crew tells a resumed worker only then).
-    await until(async () => {
-      const st = await inbox.stream(t.id);
-      return st !== null && (await inbox.cursor(t.worker, t.id)).seen >= st.seq;
-    }, "x has read its brief");
     const wy = first.workers.get(done.id) as Worker;
     await until(() => wy.sends.length === 1, "y runs");
     await first.workerCall(wy, { status: "done", text: "ok" });
+    // x has read its brief, so nothing but the interruption wakes it.
+    await until(
+      async () => (await inbox.cursor(t.worker, t.id)).seen > 0,
+      "x runs",
+    );
     await first.crew.close();
 
     const second = rig({ inbox });
