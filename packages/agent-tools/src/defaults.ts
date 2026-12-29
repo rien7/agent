@@ -18,6 +18,11 @@ export const toolDefaults = {
     /** Prefix of the catalog's tool names. */
     prefix: "",
   },
+  /** `holdWidening`. */
+  holdWidening: {
+    /** Why a call that widens what the agent may do is held. */
+    reason: "it widens what the agent may do, so a person decides each time",
+  },
   /** `summary`. */
   summary: {
     /** Most characters of the one line. */

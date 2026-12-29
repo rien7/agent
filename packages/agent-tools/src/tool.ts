@@ -17,6 +17,9 @@ import type { InferShape, ObjectSchema, Shape } from "./schema.ts";
 /** What a call does to the world. */
 export type Effect = "read" | "write" | "destructive";
 
+/** Which way a call moves what the agent may do afterwards. */
+export type Leeway = "narrows" | "widens";
+
 /**
  * Facts about one call, for whoever watches calls (`ToolEvent.facts`): ids,
  * keys, counts, versions. Never the content itself.
@@ -51,6 +54,16 @@ export interface Tool<S = unknown> {
   readonly idempotent?: boolean;
   /** Reaches outside the host (sends a message, calls a third party). */
   readonly external?: boolean;
+  /**
+   * Whether a call narrows or widens what the agent may do: pausing it
+   * narrows, resuming or a bigger budget widens. By its (checked) input when
+   * a function; one that needs the present value (is this budget a raise?)
+   * reads it itself. Absent or undefined: neither. See `holdWidening`.
+   */
+  readonly leeway?:
+    | Leeway
+    // biome-ignore lint/suspicious/noExplicitAny: input types vary per tool
+    | ((input: any) => Leeway | undefined | Promise<Leeway | undefined>);
   /**
    * What makes two calls the same piece of work, for the host's receipts
    * (default: the same input); `false`: every call is new work (a read that

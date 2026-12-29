@@ -51,6 +51,10 @@ export function askPersonTool(
       options: s
         .array(s.string(), { min: 1, max: 8 })
         .describe("The choices, as short labels."),
+      recommended: s
+        .string()
+        .describe("The option you would choose, as in `options`.")
+        .optional(),
       text: s.boolean().describe("Their own words answer it too.").optional(),
       to: s
         .array(s.string(), { min: 1, max: 10 })
@@ -90,12 +94,25 @@ export function askPersonTool(
           return fail("invalid_input", `${id} is not a person in the stream`, {
             issues: [{ path: "to", message: "not a person here" }],
           });
+      const options = labels.map((label, i) => ({
+        id: String(i + 1),
+        label,
+      }));
+      const best = input.recommended?.trim();
+      const recommended = options.find((o) => o.label === best);
+      if (best !== undefined && !recommended)
+        return fail(
+          "invalid_input",
+          "the recommended option is not one of the options",
+          { issues: [{ path: "recommended", message: "not an option" }] },
+        );
       const ask: AskData = {
         id: `a${hashKey(`${reader}\u0000${stream}\u0000${question}\u0000${now().toISOString()}`)}`,
         for: reader,
         kind: "agent",
         title: question,
-        options: labels.map((label, i) => ({ id: String(i + 1), label })),
+        options,
+        ...(recommended ? { recommended: recommended.id } : {}),
         ...(input.text ? { text: true } : {}),
         ...(input.to ? { who: [...input.to] } : {}),
       };

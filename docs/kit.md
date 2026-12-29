@@ -19,7 +19,7 @@ An agent is **a member of inbox streams with one run**. It is woken by entries, 
 The kit owns the call path; `@rien7/agent/tools` owns the call (see "The boundary with the kit" in `tools.md`). Every kit tool, whoever calls it, goes through `invoke` with:
 
 1. the scope: `TurnScope { agent, conversation, turn, stream?, read? }` from the run (`read`: the entries the turn was given, per stream), then the set's own scope derived from it (null between turns or when a set refuses: `denied`);
-2. tool policies, in order: the kit's (`calls.policies`), the participant's (`toolPolicies`, a profile's for workers), the plugins' (`toolPolicies`). All of them see `TurnScope`;
+2. tool policies, in order: the kit's own hold on calls that widen what the agent may do (see "Widening needs a person"), the host's (`calls.policies`), the participant's (`toolPolicies`, a profile's for workers), the plugins' (`toolPolicies`). All of them see `TurnScope`;
 3. a hold goes to `approve({ kind: "tool", … })`; without `approve` it fails `held`;
 4. events to `calls.onEvent(event, turn)` and plugins' `observe.tool`.
 
@@ -51,34 +51,65 @@ A turn resent after a restart may do its writes again: the model may not see wha
 - Only the current turn's are kept: the next turn's first write starts afresh. Telling the same work apart across turns is the tool's (its own key, its system's).
 - `ctx.call.key` is the call's key: `<agent>:<turn>:<tool>|<key>`, the same when it is done again. Pass it to a system that takes idempotency keys; that is what covers a crash in the middle of a call.
 - When the turn has to go on in a new session, its opening lists what the turn already did (`✓` done, `?` may have happened).
-- `createAgent({ receipts: false })` turns them off. The runtime's own tools and plugins' MCP servers are outside the call path and have none.
+- A held call run on its answer has a receipt of its own, beside the held call and not among the turn's (see "Run on the answer"). It is kept whatever the tool says of receipts, and keeps a failure too.
+- `createAgent({ receipts: false })` turns the turn's off. The runtime's own tools and plugins' MCP servers are outside the call path and have none.
 
 ## Approvals through the inbox
 
 The inbox has no approvals (see decision 11 in `inbox.md`). An ask is an ordinary entry and the answer an ordinary reply; what was decided is read off the record when it is needed.
 
 **Asks** (`asks.ts`):
-- The ask is an `event` by a system member with `data.ask` (`AskData { id, for, kind, title, options, text?, who?, done?, tool?, home? }`). It mentions the member it is for, and its text lists the options, so it reads without buttons. `askActions` is the `createInbox({ actions })` that shows them as buttons.
+- The ask is an `event` by a system member with `data.ask` (`AskData { id, for, kind, title, options, recommended?, text?, who?, done?, tool?, apply?, home? }`). It mentions the member it is for, and its text lists the options, so it reads without buttons. `askActions` is the `createInbox({ actions })` that shows them as buttons.
 - The answer is a person's reply to it: an option's id or label (any case), or free text when the ask takes it (`readChoice`). `answerAsk` writes one for a button or a host's UI.
+- **`recommended`** is the id of the option the asker would choose, for a host to show so. It decides nothing. `askActions` puts it first; the text is unchanged, since how to say it is the renderer's.
+  - An option that grants for good can never be it: one marked `lasting`, or with the id `always`. `askBody`, through which every ask is written, throws (and also when there is no such option). An entry written some other way is read without the field (`askOf`, and so `askAt`, `asksIn` and `askActions`).
+  - Approvals recommend nothing. A call is held because someone wanted a person's judgement on it, and the kit has none of its own to offer.
 - Who may answer: the ask's `who`, else the stream's people (`mayAnswer`). Agents never answer.
 - `decisionOf(ask, after, members)` is the first reply, in stream order, that is an answer by someone who may give it; else `closed` when the ask was edited closed, else `open`. Since the stream is ordered, the first answer wins without anyone holding a lock. `askAt(inbox, stream, seq)` and `asksIn(inbox, stream)` read it from an inbox.
 - The asker edits the ask when it ends: `done: "closed"` when nobody waits for it any more, `done: "answered"` with the outcome as its last line (display only). The edit takes the buttons away.
 
-**`inboxApprove({ inbox, who?, store?, onceMs?, waitMs?, member?, text? })`** returns `{ approve, open(), close() }`:
+**`inboxApprove({ inbox, who?, store?, onceMs?, applyMs?, waitMs?, member?, text? })`** returns `{ approve, open(), close() }`:
 - **Where.** In `request.where`, else the turn's stream. If nobody may answer there, the request is denied.
 - **Who.** `who(request, stream)`, else the stream's people.
 - **Held tool calls do not wait.** A held call fails `held`, and the model reads `text.held(reason)`: a person was asked; do not call again or work around it; you are told when they answer. The reply wakes the requester when the ask is in its own stream (a reply to a card is for whoever the card mentions). The agent calls again, and the decision is read from the record then: allowed or refused once, for `onceMs` (default 1 h). A second hold of the same call before the answer reuses the open ask. "Always" grants the tool to the request's `principal`, which defaults to the agent.
 - **`waitMs`** (default 0): wait this long for an answer before failing `held`, for when someone is right there. An answer inside the window lets the call through; a later one goes the usual way.
 - **`everyTime`** holds (`holdWhen({ everyTime: true })`): no "always" option, and no lasting grant answers them.
+- **Several holds on one call.** Policies' holds are asked in order. A person's answer covers the call, so further holds on it are not asked again; a lasting grant covers only the holds it answers.
 - **Deny and stop** (option `stop`, on tool and runtime asks). It refuses the request and stops the requester's work, so it does not try another way.
   - When the ask is elsewhere and the request has a stop mark (`waitMarks.stopped`, which a crew passes as `taskStopped()`), an event with that mark (and `by`: who answered) goes into the requester's own stream. That entry is the stop, so it holds across restarts.
   - Otherwise the request's `stop(by)` runs. The kit sets it to the agent's running turn. It lives in memory only, so after a restart the requester just reads the answer on the ask.
   - A held call refused this way is refused on retry, and its requester is not woken to call again.
 - **Runtime requests wait in the runtime.** The decision goes to it as it arrives. A request the runtime stops waiting on is closed.
 - **Asked elsewhere.** When the ask is not in the requester's own stream, it records `home`. That stream gets a note while it waits and another when it is over: a message mentioning the requester for a held call, which wakes it; an event otherwise. A request's `waitMarks` adds data to both notes (a crew passes `taskWaiting` / `taskResumed`, and `taskStopped` for "deny and stop").
-- **State.** `store` keeps lasting grants and which ask stands for each held call: an index into the record. If it is lost, the call is asked again. Pass a durable one, such as the kit's `kv`. The runtime requests being waited on live in memory, as the runtime's wait does.
+- **State.** `store` keeps lasting grants, which ask stands for each held call (an index into the record: if it is lost, the call is asked again), and the calls to run on their answer. Pass a durable one, such as the kit's `kv`. The runtime requests being waited on live in memory, as the runtime's wait does.
 
-**The agent's own asks (`ask_person`).** The agent asks the people in a stream to choose. The tool comes with the `asks()` plugin (`/asks`; `prefix` when the inbox tools have one). The ask is the agent's own message with `data.ask` (`kind: "agent"`, options numbered `1`, `2`, …, `text?` for free answers, `to?` for who may answer, who are also mentioned). The tool returns at once. The answer is a person's reply to it, and it wakes the agent like any message, because a reply to a reader's own entry awaits that reader (`inbox.md`). Once an answer arrives, the kit edits the ask to show the outcome and take its buttons away (`watchAgentAsks`, an inbox consumer `asks/<agent>`). Nothing waits in memory, and an answer given while no process ran is shown when the next one starts.
+**Run on the answer** (`holdWhen({ …, apply: "on_answer" })`). By default an allowed call has to be made again by the agent. With `apply`, the kit runs it:
+
+```ts
+holdWhen({ match: (t) => t.name === "publish", reason: "publishing is confirmed", apply: "on_answer" })
+```
+
+1. The held call is kept in `inboxApprove`'s `store` with its ask (`data.ask.apply`): its input as given, its scope, and when it was held. The model reads `text.heldToApply(reason)`: if allowed in time, it is run as made and you are told the outcome; do not call it again.
+2. An allowing answer runs it on the agent's call path. Every policy is read again, and a deny wins. The person's answer covers the holds on this call, not those on calls it makes.
+3. The outcome, a failure included, is told as an async tool's result is: a message by the `approvals` member in the agent's own stream (`data: { applied, tool, ok, error? }`), which wakes it. A failed call is not tried again.
+
+- **It runs in the scope recorded when it was held**, not in a later turn's: `scope.turn`, `scope.stream` and `ctx.call.key` are those of the turn that made it. Use `apply` only for calls whose input is complete on its own; one that depends on what the turn had read, or on nothing having changed since, is better made again.
+- **Once.** Its receipt is in the same store. An answer given while no process ran is acted on when the agent next starts. A run that finished but was not told is told from the receipt. One cut off by a restart is not run again: the agent is told that it may have taken effect.
+- **Refused or closed**, all is as without `apply`: the retry is refused.
+- Made again before the outcome is told, the call answers `text.applying(tool)` and is not run a second time. With `waitMs`, an answer inside the window lets the call itself through.
+- **It expires.** A call is run within `applyMs` of being held (default 24 h), or not at all, also when it was allowed in time and no process ran since. Then it is dropped from the store, its ask is closed (`done: "closed"`), and the agent is told once: expired, call again if it is still wanted (`data: { expired, tool }`). That happens at the moment itself while a process runs, else at the next start. A later answer runs and grants nothing. One that began before is settled by its receipt instead. The window is not `onceMs`, which counts from the answer to the retry: this one has to hold the time a person takes to answer.
+- **No secret is stored.** A tool whose input has a `secret()` field has ordinary holds, whatever `apply` says: the agent calls again, and reads the ordinary text. So does a call with a token-shaped string in its input (what events mask at every level). Anything else is kept as given until the call is run, refused or expired. If what was kept is lost, the agent is told to call again.
+- The agent takes part through `Approve.applies(agent, run)`, from its start until its close. An approve without it (a host's own function) leaves such holds ordinary, silently: the agent calls again, and that is what the text it reads tells it. To change requests on their way, wrap with `routeApprove(approve, (request) => request)`, which keeps it; a plain closure loses it. A crew's workers have it.
+- A tool called inside another tool is not one to run by itself, so its hold is an ordinary one; those called through the catalog are run.
+
+**Widening needs a person.** A tool says which calls narrow or widen what the agent may do (`Tool.leeway`, see `tools.md`). The kit holds every call that widens, each time (`holdWidening`, `everyTime`): no "always" option, and no lasting grant answers it.
+
+- It is always on. A tool that declares nothing is not concerned, so nothing changes for those. Narrowing passes. Without an `approve`, a widening call stays `held`.
+- It is asked before any other hold, so the person reads that the call widens. `calls: { widening: { reason?, apply? } }` words it, and can have it run on the answer.
+- **Every call on the call path is the agent's.** `TurnScope` has no caller, and `agent.call` runs as the current turn, so there is no call "by a person" to let through: a host's GUI that calls a widening tool through `agent.call` is asked too. A person widens by answering the ask, or through the host's own code (`agent.peers.attention`, say).
+- Of the kit's tools, `reminder_cancel` narrows. `remind` is neither: a reminder wakes the agent, and it may do then what it may do now. `agentPeers` gives the agent no tool for its budgets or for attention; a host that makes one declares it `leeway: "widens"`.
+
+**The agent's own asks (`ask_person`).** The agent asks the people in a stream to choose. The tool comes with the `asks()` plugin (`/asks`; `prefix` when the inbox tools have one). The ask is the agent's own message with `data.ask` (`kind: "agent"`, options numbered `1`, `2`, …, `recommended?` for the one it would choose, `text?` for free answers, `to?` for who may answer, who are also mentioned). The tool returns at once. The answer is a person's reply to it, and it wakes the agent like any message, because a reply to a reader's own entry awaits that reader (`inbox.md`). Any of its options can be recommended: they grant nothing in code, the answer is only something the agent reads. Once an answer arrives, the kit edits the ask to show the outcome and take its buttons away (`watchAgentAsks`, an inbox consumer `asks/<agent>`). Nothing waits in memory, and an answer given while no process ran is shown when the next one starts.
 
 Every approval ask is written by the `approvals` system member. Its text describes the mechanism (who asks, which tool, the masked input, the policy's reason) and every text can be replaced.
 
@@ -285,7 +316,7 @@ What must outlive the process is the inbox (its own SQLite or Postgres store) an
 | `kv/<agent>/<plugin>/…` | plugins' storage: reminders, jobs, contacts and their budgets | reminders never fire; an agent waits for a job forever |
 | `kv/<agent>/bridge/<id>/…` | a bridge's own place in its outside platform | it reads back further than needed (each message is still taken once), or misses what came while down |
 
-Pass `inboxApprove` a part of it too (`prefixKv(store, "approvals/")`) for lasting grants. It reads replies through an inbox consumer (`approvals/<member>`, decision 12 in `inbox.md`), so an answer given while no process ran is acted on at the next start, before the asks still open are closed. Hosts that run several processes on one record create the inbox with `pollMs`, so runs and crews hear entries the other processes wrote. Spawned agents (workers) share the store under their own ids.
+Pass `inboxApprove` a part of it too (`prefixKv(store, "approvals/")`) for lasting grants and for the calls to run on their answer. It reads replies through an inbox consumer (`approvals/<member>`, decision 12 in `inbox.md`), so an answer given while no process ran is acted on at the next start, before the asks still open are closed. Hosts that run several processes on one record create the inbox with `pollMs`, so runs and crews hear entries the other processes wrote. Spawned agents (workers) share the store under their own ids.
 
 Not kept, since it ends with the process: the runtime's session, a runtime's wait for an approval, timers, inbox listeners. A restart recovers from the record: the run resends an interrupted turn (`recover`), the context sends its blocks again to a new session, jobs left running are written as interrupted, and `inboxApprove` closes the runtime asks an earlier process left open (`ready`).
 
@@ -359,7 +390,7 @@ const agent = await createAgent({
   id, inbox, runtime, conversation?, plugins?, chat?,
   instructions?, skills?, tools?, mcp?, deny?, sources?, resolvers?,  // capabilities, before the plugins'
   inboxTools?, inboxText?, answered?, files?, recall?, trace?, context?, store?, contextStore?, index?, kv?, runStore?,
-  calls?: { policies?, onEvent?, catalog? }, toolPolicies?, approve?, telemetry?,
+  calls?: { policies?, widening?, onEvent?, catalog? }, toolPolicies?, approve?, telemetry?,
   meta?, wake?, turnPolicies?, run?, now?,
 })
 agent.start() / close() / call(name, input) / tools() / answer(id, decision) / run / engine

@@ -33,6 +33,7 @@ import {
 } from "@rien7/agent-run/crew";
 import type { ToolPolicy } from "@rien7/agent-tools";
 import { capabilitiesOf, mergeCapabilities } from "../agent.ts";
+import { routeApprove } from "../approvals.ts";
 import { kitDefaults } from "../defaults.ts";
 import type { SkillInput } from "../skills.ts";
 import type {
@@ -222,18 +223,17 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
             mode === "deny" || (kitApprove && !task.origin)
               ? async () => "deny"
               : kitApprove
-                ? (r) =>
-                    kitApprove({
-                      ...r,
-                      where: task.origin as string,
-                      principal: `${ctx.agent}/crew/${task.profile ?? "worker"}`,
-                      context: `${task.ref} ${task.title}`,
-                      waitMarks: {
-                        waiting: taskWaiting,
-                        resumed: taskResumed,
-                        stopped: () => taskStopped(),
-                      },
-                    })
+                ? routeApprove(kitApprove, (r) => ({
+                    ...r,
+                    where: task.origin as string,
+                    principal: `${ctx.agent}/crew/${task.profile ?? "worker"}`,
+                    context: `${task.ref} ${task.title}`,
+                    waitMarks: {
+                      waiting: taskWaiting,
+                      resumed: taskResumed,
+                      stopped: () => taskStopped(),
+                    },
+                  }))
                 : undefined;
           const w = await ctx.spawn({
             ...(approve ? { approve } : {}),

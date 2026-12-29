@@ -248,6 +248,10 @@ export type ApprovalRequest = ApprovalRouting &
         details?: unknown;
         /** No lasting grant answers it. */
         everyTime?: true;
+        /** To be run on an allowing answer (`Approve.applies`): keep it with the ask. */
+        apply?: HeldCall;
+        /** Another policy's hold on this very call was asked just before, and allowed. */
+        further?: true;
         signal: AbortSignal;
       }
     | {
@@ -281,7 +285,43 @@ export type ApprovalRequest = ApprovalRouting &
  * and calls again); a runtime request stays open for `answer`. A question
  * is answered only through `answer` (`deny` declines it).
  */
-export type Approve = (request: ApprovalRequest) => Promise<AskAnswer>;
+export interface Approve {
+  (request: ApprovalRequest): Promise<AskAnswer>;
+  /**
+   * An agent that started says how its held calls are run once allowed:
+   * those answered while it was away at once, others as they are. Returns
+   * the unsubscribe. Absent: holds that ask for it are ordinary ones (the
+   * agent calls again). Wrap an approve with `routeApprove`, which keeps it.
+   */
+  applies?(agent: string, run: ApplyHeld): () => void;
+}
+
+/** A held call as kept until it is answered. */
+export interface HeldCall {
+  /** The call's id when it was held. */
+  id: string;
+  tool: string;
+  /** As given. Never of a tool with secret fields, nor with a token-shaped string in it: such a hold is an ordinary one. */
+  input: unknown;
+  /** The scope it was made in, and is run in. */
+  turn: TurnScope;
+}
+
+/**
+ * Run an allowed call on the agent's call path. `store` is its own, kept
+ * beside the held call, for its receipt: called again after a crash, it does
+ * not run a second time. `tell` gives the agent the outcome and is the end of
+ * the held call; not telling leaves it for the next start.
+ */
+export type ApplyHeld = (
+  held: HeldCall,
+  o: {
+    /** The ask that allowed it. */
+    ask: string;
+    store: KeyValue;
+    tell(outcome: CallOutcome): Promise<void>;
+  },
+) => Promise<void>;
 
 /** A JSON key-value store (a `ContextStore` is one). */
 export interface KeyValue {

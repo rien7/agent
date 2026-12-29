@@ -63,7 +63,9 @@ import {
   type Catalog,
   type CatalogOptions,
   fail,
+  holdWidening,
   invoke,
+  redact,
   resultText,
   type Tool,
   type ToolEvent,
@@ -71,6 +73,7 @@ import {
   toolCatalog,
 } from "@rien7/agent-tools";
 import { type Activity, type AgentEvent, watchParts } from "./activity.ts";
+import { routeApprove } from "./approvals.ts";
 import { kitDefaults } from "./defaults.ts";
 import {
   type AgentPeers,
@@ -89,6 +92,7 @@ import { prefixKv } from "./stores.ts";
 import { type SurfaceTool, surfaceOf, watchAgent } from "./telemetry.ts";
 import type {
   AgentPlugin,
+  ApplyHeld,
   Approve,
   Assembled,
   AssembleSpec,
@@ -116,6 +120,12 @@ import { showTyping } from "./typing.ts";
 export interface KitCalls {
   /** Over every kit tool of every participant, first. */
   policies?: readonly ToolPolicy<TurnScope>[];
+  /**
+   * How calls their tool says widen what the agent may do (`Tool.leeway`)
+   * are held: always, each time, before any other policy's hold. Tools that
+   * say nothing are not concerned.
+   */
+  widening?: Parameters<typeof holdWidening>[0];
   /** Every call's start and end. */
   onEvent?: (event: ToolEvent, turn: TurnScope | null) => void;
   /** The catalog over discoverable sets (prefix, budgets, ranking). */
@@ -179,8 +189,10 @@ function scoped(
   tool: Tool<any>,
   set: ToolSet,
   receipts?: Receipts,
+  /** Whatever the tool says of receipts. */
+  always = false,
 ): Tool<TurnScope> {
-  const keep = receipts && hasReceipts(tool as Tool<never>);
+  const keep = receipts && (always || hasReceipts(tool as Tool<never>));
   return {
     ...tool,
     run: (input, c) => {
@@ -199,6 +211,11 @@ function scoped(
     },
   };
 }
+
+/** Whether a held call's input may be stored: nothing in it is ever masked where calls are reported. */
+const keepable = (r: { tool: Tool<TurnScope>; raw: unknown }) =>
+  r.tool.input.secrets().length === 0 &&
+  JSON.stringify(redact(r.tool.input, r.raw)) === JSON.stringify(r.raw);
 
 const quiet = (f: () => void) => {
   try {
@@ -487,6 +504,7 @@ export async function assemble(
 
   // The one call path: scope, policies, approval, events.
   const policies: ToolPolicy<TurnScope>[] = [
+    holdWidening(kit.calls?.widening),
     ...(kit.calls?.policies ?? []),
     ...(spec.toolPolicies ?? []),
     ...parts.flatMap((p) => p.toolPolicies ?? []),
@@ -495,6 +513,11 @@ export async function assemble(
     p.observe?.tool ? [p.observe.tool] : [],
   );
   const approve = kit.approve;
+  /** Tools it carries by name: a call held in another tool's own is not one to run by itself. */
+  const carried = new WeakSet<Tool<TurnScope>>();
+  let given = new Map<string, { tool: Tool<unknown>; set: ToolSet }>();
+  /** Set while its allowed calls can be run (from its start). */
+  let unapply: (() => void) | undefined;
   const ask: Ask<TurnScope> | undefined = approve
     ? async (r) => {
         const answered = live.asking(r.call.id);
@@ -509,6 +532,17 @@ export async function assemble(
             reason: r.reason,
             ...(r.details === undefined ? {} : { details: r.details }),
             ...(r.everyTime ? { everyTime: true as const } : {}),
+            ...(r.further ? { further: true as const } : {}),
+            ...(r.apply && unapply && carried.has(r.tool) && keepable(r)
+              ? {
+                  apply: {
+                    id: r.call.id,
+                    tool: r.tool.name,
+                    input: r.raw,
+                    turn: r.scope,
+                  },
+                }
+              : {}),
             signal: r.signal,
           });
           return answer;
@@ -517,8 +551,7 @@ export async function assemble(
         }
       }
     : undefined;
-  const onEvent = (e: ToolEvent) => {
-    const t = spec.turn();
+  const onEvent = (e: ToolEvent, t = spec.turn()) => {
     live.tool(e);
     quiet(() => watch.tool(e, t));
     quiet(() => kit.calls?.onEvent?.(e, t));
@@ -527,9 +560,14 @@ export async function assemble(
   const run = (
     tool: Tool<TurnScope>,
     input: unknown,
-    o: { signal?: AbortSignal; callId?: string } = {},
+    o: {
+      signal?: AbortSignal;
+      callId?: string;
+      /** An allowed call: the turn it was held in. A person said yes to it, so its holds are answered; not those of calls it makes. */
+      allowed?: TurnScope;
+    } = {},
   ): Promise<CallOutcome> => {
-    const turn = spec.turn();
+    const turn = o.allowed ?? spec.turn();
     if (!turn) {
       const result = fail("denied", "no turn is running for this call");
       return Promise.resolve({ result, text: resultText(result) });
@@ -541,13 +579,19 @@ export async function assemble(
       ...(o.signal ? { signal: o.signal } : {}),
       ...(o.callId ? { callId: o.callId } : {}),
       policies,
-      ...(ask ? { ask } : {}),
-      onEvent: watch.awaitsOutput()
-        ? (e) => {
-            if (e.kind === "started" && !e.parent) outer ??= e.id;
-            onEvent(e);
+      ...(o.allowed
+        ? {
+            ask: async (r) =>
+              r.call.parent === undefined ? "allow" : ask ? ask(r) : "pending",
           }
-        : onEvent,
+        : ask
+          ? { ask }
+          : {}),
+      onEvent: (e) => {
+        if (watch.awaitsOutput() && e.kind === "started" && !e.parent)
+          outer ??= e.id;
+        onEvent(e, o.allowed);
+      },
       ...(kit.now ? { now: () => now().getTime() } : {}),
     });
     return watch.awaitsOutput()
@@ -559,6 +603,36 @@ export async function assemble(
       : out;
   };
 
+  /** Run a held call a person allowed, once, in the scope it was made in. */
+  const applyHeld: ApplyHeld = async (held, { store, tell }) => {
+    const receipt = createReceipts(store, {
+      agent: spec.agent,
+      now,
+      once: true,
+    });
+    const t = given.get(held.tool);
+    let out: CallOutcome;
+    if (t)
+      out = await run(scoped(t.tool, t.set, receipt, true), held.input, {
+        signal: closing.signal,
+        callId: `${held.id}.applied`,
+        allowed: held.turn,
+      });
+    else {
+      const result = fail("not_found", `there is no tool ${held.tool} now`);
+      out = { result, text: resultText(result) };
+    }
+    // Cut off by the close: the next start says what the receipt knows.
+    if (
+      closing.signal.aborted &&
+      !out.result.ok &&
+      out.result.error.code === "cancelled"
+    )
+      return;
+    await tell(out);
+    await receipt.clear();
+  };
+
   let catalog: Catalog<TurnScope> | null = null;
   let every = new Map<string, Tool<TurnScope>>();
   let bound: BoundTool[] = [];
@@ -566,6 +640,7 @@ export async function assemble(
     const always: Tool<TurnScope>[] = [];
     const discover: Tool<TurnScope>[] = [];
     const all = new Map<string, Tool<TurnScope>>();
+    const from = new Map<string, { tool: Tool<unknown>; set: ToolSet }>();
     const surface: SurfaceTool[] = [];
     for (const set of sets)
       for (const tool of typeof set.tools === "function"
@@ -575,6 +650,8 @@ export async function assemble(
           throw new Error(`two tools are named ${tool.name}`);
         const t = scoped(tool, set, receipts);
         all.set(tool.name, t);
+        carried.add(t);
+        from.set(tool.name, { tool, set });
         const exposure = set.exposure ?? kitDefaults.toolSet.exposure;
         (exposure === "discover" ? discover : always).push(t);
         if (watch.on)
@@ -591,6 +668,7 @@ export async function assemble(
     }
     if (watch.on) quiet(() => watch.surface(surface));
     every = all;
+    given = from;
     bound = exposed.map((tool) => ({
       tool: tool as Tool<unknown>,
       call: (input, o) => run(tool, input, o),
@@ -679,8 +757,11 @@ export async function assemble(
     bindRun: (r) => watch.bind(r),
     async start() {
       for (const p of parts) await p.start?.();
+      unapply ??= approve?.applies?.(spec.agent, applyHeld);
     },
     async close() {
+      unapply?.();
+      unapply = undefined;
       closing.abort();
       unwatch();
       unmodel();
@@ -875,17 +956,16 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
   const o: AgentOptions = given
     ? {
         ...options,
-        approve: (r) =>
-          given(
-            r.stop
-              ? r
-              : {
-                  ...r,
-                  stop: async () => {
-                    await run?.stop();
-                  },
+        approve: routeApprove(given, (r) =>
+          r.stop
+            ? r
+            : {
+                ...r,
+                stop: async () => {
+                  await run?.stop();
                 },
-          ),
+              },
+        ),
       }
     : options;
   const conversation = o.conversation ?? kitDefaults.agent.conversation(o.id);
