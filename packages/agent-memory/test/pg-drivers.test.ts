@@ -22,7 +22,9 @@ import { storeContract } from "../src/testkit/index.ts";
 
 const port = 40000 + Math.floor(Math.random() * 20000);
 const url = `postgres://postgres@127.0.0.1:${port}/postgres`;
-const db = new PGlite();
+// Awaited before any test: starting one takes seconds, which would count
+// against the first test's timeout.
+const db = await PGlite.create();
 const server = new PGLiteSocketServer({
   db,
   port,

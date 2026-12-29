@@ -28,7 +28,9 @@ import {
 import { BridgeError, scriptedBridge } from "../src/testing.ts";
 import { storeContract } from "../src/testkit.ts";
 
-const pglite = new PGlite();
+// Awaited before any test: starting one takes seconds, which would count
+// against the first test's timeout.
+const pglite = await PGlite.create();
 let pgN = 0;
 
 describe.each([
@@ -45,6 +47,16 @@ describe.each([
   ],
 ] as const)("store contract: %s", (_name, make) => {
   storeContract((name, fn) => test(name, fn), make);
+});
+
+test("memory store: a write after its transaction is refused", async () => {
+  const store = createMemoryStore();
+  let late: (() => Promise<void>) | undefined;
+  await store.transaction(async (tx) => {
+    late = () => tx.savePosition("c", 1);
+  });
+  expect(late?.()).rejects.toThrow("the transaction is over");
+  expect(await store.transaction((tx) => tx.position("c"))).toBeNull();
 });
 
 const P = { id: "p", kind: "person" as const, name: "P" };
