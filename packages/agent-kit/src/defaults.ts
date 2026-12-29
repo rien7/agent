@@ -106,6 +106,12 @@ export const kitDefaults = {
     idleMs: 10 * 60_000,
     /** How long after a server said its tools changed they are read again, so that several changes are one. */
     relistMs: 100,
+    /** Compiled input schemas kept, for every agent of the process: a list that comes again is not compiled again. */
+    schemasKept: 1_000,
+    /** What is wrong with one call's input is told up to this many times; the rest are counted. */
+    issuesMax: 20,
+    /** Most characters of each (an `enum` may be long). */
+    issueChars: 300,
     /** What the call path allows a call over its own limit (`timeoutMs`), so that the failure says whether it was sent. */
     timeoutGraceMs: 1_000,
     /** How long a person has to answer the forms a server asks for during one call, all together (`formWaitMs`); the call's own time stands still meanwhile. 0: every form is declined. */

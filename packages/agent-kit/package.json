@@ -25,7 +25,8 @@
     "@rien7/agent-index": "workspace:*",
     "@rien7/agent-run": "workspace:*",
     "@rien7/agent-telemetry": "workspace:*",
-    "@rien7/agent-tools": "workspace:*"
+    "@rien7/agent-tools": "workspace:*",
+    "ajv": "^8.17.1"
   },
   "peerDependencies": {
     "@rien7/agent-judge": "*",

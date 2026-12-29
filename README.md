@@ -6,7 +6,7 @@ Reusable building blocks for long-lived LLM agents. Each package is designed fro
 npm install @rien7/agent
 ```
 
-Each module below is its own workspace package in this repository (`packages/<name>`) and a subpath of the one published package: `@rien7/agent/kit`, `@rien7/agent/kit/crew`, `@rien7/agent/context/core`, and so on, all on one version. Runtime libraries (oar, pi, the MCP SDK) are optional peers: install the ones the subpaths you import need.
+Each module below is its own workspace package in this repository (`packages/<name>`) and a subpath of the one published package: `@rien7/agent/kit`, `@rien7/agent/kit/crew`, `@rien7/agent/context/core`, and so on, all on one version. Runtime libraries (oar, pi, the MCP SDK) are optional peers: install the ones the subpaths you import need. The one dependency is `ajv`, which checks calls to MCP servers' tools against their schemas.
 
 | Module | What it is | Subpaths |
 | --- | --- | --- |

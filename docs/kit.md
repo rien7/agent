@@ -52,7 +52,7 @@ A turn resent after a restart may do its writes again: the model may not see wha
 - `ctx.call.key` is the call's key: `<agent>:<turn>:<tool>|<key>`, the same when it is done again. Pass it to a system that takes idempotency keys; that is what covers a crash in the middle of a call.
 - When the turn has to go on in a new session, its opening lists what the turn already did (`✓` done, `?` may have happened).
 - A held call run on its answer has a receipt of its own, beside the held call and not among the turn's (see "Run on the answer"). It is kept whatever the tool says of receipts, and keeps a failure too.
-- `createAgent({ receipts: false })` turns the turn's off. The runtime's own tools and MCP servers handed to it (`mcp`) are outside the call path and have none.
+- `createAgent({ receipts: false })` turns the turn's off. The tools of plugins' MCP servers, which the kit serves, are on the call path and have them. The runtime's own tools and MCP servers handed to it (`mcp`) are outside it and have none.
 
 ## Approvals through the inbox
 

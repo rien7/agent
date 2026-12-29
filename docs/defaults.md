@@ -425,6 +425,9 @@ Every value a package uses when an option is not given, by package. Each package
 | `failFastMs` | `60_000` | After a connect failed, calls fail at once for this long, without trying (`failFastMs`). |
 | `idleMs` | `10 * 60_000` | A server with no call in flight for this long is closed (`idleMs`); the next call connects again. |
 | `relistMs` | `100` | How long after a server said its tools changed they are read again, so that several changes are one. |
+| `schemasKept` | `1_000` | Compiled input schemas kept, for every agent of the process: a list that comes again is not compiled again. |
+| `issuesMax` | `20` | What is wrong with one call's input is told up to this many times; the rest are counted. |
+| `issueChars` | `300` | Most characters of each (an `enum` may be long). |
 | `timeoutGraceMs` | `1_000` | What the call path allows a call over its own limit (`timeoutMs`), so that the failure says whether it was sent. |
 | `formWaitMs` | `5 * 60_000` | How long a person has to answer the forms a server asks for during one call, all together (`formWaitMs`); the call's own time stands still meanwhile. 0: every form is declined. |
 | `listMax` | `1_000` | Most resources, resource templates and prompts that are kept of a server's lists, each. |

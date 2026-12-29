@@ -47,7 +47,6 @@ import {
   holdWhen,
   MASK,
   maskTokens,
-  type ObjectSchema,
   ok,
   type Tool,
   type ToolContext,
@@ -84,6 +83,7 @@ import {
   type ReadOptions,
 } from "./mcp-connection.ts";
 import { blockText, type McpContent } from "./mcp-content.ts";
+import { mcpInput } from "./mcp-input.ts";
 import { promptSkills } from "./mcp-prompts.ts";
 import { resourceKind, resourceRef } from "./mcp-refs.ts";
 import { resourceResolver } from "./mcp-resources.ts";
@@ -234,6 +234,8 @@ export interface McpTools {
   readonly resources: readonly McpResource[];
   readonly templates: readonly McpResourceTemplate[];
   readonly prompts: readonly McpPrompt[];
+  /** Those of `tools` whose schema cannot be used to check their input: any object is sent. */
+  readonly unchecked: readonly string[];
   /** What a resource has in it, connecting if need be; null: it has none by this URI. */
   read(uri: string): Promise<readonly Record<string, unknown>[] | null>;
   /** A prompt's messages, connecting if need be. */
@@ -247,33 +249,6 @@ export interface McpTools {
 }
 
 const TOOL_NAME = /[^A-Za-z0-9_-]/g;
-
-/** An object input the server checks itself: the kit checks it is an object. */
-const serverChecked = (
-  schema: Record<string, unknown>,
-): ObjectSchema<Record<string, unknown>> => {
-  const { $schema: _, ...json } = schema;
-  const self: ObjectSchema<Record<string, unknown>> = {
-    isOptional: false,
-    isSecret: false,
-    shape: {},
-    json: () => ({ ...json, type: "object" }),
-    check: (v, path = "") =>
-      v !== null && typeof v === "object" && !Array.isArray(v)
-        ? { ok: true, value: v as Record<string, unknown> }
-        : { ok: false, issues: [{ path, message: "expected an object" }] },
-    secrets: () => [],
-    describe: () => self,
-    optional: () => {
-      throw new Error("an MCP tool's input is required");
-    },
-    nullable: () => {
-      throw new Error("an MCP tool's input is not nullable");
-    },
-    secret: () => self,
-  };
-  return self;
-};
 
 const effectOf = (a: McpAnnotations | undefined): Effect =>
   a?.readOnlyHint ? "read" : a?.destructiveHint ? "destructive" : "write";
@@ -551,6 +526,7 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
   const { cache } = o;
   let started = false;
   let tools: Tool<TurnScope>[] = [];
+  let unchecked: string[] = [];
   let instructions: string | undefined;
   let resources: readonly McpResource[] = [];
   let templates: readonly McpResourceTemplate[] = [];
@@ -580,6 +556,7 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
   const take = (l: McpListing, strict: boolean) => {
     const names = new Set<string>();
     const next: Tool<TurnScope>[] = [];
+    const loose: string[] = [];
     for (const t of l.tools) {
       if (o.only && !o.only.includes(t.name)) continue;
       if (o.has && !o.has(t.name)) continue;
@@ -591,11 +568,12 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
         const title = t.title ?? t.annotations?.title;
         const said = (t.description ?? "").trim() || title || t.name;
         const a = t.annotations;
+        const { input, checked } = mcpInput(t.inputSchema);
         const tool: Tool<TurnScope> = check<TurnScope>({
           name,
           ...(title ? { title } : {}),
           description: cut(said, DESCRIPTION_MAX),
-          input: serverChecked(t.inputSchema),
+          input,
           effect: o.effectOf?.(t.name) ?? o.effects?.[t.name] ?? effectOf(a),
           ...(a?.idempotentHint ? { idempotent: true } : {}),
           ...(a?.openWorldHint === false ? {} : { external: true }),
@@ -605,11 +583,13 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
         });
         names.add(name);
         next.push(tool);
+        if (!checked) loose.push(name);
       } catch (e) {
         if (strict) throw e;
       }
     }
     tools = next;
+    unchecked = loose;
     instructions = l.instructions;
     resources = l.resources ?? [];
     templates = l.templates ?? [];
@@ -619,6 +599,7 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
   /** Nothing of it: not what it lists either. */
   const forget = () => {
     tools = [];
+    unchecked = [];
     instructions = undefined;
     resources = [];
     templates = [];
@@ -1055,6 +1036,9 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
     get prompts() {
       return prompts;
     },
+    get unchecked() {
+      return unchecked;
+    },
     read: (uri) =>
       reading((l, ro) => l.read(uri, ro)).catch((e) => {
         if (!(e instanceof McpCallError)) throw e;
@@ -1275,17 +1259,29 @@ async function served(
 
   const tellPart = (s: Served) => {
     const clash = s.left.length > 0 && !s.part.reason;
+    const loose = s.mine
+      .map((t) => t.name)
+      .filter((n) => s.mcp.unchecked.includes(n));
+    const notes = [
+      ...(clash
+        ? [`left out, for their names are taken: ${s.left.join(", ")}`]
+        : []),
+      ...(loose.length
+        ? [
+            `input not checked, as their schema cannot be used: ${loose.join(", ")}`,
+          ]
+        : []),
+    ];
     say(
       `server:${s.name}`,
       {
         kind: "mcp",
         name: s.name,
         ...s.part,
-        ...(clash
-          ? {
-              reason: "name_clash" as const,
-              message: `left out, for their names are taken: ${s.left.join(", ")}`,
-            }
+        ...(clash ? { reason: "name_clash" as const } : {}),
+        // Why it stands as it does is not hidden by a note on its schemas.
+        ...(clash || (notes.length && !s.part.message)
+          ? { message: notes.join("; ") }
           : {}),
         ...(s.mcp.started() ? { tools: s.mine.length } : {}),
         ...(resourcesOf(s) ? { resources: resourcesOf(s) } : {}),

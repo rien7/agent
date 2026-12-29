@@ -86,6 +86,7 @@
         "@rien7/agent-run": "workspace:*",
         "@rien7/agent-telemetry": "workspace:*",
         "@rien7/agent-tools": "workspace:*",
+        "ajv": "^8.17.1",
       },
       "devDependencies": {
         "@modelcontextprotocol/sdk": "^1.32.3",
