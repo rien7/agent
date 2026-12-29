@@ -445,8 +445,9 @@ export interface PluginContext {
    * watches the agent (`Agent.plugins`): said again when it changes; null:
    * the plugin no longer has it. With `reconnect` the host can have it
    * connected to now (`Agent.reconnect`): it rejects when it cannot be; with
-   * `login` and `logout`, have a person log in to it (`Agent.login`). Said
-   * again without, it no longer can.
+   * `login` and `logout`, have a person log in to it (`Agent.login`); with
+   * `trust`, approve what it runs (`Agent.trust`). Said again without, it no
+   * longer can.
    */
   status(
     id: string,
@@ -656,6 +657,14 @@ export interface Assembled {
   loginIn: PartsWatch["loginIn"];
   completeLoginIn: PartsWatch["completeLoginIn"];
   logoutIn: PartsWatch["logoutIn"];
+  /** What a plugin's part would run, and a person's approval of it. */
+  trustSubject: PartsWatch["plugins"]["trustSubject"];
+  trust: PartsWatch["plugins"]["trust"];
+  untrust: PartsWatch["plugins"]["untrust"];
+  /** The same for a part of an agent it spawned. */
+  trustSubjectIn: PartsWatch["trustSubjectIn"];
+  trustIn: PartsWatch["trustIn"];
+  untrustIn: PartsWatch["untrustIn"];
   /** Every change to that, and to the plugins' parts. */
   on(listener: (event: PartsEvent) => void): () => void;
   /** The installed plugins and how their parts stand. */

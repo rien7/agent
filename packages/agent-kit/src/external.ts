@@ -57,6 +57,7 @@ import {
   type McpAnnotations,
   McpCallError,
   type McpDelivery,
+  type McpLaunch,
   type McpLease,
   type McpListing,
   type McpPool,
@@ -76,6 +77,8 @@ import type {
 } from "./plugin-status.ts";
 import { combineSkills, type SkillSource } from "./skills.ts";
 import { dirSkills } from "./skills-fs.ts";
+import { TrustError, type TrustStore, type TrustSubject } from "./trust.ts";
+import { type StdioSpec, subjectOf, trustOf } from "./trust-subject.ts";
 import type {
   AgentPlugin,
   KeyValue,
@@ -171,6 +174,10 @@ export type McpEvent =
     }
   /** It wants a login, or a call needs more than the login there is allows: a person's to make (`Agent.login`). */
   | { kind: "needs_auth"; server: string; message: string }
+  /** What it would run is not approved as it is now: it is not started, and its tools are gone. */
+  | { kind: "needs_approval"; server: string }
+  /** A person approved what it runs, or revoked that. */
+  | { kind: "approved" | "revoked"; server: string }
   /** A person logged in to it, or out; the next call connects again. */
   | { kind: "logged_in" | "logged_out"; server: string }
   /** The server's tools are not what they were: their names now. */
@@ -302,7 +309,7 @@ function failedCall(
     delivery: McpDelivery;
     code?: number;
     retryAt?: string;
-    reason?: "needs_login";
+    reason?: "needs_login" | "needs_approval";
   } = { delivery };
   if (how.code !== undefined) details.code = how.code;
   let text = `${server}: ${messageOf(e)}`;
@@ -311,6 +318,12 @@ function failedCall(
       "unavailable",
       `${text}. A person has to log in through the host; until then calls fail`,
       { details: { ...details, reason: "needs_login" }, retry: "later" },
+    );
+  if (how.untrusted)
+    return fail(
+      "unavailable",
+      `${text}. A person has to approve it through the host; until then it is not started`,
+      { details: { ...details, reason: "needs_approval" }, retry: "later" },
     );
   if (delivery === "server_error")
     return fail("unavailable", text, {
@@ -392,6 +405,14 @@ interface McpServer extends McpTools {
   /** Absent: it has no login, or there is no store for one. */
   login?: PartActions["login"];
   logout?: PartActions["logout"];
+  /** Absent: it runs nothing here, or the host asks for no approval. */
+  trust?: PartActions["trust"];
+}
+
+/** With a store, a stdio server is started only as a person approved it. `root`: the plugin's directory, whose files are part of that. */
+interface Gated {
+  trust?: TrustStore | undefined;
+  root?: string | undefined;
 }
 
 const hasHeader = (
@@ -413,7 +434,7 @@ const clientFor = (
   };
 };
 
-function mcpServer(spec: McpServerSpec, o: McpToolsOptions): McpServer {
+function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
   const tell = tellOf(o);
   const server = spec.name;
   const vault = o.credentials ? vaultOf(o.credentials) : null;
@@ -532,14 +553,153 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions): McpServer {
         }
       : {}),
   };
-  const lease: McpLease =
-    o.pool?.join(launch, user) ??
-    ownLink(launch, user, {
+  const joined = (l: McpLaunch): McpLease =>
+    o.pool?.join(l, user) ??
+    ownLink(l, user, {
       piped: user.stderr !== undefined,
       ...(o.failFastMs === undefined ? {} : { failFastMs: o.failFastMs }),
       ...(o.idleMs === undefined ? {} : { idleMs: o.idleMs }),
       ...(o.now ? { now: o.now } : {}),
     });
+  const gate =
+    o.trust && "command" in spec ? { spec, trust: trustOf(o.trust) } : null;
+  /** Its connection. Behind a gate: null until what it runs is found to be approved. */
+  let lease: McpLease | null = gate ? null : joined(launch);
+  /** What was approved of what `lease` runs. */
+  let approved: string | null = null;
+  /** What was last found not to be. */
+  let refused: string | null = null;
+  /** The calls in flight: also of the next lease. */
+  const holds = new Set<unknown>();
+  const hold = (call: unknown) => {
+    holds.add(call);
+    lease?.hold(call);
+  };
+  const release = (call: unknown) => {
+    holds.delete(call);
+    lease?.release(call);
+  };
+  let closed = false;
+  /** Counts what people approved and revoked: what was found out before that is of the past. */
+  let acts = 0;
+  /** Why a connection that was good is not any more. */
+  const ended = () =>
+    closed
+      ? new McpCallError("the connection is closed", "not_sent")
+      : new McpCallError("what it runs is not approved", "not_sent", {
+          untrusted: true,
+        });
+
+  const subject = (of: StdioSpec) =>
+    subjectOf(of, { cwd: o.cwd, root: o.root });
+
+  /** Stop it, and have nothing of it. */
+  const withdraw = () => {
+    void lease?.leave().catch(() => undefined);
+    lease = null;
+    approved = null;
+    started = false;
+    tools = [];
+    instructions = undefined;
+  };
+
+  /** Its connection, if it may be used. What it runs is read again whenever it would be started. */
+  async function enter(): Promise<McpLease> {
+    if (!gate) return lease as McpLease;
+    for (;;) {
+      if (closed) throw ended();
+      if (lease?.connected()) return lease;
+      const began = acts;
+      let runs: TrustSubject;
+      let may: boolean;
+      try {
+        runs = await subject(gate.spec);
+        may = await gate.trust.approved(runs.hash);
+      } catch {
+        // Not known is not approved, and no one is asked for what cannot be read.
+        const error = "it cannot be told whether what it runs is approved";
+        if (started)
+          tell({
+            kind: "reconnect_failed",
+            server,
+            error,
+            retryAt: (o.now ?? Date.now)(),
+          });
+        throw new McpCallError(error, "not_sent");
+      }
+      if (closed || acts !== began) continue;
+      const { hash } = runs;
+      if (!may) {
+        withdraw();
+        refused = hash;
+        tell({ kind: "needs_approval", server });
+        throw ended();
+      }
+      refused = null;
+      if (lease && approved === hash) return lease;
+      void lease?.leave().catch(() => undefined);
+      approved = hash;
+      // What was looked at is what is run: the program as it was found.
+      lease = joined({
+        spec: { ...gate.spec, command: runs.command },
+        cwd: runs.cwd,
+        trusted: hash,
+      });
+      for (const call of holds) lease.hold(call);
+      return lease;
+    }
+  }
+  let entering: Promise<McpLease> | null = null;
+  const entered = () => {
+    entering ??= enter().finally(() => {
+      entering = null;
+    });
+    return entering;
+  };
+  const connect = async (force = false) => {
+    const l = await entered();
+    try {
+      await l.connect(force);
+    } catch (e) {
+      throw l === lease ? e : ended();
+    }
+    // In a pool it may go on for others.
+    if (l !== lease) throw ended();
+    return l;
+  };
+
+  const unwatch = gate?.trust.watch((hash, what) => {
+    acts++;
+    if (what === "revoked") {
+      if (hash !== approved) return;
+      withdraw();
+      refused = hash;
+      tell({ kind: "revoked", server });
+      return;
+    }
+    const mine = () => {
+      if (refused === null || closed) return;
+      refused = null;
+      tell({ kind: "approved", server });
+    };
+    if (refused === hash) mine();
+    // What it runs may have changed since it was refused.
+    else if (refused !== null)
+      void subject(gate.spec).then(
+        (now) => {
+          if (now.hash === hash) mine();
+        },
+        () => undefined,
+      );
+  });
+  const asTrust = async <A>(what: string, f: () => Promise<A>): Promise<A> => {
+    try {
+      return await f();
+    } catch (e) {
+      if (e instanceof TrustError) throw e;
+      throw new TrustError("failed", what);
+    }
+  };
   const names = () => tools.map((t) => t.name);
 
   /** The call as it was judged may not be the call it is now: the list was read again since. */
@@ -559,14 +719,14 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions): McpServer {
     signal: AbortSignal,
   ): Promise<ToolResult> {
     const held = {};
-    lease.hold(held);
+    hold(held);
     const began = Date.now();
     const left = () => limit - (Date.now() - began);
     let sent = false;
     try {
       for (let again = false; ; again = true)
         try {
-          await inTime(lease.connect(), left(), signal);
+          const l = await inTime(connect(), left(), signal);
           const why = changed(tool);
           if (why)
             return fail("unavailable", `${server}: ${why}`, {
@@ -574,7 +734,7 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions): McpServer {
             });
           sent = true;
           return resultOf(
-            await lease.call(name, input, { signal, timeoutMs: left() }),
+            await l.call(name, input, { signal, timeoutMs: left() }),
           );
         } catch (e) {
           if (!(e instanceof McpCallError)) throw e;
@@ -592,13 +752,16 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions): McpServer {
         });
       throw e;
     } finally {
-      lease.release(held);
+      release(held);
     }
   }
 
   async function start() {
     if (started) return;
-    let l = lease.listing();
+    first = null;
+    // Before anything is said of its tools, what is kept of them too.
+    const mine = await entered();
+    let l = mine.listing();
     if (!l && cache)
       try {
         const v = await cache.get(key);
@@ -611,11 +774,22 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions): McpServer {
         // A store that fails, or a list that is no good, is none.
         l = undefined;
       }
-    if (!l) await lease.connect(true);
-    const fresh = lease.listing();
+    if (!l)
+      try {
+        await mine.connect(true);
+      } catch (e) {
+        throw mine === lease ? e : ended();
+      }
+    const fresh = mine.listing();
     if (fresh) {
       take(fresh, true);
       await save(fresh);
+    }
+    if (mine !== lease) {
+      // Not approved any more, or closed: nothing of it stays.
+      tools = [];
+      instructions = undefined;
+      throw ended();
     }
     started = true;
     const connected = first as { ms: number } | null;
@@ -655,6 +829,33 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions): McpServer {
           logout: () => at.vault.forget(at.url),
         }
       : {}),
+    ...(gate
+      ? {
+          trust: {
+            subject: () =>
+              asTrust("what it runs cannot be read", () => subject(gate.spec)),
+            approve: ({ hash, by }) =>
+              asTrust("the approval could not be made", async () => {
+                const now = await subject(gate.spec);
+                if (now.hash !== hash)
+                  throw new TrustError(
+                    "changed",
+                    "what it runs is not what was seen: look at it again",
+                  );
+                if (refused !== null) refused = hash;
+                await gate.trust.approve(hash, by, (o.now ?? Date.now)());
+              }),
+            revoke: () =>
+              asTrust("the approval could not be revoked", async () => {
+                // What runs may be of files that are other ones by now.
+                const now = await subject(gate.spec).catch(() => null);
+                await gate.trust.revoke(
+                  [approved, now?.hash].filter((h) => typeof h === "string"),
+                );
+              }),
+          },
+        }
+      : {}),
     server,
     get tools() {
       return tools;
@@ -664,13 +865,18 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions): McpServer {
     },
     start,
     started: () => started,
-    connected: () => lease.connected(),
-    hold: (call) => lease.hold(call),
-    release: (call) => lease.release(call),
-    reconnect: () => (started ? lease.connect(true) : start()),
+    connected: () => lease?.connected() ?? false,
+    hold,
+    release,
+    async reconnect() {
+      if (!started) await start();
+      await connect(true);
+    },
     async close() {
+      closed = true;
+      unwatch?.();
       await saving;
-      await lease.leave();
+      await lease?.leave();
     },
   };
 }
@@ -719,6 +925,14 @@ export interface McpPluginOptions extends McpConnectionOptions {
   timeoutMs?: number;
   /** What the host allows, in layers: each field at the strictest value any sets. */
   policy?: PolicyOption;
+  /**
+   * Start a stdio server only once a person approved what it runs
+   * (`Agent.trust`): the program, arguments, working directory, environment,
+   * and the files of the plugin's directory that these name. Until then it
+   * is `needs_approval`, with no tools. A host that loads directories it
+   * does not control should give one. Without it, every server is started.
+   */
+  trust?: TrustStore;
   /** A stdio server's stderr, as it comes; without it, stderr is dropped. */
   onStderr?: (server: string, text: string) => void;
 }
@@ -817,6 +1031,8 @@ interface Served {
   ever: Set<string>;
   /** Being connected to, because someone asked. */
   reconnecting?: Promise<void> | undefined;
+  /** Approved before the agent was assembled. */
+  approved?: boolean;
 }
 
 /**
@@ -826,7 +1042,13 @@ interface Served {
  * size) gives, and follow what the server says it has.
  */
 async function served(
-  servers: readonly { spec: McpServerSpec; prefix: string; cwd?: string }[],
+  servers: readonly {
+    spec: McpServerSpec;
+    prefix: string;
+    cwd?: string;
+    /** The plugin's directory. */
+    root?: string;
+  }[],
   terms: PluginTerms,
   o: McpPluginOptions,
   ctx: Partial<PluginContext>,
@@ -859,6 +1081,7 @@ async function served(
         reconnect: () => reconnect(s),
         ...(s.mcp.login ? { login: (o) => login(s, o) } : {}),
         ...(s.mcp.logout ? { logout: s.mcp.logout } : {}),
+        ...(s.mcp.trust ? { trust: s.mcp.trust } : {}),
       },
     );
   };
@@ -918,6 +1141,16 @@ async function served(
     });
     if (kind === "stderr") return;
     if (kind === "tools_changed") return changed();
+    if (kind === "needs_approval" || kind === "revoked") {
+      s.part = NEEDS_APPROVAL;
+      // It has no tools now, whether it had any or not.
+      return ready ? changed() : undefined;
+    }
+    if (kind === "approved") {
+      if (ready) void restart(s).catch(() => undefined);
+      else s.approved = true;
+      return;
+    }
     if (kind === "logged_in") {
       s.part = { state: s.mcp.connected() ? "ready" : "idle" };
       // Without a tool list there is no call to connect at.
@@ -935,11 +1168,17 @@ async function served(
     if (ready) tellPart(s);
   };
 
-  const reconnect = (s: Served): Promise<void> => {
-    s.reconnecting ??= connectTo(s).finally(() => {
+  const reconnect = (s: Served, how?: "start"): Promise<void> => {
+    s.reconnecting ??= connectTo(s, how).finally(() => {
       s.reconnecting = undefined;
     });
     return s.reconnecting;
+  };
+
+  /** Approved: started, or `idle` where its tools are known. One being tried on the old terms is let end first. */
+  const restart = async (s: Served) => {
+    await s.reconnecting?.catch(() => undefined);
+    if (!closed) await reconnect(s, "start");
   };
 
   /** A person's login, begun. Once it is made, a server whose tools are not known is connected to for them. */
@@ -956,14 +1195,14 @@ async function served(
     };
   }
 
-  async function connectTo(s: Served) {
+  async function connectTo(s: Served, how?: "start") {
     if (closed) throw new Error("the agent is closed");
     const known = s.mcp.started();
     if (known && s.mcp.connected()) return;
     s.part = { state: "starting" };
     tellPart(s);
     try {
-      await s.mcp.reconnect();
+      await (how === "start" ? s.mcp.start() : s.mcp.reconnect());
     } catch (e) {
       // A server that has been started tells its failures itself.
       if (!s.mcp.started()) {
@@ -972,10 +1211,12 @@ async function served(
       }
       throw e;
     }
+    if (s.part.state === "starting")
+      s.part = { state: s.mcp.connected() ? "ready" : "idle" };
     if (!known) changed();
   }
 
-  for (const { spec, prefix, cwd } of servers) {
+  for (const { spec, prefix, cwd, root } of servers) {
     const t = terms.server(spec.name);
     if (!t.enabled) {
       say(`server:${spec.name}`, {
@@ -1001,6 +1242,8 @@ async function served(
         ...(o.credentials ? { credentials: o.credentials } : {}),
         ...(o.login ? { login: o.login } : {}),
         ...(cwd ? { cwd } : {}),
+        trust: o.trust,
+        root,
         ...(t.timeoutMs ? { timeoutMs: t.timeoutMs } : {}),
         ...(onStderr
           ? { onStderr: (text: string) => onStderr(spec.name, text) }
@@ -1047,7 +1290,10 @@ async function served(
   arrange();
   taken = new Set(owner.keys());
   ready = true;
-  for (const s of list) tellPart(s);
+  for (const s of list) {
+    tellPart(s);
+    if (s.approved && !s.mcp.started()) void restart(s).catch(() => undefined);
+  }
 
   const policies = list.flatMap((s): ToolPolicy<TurnScope>[] => [
     // From here to its end a call is on its way: while a person is asked, too.
@@ -1110,11 +1356,19 @@ const connectFailed = (e: unknown, retryAt?: number): Served["part"] => ({
   ...(retryAt === undefined ? {} : { retryAt }),
 });
 
-/** A server that did not start: for want of a login, or it failed. */
-const failedPart = (e: unknown): Served["part"] =>
-  e instanceof McpCallError && e.how.login
+/** A server that did not start: for want of an approval or a login, or it failed. */
+const failedPart = (e: unknown): Served["part"] => {
+  const how = e instanceof McpCallError ? e.how : {};
+  if (how.untrusted) return NEEDS_APPROVAL;
+  return how.login
     ? { state: "needs_login", message: messageOf(e) }
     : connectFailed(e);
+};
+
+const NEEDS_APPROVAL: Served["part"] = {
+  state: "needs_approval",
+  reason: "untrusted",
+};
 
 const cut = (text: string, max: number) =>
   text.length > max ? `${text.slice(0, max - 1)}…` : text;
@@ -1143,6 +1397,14 @@ export interface LoadPluginOptions extends McpConnectionOptions {
   timeoutMs?: number;
   /** What the host allows, in layers: each field at the strictest value any sets. */
   policy?: PolicyOption;
+  /**
+   * Start a stdio server only once a person approved what it runs
+   * (`Agent.trust`): the program, arguments, working directory, environment,
+   * and the files of the plugin's directory that these name. Until then it
+   * is `needs_approval`, with no tools. A host that loads directories it
+   * does not control should give one. Without it, every server is started.
+   */
+  trust?: TrustStore;
   /** A stdio server's stderr, as it comes; without it, stderr is dropped. */
   onStderr?: (server: string, text: string) => void;
   /** A skill folder that was not loaded, and why. */
@@ -1692,6 +1954,7 @@ export async function loadPlugin(
               ? `${prefix}-${s.spec.name.replace(TOOL_NAME, "_")}`
               : prefix,
           cwd: s.cwd ?? root,
+          root,
         })),
         terms,
         o,
