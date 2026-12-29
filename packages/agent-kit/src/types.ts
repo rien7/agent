@@ -425,9 +425,15 @@ export interface PluginContext {
   /**
    * How one of its parts stands now (an MCP server, a skill…), for whoever
    * watches the agent (`Agent.plugins`): said again when it changes; null:
-   * the plugin no longer has it.
+   * the plugin no longer has it. With `reconnect` the host can have it
+   * connected to now (`Agent.reconnect`): it rejects when it cannot be. Said
+   * again without, it no longer can.
    */
-  status(id: string, facts: PartFacts | null): void;
+  status(
+    id: string,
+    facts: PartFacts | null,
+    reconnect?: () => Promise<void>,
+  ): void;
   /** The kit's approve, if any (to route a spawned agent's). */
   approve?: Approve;
   /** Another agent on the same kit (stores, runtime, policies, approve): a crew's worker, say. Not started. */
@@ -619,6 +625,10 @@ export interface Assembled {
   cancel: PartsWatch["cancel"];
   /** Cancel work of an agent it spawned. */
   cancelIn: PartsWatch["cancelIn"];
+  /** Have a plugin's part connected to now. */
+  reconnect: PartsWatch["plugins"]["reconnect"];
+  /** The same for a part of an agent it spawned. */
+  reconnectIn: PartsWatch["reconnectIn"];
   /** Every change to that, and to the plugins' parts. */
   on(listener: (event: PartsEvent) => void): () => void;
   /** The installed plugins and how their parts stand. */

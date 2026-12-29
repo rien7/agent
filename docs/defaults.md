@@ -419,6 +419,10 @@ Every value a package uses when an option is not given, by package. Each package
 | `discoverAbove` | `16` | A server with more tools than this is found through the catalog, unless its policy says how. |
 | `instructionsChars` | `2_000` | A server's own instructions, cut to this many characters. |
 | `askReason` | `"the host's policy for this plugin asks before this call"` | Why a call is held when a plugin's policy asks before it (`ServerPolicy.ask`). |
+| `failFastMs` | `60_000` | After a connect failed, calls fail at once for this long, without trying (`failFastMs`). |
+| `idleMs` | `10 * 60_000` | A server with no call in flight for this long is closed (`idleMs`); the next call connects again. |
+| `relistMs` | `100` | How long after a server said its tools changed they are read again, so that several changes are one. |
+| `timeoutGraceMs` | `1_000` | What the call path allows a call over its own limit (`timeoutMs`), so that the failure says whether it was sent. |
 
 ### `skillsCatalog`: `skillsCatalogSource`.
 

@@ -22,8 +22,10 @@ import type {
 import type { AskAnswer, ErrorCode, ToolEvent } from "@rien7/agent-tools";
 import type { Agent } from "./agent.ts";
 import {
+  type PartRef,
   type PluginActivity,
   type PluginWatch,
+  type ReconnectOutcome,
   watchPlugins,
 } from "./plugin-status.ts";
 import { hostsName } from "./telemetry.ts";
@@ -141,6 +143,8 @@ export interface PartsWatch {
     work: AnyWork,
     options?: CancelOptions,
   ): Promise<CancelOutcome>;
+  /** Have a part of an agent it spawned, or one that agent spawned, connected to now. */
+  reconnectIn(agent: string, part: PartRef): Promise<ReconnectOutcome>;
   /** An agent was spawned; what is returned is it, and its closing is noticed. */
   spawned(agent: Agent): Agent;
   /** The installed plugins and their parts. */
@@ -358,6 +362,14 @@ export function watchParts(now: () => number): PartsWatch {
         if (w.id === agent) return w.cancel(work, options);
         const deeper = await w.cancel(work, { ...options, agent });
         if (deeper !== "not_found") return deeper;
+      }
+      return "not_found";
+    },
+
+    async reconnectIn(agent, part) {
+      for (const w of [...workers.keys()]) {
+        const r = await w.reconnect(part, { agent });
+        if (r !== "not_found") return r;
       }
       return "not_found";
     },

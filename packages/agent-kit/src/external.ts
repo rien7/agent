@@ -31,11 +31,10 @@
 
 import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import {
   check,
+  DEFAULT_TIMEOUT_MS,
   DESCRIPTION_MAX,
   type Effect,
   fail,
@@ -44,30 +43,55 @@ import {
   type ObjectSchema,
   ok,
   type Tool,
-  ToolFailure,
   type ToolPart,
   type ToolPolicy,
+  type ToolResult,
 } from "@rien7/agent-tools";
 import { kitDefaults } from "./defaults.ts";
+import {
+  type LinkOptions,
+  type LinkUser,
+  launchHash,
+  type McpAnnotations,
+  McpCallError,
+  type McpDelivery,
+  type McpLease,
+  type McpListing,
+  ownLink,
+} from "./mcp-connection.ts";
 import {
   type PluginPolicy,
   type PluginTerms,
   pluginTerms,
+  type ServerTerms,
 } from "./plugin-policy.ts";
 import type { PartFacts, PartReason } from "./plugin-status.ts";
 import { combineSkills, type SkillSource } from "./skills.ts";
 import { dirSkills } from "./skills-fs.ts";
 import type {
   AgentPlugin,
+  KeyValue,
   McpServerSpec,
   PluginContext,
   PluginParts,
-  PluginTelemetry,
-  ToolEntry,
   TurnScope,
 } from "./types.ts";
 
-export interface McpToolsOptions {
+export type { McpDelivery } from "./mcp-connection.ts";
+
+/** How a server's connection is kept. */
+export interface McpConnectionOptions
+  extends Pick<LinkOptions, "failFastMs" | "idleMs"> {
+  /**
+   * Where servers' tool lists are kept (their tools and instructions, under a
+   * hash of how the server is started; no environment or header values), so a
+   * known server connects at its first call instead of at once. One store may
+   * serve several agents.
+   */
+  cache?: KeyValue;
+}
+
+export interface McpToolsOptions extends McpConnectionOptions {
   /** Before each tool's name: `<prefix>-<tool>`. */
   prefix?: string;
   /** Effects by the server's tool name, over its annotations. */
@@ -85,6 +109,8 @@ export interface McpToolsOptions {
   onStderr?: (text: string) => void;
   /** What happened to the connection, as facts. */
   onEvent?: (event: McpEvent) => void;
+  /** Epoch milliseconds. Default: `Date.now`. */
+  now?: () => number;
 }
 
 /** What happened to a server's connection (`McpToolsOptions.onEvent`). */
@@ -92,17 +118,30 @@ export type McpEvent =
   | { kind: "connected"; server: string; tools: string[]; ms: number }
   /** The connection went away while open; the next call connects again. */
   | { kind: "closed"; server: string }
+  /** Closed after no call for a while (`idleMs`); the next call connects again. */
+  | { kind: "idle"; server: string }
   | { kind: "reconnected"; server: string; ms: number }
-  | { kind: "reconnect_failed"; server: string; error: string }
+  /** A connect after the start failed; calls fail at once until `retryAt` (epoch milliseconds). */
+  | {
+      kind: "reconnect_failed";
+      server: string;
+      error: string;
+      retryAt: number;
+    }
+  /** The server's tools are not what they were: their names now. */
+  | { kind: "tools_changed"; server: string; tools: string[] }
   /** A stdio server wrote to stderr: how much. */
   | { kind: "stderr"; server: string; chars: number };
 
-/** A connected server: its tools as kit tools. */
+/** A server's tools as kit tools. */
 export interface McpTools {
   readonly server: string;
+  /** As the server last listed them: read it again after `tools_changed`. */
   readonly tools: readonly Tool<TurnScope>[];
   /** What the server says about how to use it (`initialize`), if anything. */
-  readonly instructions?: string;
+  readonly instructions?: string | undefined;
+  /** Connect now if it is not connected, whatever failed before. Rejects when it cannot. */
+  reconnect(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -137,13 +176,6 @@ const serverChecked = (
 
 const effectOf = (a: McpAnnotations | undefined): Effect =>
   a?.readOnlyHint ? "read" : a?.destructiveHint ? "destructive" : "write";
-
-interface McpAnnotations {
-  readOnlyHint?: boolean;
-  destructiveHint?: boolean;
-  idempotentHint?: boolean;
-  openWorldHint?: boolean;
-}
 
 type McpContent =
   | { type: "text"; text: string }
@@ -207,169 +239,361 @@ const tellOf =
     }
   };
 
-function transportOf(spec: McpServerSpec, o: McpToolsOptions) {
-  if (!("command" in spec))
-    return new StreamableHTTPClientTransport(new URL(spec.url), {
-      requestInit: { headers: { ...(spec.headers ?? {}) } },
-    });
-  const t = new StdioClientTransport({
-    command: spec.command,
-    args: [...(spec.args ?? [])],
-    ...(spec.env ? { env: { ...spec.env } } : {}),
-    ...(o.cwd ? { cwd: o.cwd } : {}),
-    stderr: o.onStderr || o.onEvent ? "pipe" : "ignore",
-  });
-  if (o.onStderr || o.onEvent)
-    t.stderr?.on("data", (chunk: Buffer) => {
-      const text = chunk.toString();
-      o.onStderr?.(text);
-      tellOf(o)({ kind: "stderr", server: spec.name, chars: text.length });
-    });
-  return t;
-}
+/** What goes wrong with a call's text, for the model: the server's name, tokens masked. */
+const messageOf = (e: unknown) =>
+  maskTokens(e instanceof Error ? e.message : String(e));
 
 /**
- * Connect to an MCP server and take its tools as kit tools. The tools are
- * read once, at connection. A server that goes away is connected to again
- * at the next call; the call that failed is not repeated (it may have run).
+ * A failed call as the model reads it. `details.delivery` says whether it may
+ * have run; what may have, and does harm done twice, is not to be repeated.
+ */
+function failedCall(
+  server: string,
+  tool: Tool<TurnScope>,
+  e: McpCallError,
+): ToolResult {
+  const { delivery, how } = e;
+  const details: {
+    delivery: McpDelivery;
+    code?: number;
+    retryAt?: string;
+  } = { delivery };
+  if (how.code !== undefined) details.code = how.code;
+  let text = `${server}: ${messageOf(e)}`;
+  if (delivery === "server_error")
+    return fail("unavailable", text, {
+      details,
+      ...(how.code === ErrorCode.InvalidParams ? { retry: "fix_input" } : {}),
+    });
+  if (delivery === "not_sent") {
+    if (how.retryAt !== undefined) {
+      details.retryAt = new Date(how.retryAt).toISOString();
+      text = `${server} cannot be reached: ${messageOf(e)}; it is tried again from ${details.retryAt}`;
+    }
+    return fail(how.timedOut ? "timeout" : "unavailable", text, { details });
+  }
+  const again = tool.effect === "read" || tool.idempotent === true;
+  return fail(
+    how.timedOut ? "timeout" : "unavailable",
+    again
+      ? text
+      : `${text}. The call may have run: check its effect before doing it again`,
+    { details, ...(again ? {} : { retry: "never" }) },
+  );
+}
+
+/** `p`, or a failure when it takes longer than `ms` or `signal` aborts. What `p` does goes on. */
+function inTime<T>(p: Promise<T>, ms: number, signal: AbortSignal): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stop: (() => void) | undefined;
+  return Promise.race([
+    p,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () =>
+          reject(
+            new McpCallError("not connected in time", "not_sent", {
+              timedOut: true,
+            }),
+          ),
+        Math.max(1, ms),
+      );
+      stop = () => reject(signal.reason);
+      if (signal.aborted) stop();
+      else signal.addEventListener("abort", stop, { once: true });
+    }),
+  ]).finally(() => {
+    clearTimeout(timer);
+    if (stop) signal.removeEventListener("abort", stop);
+  });
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === "object" && !Array.isArray(v);
+
+/** A kept tool list, or undefined for anything else. */
+function keptListing(v: unknown): McpListing | undefined {
+  if (!isRecord(v) || v.v !== 1 || !Array.isArray(v.tools)) return undefined;
+  const fine = v.tools.every(
+    (t) => isRecord(t) && typeof t.name === "string" && isRecord(t.inputSchema),
+  );
+  if (!fine) return undefined;
+  return {
+    tools: v.tools as McpListing["tools"],
+    ...(typeof v.instructions === "string"
+      ? { instructions: v.instructions }
+      : {}),
+  };
+}
+
+const SEVERITY: Record<Effect, number> = { read: 0, write: 1, destructive: 2 };
+
+/** A server as an agent has it, whether or not it could start yet. */
+interface McpServer extends McpTools {
+  /** Take its tools: as kept, else by connecting. Rejects when it cannot; it may be tried again. */
+  start(): Promise<void>;
+  started(): boolean;
+  connected(): boolean;
+  /** A call is on its way from now until `release`: held for a person, say. */
+  hold(call: string): void;
+  release(call: string): void;
+}
+
+function mcpServer(spec: McpServerSpec, o: McpToolsOptions): McpServer {
+  const tell = tellOf(o);
+  const server = spec.name;
+  const launch = { spec, ...(o.cwd ? { cwd: o.cwd } : {}) };
+  const key = launchHash(launch);
+  const { cache } = o;
+  let started = false;
+  let tools: Tool<TurnScope>[] = [];
+  let instructions: string | undefined;
+  /** What the store has. */
+  let kept: string | undefined;
+  let saving: Promise<void> = Promise.resolve();
+  /** The first connection, told once the tools it brought are taken. */
+  let first: { ms: number } | null = null;
+
+  const save = (l: McpListing) => {
+    if (!cache) return saving;
+    const value = { v: 1, ...l };
+    const text = JSON.stringify(value);
+    if (text === kept) return saving;
+    kept = text;
+    saving = saving
+      .then(() => cache.put(key, value))
+      .catch(() => {
+        // Not kept: the next start connects.
+        kept = undefined;
+      });
+    return saving;
+  };
+
+  /** Take a list. `strict`: a tool that cannot be one fails it all; else it is left out. */
+  const take = (l: McpListing, strict: boolean) => {
+    const names = new Set<string>();
+    const next: Tool<TurnScope>[] = [];
+    for (const t of l.tools) {
+      if (o.only && !o.only.includes(t.name)) continue;
+      if (o.has && !o.has(t.name)) continue;
+      try {
+        const own = t.name.replace(TOOL_NAME, "_");
+        const name = o.prefix ? `${o.prefix}-${own}` : own;
+        if (names.has(name))
+          throw new Error(`${server}: two tools are named ${name}`);
+        const title = t.title ?? t.annotations?.title;
+        const said = (t.description ?? "").trim() || title || t.name;
+        const a = t.annotations;
+        const tool: Tool<TurnScope> = check<TurnScope>({
+          name,
+          ...(title ? { title } : {}),
+          description: cut(said, DESCRIPTION_MAX),
+          input: serverChecked(t.inputSchema),
+          effect: o.effectOf?.(t.name) ?? o.effects?.[t.name] ?? effectOf(a),
+          ...(a?.idempotentHint ? { idempotent: true } : {}),
+          ...(a?.openWorldHint === false ? {} : { external: true }),
+          // The call has a limit of its own, which knows whether it was sent.
+          timeoutMs: limit + kitDefaults.mcp.timeoutGraceMs,
+          run: (input, ctx) => run(tool, t.name, input, ctx.signal),
+        });
+        names.add(name);
+        next.push(tool);
+      } catch (e) {
+        if (strict) throw e;
+      }
+    }
+    tools = next;
+    instructions = l.instructions;
+  };
+
+  const limit = o.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+
+  const user: LinkUser = {
+    listing(l) {
+      if (!started) return;
+      const before = JSON.stringify([shapes(tools), instructions]);
+      take(l, false);
+      void save(l);
+      if (JSON.stringify([shapes(tools), instructions]) !== before)
+        tell({ kind: "tools_changed", server, tools: names() });
+    },
+    event(e) {
+      if (e.kind === "connected") {
+        if (!started) first = { ms: e.ms };
+        else if (e.again) tell({ kind: "reconnected", server, ms: e.ms });
+        else tell({ kind: "connected", server, tools: names(), ms: e.ms });
+      } else if (!started) return;
+      else if (e.kind === "connect_failed")
+        tell({
+          kind: "reconnect_failed",
+          server,
+          error: e.error,
+          retryAt: e.retryAt,
+        });
+      else tell({ kind: e.kind, server });
+    },
+    ...(o.onStderr || o.onEvent
+      ? {
+          stderr: (text: string) => {
+            o.onStderr?.(text);
+            tell({ kind: "stderr", server, chars: text.length });
+          },
+        }
+      : {}),
+  };
+  const lease: McpLease = ownLink(launch, user, {
+    piped: user.stderr !== undefined,
+    ...(o.failFastMs === undefined ? {} : { failFastMs: o.failFastMs }),
+    ...(o.idleMs === undefined ? {} : { idleMs: o.idleMs }),
+    ...(o.now ? { now: o.now } : {}),
+  });
+  const names = () => tools.map((t) => t.name);
+
+  /** The call as it was judged may not be the call it is now: the list was read again since. */
+  const changed = (judged: Tool<TurnScope>): string | null => {
+    const now = tools.find((t) => t.name === judged.name);
+    if (!now) return "it no longer has this tool";
+    return SEVERITY[now.effect] > SEVERITY[judged.effect] ||
+      (now.external && !judged.external)
+      ? "the tool does more than it said before; call it again to have it judged as it is now"
+      : null;
+  };
+
+  async function run(
+    tool: Tool<TurnScope>,
+    name: string,
+    input: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<ToolResult> {
+    const held = {};
+    lease.hold(held);
+    const began = Date.now();
+    const left = () => limit - (Date.now() - began);
+    let sent = false;
+    try {
+      for (let again = false; ; again = true)
+        try {
+          await inTime(lease.connect(), left(), signal);
+          const why = changed(tool);
+          if (why)
+            return fail("unavailable", `${server}: ${why}`, {
+              details: { delivery: "not_sent" },
+            });
+          sent = true;
+          return resultOf(
+            await lease.call(name, input, { signal, timeoutMs: left() }),
+          );
+        } catch (e) {
+          if (!(e instanceof McpCallError)) throw e;
+          if (e.delivery === "not_sent") sent = false;
+          if (signal.aborted) throw e;
+          // It never went out: once more, on a new connection.
+          if (!again && e.delivery === "not_sent" && e.how.lost) continue;
+          return failedCall(server, tool, e);
+        }
+    } catch (e) {
+      // Cancelled after it went out: whoever keeps receipts has to know.
+      if (signal.aborted && sent)
+        return fail("cancelled", "the call was cancelled", {
+          details: { delivery: "may_have_run" },
+        });
+      throw e;
+    } finally {
+      lease.release(held);
+    }
+  }
+
+  async function start() {
+    if (started) return;
+    let l = lease.listing();
+    if (!l && cache)
+      try {
+        const v = await cache.get(key);
+        l = keptListing(v);
+        if (l) {
+          take(l, true);
+          kept = JSON.stringify(v);
+        }
+      } catch {
+        // A store that fails, or a list that is no good, is none.
+        l = undefined;
+      }
+    if (!l) await lease.connect(true);
+    const fresh = lease.listing();
+    if (fresh) {
+      take(fresh, true);
+      await save(fresh);
+    }
+    started = true;
+    const connected = first as { ms: number } | null;
+    if (connected)
+      tell({
+        kind: "connected",
+        server,
+        tools: names(),
+        ms: connected.ms,
+      });
+  }
+
+  return {
+    server,
+    get tools() {
+      return tools;
+    },
+    get instructions() {
+      return instructions;
+    },
+    start,
+    started: () => started,
+    connected: () => lease.connected(),
+    hold: (call) => lease.hold(call),
+    release: (call) => lease.release(call),
+    reconnect: () => (started ? lease.connect(true) : start()),
+    async close() {
+      await saving;
+      await lease.leave();
+    },
+  };
+}
+
+/** What a tool is to whoever sees it: when this changes, the tools did. */
+const shapes = (tools: readonly Tool<TurnScope>[]) =>
+  tools.map((t) => [
+    t.name,
+    t.title,
+    t.description,
+    t.input.json(),
+    t.effect,
+    t.idempotent,
+    t.external,
+  ]);
+
+/**
+ * An MCP server's tools as kit tools. With a `cache` that knows the server
+ * it is not connected to until the first call; without, it is now, and this
+ * rejects when it cannot be.
+ *
+ * It is connected to again at the next call after it went away, or was
+ * closed for being idle (`idleMs`); after a connect failed, calls fail at
+ * once for `failFastMs`. A call that never went out is sent once more on a
+ * new connection. One that may have run is not: its failure says so
+ * (`details.delivery`).
  */
 export async function connectMcp(
   spec: McpServerSpec,
   o: McpToolsOptions = {},
 ): Promise<McpTools> {
-  let closing = false;
-  let reconnecting: Promise<Client> | null = null;
-  const tell = tellOf(o);
-  const connect = async () => {
-    const c = new Client({ name: "agent-kit", version: "0" });
-    await c.connect(transportOf(spec, o));
-    c.onclose = () => {
-      if (current === c) {
-        current = null;
-        if (!closing) tell({ kind: "closed", server: spec.name });
-      }
-    };
-    return c;
-  };
-  const began = Date.now();
-  let current: Client | null = null;
-  const client = await connect();
-  current = client;
-  /** The live connection, or a new one. */
-  const live = async (): Promise<Client> => {
-    if (closing) throw new Error("the connection is closed");
-    if (current) return current;
-    const at = Date.now();
-    reconnecting ??= connect().then(
-      (c) => {
-        reconnecting = null;
-        if (closing) {
-          void c.close();
-          throw new Error("the connection is closed");
-        }
-        current = c;
-        tell({ kind: "reconnected", server: spec.name, ms: Date.now() - at });
-        return c;
-      },
-      (e: unknown) => {
-        reconnecting = null;
-        tell({
-          kind: "reconnect_failed",
-          server: spec.name,
-          error: e instanceof Error ? e.message : String(e),
-        });
-        throw e;
-      },
-    );
-    return reconnecting;
-  };
+  const s = mcpServer(spec, o);
   try {
-    const listed: {
-      name: string;
-      title?: string;
-      description?: string;
-      inputSchema: Record<string, unknown>;
-      annotations?: McpAnnotations & { title?: string };
-    }[] = [];
-    let cursor: string | undefined;
-    do {
-      const page = await client.listTools(cursor ? { cursor } : {});
-      listed.push(...(page.tools as typeof listed));
-      cursor = page.nextCursor;
-    } while (cursor);
-    const names = new Set<string>();
-    const tools = listed
-      .filter(
-        (t) =>
-          (!o.only || o.only.includes(t.name)) && (o.has?.(t.name) ?? true),
-      )
-      .map((t): Tool<TurnScope> => {
-        const own = t.name.replace(TOOL_NAME, "_");
-        const name = o.prefix ? `${o.prefix}-${own}` : own;
-        if (names.has(name))
-          throw new Error(`${spec.name}: two tools are named ${name}`);
-        names.add(name);
-        const title = t.title ?? t.annotations?.title;
-        const said = (t.description ?? "").trim() || title || t.name;
-        const a = t.annotations;
-        return check<TurnScope>({
-          name,
-          ...(title ? { title } : {}),
-          description:
-            said.length > DESCRIPTION_MAX
-              ? `${said.slice(0, DESCRIPTION_MAX - 1)}…`
-              : said,
-          input: serverChecked(t.inputSchema ?? { type: "object" }),
-          effect: o.effectOf?.(t.name) ?? o.effects?.[t.name] ?? effectOf(a),
-          ...(a?.idempotentHint ? { idempotent: true } : {}),
-          ...(a?.openWorldHint === false ? {} : { external: true }),
-          ...(o.timeoutMs ? { timeoutMs: o.timeoutMs } : {}),
-          async run(input, ctx) {
-            try {
-              const r = await (await live()).callTool(
-                { name: t.name, arguments: input },
-                undefined,
-                {
-                  signal: ctx.signal,
-                  ...(o.timeoutMs ? { timeout: o.timeoutMs } : {}),
-                },
-              );
-              return resultOf(r);
-            } catch (e) {
-              if (ctx.signal.aborted) throw e;
-              throw new ToolFailure(
-                "unavailable",
-                `${spec.name}: ${e instanceof Error ? e.message : String(e)}`,
-              );
-            }
-          },
-        });
-      });
-    tell({
-      kind: "connected",
-      server: spec.name,
-      tools: tools.map((t) => t.name),
-      ms: Date.now() - began,
-    });
-    const instructions = client.getInstructions()?.trim();
-    return {
-      server: spec.name,
-      tools,
-      ...(instructions ? { instructions } : {}),
-      async close() {
-        closing = true;
-        const c = current;
-        current = null;
-        await c?.close();
-      },
-    };
+    await s.start();
   } catch (e) {
-    await client.close();
+    await s.close();
     throw e;
   }
+  return s;
 }
 
-export interface McpPluginOptions {
+export interface McpPluginOptions extends McpConnectionOptions {
   /** Effects by server name, then the server's tool name: a policy layer (`ServerPolicy.effects`). */
   effects?: Readonly<Record<string, Readonly<Record<string, Effect>>>>;
   /** A policy layer for every server (`ServerPolicy.timeoutMs`). */
@@ -391,9 +615,10 @@ export type KnownPart = PartFacts & { id: string };
 
 /**
  * A plugin serving MCP servers' tools through the kit, each named
- * `<server>-<tool>`. Each agent it is installed on connects on its own. A
- * server that cannot connect is listed as `failed` (`Agent.plugins`); the
- * others serve their tools.
+ * `<server>-<tool>`. Each agent it is installed on connects on its own, to a
+ * server whose tools it knows (`cache`; default: the plugin's own storage) at
+ * its first call. A server that cannot connect is listed as `failed`
+ * (`Agent.plugins`); the others serve their tools.
  */
 export function mcpPlugin(
   name: string,
@@ -449,48 +674,38 @@ function termsOf(plugin: string, o: McpPluginOptions): PluginTerms {
 /** `ctx.status`, also where a setup is called without a kit (`{}`). */
 const sayOf =
   (ctx: Partial<PluginContext>) =>
-  (id: string, facts: PartFacts | null): void => {
+  (
+    id: string,
+    facts: PartFacts | null,
+    reconnect?: () => Promise<void>,
+  ): void => {
     try {
-      ctx.status?.(id, facts);
+      ctx.status?.(id, facts, reconnect);
     } catch {
       // Telling does not change what happens.
     }
   };
 
-const messageOf = (e: unknown) =>
-  maskTokens(e instanceof Error ? e.message : String(e));
-
-/** A connection's events as the plugin's telemetry points (`<plugin>.mcp.<kind>`) and its part's status. */
-const mcpPoints =
-  (
-    t: PluginTelemetry | undefined,
-    say: (id: string, facts: PartFacts | null) => void,
-    count: (server: string) => number,
-  ) =>
-  (e: McpEvent): void => {
-    const { kind, ...attrs } = e;
-    t?.point(`mcp.${kind}`, {
-      ...attrs,
-      ...("error" in e ? { error: maskTokens(e.error) } : {}),
-    });
-    const part = { kind: "mcp", name: e.server, tools: count(e.server) };
-    if (kind === "closed")
-      say(`server:${e.server}`, { ...part, state: "disconnected" });
-    else if (kind === "reconnected")
-      say(`server:${e.server}`, { ...part, state: "ready" });
-    else if (kind === "reconnect_failed")
-      say(`server:${e.server}`, {
-        ...part,
-        state: "disconnected",
-        reason: "connect_failed",
-        message: maskTokens(e.error),
-      });
-  };
+/** A server among a plugin's, and what the agent has of it. */
+interface Served {
+  name: string;
+  mcp: McpServer;
+  terms: ServerTerms;
+  /** How it stands, but for its tools. */
+  part: Omit<PartFacts, "kind" | "name" | "tools">;
+  /** Its tools the agent has. */
+  mine: readonly Tool<TurnScope>[];
+  /** Those it has not, for their names are taken. */
+  left: readonly string[];
+  /** Every name it ever had: a call may still come by one it no longer has. */
+  ever: Set<string>;
+}
 
 /**
- * Connect to every server at once; one that fails, or whose tools' names
- * are taken, is told and left out. Each server's tools are a set of their
- * own, with the exposure its policy (or its size) gives.
+ * Take every server's tools at once, connecting where they are not known;
+ * one that fails, or whose tools' names are taken, is told and left out. Each
+ * server's tools are a set of their own, with the exposure its policy (or its
+ * size) gives, and follow what the server says it has.
  */
 async function served(
   servers: readonly { spec: McpServerSpec; prefix: string; cwd?: string }[],
@@ -500,109 +715,244 @@ async function served(
 ): Promise<PluginParts> {
   const say = sayOf(ctx);
   const { onStderr } = o;
-  const counts = new Map<string, number>();
-  const onEvent = mcpPoints(ctx.telemetry, say, (s) => counts.get(s) ?? 0);
-  const live = servers.filter((s) => {
-    if (terms.server(s.spec.name).enabled) return true;
-    say(`server:${s.spec.name}`, {
-      kind: "mcp",
-      name: s.spec.name,
-      state: "off",
-      reason: "policy",
-    });
-    return false;
-  });
-  const results = await Promise.allSettled(
-    live.map((s) => {
-      const t = terms.server(s.spec.name);
-      say(`server:${s.spec.name}`, {
+  const cache = o.cache ?? ctx.kv?.("mcp");
+  const now = ctx.now;
+  const list: Served[] = [];
+  let ready = false;
+  let closed = false;
+
+  const tellPart = (s: Served) => {
+    const clash = s.left.length > 0 && !s.part.reason;
+    say(
+      `server:${s.name}`,
+      {
         kind: "mcp",
-        name: s.spec.name,
-        state: "starting",
-      });
-      return connectMcp(s.spec, {
-        prefix: s.prefix,
-        has: t.hasTool,
-        effectOf: t.effect,
-        ...(s.cwd ? { cwd: s.cwd } : {}),
-        ...(t.timeoutMs ? { timeoutMs: t.timeoutMs } : {}),
-        ...(onStderr
-          ? { onStderr: (text: string) => onStderr(s.spec.name, text) }
+        name: s.name,
+        ...s.part,
+        ...(clash
+          ? {
+              reason: "name_clash" as const,
+              message: `left out, for their names are taken: ${s.left.join(", ")}`,
+            }
           : {}),
-        onEvent,
-      });
-    }),
-  );
-  const open: McpTools[] = [];
-  const taken = new Set<string>();
-  const sets: ToolEntry[] = [];
-  const policies: ToolPolicy<TurnScope>[] = [];
-  const texts: string[] = [];
-  for (const [i, r] of results.entries()) {
-    const s = live[i] as (typeof live)[number];
-    const id = `server:${s.spec.name}`;
-    if (r.status === "rejected") {
-      say(id, {
+        ...(s.mcp.started() ? { tools: s.mine.length } : {}),
+      },
+      () => reconnect(s),
+    );
+  };
+
+  /** Whose each name is. Who has one keeps it while it has the tool. */
+  const owner = new Map<string, Served>();
+  /** Names the agent has elsewhere, among its other tools. */
+  const barred = new Set<string>();
+  const arrange = () => {
+    for (const [name, s] of owner)
+      if (barred.has(name) || !s.mcp.tools.some((t) => t.name === name))
+        owner.delete(name);
+    for (const s of list) {
+      const mine: Tool<TurnScope>[] = [];
+      const left: string[] = [];
+      for (const t of s.mcp.started() ? s.mcp.tools : []) {
+        const has = barred.has(t.name) ? null : (owner.get(t.name) ?? s);
+        if (has !== s) {
+          left.push(t.name);
+          continue;
+        }
+        owner.set(t.name, s);
+        s.ever.add(t.name);
+        mine.push(t);
+      }
+      s.mine = mine;
+      s.left = left;
+    }
+  };
+
+  /** The names the agent took last: a new one it will not take is what is in the way. */
+  let taken = new Set<string>();
+  let taking: Promise<void> = Promise.resolve();
+  const changed = () => {
+    barred.clear();
+    arrange();
+    for (const s of list) tellPart(s);
+    if (!ready || closed) return;
+    taking = taking.then(async () => {
+      try {
+        await ctx.toolsChanged?.();
+      } catch {
+        for (const name of owner.keys()) if (!taken.has(name)) barred.add(name);
+        arrange();
+        for (const s of list) tellPart(s);
+        await ctx.toolsChanged?.().catch(() => undefined);
+      }
+      taken = new Set(owner.keys());
+    });
+  };
+
+  const heard = (s: Served, e: McpEvent) => {
+    const { kind, ...attrs } = e;
+    ctx.telemetry?.point(`mcp.${kind}`, {
+      ...attrs,
+      ...("error" in e ? { error: maskTokens(e.error) } : {}),
+    });
+    if (kind === "stderr") return;
+    if (kind === "tools_changed") return changed();
+    if (kind === "connected" || kind === "reconnected")
+      s.part = { state: "ready" };
+    else if (kind === "closed") s.part = { state: "disconnected" };
+    else if (kind === "idle") s.part = { state: "idle" };
+    else s.part = connectFailed(e.error, e.retryAt);
+    if (ready) tellPart(s);
+  };
+
+  async function reconnect(s: Served) {
+    if (closed) throw new Error("the agent is closed");
+    const known = s.mcp.started();
+    if (known && s.mcp.connected()) return;
+    s.part = { state: "starting" };
+    tellPart(s);
+    try {
+      await s.mcp.reconnect();
+    } catch (e) {
+      // A server that has been started tells its failures itself.
+      if (!s.mcp.started()) {
+        s.part = connectFailed(e);
+        tellPart(s);
+      }
+      throw e;
+    }
+    if (!known) changed();
+  }
+
+  for (const { spec, prefix, cwd } of servers) {
+    const t = terms.server(spec.name);
+    if (!t.enabled) {
+      say(`server:${spec.name}`, {
         kind: "mcp",
-        name: s.spec.name,
-        state: "failed",
-        reason: "connect_failed",
-        message: messageOf(r.reason),
+        name: spec.name,
+        state: "off",
+        reason: "policy",
       });
       continue;
     }
-    const mcp = r.value;
-    const clash = mcp.tools.find((t) => taken.has(t.name));
+    const s: Served = {
+      name: spec.name,
+      terms: t,
+      part: { state: "starting" },
+      mine: [],
+      left: [],
+      ever: new Set(),
+      mcp: mcpServer(spec, {
+        prefix,
+        has: t.hasTool,
+        effectOf: t.effect,
+        ...(cwd ? { cwd } : {}),
+        ...(t.timeoutMs ? { timeoutMs: t.timeoutMs } : {}),
+        ...(onStderr
+          ? { onStderr: (text: string) => onStderr(spec.name, text) }
+          : {}),
+        ...(cache ? { cache } : {}),
+        ...(o.failFastMs === undefined ? {} : { failFastMs: o.failFastMs }),
+        ...(o.idleMs === undefined ? {} : { idleMs: o.idleMs }),
+        ...(now ? { now: () => now().getTime() } : {}),
+        onEvent: (e) => heard(s, e),
+      }),
+    };
+    list.push(s);
+    tellPart(s);
+  }
+  const results = await Promise.allSettled(list.map((s) => s.mcp.start()));
+  const names = new Set<string>();
+  for (const [i, r] of results.entries()) {
+    const s = list[i] as Served;
+    if (r.status === "rejected") {
+      s.part = connectFailed(r.reason);
+      continue;
+    }
+    const clash = s.mcp.tools.find((t) => names.has(t.name));
     if (clash) {
-      await mcp.close().catch(() => undefined);
-      say(id, {
+      await s.mcp.close().catch(() => undefined);
+      say(`server:${s.name}`, {
         kind: "mcp",
-        name: s.spec.name,
+        name: s.name,
         state: "failed",
         reason: "name_clash",
         message: `another server has a tool named ${clash.name}`,
       });
+      results[i] = { status: "rejected", reason: null };
       continue;
     }
-    for (const t of mcp.tools) taken.add(t.name);
-    open.push(mcp);
-    counts.set(s.spec.name, mcp.tools.length);
-    const t = terms.server(s.spec.name);
-    const exposure =
-      t.exposure ??
-      (mcp.tools.length > kitDefaults.mcp.discoverAbove
-        ? "discover"
-        : "always");
-    sets.push({ tools: mcp.tools, scope: (turn) => turn, exposure });
-    if (t.ask !== "never") {
-      const names = new Set(mcp.tools.map((x) => x.name));
-      const always = t.ask === "always";
-      policies.push(
-        holdWhen<TurnScope>({
-          match: (tool) =>
-            names.has(tool.name) && (always || tool.effect !== "read"),
-          reason: kitDefaults.mcp.askReason,
-        }),
-      );
-    }
-    if (mcp.instructions)
-      texts.push(cut(mcp.instructions, kitDefaults.mcp.instructionsChars));
-    say(id, {
-      kind: "mcp",
-      name: s.spec.name,
-      state: "ready",
-      tools: mcp.tools.length,
-    });
+    for (const t of s.mcp.tools) names.add(t.name);
+    if (s.part.state === "starting")
+      s.part = { state: s.mcp.connected() ? "ready" : "idle" };
   }
+  // One whose names were taken is out for good; one that did not start may still.
+  for (const [i, r] of [...results.entries()].reverse())
+    if (r.status === "rejected" && r.reason === null) list.splice(i, 1);
+  arrange();
+  taken = new Set(owner.keys());
+  ready = true;
+  for (const s of list) tellPart(s);
+
+  const policies = list.flatMap((s): ToolPolicy<TurnScope>[] => [
+    // From here to its end a call is on its way: while a person is asked, too.
+    {
+      id: "mcp-in-flight",
+      before: (call, tool) => {
+        if (s.ever.has(tool.name)) s.mcp.hold(call.id);
+        return { allow: true };
+      },
+      after: (call) => s.mcp.release(call.id),
+    },
+    ...(s.terms.ask === "never"
+      ? []
+      : [
+          holdWhen<TurnScope>({
+            match: (tool) =>
+              s.ever.has(tool.name) &&
+              (s.terms.ask === "always" || tool.effect !== "read"),
+            reason: kitDefaults.mcp.askReason,
+          }),
+        ]),
+  ]);
   return {
-    tools: sets,
+    tools: list.map((s) => ({
+      tools: () => s.mine,
+      scope: (turn: TurnScope) => turn,
+      get exposure() {
+        return (
+          s.terms.exposure ??
+          (s.mine.length > kitDefaults.mcp.discoverAbove
+            ? "discover"
+            : "always")
+        );
+      },
+    })),
     ...(policies.length ? { toolPolicies: policies } : {}),
-    ...(texts.length ? { instructions: texts.join("\n\n") } : {}),
+    ...(list.length
+      ? {
+          instructions: () =>
+            list
+              .flatMap((s) =>
+                s.mcp.instructions
+                  ? [cut(s.mcp.instructions, kitDefaults.mcp.instructionsChars)]
+                  : [],
+              )
+              .join("\n\n"),
+        }
+      : {}),
     async close() {
-      await Promise.allSettled(open.map((c) => c.close()));
+      closed = true;
+      await Promise.allSettled(list.map((s) => s.mcp.close()));
     },
   };
 }
+
+const connectFailed = (e: unknown, retryAt?: number): Served["part"] => ({
+  state: "failed",
+  reason: "connect_failed",
+  message: messageOf(e),
+  ...(retryAt === undefined ? {} : { retryAt }),
+});
 
 const cut = (text: string, max: number) =>
   text.length > max ? `${text.slice(0, max - 1)}…` : text;
@@ -620,7 +970,7 @@ export interface PluginManifest {
   instructions?: string;
 }
 
-export interface LoadPluginOptions {
+export interface LoadPluginOptions extends McpConnectionOptions {
   /** Where `${VAR}` in server specs comes from; default the process's. */
   env?: Readonly<Record<string, string | undefined>>;
   /** `${PLUGIN_DATA}`: a directory of the plugin's own that outlives updates; absent, a spec that names it needs setup. */
@@ -717,9 +1067,6 @@ const readJson = async (
     );
   }
 };
-
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  v !== null && typeof v === "object" && !Array.isArray(v);
 
 /**
  * `${PLUGIN_ROOT}` (and `${CLAUDE_PLUGIN_ROOT}`), `${PLUGIN_DATA}`,
@@ -1162,7 +1509,9 @@ export async function loadPlugin(
               instructions: async () =>
                 [
                   own ? (await readFile(own, "utf8")).trim() : "",
-                  typeof fromServers === "string" ? fromServers : "",
+                  typeof fromServers === "function"
+                    ? await fromServers()
+                    : (fromServers ?? ""),
                 ]
                   .filter(Boolean)
                   .join("\n\n"),

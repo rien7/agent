@@ -206,7 +206,14 @@ describe("plugin directories", () => {
         signal: new AbortController().signal,
         invoke: async () => ({ ok: true as const, value: null }),
       };
-      await expect(byName.crash?.run({}, ctx)).rejects.toThrow("fx:");
+      expect(await byName.crash?.run({}, ctx)).toMatchObject({
+        ok: false,
+        error: {
+          code: "unavailable",
+          message: expect.stringContaining("fx:"),
+          details: { delivery: "may_have_run" },
+        },
+      });
       expect(said.join("")).toContain("crashing now");
       expect(await byName.echo?.run({ text: "back" }, ctx)).toMatchObject({
         ok: true,

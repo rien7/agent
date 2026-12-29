@@ -1,0 +1,523 @@
+/**
+ * One MCP server's connection, for one agent or (in a pool) several: opened
+ * when first needed, closed while idle, held back for a while after it
+ * failed, its tool list kept up to date. What the tools are to an agent (its
+ * names, policies, status) is `external.ts`'s.
+ *
+ * Whether a failed call may have run is read off the transport, not the
+ * error: a server may answer with the very codes the SDK uses for a closed
+ * connection and a timeout (`-32000`, `-32001`). So each `tools/call` is
+ * followed from the send to its answer.
+ *
+ * Needs `@modelcontextprotocol/sdk`.
+ */
+
+import { createHash } from "node:crypto";
+import { resolve } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import {
+  StreamableHTTPClientTransport,
+  StreamableHTTPError,
+} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import {
+  ErrorCode,
+  McpError,
+  ToolListChangedNotificationSchema,
+} from "@modelcontextprotocol/sdk/types.js";
+import { kitDefaults } from "./defaults.ts";
+import type { McpServerSpec } from "./types.ts";
+
+export interface McpAnnotations {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
+/** A tool as its server lists it: what the kit reads of it, and keeps. */
+export interface McpListedTool {
+  name: string;
+  title?: string;
+  description?: string;
+  inputSchema: Record<string, unknown>;
+  annotations?: McpAnnotations & { title?: string };
+}
+
+/** What a server says it has. */
+export interface McpListing {
+  tools: readonly McpListedTool[];
+  /** How to use it (`initialize`), if it says. */
+  instructions?: string;
+}
+
+/** How a server is started or reached. */
+export interface McpLaunch {
+  spec: McpServerSpec;
+  /** A stdio server's working directory. Default: the process's. */
+  cwd?: string;
+}
+
+const sorted = (m: Readonly<Record<string, string>> | undefined) =>
+  Object.entries(m ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+
+/** Names one launch: the same command, arguments, environment and directory (or URL and headers). A server's own name is not part of it. */
+export function launchHash({ spec, cwd }: McpLaunch): string {
+  const launch =
+    "command" in spec
+      ? [
+          "stdio",
+          spec.command,
+          spec.args ?? [],
+          sorted(spec.env),
+          resolve(cwd ?? "."),
+        ]
+      : ["http", spec.url, sorted(spec.headers)];
+  return createHash("sha256").update(JSON.stringify(launch)).digest("hex");
+}
+
+/**
+ * Whether a failed call may have run.
+ * - `not_sent`: the request never went out, or the server refused it unread
+ *   (its session is over).
+ * - `may_have_run`: it went out, and no answer says what became of it.
+ * - `server_error`: the server answered with a protocol error.
+ */
+export type McpDelivery = "not_sent" | "may_have_run" | "server_error";
+
+/** A call that failed: what became of the request. */
+export class McpCallError extends Error {
+  constructor(
+    message: string,
+    readonly delivery: McpDelivery,
+    readonly how: {
+      /** No answer in time. */
+      timedOut?: boolean;
+      /** The connection is of no use any more: it was let go. */
+      lost?: boolean;
+      /** The server's protocol error code. */
+      code?: number;
+      /** When a connection is tried again (epoch milliseconds). */
+      retryAt?: number;
+    } = {},
+  ) {
+    super(message);
+  }
+}
+
+const said = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** One `tools/call`, from its send to its answer. */
+interface Followed {
+  sent: boolean;
+  /** The transport's own failure to send it. */
+  refused?: { error: unknown };
+  answered?: "result" | "error";
+}
+
+/** Follow the calls that go through a transport. Before the client is connected to it. */
+function follow(transport: Transport) {
+  const byParams = new WeakMap<object, Followed>();
+  const byId = new Map<string | number, Followed>();
+  /** A call went out that nobody was following: nothing is known of any. */
+  let blind = false;
+  const send = transport.send.bind(transport);
+  transport.send = async (message, options) => {
+    let call: Followed | undefined;
+    if (
+      "method" in message &&
+      message.method === "tools/call" &&
+      "id" in message
+    ) {
+      call = message.params && byParams.get(message.params);
+      if (call) {
+        call.sent = true;
+        byId.set(message.id, call);
+      } else blind = true;
+    }
+    try {
+      await send(message, options);
+    } catch (error) {
+      if (call) call.refused = { error };
+      throw error;
+    }
+  };
+  transport.onmessage = (message) => {
+    if ("method" in message || !("id" in message)) return;
+    if (message.id === undefined) return;
+    const call = byId.get(message.id);
+    if (!call) return;
+    byId.delete(message.id);
+    call.answered = "error" in message ? "error" : "result";
+  };
+  return {
+    of(params: object): Followed {
+      const call: Followed = { sent: false };
+      byParams.set(params, call);
+      return call;
+    },
+    blind: () => blind,
+  };
+}
+
+/** Error codes of a socket that was never connected: nothing was sent. Node's, undici's and Bun's. */
+const NOT_CONNECTED = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "ConnectionRefused",
+  "FailedToOpenSocket",
+]);
+const neverConnected = (e: unknown): boolean => {
+  for (let x = e, n = 0; x && typeof x === "object" && n < 5; n++) {
+    const { code, cause } = x as { code?: unknown; cause?: unknown };
+    if (typeof code === "string" && NOT_CONNECTED.has(code)) return true;
+    x = cause;
+  }
+  return false;
+};
+
+/** An open connection. */
+interface Conn {
+  client: Client;
+  transport: Transport;
+  calls: ReturnType<typeof follow>;
+}
+
+function failureOf(e: unknown, call: Followed, conn: Conn): McpCallError {
+  const code = e instanceof McpError ? e.code : undefined;
+  if (call.answered === "error")
+    return new McpCallError(said(e), "server_error", {
+      ...(code === undefined ? {} : { code }),
+    });
+  // It ran, and the client would not take its answer (not what its output schema says).
+  if (call.answered === "result")
+    return new McpCallError(said(e), "may_have_run");
+  if (!call.sent)
+    return new McpCallError(
+      said(e),
+      conn.calls.blind() ? "may_have_run" : "not_sent",
+      // Without a transport the client was closed under it; else the client itself refused the call.
+      { lost: conn.client.transport === undefined },
+    );
+  if (call.refused) {
+    const { error } = call.refused;
+    // A stdio transport refuses only what it did not write.
+    if (!(conn.transport instanceof StreamableHTTPClientTransport))
+      return new McpCallError(said(e), "not_sent", { lost: true });
+    if (neverConnected(error))
+      return new McpCallError(said(e), "not_sent", { lost: true });
+    if (error instanceof StreamableHTTPError) {
+      const status = error.code ?? -1;
+      // The session is over: the server says so instead of reading the request.
+      if (status === 404 && conn.transport.sessionId !== undefined)
+        return new McpCallError(said(e), "not_sent", { lost: true });
+      if (status >= 400 && status < 500 && status !== 408)
+        return new McpCallError(said(e), "server_error", { code: status });
+    }
+    return new McpCallError(said(e), "may_have_run");
+  }
+  return new McpCallError(said(e), "may_have_run", {
+    timedOut: code === ErrorCode.RequestTimeout,
+  });
+}
+
+export type LinkEvent =
+  | { kind: "connected"; again: boolean; ms: number }
+  /** It went away by itself. */
+  | { kind: "closed" }
+  /** Closed after nothing used it for a while. */
+  | { kind: "idle" }
+  | { kind: "connect_failed"; error: string; retryAt: number };
+
+/** An agent's side of a connection. */
+export interface LinkUser {
+  event(e: LinkEvent): void;
+  /** The server's list, as just read. Told before `connected`. */
+  listing(l: McpListing): void;
+  stderr?(text: string): void;
+}
+
+export interface LinkOptions {
+  /** After a connect failed, calls fail at once for this long. Default: kitDefaults.mcp.failFastMs. */
+  failFastMs?: number;
+  /** Closed after this long with no call in flight; `Infinity`: never. Default: kitDefaults.mcp.idleMs. */
+  idleMs?: number;
+  /** Epoch milliseconds. Default: `Date.now`. */
+  now?: () => number;
+}
+
+/** An agent's hold on a connection, until it `leave`s. */
+export interface McpLease {
+  /** The server's list as last read here; undefined before the first connection. */
+  listing(): McpListing | undefined;
+  connected(): boolean;
+  /** Connect if it is not. `force`: also while a failure holds tries back. */
+  connect(force?: boolean): Promise<void>;
+  /** Call a tool on the connection there is; it has to be connected. */
+  call(
+    name: string,
+    input: Record<string, unknown>,
+    options: { signal: AbortSignal; timeoutMs: number },
+  ): Promise<Record<string, unknown>>;
+  /** From now until `release`, a call is in flight: it is not closed as idle. */
+  hold(key: unknown): void;
+  release(key: unknown): void;
+  /** Closes the connection when nobody else has it. */
+  leave(): Promise<void>;
+}
+
+const MAX_TIMER = 2 ** 31 - 1;
+
+/** A server's connection, shared by whoever joins it. */
+class Link {
+  private readonly users = new Map<LinkUser, Set<unknown>>();
+  private readonly now: () => number;
+  private readonly idleMs: number;
+  private readonly failFastMs: number;
+  private current: Conn | null = null;
+  private connecting: Promise<void> | null = null;
+  /** The one being connected: closing ends it too. */
+  private opening: Conn | null = null;
+  private failed: { error: string; retryAt: number } | null = null;
+  private listed: McpListing | undefined;
+  private connectedBefore = false;
+  private closed = false;
+  private usedAt = 0;
+  private idle: ReturnType<typeof setTimeout> | null = null;
+  private relist: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(
+    private readonly launch: McpLaunch,
+    private readonly onEmpty: () => void,
+    /** Whether anyone may want a stdio server's stderr. */
+    private readonly piped: boolean,
+    o: LinkOptions,
+  ) {
+    this.now = o.now ?? Date.now;
+    this.idleMs = o.idleMs ?? kitDefaults.mcp.idleMs;
+    this.failFastMs = o.failFastMs ?? kitDefaults.mcp.failFastMs;
+  }
+
+  join(user: LinkUser): McpLease {
+    const holds = new Set<unknown>();
+    this.users.set(user, holds);
+    return {
+      listing: () => this.listed,
+      connected: () => this.current !== null,
+      connect: (force) => this.connect(force),
+      call: (name, input, options) => this.call(name, input, options),
+      hold: (key) => {
+        if (this.users.has(user)) holds.add(key);
+      },
+      release: (key) => {
+        if (holds.delete(key)) this.used();
+      },
+      leave: async () => {
+        if (!this.users.delete(user)) return;
+        if (this.users.size > 0) return this.used();
+        this.onEmpty();
+        await this.close();
+      },
+    };
+  }
+
+  private tell(f: (u: LinkUser) => void) {
+    for (const u of [...this.users.keys()])
+      try {
+        f(u);
+      } catch {
+        // One user does not change the connection, nor what the others hear.
+      }
+  }
+
+  private open(): Conn {
+    const { spec, cwd } = this.launch;
+    let transport: Transport;
+    if ("command" in spec) {
+      const t = new StdioClientTransport({
+        command: spec.command,
+        args: [...(spec.args ?? [])],
+        ...(spec.env ? { env: { ...spec.env } } : {}),
+        ...(cwd ? { cwd } : {}),
+        stderr: this.piped ? "pipe" : "ignore",
+      });
+      t.stderr?.on("data", (chunk: Buffer) => {
+        const text = chunk.toString();
+        this.tell((u) => u.stderr?.(text));
+      });
+      transport = t;
+    } else
+      transport = new StreamableHTTPClientTransport(new URL(spec.url), {
+        requestInit: { headers: { ...(spec.headers ?? {}) } },
+      }) as Transport;
+    const calls = follow(transport);
+    const client = new Client({ name: "agent-kit", version: "0" });
+    const conn: Conn = { client, transport, calls };
+    client.onclose = () => {
+      if (this.current === conn) this.drop(conn);
+    };
+    client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+      this.relist ??= setTimeout(() => {
+        this.relist = null;
+        if (this.current === conn) void this.list(conn).catch(() => undefined);
+      }, kitDefaults.mcp.relistMs);
+    });
+    return conn;
+  }
+
+  /** Read the server's whole list and tell everyone. */
+  private async list({ client }: Conn): Promise<void> {
+    const tools: McpListedTool[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await client.listTools(cursor ? { cursor } : {});
+      for (const t of page.tools)
+        tools.push({
+          name: t.name,
+          ...(t.title === undefined ? {} : { title: t.title }),
+          ...(t.description === undefined
+            ? {}
+            : { description: t.description }),
+          inputSchema: t.inputSchema,
+          ...(t.annotations
+            ? { annotations: t.annotations as McpAnnotations }
+            : {}),
+        });
+      cursor = page.nextCursor;
+    } while (cursor);
+    if (this.closed) return;
+    const instructions = client.getInstructions()?.trim();
+    const listing = { tools, ...(instructions ? { instructions } : {}) };
+    this.listed = listing;
+    this.tell((u) => u.listing(listing));
+  }
+
+  connect(force = false): Promise<void> {
+    if (this.closed)
+      return Promise.reject(
+        new McpCallError("the connection is closed", "not_sent"),
+      );
+    if (this.current) return Promise.resolve();
+    if (this.connecting) return this.connecting;
+    const failed = this.failed;
+    if (!force && failed && this.now() < failed.retryAt)
+      return Promise.reject(
+        new McpCallError(failed.error, "not_sent", {
+          retryAt: failed.retryAt,
+        }),
+      );
+    const began = Date.now();
+    this.connecting = (async () => {
+      let conn: Conn | undefined;
+      try {
+        conn = this.open();
+        this.opening = conn;
+        await conn.client.connect(conn.transport);
+        // Read each time: what changed while nothing was connected was told to nobody.
+        await this.list(conn);
+        // Gone again already, or nobody wants it any more.
+        if (this.closed || !conn.client.transport)
+          throw new Error("the connection is closed");
+      } catch (e) {
+        void conn?.client.close().catch(() => undefined);
+        const error = said(e);
+        const retryAt = this.now() + this.failFastMs;
+        if (!this.closed) {
+          this.failed = { error, retryAt };
+          this.tell((u) => u.event({ kind: "connect_failed", error, retryAt }));
+        }
+        throw new McpCallError(error, "not_sent", { retryAt });
+      } finally {
+        this.connecting = null;
+        this.opening = null;
+      }
+      this.current = conn;
+      this.failed = null;
+      const again = this.connectedBefore;
+      this.connectedBefore = true;
+      this.used();
+      this.tell((u) =>
+        u.event({ kind: "connected", again, ms: Date.now() - began }),
+      );
+    })();
+    return this.connecting;
+  }
+
+  /** A connection that is of no use any more. */
+  private drop(conn: Conn) {
+    if (this.current !== conn) return;
+    this.current = null;
+    void conn.client.close().catch(() => undefined);
+    if (!this.closed) this.tell((u) => u.event({ kind: "closed" }));
+  }
+
+  private async call(
+    name: string,
+    input: Record<string, unknown>,
+    o: { signal: AbortSignal; timeoutMs: number },
+  ): Promise<Record<string, unknown>> {
+    const conn = this.current;
+    if (!conn)
+      throw new McpCallError("not connected", "not_sent", { lost: true });
+    const params = { name, arguments: input };
+    const call = conn.calls.of(params);
+    try {
+      return await conn.client.callTool(params, undefined, {
+        signal: o.signal,
+        timeout: Math.min(Math.max(1, o.timeoutMs), MAX_TIMER),
+      });
+    } catch (e) {
+      const failure = failureOf(e, call, conn);
+      if (failure.how.lost) this.drop(conn);
+      throw failure;
+    }
+  }
+
+  /** Something used it, or stopped to: it is idle from now, unless a call is in flight. */
+  private used() {
+    this.usedAt = this.now();
+    this.watch();
+  }
+
+  private busy = () => [...this.users.values()].some((h) => h.size > 0);
+
+  private watch() {
+    if (this.idle) clearTimeout(this.idle);
+    this.idle = null;
+    if (this.closed || !Number.isFinite(this.idleMs)) return;
+    const left = this.usedAt + this.idleMs - this.now();
+    this.idle = setTimeout(
+      () => {
+        this.idle = null;
+        const conn = this.current;
+        // The last call to end watches again.
+        if (!conn || this.busy()) return;
+        if (this.now() - this.usedAt < this.idleMs) return this.watch();
+        this.current = null;
+        void conn.client.close().catch(() => undefined);
+        this.tell((u) => u.event({ kind: "idle" }));
+      },
+      Math.min(Math.max(1, left), MAX_TIMER),
+    );
+    (this.idle as { unref?: () => void }).unref?.();
+  }
+
+  private async close() {
+    this.closed = true;
+    if (this.idle) clearTimeout(this.idle);
+    if (this.relist) clearTimeout(this.relist);
+    const conn = this.current ?? this.opening;
+    this.current = null;
+    await conn?.client.close();
+  }
+}
+
+/** A connection of one's own. */
+export const ownLink = (
+  launch: McpLaunch,
+  user: LinkUser,
+  o: LinkOptions & { piped: boolean },
+): McpLease => new Link(launch, () => undefined, o.piped, o).join(user);
