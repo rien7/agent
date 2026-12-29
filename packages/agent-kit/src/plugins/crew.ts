@@ -12,6 +12,7 @@ import type { Trace, TraceAction, TraceNote } from "@rien7/agent-context/core";
 import type { InboxItem, Member } from "@rien7/agent-inbox";
 import {
   type RunOptions,
+  resendOverflow,
   retryTransient,
   runDefaults,
   type WakePolicy,
@@ -302,7 +303,7 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
               ...(profile?.plugins ?? []),
             ],
             // No answer reminder: a worker answers by reporting.
-            turnPolicies: policies ?? [retryTransient()],
+            turnPolicies: policies ?? [retryTransient(), resendOverflow()],
             wake: { classify: workerClassify, ...wake },
             inboxText: workerText,
             run,

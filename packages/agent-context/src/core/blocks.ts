@@ -71,6 +71,12 @@ export interface Block {
    * the budget, as the message itself is not.
    */
   whole?: true;
+  /**
+   * `opening` only: the message whose turn goes on in the session it opens
+   * (`ContextScope.opening.resend`), when this block lists everything that
+   * turn did so far. Without one that goes out in full, the turn does not go on.
+   */
+  turn?: string;
   /** One line saying what the full text is, for when it does not fit. Bounded (`checkBlocks`). */
   summary?: string;
   /** Where the full text can be fetched (`domain:noun/id`), so summaries and counts lose nothing. */

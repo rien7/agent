@@ -16,7 +16,11 @@ import {
 } from "@rien7/agent-inbox";
 import { createAgent, memoryKv, prefixKv } from "@rien7/agent-kit";
 import { runtimeAdapterContract } from "@rien7/agent-kit/testkit";
-import type { DriverEvent } from "@rien7/agent-run";
+import {
+  type DriverEvent,
+  resendOverflow,
+  type TurnEnd,
+} from "@rien7/agent-run";
 import { driverContract } from "@rien7/agent-run/testkit";
 import { defineTool, denyNames, ok, s } from "@rien7/agent-tools";
 import {
@@ -724,6 +728,93 @@ describe("the kit on pi", () => {
     expect(seen[1]?.[1]).toContain("second");
     await until(() => two.run.current() === null, "idle");
     await two.close();
+  });
+});
+
+describe("a turn that outgrew the window", () => {
+  const tooLong = fauxAssistantMessage("", {
+    stopReason: "error",
+    errorMessage: "prompt is too long: 1200 tokens > 1000 maximum",
+  });
+
+  test("goes on in a new session that is told what it did; one that did nothing yet fails", async () => {
+    for (const worked of [true, false]) {
+      const faux = createFauxCore({
+        models: [{ id: "faux", contextWindow: 100_000 }],
+      });
+      const seen: string[] = [];
+      const pay = fauxAssistantMessage(fauxToolCall("pay", { to: "x" }), {
+        stopReason: "toolUse",
+      });
+      const answer: FauxResponseStep = (context) => {
+        seen.push(JSON.stringify(context));
+        return seen.length === 1 ? pay : fauxAssistantMessage("ok");
+      };
+      faux.setResponses(
+        worked ? [pay, tooLong, answer, answer] : [tooLong, answer],
+      );
+      const inbox = createInbox({ store: createMemoryStore() });
+      await inbox.saveStream(CHAT);
+      const paid: string[] = [];
+      const agent = await createAgent({
+        id: "a",
+        inbox,
+        store: memoryKv(),
+        runtime: piAdapter({
+          session: () => ({
+            model: faux.getModel(),
+            streamFn: faux.streamSimple,
+          }),
+        }),
+        chat: "chat",
+        tools: [
+          defineTool({
+            name: "pay",
+            description: "Pays.",
+            input: s.object({ to: s.string() }),
+            effect: "write",
+            run: ({ to }) => {
+              paid.push(to);
+              return ok({ to }, `paid ${to}`);
+            },
+          }),
+        ],
+        turnPolicies: [resendOverflow()],
+        ...fast,
+      });
+      const ends: TurnEnd[] = [];
+      agent.run.on((e) => {
+        if (e.kind === "turn_ended") ends.push(e.end);
+      });
+      await agent.start();
+      await inbox.append(
+        "chat",
+        { author: "p", body: { text: "pay it" } },
+        { basis: null },
+      );
+      await until(() => ends.length === (worked ? 2 : 1), "ended");
+      expect(ends[0]).toMatchObject({
+        outcome: "failed",
+        failure: "input_too_large",
+      });
+      if (worked) {
+        expect(ends[1]).toMatchObject({
+          outcome: "completed",
+          turn: { id: ends[0]?.turn.id, renewed: 1 },
+        });
+        // Its first call sees the list and the message, not the old transcript.
+        expect(seen[0]).toMatch(/✓ [\d:]+ pay/);
+        expect(seen[0]).toContain("pay it");
+        expect(seen[0]).not.toContain('"toolCall"');
+        // It asked for the same again: the receipt answered.
+        expect(seen[1]).toContain("already ran in this turn");
+        expect(paid).toEqual(["x"]);
+      } else {
+        expect(ends[0]?.reason).toContain("not sent again");
+        expect(seen).toEqual([]);
+      }
+      await agent.close();
+    }
   });
 });
 

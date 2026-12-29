@@ -102,6 +102,12 @@ export const contextDefaults = {
     notes: 2,
     /** Tokens per note. */
     noteTokens: 400,
+    /** Before the list of what a turn already did, in the session it goes on in (`turnText`). */
+    turnBefore:
+      "A message was being worked on when the context ran out, and it goes on here. These calls were made for it already (✓ done; ! failed, perhaps after taking effect in part; ? not seen to end, so it may have taken effect):",
+    /** After that list. */
+    turnAfter:
+      "When that message comes again, go on from there. Do not repeat these; where one is marked ! or ?, check first what it did.",
   },
   /** `Block` fields. */
   block: {

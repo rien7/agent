@@ -52,6 +52,11 @@ A turn resent after a restart may do its writes again: the model may not see wha
 - `ctx.call.key` is the call's key: `<agent>:<turn>:<tool>|<key>`, the same when it is done again. Pass it to a system that takes idempotency keys; that is what covers a crash in the middle of a call.
 - When the turn has to go on in a new session, its opening lists what the turn already did (`✓` done, `?` may have happened).
 - A held call run on its answer has a receipt of its own, beside the held call and not among the turn's (see "Run on the answer"). It is kept whatever the tool says of receipts, and keeps a failure too.
+- **A turn that outgrew the context** goes on in a new session (`run.md`, `resendOverflow`) with its id, so its receipts hold there. The opening lists them with what they came to, beside the trace's list of all the turn's calls. What keeps a call from happening twice differs:
+  - **The kit's writes: code.** The same call gets the recorded result. Not with `callKey: false` or `receipts: false`, and not when the model words the input differently: that is another call.
+  - **The runtime's own tools and the MCP servers handed to it: the model alone.** Nothing stands between them and a second run; the model sees each call it made and is told not to repeat it. It sees one line per call, not the output. What a runtime's sub-agent did inside is not in the list, only the call that started it. Work it left in the background is lost with the session.
+  - When the list may not be complete, the turn is not sent again (`context.md`). A runtime that ends its turns without reporting some of its calls cannot be told from one that made none.
+  - A host that does not want this gives `turnPolicies` without `resendOverflow`.
 - `createAgent({ receipts: false })` turns the turn's off. The tools of plugins' MCP servers, which the kit serves, are on the call path and have them. The runtime's own tools and MCP servers handed to it (`mcp`) are outside it and have none.
 
 ## Approvals through the inbox
@@ -551,7 +556,7 @@ Every adapter passes `runtimeAdapterContract` (`/testkit`). Its fixture gives th
   - pi keeps no transcript, so the adapter keeps one per session in `store` (pass the kit's kv, `prefixKv(kv, "pi/")`). A session recorded there resumes after a restart; with the default in-memory store a restart opens a new one. A session that a newer one replaced is forgotten when it is closed.
   - A process that dies within a tool call leaves the call without its result. As the session resumes, `repairTranscript` gives it one marked as an error, which says that the outcome is unknown and to check first. The tool is not run again. A result without its call is dropped. `onError` is told what was repaired.
   - pi has no compaction, so the engine recycles instead: at an idle point, once the context reaches `compactShare` of the window (reason `window`).
-  - A request the provider refuses as too large fails the turn as `input_too_large` and counts as a full window, so the session is recycled as that turn ends. The turn itself is not sent again.
+  - A request the provider refuses as too large fails the turn as `input_too_large` and counts as a full window, so the session is recycled as that turn ends. The turn goes on once in a new session when it had done something (`run.md`, `resendOverflow`).
   - It carries only `deny`, since pi has no tools of its own to disable. MCP servers go through the kit (`mcpPlugin`), and skills are listed in the opening with `skill_read`.
   - `meta.session` is laid over the session options, for example a profile's model. `adapter.host` gives the live pi sessions.
 

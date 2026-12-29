@@ -31,6 +31,10 @@ export interface Turn {
   note?: string;
   /** The turn this one follows up. */
   parent?: string;
+  /** How many times it was moved to a new session because the context was too large for it (`resendOverflow`). */
+  renewed?: number;
+  /** Of `read`, what was steered in: not in the turn's text, so a new session does not have it. */
+  steered?: ReadSpan[];
   /** Begun by the runtime itself, not sent: there is nothing to resend. */
   native?: true;
   /**
