@@ -159,6 +159,15 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `toolChanges` | `"none"` | How a running session takes a changed tool list, when unknown. |
 
+## @rien7/agent/data: `dataDefaults`
+
+### `subscription`: When a subscription runs again after its tags change (`plan`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `quietMs` | `300` | Run once changes have been quiet this long. |
+| `maxWaitMs` | `2_000` | Run at the latest this long after the first change not yet run for, while changes keep coming. |
+
 ## @rien7/agent/inbox: `inboxDefaults`
 
 ### `inbox`: `createInbox` (`InboxOptions`).
