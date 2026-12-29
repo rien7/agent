@@ -76,6 +76,9 @@ export interface PartFacts {
   missing?: readonly string[];
   /** For an MCP server: how many of its tools the agent has. */
   tools?: number;
+  /** For an MCP server that has them: how many resources (with those by a template) the agent can read, and how many prompts a person can ask for. */
+  resources?: number;
+  prompts?: number;
   /** For `failed`: when the next use tries again, instead of failing at once (epoch milliseconds). */
   retryAt?: number;
 }

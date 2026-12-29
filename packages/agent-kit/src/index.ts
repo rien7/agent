@@ -12,6 +12,10 @@ export * from "./credentials.ts";
 export * from "./defaults.ts";
 export * from "./files.ts";
 export { keySegment, segmentName } from "./keys.ts";
+export {
+  FormError,
+  type FormIssue,
+} from "./mcp-form.ts";
 export * from "./plugin-policy.ts";
 export * from "./plugin-status.ts";
 export * from "./post.ts";

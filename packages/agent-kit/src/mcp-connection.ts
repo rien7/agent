@@ -27,10 +27,13 @@ import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
   ErrorCode,
   McpError,
+  PromptListChangedNotificationSchema,
+  ResourceListChangedNotificationSchema,
   ToolListChangedNotificationSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import { maskTokens } from "@rien7/agent-tools";
 import { kitDefaults } from "./defaults.ts";
+import type { FormAnswer } from "./mcp-ask.ts";
 import {
   type Access,
   authFetch,
@@ -42,6 +45,7 @@ import {
   seenOf,
   type Vault,
 } from "./mcp-auth.ts";
+import type { McpContent } from "./mcp-content.ts";
 import type { McpServerSpec } from "./types.ts";
 
 export interface McpAnnotations {
@@ -60,9 +64,42 @@ export interface McpListedTool {
   annotations?: McpAnnotations & { title?: string };
 }
 
+/** A resource as its server lists it. */
+export interface McpResource {
+  uri: string;
+  name: string;
+  title?: string;
+  description?: string;
+  mimeType?: string;
+}
+
+/** Resources whose URI is made from a template (RFC 6570). */
+export interface McpResourceTemplate {
+  uriTemplate: string;
+  name: string;
+  title?: string;
+  description?: string;
+  mimeType?: string;
+}
+
+/** A prompt as its server lists it. */
+export interface McpPrompt {
+  name: string;
+  title?: string;
+  description?: string;
+  arguments?: readonly {
+    name: string;
+    description?: string;
+    required?: boolean;
+  }[];
+}
+
 /** What a server says it has. */
 export interface McpListing {
   tools: readonly McpListedTool[];
+  resources?: readonly McpResource[];
+  templates?: readonly McpResourceTemplate[];
+  prompts?: readonly McpPrompt[];
   /** How to use it (`initialize`), if it says. */
   instructions?: string;
 }
@@ -276,6 +313,8 @@ export interface LinkUser {
   event(e: LinkEvent): void;
   /** The server's list, as just read. Told before `connected`. */
   listing(l: McpListing): void;
+  /** The server wants something of a person, during a call of this user's and of nobody else's. Absent: declined. */
+  ask?(params: unknown, signal: AbortSignal): Promise<FormAnswer>;
   stderr?(text: string): void;
 }
 
@@ -299,8 +338,20 @@ export interface McpLease {
   call(
     name: string,
     input: Record<string, unknown>,
-    options: { signal: AbortSignal; timeoutMs: number },
+    /** `ended`: aborts when the call's time is up. */
+    options: { signal: AbortSignal; ended: AbortSignal },
   ): Promise<Record<string, unknown>>;
+  /** What a resource has in it, on the connection there is. */
+  read(
+    uri: string,
+    options: ReadOptions,
+  ): Promise<readonly Record<string, unknown>[]>;
+  /** A prompt's messages, on the connection there is. */
+  prompt(
+    name: string,
+    args: Readonly<Record<string, string>>,
+    options: ReadOptions,
+  ): Promise<readonly { role: string; content: McpContent }[]>;
   /** From now until `release`, a call is in flight: it is not closed as idle. */
   hold(key: unknown): void;
   release(key: unknown): void;
@@ -308,7 +359,39 @@ export interface McpLease {
   leave(): Promise<void>;
 }
 
+export interface ReadOptions {
+  signal: AbortSignal;
+  timeoutMs: number;
+}
+
 const MAX_TIMER = 2 ** 31 - 1;
+
+/** Of an object, these keys, where they are strings. */
+const texts = <K extends string>(o: Record<string, unknown>, ...keys: K[]) =>
+  Object.fromEntries(
+    keys.flatMap((k) => (typeof o[k] === "string" ? [[k, o[k]]] : [])),
+  ) as Partial<Record<K, string>>;
+
+/** The pages of a list, up to `kitDefaults.mcp.listMax` items; none where the server fails to give them. */
+async function listed<T>(
+  page: (cursor?: string) => Promise<{ items: T[]; next?: string | undefined }>,
+): Promise<T[]> {
+  const out: T[] = [];
+  const max = kitDefaults.mcp.listMax;
+  try {
+    let cursor: string | undefined;
+    // A server that gives empty pages for ever is not read for ever.
+    for (let n = 0; n < max && out.length < max; n++) {
+      const { items, next } = await page(cursor);
+      out.push(...items);
+      if (!next) break;
+      cursor = next;
+    }
+  } catch {
+    // Its tools are what the connection is for: they are not lost with these.
+  }
+  return out.slice(0, max);
+}
 
 /** A server's connection, shared by whoever joins it. */
 class Link {
@@ -335,6 +418,8 @@ class Link {
   private usedAt = 0;
   private idle: ReturnType<typeof setTimeout> | null = null;
   private relist: ReturnType<typeof setTimeout> | null = null;
+  /** The calls that are out, and whose each is. */
+  private readonly out = new Map<object, { user: LinkUser; conn: Conn }>();
 
   constructor(
     private readonly launch: McpLaunch,
@@ -420,7 +505,19 @@ class Link {
       listing: () => this.listed,
       connected: () => this.current !== null,
       connect: (force) => this.connect(force),
-      call: (name, input, options) => this.call(name, input, options),
+      call: (name, input, options) => this.call(user, name, input, options),
+      read: (uri, o) =>
+        this.ask(
+          async (c, ro) => (await c.readResource({ uri }, ro)).contents,
+          o,
+        ),
+      prompt: (name, args, o) =>
+        this.ask(
+          async (c, ro) =>
+            (await c.getPrompt({ name, arguments: { ...args } }, ro))
+              .messages as { role: string; content: McpContent }[],
+          o,
+        ),
       hold: (key) => {
         if (this.users.has(user)) holds.add(key);
       },
@@ -469,26 +566,66 @@ class Link {
           : {}),
       }) as Transport;
     const calls = follow(transport);
-    const client = new Client({ name: "agent-kit", version: "0" });
+    const client = new Client(
+      { name: "agent-kit", version: "0" },
+      { capabilities: { elicitation: { form: {} } } },
+    );
     const conn: Conn = { client, transport, calls };
     client.onclose = () => {
       if (this.current === conn) this.drop(conn);
     };
-    client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+    const relist = () => {
       this.relist ??= setTimeout(() => {
         this.relist = null;
         if (this.current === conn) void this.list(conn).catch(() => undefined);
       }, kitDefaults.mcp.relistMs);
-    });
+    };
+    for (const changed of [
+      ToolListChangedNotificationSchema,
+      ResourceListChangedNotificationSchema,
+      PromptListChangedNotificationSchema,
+    ])
+      client.setNotificationHandler(changed, relist);
+    // Not by the client's own handler: it refuses what it does not know (URL mode, a `format`) before anyone could decline it.
+    client.fallbackRequestHandler = async (request, { signal }) => {
+      if (request.method !== "elicitation/create")
+        throw new McpError(ErrorCode.MethodNotFound, "Method not found");
+      return { ...(await this.asked(conn, request.params, signal)) };
+    };
     return conn;
+  }
+
+  /** The server asks for something: of whoever has a call out on this connection, if that is one user. It is nobody else's to see. */
+  private async asked(
+    conn: Conn,
+    params: unknown,
+    signal: AbortSignal,
+  ): Promise<FormAnswer> {
+    const users = new Set<LinkUser>();
+    for (const c of this.out.values()) if (c.conn === conn) users.add(c.user);
+    const [user] = users;
+    if (users.size !== 1 || !user?.ask) return { action: "decline" };
+    return user.ask(params, signal);
   }
 
   /** Read the server's whole list and tell everyone. */
   private async list({ client }: Conn): Promise<void> {
     const tools: McpListedTool[] = [];
+    const has = client.getServerCapabilities() ?? {};
     let cursor: string | undefined;
     do {
-      const page = await client.listTools(cursor ? { cursor } : {});
+      const page = await client
+        .listTools(cursor ? { cursor } : {})
+        .catch((e) => {
+          // One with resources or prompts alone may know nothing of tools.
+          if (
+            !has.tools &&
+            e instanceof McpError &&
+            e.code === ErrorCode.MethodNotFound
+          )
+            return { tools: [], nextCursor: undefined };
+          throw e;
+        });
       for (const t of page.tools)
         tools.push({
           name: t.name,
@@ -503,9 +640,56 @@ class Link {
         });
       cursor = page.nextCursor;
     } while (cursor);
+    const at = (c?: string) => (c ? { cursor: c } : {});
+    const [resources, templates, prompts] = await Promise.all([
+      listed<McpResource>(async (c) => {
+        if (!has.resources) return { items: [] };
+        const p = await client.listResources(at(c));
+        const items = p.resources.map((r) => ({
+          uri: r.uri,
+          name: r.name,
+          ...texts(r, "title", "description", "mimeType"),
+        }));
+        return { items, next: p.nextCursor };
+      }),
+      listed<McpResourceTemplate>(async (c) => {
+        if (!has.resources) return { items: [] };
+        const p = await client.listResourceTemplates(at(c));
+        const items = p.resourceTemplates.map((r) => ({
+          uriTemplate: r.uriTemplate,
+          name: r.name,
+          ...texts(r, "title", "description", "mimeType"),
+        }));
+        return { items, next: p.nextCursor };
+      }),
+      listed<McpPrompt>(async (c) => {
+        if (!has.prompts) return { items: [] };
+        const p = await client.listPrompts(at(c));
+        const items = p.prompts.map((r) => ({
+          name: r.name,
+          ...texts(r, "title", "description"),
+          ...(r.arguments?.length
+            ? {
+                arguments: r.arguments.map((a) => ({
+                  name: a.name,
+                  ...texts(a, "description"),
+                  ...(a.required ? { required: true } : {}),
+                })),
+              }
+            : {}),
+        }));
+        return { items, next: p.nextCursor };
+      }),
+    ]);
     if (this.closed) return;
     const instructions = client.getInstructions()?.trim();
-    const listing = { tools, ...(instructions ? { instructions } : {}) };
+    const listing: McpListing = {
+      tools,
+      ...(resources.length ? { resources } : {}),
+      ...(templates.length ? { templates } : {}),
+      ...(prompts.length ? { prompts } : {}),
+      ...(instructions ? { instructions } : {}),
+    };
     this.listed = listing;
     this.tell((u) => u.listing(listing));
   }
@@ -590,41 +774,83 @@ class Link {
     if (!this.closed) this.tell((u) => u.event({ kind: "closed" }));
   }
 
+  /** Read something, which may be done again. `how.lost`: on a new connection. */
+  private async ask<T>(
+    f: (
+      client: Client,
+      o: { signal: AbortSignal; timeout: number },
+    ) => Promise<T>,
+    o: ReadOptions,
+  ): Promise<T> {
+    const conn = this.current;
+    if (!conn)
+      throw new McpCallError("not connected", "not_sent", { lost: true });
+    try {
+      return await f(conn.client, {
+        signal: o.signal,
+        timeout: Math.min(Math.max(1, o.timeoutMs), MAX_TIMER),
+      });
+    } catch (e) {
+      if (aboutLogin(e)) throw this.unauthorized(conn, e);
+      const over =
+        e instanceof StreamableHTTPError &&
+        e.code === 404 &&
+        conn.transport instanceof StreamableHTTPClientTransport &&
+        conn.transport.sessionId !== undefined;
+      if (over || conn.client.transport === undefined || neverConnected(e)) {
+        this.drop(conn);
+        throw new McpCallError(this.text(e), "not_sent", { lost: true });
+      }
+      if (e instanceof McpError && e.code !== ErrorCode.RequestTimeout)
+        throw new McpCallError(this.text(e), "server_error", { code: e.code });
+      throw new McpCallError(this.text(e), "may_have_run", {
+        timedOut: e instanceof McpError,
+      });
+    }
+  }
+
+  /** The login there is does not do: refused unread, or never sent. */
+  private unauthorized(conn: Conn, why: LoginNeeded | LoginUnsettled) {
+    if (why instanceof LoginNeeded && why.more) {
+      const message = this.text(why);
+      this.tell((u) => u.event({ kind: "needs_login", message }));
+      return new McpCallError(message, "not_sent", { login: true });
+    }
+    // Another call has said so already.
+    if (this.current !== conn)
+      return new McpCallError(this.text(why), "not_sent", {
+        login: why instanceof LoginNeeded,
+      });
+    this.letGo();
+    return this.refuse(why);
+  }
+
   private async call(
+    user: LinkUser,
     name: string,
     input: Record<string, unknown>,
-    o: { signal: AbortSignal; timeoutMs: number },
+    o: { signal: AbortSignal; ended: AbortSignal },
   ): Promise<Record<string, unknown>> {
     const conn = this.current;
     if (!conn)
       throw new McpCallError("not connected", "not_sent", { lost: true });
     const params = { name, arguments: input };
     const call = conn.calls.of(params);
+    this.out.set(call, { user, conn });
     try {
       return await conn.client.callTool(params, undefined, {
-        signal: o.signal,
-        timeout: Math.min(Math.max(1, o.timeoutMs), MAX_TIMER),
+        signal: AbortSignal.any([o.signal, o.ended]),
+        // Its time is `ended`'s to say: it stands still while a person is asked.
+        timeout: MAX_TIMER,
       });
     } catch (e) {
       const why = call.refused?.error;
-      if (aboutLogin(why)) {
-        // Refused unread, or never sent.
-        if (why instanceof LoginNeeded && why.more) {
-          const message = this.text(why);
-          this.tell((u) => u.event({ kind: "needs_login", message }));
-          throw new McpCallError(message, "not_sent", { login: true });
-        }
-        // Another call has said so already.
-        if (this.current !== conn)
-          throw new McpCallError(this.text(why), "not_sent", {
-            login: why instanceof LoginNeeded,
-          });
-        this.letGo();
-        throw this.refuse(why);
-      }
+      if (aboutLogin(why)) throw this.unauthorized(conn, why);
       const failure = failureOf(e, call, conn);
       if (failure.how.lost) this.drop(conn);
       throw new McpCallError(this.text(e), failure.delivery, failure.how);
+    } finally {
+      this.out.delete(call);
     }
   }
 

@@ -312,7 +312,13 @@ export function contextTools(input: {
         }),
         run: async (args) => {
           const m = await recall.archive.get(args.ref.trim());
-          if (!m) return fail("not_found", "no message has this ref");
+          if (!m)
+            return fail(
+              "not_found",
+              registry?.owns(args.ref.trim())
+                ? `this is not a message: ${prefix}resolve fetches it`
+                : "no message has this ref",
+            );
           const around = await messagesAround(
             recall.archive,
             m.conversation,

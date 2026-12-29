@@ -38,12 +38,14 @@ export interface ServerPolicy {
   timeoutMs?: number;
   /** False: no login (OAuth) for it; a 401 is a failure like any other. */
   auth?: false;
+  /** False: the agent cannot read its resources. Nor can it where `ask` is `always`: reading one asks nobody. */
+  resources?: false;
 }
 
 export interface PluginPolicy {
   /** False: the agent does not have the plugin: it is listed, every part `off`. */
   enabled?: boolean;
-  /** By the plugin's own skill names (before its prefix). */
+  /** By the plugin's own skill names (before its prefix); a server's prompt is `<server>-<prompt>`. */
   skills?: NameFilter;
   /** For every server of the plugin, under what `servers` says of each. */
   allServers?: ServerPolicy;
@@ -63,6 +65,8 @@ export interface ServerTerms {
   timeoutMs?: number;
   /** Whether a person may log in to it. */
   auth: boolean;
+  /** Whether the agent may read its resources. */
+  resources: boolean;
 }
 
 /** A plugin's policy, the layers combined. */
@@ -120,6 +124,7 @@ export function pluginTerms(
         },
         ask,
         auth: s.every((x) => x.auth !== false),
+        resources: ask !== "always" && s.every((x) => x.resources !== false),
         ...(exposures.length
           ? {
               exposure: exposures.includes("discover")

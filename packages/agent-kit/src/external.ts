@@ -31,25 +31,31 @@
 
 import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
-import { ErrorCode } from "@modelcontextprotocol/sdk/types.js";
+import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
+import { oneLine } from "@rien7/agent-inbox";
 import {
+  callClock,
   check,
   DEFAULT_TIMEOUT_MS,
   DESCRIPTION_MAX,
   type Effect,
   fail,
   holdWhen,
+  MASK,
   maskTokens,
   type ObjectSchema,
   ok,
   type Tool,
+  type ToolContext,
+  ToolFailure,
   type ToolPart,
   type ToolPolicy,
   type ToolResult,
 } from "@rien7/agent-tools";
 import type { CredentialStore } from "./credentials.ts";
 import { kitDefaults } from "./defaults.ts";
-import { beginLogin, canonicalUrl, vaultOf } from "./mcp-auth.ts";
+import { type FormEvent, formAsker } from "./mcp-ask.ts";
+import { beginLogin, canonicalUrl, maskAll, vaultOf } from "./mcp-auth.ts";
 import {
   type LinkOptions,
   type LinkUser,
@@ -61,8 +67,16 @@ import {
   type McpLease,
   type McpListing,
   type McpPool,
+  type McpPrompt,
+  type McpResource,
+  type McpResourceTemplate,
   ownLink,
+  type ReadOptions,
 } from "./mcp-connection.ts";
+import { blockText, type McpContent } from "./mcp-content.ts";
+import { promptSkills } from "./mcp-prompts.ts";
+import { resourceKind, resourceRef } from "./mcp-refs.ts";
+import { resourceResolver } from "./mcp-resources.ts";
 import {
   type PluginPolicy,
   type PluginTerms,
@@ -81,6 +95,7 @@ import { TrustError, type TrustStore, type TrustSubject } from "./trust.ts";
 import { type StdioSpec, subjectOf, trustOf } from "./trust-subject.ts";
 import type {
   AgentPlugin,
+  Approve,
   KeyValue,
   McpServerSpec,
   OAuthClient,
@@ -89,11 +104,16 @@ import type {
   TurnScope,
 } from "./types.ts";
 
+export type { DeclineReason } from "./mcp-ask.ts";
 export {
   type McpDelivery,
   type McpPool,
+  type McpPrompt,
+  type McpResource,
+  type McpResourceTemplate,
   mcpPool,
 } from "./mcp-connection.ts";
+export type { McpContent } from "./mcp-content.ts";
 
 /** How a server's connection is kept. */
 export interface McpConnectionOptions
@@ -120,6 +140,8 @@ export interface McpConnectionOptions
   credentials?: CredentialStore;
   /** How a person logs in (`Agent.login`). */
   login?: McpLoginOptions;
+  /** How long a person has for the forms a server asks for during one call, all together. 0: every form is declined. Default: kitDefaults.mcp.formWaitMs. */
+  formWaitMs?: number;
 }
 
 export interface McpLoginOptions {
@@ -149,6 +171,8 @@ export interface McpToolsOptions extends McpConnectionOptions {
   /** False: no login for it, as in its spec. */
   auth?: false;
   timeoutMs?: number;
+  /** Who is asked for the forms the server wants filled in during a call (`kind: "question"`, with `form`). Absent: every form is declined. */
+  approve?: Approve;
   /** A stdio server's stderr, as it comes; without it, stderr is dropped. */
   onStderr?: (text: string) => void;
   /** What happened to the connection, as facts. */
@@ -182,6 +206,10 @@ export type McpEvent =
   | { kind: "logged_in" | "logged_out"; server: string }
   /** The server's tools are not what they were: their names now. */
   | { kind: "tools_changed"; server: string; tools: string[] }
+  /** Its resources (or their templates), or its prompts, are not what they were: how many now. */
+  | { kind: "resources_changed" | "prompts_changed"; server: string; n: number }
+  /** During a call it asked for a form to be filled in; and what became of that. The fields' names, never what was entered. */
+  | ({ server: string } & FormEvent)
   /** A stdio server wrote to stderr: how much. */
   | { kind: "stderr"; server: string; chars: number };
 
@@ -192,6 +220,17 @@ export interface McpTools {
   readonly tools: readonly Tool<TurnScope>[];
   /** What the server says about how to use it (`initialize`), if anything. */
   readonly instructions?: string | undefined;
+  /** Its resources, those by a template, and its prompts, as last listed. */
+  readonly resources: readonly McpResource[];
+  readonly templates: readonly McpResourceTemplate[];
+  readonly prompts: readonly McpPrompt[];
+  /** What a resource has in it, connecting if need be; null: it has none by this URI. */
+  read(uri: string): Promise<readonly Record<string, unknown>[] | null>;
+  /** A prompt's messages, connecting if need be. */
+  prompt(
+    name: string,
+    args?: Readonly<Record<string, string>>,
+  ): Promise<readonly { role: string; content: McpContent }[]>;
   /** Connect now if it is not connected, whatever failed before. Rejects when it cannot. */
   reconnect(): Promise<void>;
   close(): Promise<void>;
@@ -229,34 +268,7 @@ const serverChecked = (
 const effectOf = (a: McpAnnotations | undefined): Effect =>
   a?.readOnlyHint ? "read" : a?.destructiveHint ? "destructive" : "write";
 
-type McpContent =
-  | { type: "text"; text: string }
-  | { type: "image"; data: string; mimeType: string }
-  | { type: string; [k: string]: unknown };
-
-/** A content block that is neither text nor an image, as text: a resource's own text, else one line saying what is there. Bytes are counted, not shown: base64 tells a model nothing. */
-const blockText = (c: McpContent): string => {
-  const x = c as Record<string, unknown>;
-  const line = (...parts: unknown[]) =>
-    parts
-      .filter((p) => typeof p === "string" && p.trim() !== "")
-      .join(" ")
-      .replace(/\s+/g, " ");
-  const bytes = (what: string, type: unknown, data: unknown) =>
-    `[${line(what, type)}, ${String(data ?? "").length} base64 chars]`;
-  if (c.type === "audio") return bytes("audio", x.mimeType, x.data);
-  if (c.type === "resource_link")
-    return `[${line("resource", x.title ?? x.name, x.mimeType)}] ${line(x.uri)}`;
-  if (c.type === "resource") {
-    const r = (x.resource ?? {}) as Record<string, unknown>;
-    if (typeof r.text === "string") return r.text;
-    if (r.blob !== undefined)
-      return line(bytes("binary", r.mimeType, r.blob), r.uri);
-  }
-  return JSON.stringify(c);
-};
-
-const resultOf = (r: Record<string, unknown>) => {
+const resultOf = (r: Record<string, unknown>, refOf: Gated["refOf"]) => {
   const content = (Array.isArray(r.content) ? r.content : []) as McpContent[];
   const texts: string[] = [];
   const parts: ToolPart[] = [];
@@ -268,7 +280,7 @@ const resultOf = (r: Record<string, unknown>) => {
         data: String(c.data),
         mediaType: String(c.mimeType),
       });
-    else texts.push(blockText(c));
+    else texts.push(blockText(c, refOf));
   }
   // A server may give structured content alone: the model reads that.
   const text =
@@ -301,7 +313,7 @@ const messageOf = (e: unknown) =>
  */
 function failedCall(
   server: string,
-  tool: Tool<TurnScope>,
+  tool: Pick<Tool<TurnScope>, "effect" | "idempotent">,
   e: McpCallError,
 ): ToolResult {
   const { delivery, how } = e;
@@ -373,18 +385,52 @@ function inTime<T>(p: Promise<T>, ms: number, signal: AbortSignal): Promise<T> {
   });
 }
 
+/** Reading a resource, as a call that failed. */
+const READ = { effect: "read" } as const;
+
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === "object" && !Array.isArray(v);
 
-/** A kept tool list, or undefined for anything else. */
+/** A kept list, or undefined for anything else. (`v: 1`, from an earlier version, says nothing of resources and prompts: the server is asked.) */
 function keptListing(v: unknown): McpListing | undefined {
-  if (!isRecord(v) || v.v !== 1 || !Array.isArray(v.tools)) return undefined;
-  const fine = v.tools.every(
-    (t) => isRecord(t) && typeof t.name === "string" && isRecord(t.inputSchema),
+  if (!isRecord(v) || v.v !== 2) return undefined;
+  const items = <T>(
+    key: string,
+    is: (x: Record<string, unknown>) => boolean,
+  ) =>
+    v[key] === undefined
+      ? []
+      : Array.isArray(v[key]) && v[key].every((x) => isRecord(x) && is(x))
+        ? (v[key] as T[])
+        : null;
+  const named = (x: Record<string, unknown>) => typeof x.name === "string";
+  const tools = items<McpListing["tools"][number]>(
+    "tools",
+    (t) => named(t) && isRecord(t.inputSchema),
   );
-  if (!fine) return undefined;
+  const resources = items<McpResource>(
+    "resources",
+    (r) => named(r) && typeof r.uri === "string",
+  );
+  const templates = items<McpResourceTemplate>(
+    "templates",
+    (r) => named(r) && typeof r.uriTemplate === "string",
+  );
+  const prompts = items<McpPrompt>(
+    "prompts",
+    (p) =>
+      named(p) &&
+      (p.arguments === undefined ||
+        (Array.isArray(p.arguments) &&
+          p.arguments.every((a) => isRecord(a) && named(a)))),
+  );
+  if (!v.tools || !tools || !resources || !templates || !prompts)
+    return undefined;
   return {
-    tools: v.tools as McpListing["tools"],
+    tools,
+    resources,
+    templates,
+    prompts,
     ...(typeof v.instructions === "string"
       ? { instructions: v.instructions }
       : {}),
@@ -392,6 +438,24 @@ function keptListing(v: unknown): McpListing | undefined {
 }
 
 const SEVERITY: Record<Effect, number> = { read: 0, write: 1, destructive: 2 };
+
+/** What a server answers when it has no resource by a URI: none found (`-32002`), no such parameter, no resources at all. */
+const NONE = new Set<number>([
+  -32002,
+  ErrorCode.InvalidParams,
+  ErrorCode.MethodNotFound,
+]);
+
+/** A value with these masked wherever they are in it. */
+function veiled(v: unknown, secrets: ReadonlySet<string>): unknown {
+  if (typeof v === "string") return maskAll(v, secrets);
+  if (typeof v === "number") return secrets.has(String(v)) ? MASK : v;
+  if (Array.isArray(v)) return v.map((x) => veiled(x, secrets));
+  if (!isRecord(v)) return v;
+  return Object.fromEntries(
+    Object.entries(v).map(([k, x]) => [k, veiled(x, secrets)]),
+  );
+}
 
 /** A server as an agent has it, whether or not it could start yet. */
 interface McpServer extends McpTools {
@@ -413,6 +477,8 @@ interface McpServer extends McpTools {
 interface Gated {
   trust?: TrustStore | undefined;
   root?: string | undefined;
+  /** The reference one of its resources can be read by, where the agent can. */
+  refOf?: ((uri: string) => string) | undefined;
 }
 
 const hasHeader = (
@@ -435,7 +501,11 @@ const clientFor = (
 };
 
 function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
-  const tell = tellOf(o);
+  /** What people entered in its forms that is not to be seen: masked in whatever comes from it. */
+  const typed = new Set<string>();
+  const veil = <T>(v: T): T => (typed.size ? (veiled(v, typed) as T) : v);
+  const told = tellOf(o);
+  const tell = (e: McpEvent) => told(veil(e));
   const server = spec.name;
   const vault = o.credentials ? vaultOf(o.credentials) : null;
   // One that is given its authorization has no use for another.
@@ -456,6 +526,9 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
   let started = false;
   let tools: Tool<TurnScope>[] = [];
   let instructions: string | undefined;
+  let resources: readonly McpResource[] = [];
+  let templates: readonly McpResourceTemplate[] = [];
+  let prompts: readonly McpPrompt[] = [];
   /** What the store has. */
   let kept: string | undefined;
   let saving: Promise<void> = Promise.resolve();
@@ -464,7 +537,7 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
 
   const save = (l: McpListing) => {
     if (!cache) return saving;
-    const value = { v: 1, ...l };
+    const value = { v: 2, ...l };
     const text = JSON.stringify(value);
     if (text === kept) return saving;
     kept = text;
@@ -502,7 +575,7 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
           ...(a?.openWorldHint === false ? {} : { external: true }),
           // The call has a limit of its own, which knows whether it was sent.
           timeoutMs: limit + kitDefaults.mcp.timeoutGraceMs,
-          run: (input, ctx) => run(tool, t.name, input, ctx.signal),
+          run: (input, ctx) => run(tool, t.name, input, ctx),
         });
         names.add(name);
         next.push(tool);
@@ -512,19 +585,51 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
     }
     tools = next;
     instructions = l.instructions;
+    resources = l.resources ?? [];
+    templates = l.templates ?? [];
+    prompts = l.prompts ?? [];
+  };
+
+  /** Nothing of it: not what it lists either. */
+  const forget = () => {
+    tools = [];
+    instructions = undefined;
+    resources = [];
+    templates = [];
+    prompts = [];
   };
 
   const limit = o.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const forms = formAsker({
+    server,
+    approve: o.approve,
+    waitMs: o.formWaitMs ?? kitDefaults.mcp.formWaitMs,
+    tell: (e) => tell({ server, ...e }),
+    secret: (value) => typed.add(value),
+  });
 
   const user: LinkUser = {
     listing(l) {
       if (!started) return;
-      const before = JSON.stringify([shapes(tools), instructions]);
+      const now = () =>
+        [[shapes(tools), instructions], [resources, templates], prompts].map(
+          (x) => JSON.stringify(x),
+        );
+      const before = now();
       take(l, false);
       void save(l);
-      if (JSON.stringify([shapes(tools), instructions]) !== before)
-        tell({ kind: "tools_changed", server, tools: names() });
+      const [t, r, p] = now().map((x, i) => x !== before[i]);
+      // First, so that whoever hears of the tools has these too.
+      if (r)
+        tell({
+          kind: "resources_changed",
+          server,
+          n: resources.length + templates.length,
+        });
+      if (p) tell({ kind: "prompts_changed", server, n: prompts.length });
+      if (t) tell({ kind: "tools_changed", server, tools: names() });
     },
+    ask: (params, signal) => forms.ask(params, signal),
     event(e) {
       if (e.kind === "connected") {
         if (!started) first = { ms: e.ms };
@@ -547,7 +652,7 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
     ...(o.onStderr || o.onEvent
       ? {
           stderr: (text: string) => {
-            o.onStderr?.(text);
+            o.onStderr?.(veil(text));
             tell({ kind: "stderr", server, chars: text.length });
           },
         }
@@ -599,8 +704,7 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
     lease = null;
     approved = null;
     started = false;
-    tools = [];
-    instructions = undefined;
+    forget();
   };
 
   /** Its connection, if it may be used. What it runs is read again whenever it would be started. */
@@ -716,33 +820,48 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
     tool: Tool<TurnScope>,
     name: string,
     input: Record<string, unknown>,
-    signal: AbortSignal,
+    { signal, scope, call, pause }: ToolContext<TurnScope>,
   ): Promise<ToolResult> {
     const held = {};
     hold(held);
-    const began = Date.now();
-    const left = () => limit - (Date.now() - began);
+    const late = new AbortController();
+    const clock = callClock(limit, () =>
+      late.abort(new McpError(ErrorCode.RequestTimeout, "Request timed out")),
+    );
+    const out: { leave?: () => void } = {};
     let sent = false;
     try {
       for (let again = false; ; again = true)
         try {
-          const l = await inTime(connect(), left(), signal);
+          const l = await inTime(connect(), clock.left(), signal);
           const why = changed(tool);
           if (why)
             return fail("unavailable", `${server}: ${why}`, {
               details: { delivery: "not_sent" },
             });
           sent = true;
-          return resultOf(
-            await l.call(name, input, { signal, timeoutMs: left() }),
-          );
+          // From here on it may ask a person something; its time, and the call path's, stands still while it does.
+          out.leave = forms.enter({
+            id: call.id,
+            tool: tool.name,
+            scope,
+            pause: () => {
+              const both = [clock.pause(), pause?.()];
+              return () => {
+                for (const resume of both) resume?.();
+              };
+            },
+          });
+          const r = await l.call(name, input, { signal, ended: late.signal });
+          return resultOf(veil(r), o.refOf);
         } catch (e) {
+          out.leave?.();
           if (!(e instanceof McpCallError)) throw e;
           if (e.delivery === "not_sent") sent = false;
           if (signal.aborted) throw e;
           // It never went out: once more, on a new connection.
           if (!again && e.delivery === "not_sent" && e.how.lost) continue;
-          return failedCall(server, tool, e);
+          return veil(failedCall(server, tool, e));
         }
     } catch (e) {
       // Cancelled after it went out: whoever keeps receipts has to know.
@@ -751,6 +870,31 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
           details: { delivery: "may_have_run" },
         });
       throw e;
+    } finally {
+      out.leave?.();
+      clock.stop();
+      release(held);
+    }
+  }
+
+  /** Read something of it, connecting if need be. That may be done twice. */
+  async function reading<T>(
+    f: (l: McpLease, o: ReadOptions) => Promise<T>,
+  ): Promise<T> {
+    const held = {};
+    hold(held);
+    const until = Date.now() + Math.min(limit, kitDefaults.mcp.readMs);
+    const left = () => until - Date.now();
+    const { signal } = new AbortController();
+    try {
+      for (let again = false; ; again = true)
+        try {
+          const l = await inTime(connect(), left(), signal);
+          return veil(await f(l, { signal, timeoutMs: left() }));
+        } catch (e) {
+          if (!again && e instanceof McpCallError && e.how.lost) continue;
+          throw e;
+        }
     } finally {
       release(held);
     }
@@ -787,8 +931,7 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
     }
     if (mine !== lease) {
       // Not approved any more, or closed: nothing of it stays.
-      tools = [];
-      instructions = undefined;
+      forget();
       throw ended();
     }
     started = true;
@@ -863,6 +1006,21 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
     get instructions() {
       return instructions;
     },
+    get resources() {
+      return resources;
+    },
+    get templates() {
+      return templates;
+    },
+    get prompts() {
+      return prompts;
+    },
+    read: (uri) =>
+      reading((l, ro) => l.read(uri, ro)).catch((e) => {
+        if (e instanceof McpCallError && NONE.has(e.how.code ?? 0)) return null;
+        throw e;
+      }),
+    prompt: (name, args = {}) => reading((l, ro) => l.prompt(name, args, ro)),
     start,
     started: () => started,
     connected: () => lease?.connected() ?? false,
@@ -1019,6 +1177,8 @@ const sayOf =
 /** A server among a plugin's, and what the agent has of it. */
 interface Served {
   name: string;
+  /** Before its tools' names, and its prompts'. */
+  prefix: string;
   mcp: McpServer;
   terms: ServerTerms;
   /** How it stands, but for its tools. */
@@ -1061,6 +1221,14 @@ async function served(
   let ready = false;
   let closed = false;
 
+  const kind = resourceKind(ctx.plugin ?? "plugin");
+  /** How many resources of a server the agent can read. */
+  const resourcesOf = (s: Served) =>
+    s.terms.resources ? s.mcp.resources.length + s.mcp.templates.length : 0;
+  /** The prompts of a server that people can ask for. */
+  const promptsOf = (s: Served) =>
+    s.mcp.prompts.filter((p) => terms.hasSkill(`${s.name}-${p.name}`));
+
   const tellPart = (s: Served) => {
     const clash = s.left.length > 0 && !s.part.reason;
     say(
@@ -1076,6 +1244,8 @@ async function served(
             }
           : {}),
         ...(s.mcp.started() ? { tools: s.mine.length } : {}),
+        ...(resourcesOf(s) ? { resources: resourcesOf(s) } : {}),
+        ...(promptsOf(s).length ? { prompts: promptsOf(s).length } : {}),
       },
       {
         reconnect: () => reconnect(s),
@@ -1139,7 +1309,10 @@ async function served(
       ...attrs,
       ...("error" in e ? { error: maskTokens(e.error) } : {}),
     });
-    if (kind === "stderr") return;
+    if (kind === "stderr" || kind === "form_asked" || kind === "form_answered")
+      return;
+    if (kind === "resources_changed" || kind === "prompts_changed")
+      return ready ? tellPart(s) : undefined;
     if (kind === "tools_changed") return changed();
     if (kind === "needs_approval" || kind === "revoked") {
       s.part = NEEDS_APPROVAL;
@@ -1234,8 +1407,14 @@ async function served(
       mine: [],
       left: [],
       ever: new Set(),
+      prefix,
       mcp: mcpServer(spec, {
         prefix,
+        ...(t.resources
+          ? { refOf: (uri: string) => resourceRef(kind, spec.name, uri) }
+          : {}),
+        ...(ctx.approve ? { approve: ctx.approve } : {}),
+        ...(o.formWaitMs === undefined ? {} : { formWaitMs: o.formWaitMs }),
         has: t.hasTool,
         effectOf: t.effect,
         ...(t.auth ? {} : { auth: false }),
@@ -1295,6 +1474,23 @@ async function served(
     if (s.approved && !s.mcp.started()) void restart(s).catch(() => undefined);
   }
 
+  // Settled here: whether there is a tool for references may hang on it. One that has not started may have some yet.
+  const readable = list.some(
+    (s) => s.terms.resources && (!s.mcp.started() || resourcesOf(s) > 0),
+  );
+  /** A resource, for the tool that resolves its reference; a failure as that tool's. */
+  const readFor = async (s: Served, uri: string) => {
+    try {
+      return await s.mcp.read(uri);
+    } catch (e) {
+      if (!(e instanceof McpCallError)) throw e;
+      const failed = failedCall(s.name, READ, e);
+      if (failed.ok) return null;
+      const { code, message, retry, details } = failed.error;
+      throw new ToolFailure(code, message, { retry, details });
+    }
+  };
+
   const policies = list.flatMap((s): ToolPolicy<TurnScope>[] => [
     // From here to its end a call is on its way: while a person is asked, too.
     {
@@ -1330,15 +1526,58 @@ async function served(
       },
     })),
     ...(policies.length ? { toolPolicies: policies } : {}),
+    ...(readable
+      ? {
+          resolvers: [
+            resourceResolver({
+              kind,
+              servers: () =>
+                list.flatMap((s) =>
+                  s.terms.resources
+                    ? [
+                        {
+                          name: s.name,
+                          resources: s.mcp.resources,
+                          templates: s.mcp.templates,
+                          read: (uri: string) => readFor(s, uri),
+                        },
+                      ]
+                    : [],
+                ),
+            }),
+          ],
+        }
+      : {}),
+    ...(list.length
+      ? {
+          skills: [
+            promptSkills(() =>
+              list.map((s) => ({
+                prefix: s.prefix,
+                prompts: promptsOf(s),
+                get: s.mcp.prompt,
+                ...(s.terms.resources
+                  ? { refOf: (uri: string) => resourceRef(kind, s.name, uri) }
+                  : {}),
+              })),
+            ),
+          ],
+        }
+      : {}),
     ...(list.length
       ? {
           instructions: () =>
             list
-              .flatMap((s) =>
-                s.mcp.instructions
+              .flatMap((s) => [
+                ...(s.mcp.instructions
                   ? [cut(s.mcp.instructions, kitDefaults.mcp.instructionsChars)]
-                  : [],
-              )
+                  : []),
+                ...(readable && resourcesOf(s)
+                  ? [
+                      `Resources of ${oneLine(s.name)}: the reference ${resourceRef(kind, s.name)} lists them, each with a reference of its own.`,
+                    ]
+                  : []),
+              ])
               .join("\n\n"),
         }
       : {}),
@@ -1701,7 +1940,7 @@ function onlySkills(
 ): SkillSource {
   return {
     list: async () => (await source.list()).filter((s) => has(s.name)),
-    read: async (name) => (has(name) ? source.read(name) : null),
+    read: async (name, args) => (has(name) ? source.read(name, args) : null),
   };
 }
 
@@ -1995,6 +2234,7 @@ export async function loadPlugin(
       return {
         ...parts,
         skills: [
+          ...(parts.skills ?? []),
           toolsNamed(
             skills,
             ready.map((s) => {

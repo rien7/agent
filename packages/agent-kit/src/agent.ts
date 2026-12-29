@@ -403,6 +403,16 @@ export async function assemble(
     ((_name: string, task: (signal: AbortSignal) => Promise<void>) => {
       void task(closing.signal).catch(() => undefined);
     });
+  /** `approve`, for plugins: a call that waits for a form shows as one a person is asked about. */
+  const asks =
+    kit.approve &&
+    routeApprove(kit.approve, (r) => {
+      if (r.kind === "question" && r.form?.call) {
+        const over = live.asking(r.form.call.id);
+        r.signal.addEventListener("abort", () => over(), { once: true });
+      }
+      return r;
+    });
   /** Who gave each part: `host`, or the plugin's name. */
   const givers: string[] = spec.own ? ["host"] : [];
   for (const p of plugins) {
@@ -434,7 +444,7 @@ export async function assemble(
       work: (id, facts, cancel) => live.work(p.name, id, facts, cancel),
       status: (id, facts, actions) =>
         live.plugins.set(p.name, id, facts, actions),
-      ...(kit.approve ? { approve: kit.approve } : {}),
+      ...(asks ? { approve: asks } : {}),
       spawn: async (s) =>
         live.spawned(await createAgent({ ...kitOf(kit), ...s })),
     };
@@ -449,12 +459,17 @@ export async function assemble(
 
   // What the runtime itself must do.
   const runtime = spec.runtime ?? kit.runtime;
-  const skillSources = parts.flatMap((p, i) =>
-    p.skills?.length
-      ? [{ source: skillsOf(p.skills), by: givers[i] ?? "plugin" }]
-      : [],
-  );
+  const sourcesOf = (live: boolean) =>
+    parts.flatMap((p, i) => {
+      const own = (p.skills ?? []).filter((e) => isLive(e) === live);
+      return own.length
+        ? [{ source: skillsOf(own), by: givers[i] ?? "plugin" }]
+        : [];
+    });
+  const skillSources = sourcesOf(false);
   const skills = skillSources.length ? combineSkills(skillSources) : null;
+  /** Those made when a person asks for one: not the model's, nor the runtime's. */
+  const liveSources = sourcesOf(true);
   // Two skills with one name fail here, not in a turn.
   if (skills) await skills.list();
   const nativeSkills = skills !== null && runtime.carries?.skills === true;
@@ -478,13 +493,17 @@ export async function assemble(
   }
 
   // What people ask for, with the entries they ask in.
-  const use = skills
-    ? skillUse({
-        skills,
-        inbox,
-        ...(nativeSkills ? {} : { tool: kitDefaults.skillRead.name }),
-      })
-    : null;
+  const use =
+    skills || liveSources.length
+      ? skillUse({
+          skills: skills ?? inlineSkills([]),
+          ...(liveSources.length ? { live: combineSkills(liveSources) } : {}),
+          inbox,
+          ...(skills && !nativeSkills
+            ? { tool: kitDefaults.skillRead.name }
+            : {}),
+        })
+      : null;
   const words = wordsOf(spec);
   const inboxCtx = inboxSource({
     inbox,
@@ -901,11 +920,17 @@ export async function assemble(
     on: live.on,
     plugins: () => live.plugins.list(),
     async skills() {
-      const out: SkillListing[] = [];
-      for (const { source, by } of skillSources)
+      const out = new Map<string, SkillListing>();
+      // A live one whose name is taken is not to be had by it.
+      for (const { source, by } of [...skillSources, ...liveSources])
         for (const m of await source.list())
-          out.push({ ...m, invocation: m.invocation ?? "both", source: by });
-      return out;
+          if (!out.has(m.name))
+            out.set(m.name, {
+              ...m,
+              invocation: m.invocation ?? "both",
+              source: by,
+            });
+      return [...out.values()];
     },
     ...(use ? { carry: use.carry } : {}),
     mayWrite: (stream, to) => mayWrite(spec, parts, stream, to),
@@ -964,6 +989,8 @@ const imageOf =
     const path = await open(a, reader).catch(() => null);
     return path ? { path, mediaType: a.mediaType } : null;
   };
+
+const isLive = (e: SkillEntry) => "list" in e && e.live === true;
 
 /** A part's skills as one source: skills written in place, and sources. */
 function skillsOf(entries: readonly SkillEntry[]): SkillSource {

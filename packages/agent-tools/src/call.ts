@@ -4,6 +4,7 @@
  * read, report. Whatever happens comes back as a result; nothing throws.
  */
 
+import { callClock } from "./clock.ts";
 import type { ApplyHold, CallInfo, ToolPolicy, Verdict } from "./policy.ts";
 import { maskTokens, redact, summary } from "./redact.ts";
 import {
@@ -92,6 +93,8 @@ export interface CallOptions<S> {
   ask?: Ask<S>;
   onEvent?: (event: ToolEvent) => void;
   now?: () => number;
+  /** `ToolContext.pause` of the call this one is made in: that one's time stands still with its own. */
+  pause?: () => () => void;
 }
 
 export interface CallOutcome {
@@ -255,16 +258,24 @@ export async function invoke<S>(
     }
 
     const ms = tool.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    const timer = setTimeout(() => timeout.abort(new Error("timeout")), ms);
+    const clock = callClock(ms, () => timeout.abort(new Error("timeout")));
+    const pause = () => {
+      const both = [o.pause?.(), clock.pause()];
+      return () => {
+        for (const resume of both) resume?.();
+      };
+    };
     const ctx: ToolContext<S> = {
       call: { id, tool: tool.name, ...(o.parent ? { parent: o.parent } : {}) },
       scope: o.scope,
       signal,
+      pause,
       invoke: async (inner, input) =>
         (
           await invoke(inner, input, {
             ...o,
             signal,
+            pause,
             parent: id,
             callId: `${id}.${(seq++).toString(36)}`,
           })
@@ -289,7 +300,7 @@ export async function invoke<S>(
       if (e instanceof ToolFailure) return { ok: false, error: e.error };
       return fail("internal", message(e));
     } finally {
-      clearTimeout(timer);
+      clock.stop();
     }
   }
 }

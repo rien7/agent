@@ -108,6 +108,14 @@ export const kitDefaults = {
     relistMs: 100,
     /** What the call path allows a call over its own limit (`timeoutMs`), so that the failure says whether it was sent. */
     timeoutGraceMs: 1_000,
+    /** How long a person has to answer the forms a server asks for during one call, all together (`formWaitMs`); the call's own time stands still meanwhile. 0: every form is declined. */
+    formWaitMs: 5 * 60_000,
+    /** Most resources, resource templates and prompts that are kept of a server's lists, each. */
+    listMax: 1_000,
+    /** How long a prompt a person asked for, or a page of a resource, may take to come. */
+    readMs: 30_000,
+    /** Resources whose text is kept while it is read page by page. */
+    pagesKept: 8,
     /** How long a person has to complete a login (`McpLoginOptions.loginMs`). */
     loginMs: 10 * 60_000,
     /** Where a login leads back to when the host does not say (`McpLoginOptions.redirectUrl`): nothing need listen there, the person copies the address. */

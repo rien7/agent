@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { z } from "zod";
 import {
   type CallInfo,
+  callClock,
   defineTool,
   denyNames,
   fail,
@@ -756,4 +757,65 @@ test("several holds: each is asked, the later ones as further holds of the call"
     ["one", undefined],
     ["two", true],
   ]);
+});
+
+describe("a call that waits for something not its own", () => {
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const waiting = (pausedMs: number, thenMs: number) =>
+    defineTool({
+      name: "waits",
+      description: "Waits.",
+      input: s.object({}),
+      effect: "read",
+      timeoutMs: 60,
+      run: async (_, ctx) => {
+        // Two at once: until the last is over.
+        const both = [ctx.pause?.(), ctx.pause?.()];
+        await wait(pausedMs / 2);
+        both[0]?.();
+        both[0]?.();
+        await wait(pausedMs / 2);
+        both[1]?.();
+        await wait(thenMs);
+        return ok("done");
+      },
+    });
+
+  test("its time stands still meanwhile, and goes on after", async () => {
+    const [fine, late] = await Promise.all([
+      invoke(waiting(200, 0), {}, { scope: {} }),
+      invoke(waiting(100, 300), {}, { scope: {} }),
+    ]);
+    expect(fine.result.ok).toBe(true);
+    expect(late.result).toMatchObject({
+      ok: false,
+      error: { code: "timeout" },
+    });
+  });
+
+  test("so does that of the call it was made in", async () => {
+    const outer = defineTool({
+      name: "outer",
+      description: "Calls another.",
+      input: s.object({}),
+      effect: "read",
+      timeoutMs: 90,
+      dispatches: true,
+      run: (_, ctx) => ctx.invoke(waiting(250, 0), {}),
+    });
+    expect((await invoke(outer, {}, { scope: {} })).result.ok).toBe(true);
+  });
+
+  test("the clock: what is left does not shrink while it stands; stopped, it never ends", async () => {
+    let ended = 0;
+    const clock = callClock(50, () => ended++);
+    const go = clock.pause();
+    const left = clock.left();
+    await wait(80);
+    expect(clock.left()).toBe(left);
+    clock.stop();
+    go();
+    await wait(80);
+    expect(ended).toBe(0);
+  });
 });

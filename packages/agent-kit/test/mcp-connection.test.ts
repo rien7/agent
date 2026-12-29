@@ -327,7 +327,7 @@ describe("a server that cannot be reached", () => {
     };
     const cache = memoryKv();
     await cache.put(launchHash({ spec }), {
-      v: 1,
+      v: 2,
       tools: [{ name: "do", inputSchema: { type: "object" } }],
     });
     const { mcp, call } = await connect(spec, { cache, timeoutMs: 50 });
