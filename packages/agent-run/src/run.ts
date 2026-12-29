@@ -892,7 +892,8 @@ export function createRun(options: RunOptions): Run {
     }
     if (turn?.id !== id) return;
     // Stopped before the runtime had it: it stays that way.
-    if (turn.state === "starting") turn.state = "active";
+    const stopped = turn.state === "stopping";
+    if (!stopped) turn.state = "active";
     try {
       const committed = await options.source?.commit(conversation);
       const shown = Array.isArray(committed)
@@ -919,6 +920,9 @@ export function createRun(options: RunOptions): Run {
     await save();
     emit({ kind: "turn_started", turn: { ...turn } });
     watch("turn_started");
+    // `halt` aborted before the runtime had it; closed, that was done above.
+    if (stopped && !closed && turn?.id === id)
+      void driver.abort().catch(report);
     if (pendingEnd) {
       const e = pendingEnd;
       pendingEnd = null;

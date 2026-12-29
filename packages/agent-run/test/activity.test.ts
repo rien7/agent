@@ -403,6 +403,50 @@ describe("activity", () => {
     await r.run.close();
   });
 
+  test("stopped while it is being sent: aborted again once the runtime has it, so the session is kept", async () => {
+    let send = () => {};
+    const sent = new Promise<void>((done) => {
+      send = done;
+    });
+    let sending = false;
+    const r = await setup({
+      graceMs: 300,
+      engine: {
+        send: async () => {
+          sending = true;
+          await sent;
+        },
+      },
+    });
+    // An abort before the runtime has the turn ends nothing.
+    r.driver.abortEnds = false;
+    await r.run.start();
+    await r.say();
+    await until(() => sending, "being sent");
+    await r.run.stop();
+    expect(r.driver.aborts).toBe(1);
+    // Read, so that nothing wakes it again.
+    await r.inbox.seen("a", "s1", 1);
+    r.driver.abortEnds = true;
+    send();
+    await until(() => r.kinds().includes("turn_ended"), "ended");
+    const end = r.events.find((e) => e.kind === "turn_ended");
+    expect(end?.kind === "turn_ended" && end.end.outcome).toBe("aborted");
+    expect(end?.kind === "turn_ended" && end.end.reason).toBeUndefined();
+    expect(r.kinds().filter((k) => k.startsWith("turn_"))).toEqual([
+      "turn_starting",
+      "turn_stopping",
+      "turn_started",
+      "turn_ending",
+      "turn_ended",
+    ]);
+    // Past the grace: nothing was replaced, and it was asked only once more.
+    await new Promise((done) => setTimeout(done, 350));
+    expect(r.driver.closes).toBe(0);
+    expect(r.driver.aborts).toBe(2);
+    await r.run.close();
+  });
+
   test("a listener that throws changes nothing: the turn ends, is kept as ended, and the others hear it", async () => {
     const store = memoryRunStore();
     const inbox = createInbox({ store: createMemoryStore() });
