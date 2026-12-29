@@ -136,12 +136,15 @@ function build(
         const { key } = input;
         const access = pick(input.space);
         if (!isAccess(access)) return access;
+        const there = await thereIn(access);
         const doc = await access.get(key);
         if (!doc) return fail("not_found", `no document ${key}`);
-        await access.given?.log.gave(access.given.space, key, {
-          version: doc.version ?? 0,
-          text: doc.content,
-        });
+        await access.given?.log.gave(
+          access.given.space,
+          key,
+          { version: doc.version ?? 0, text: doc.content },
+          there,
+        );
         return ok({ key, ...doc });
       },
     }),
@@ -161,6 +164,7 @@ function build(
         const { key, content, version } = input;
         const access = pick(input.space);
         if (!isAccess(access)) return access;
+        const there = await thereIn(access);
         const r = await access.put(
           key,
           content,
@@ -168,10 +172,12 @@ function build(
           version,
         );
         if (r.ok)
-          await access.given?.log.gave(access.given.space, key, {
-            version: versionOf(r),
-            text: content,
-          });
+          await access.given?.log.gave(
+            access.given.space,
+            key,
+            { version: versionOf(r), text: content },
+            there,
+          );
         return r;
       },
     }),
@@ -246,8 +252,10 @@ function build(
         const { key, version } = input;
         const access = pick(input.space);
         if (!isAccess(access)) return access;
+        const there = await thereIn(access);
         const r = await access.put(key, null, ctx.scope.attribution, version);
-        if (r.ok) await access.given?.log.gave(access.given.space, key, null);
+        if (r.ok)
+          await access.given?.log.gave(access.given.space, key, null, there);
         return r;
       },
     }),
@@ -291,6 +299,10 @@ function build(
   }
   return tools;
 }
+
+/** The notes there are before a call reads or writes one, where the session does not know the space yet. */
+const thereIn = async ({ given }: Access) =>
+  given ? given.log.there(given.space) : null;
 
 const versionOf = (r: ToolResult) =>
   (r.ok ? (r.value as { version?: number | null }).version : null) ?? 0;

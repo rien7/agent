@@ -359,6 +359,80 @@ describe("more spaces", () => {
     );
   });
 
+  test("watch follows the list: a space added later is heard, one taken off is not", async () => {
+    const r = await rig();
+    const { spaces, say } = r.boot();
+    let n = 0;
+    const off = spaces.source.watch?.("c", () => n++);
+    const heard = async (space: MemorySpace, text: string) => {
+      const before = n;
+      await space.write("MEMORY.md", text, by("x"));
+      return n - before;
+    };
+    const late = openMemory({ store: createMemoryStore() });
+    r.list.push({ name: "late", space: late });
+    await say();
+    expect(await heard(late, "- 1")).toBe(1);
+    // A change to one of them is enough for the list to be read again.
+    const later = openMemory({ store: createMemoryStore() });
+    r.list.push({ name: "later", space: later });
+    expect(await heard(late, "- 2")).toBe(1);
+    expect(await heard(later, "- 1")).toBe(1);
+    // Taken off, with no call or turn since.
+    r.list.splice(
+      r.list.findIndex((s) => s.space === late),
+      1,
+    );
+    expect(await heard(late, "- 3")).toBe(0);
+    expect(await heard(later, "- 2")).toBe(1);
+    // A list that is wrong for a moment stops nothing.
+    r.list.push({ name: "later", space: r.own });
+    expect(await heard(later, "- 3")).toBe(1);
+    r.list.pop();
+    off?.();
+    for (const space of [r.shared, late, later])
+      expect(await heard(space, "- after")).toBe(0);
+  });
+
+  test("a note somebody makes while the session first reads or writes the space is new to it", async () => {
+    for (const how of ["read", "write", "delete", "host"]) {
+      const r = await rig();
+      const store = r.shared.store;
+      let armed = false;
+      const meanwhile = async () => {
+        if (!armed) return;
+        armed = false;
+        await r.shared.write("notes/new.md", "# News", by("x"));
+      };
+      // Done as soon as the call has what it asked for.
+      const after =
+        <A extends unknown[], R>(fn: (...a: A) => Promise<R>) =>
+        async (...a: A) => {
+          const out = await fn(...a);
+          await meanwhile();
+          return out;
+        };
+      const space: MemorySpace = {
+        ...r.shared,
+        store: { ...store, read: after(store.read) },
+        load: after(r.shared.load),
+        write: after(r.shared.write),
+      };
+      r.list[0] = { name: "trip", space };
+      const { call, say, spaces } = r.boot();
+      await say();
+      armed = true;
+      const at = { key: "notes/log.md", space: "trip" };
+      if (how === "host") await spaces.read("trip", "notes/log.md");
+      else await call(how, how === "write" ? { ...at, content: "mine" } : at);
+      expect(armed).toBe(false);
+      const told = await say();
+      expect(told).toContain("notes/new.md is new: News");
+      expect(told).not.toContain("MEMORY.md");
+      expect(told).not.toContain("log.md");
+    }
+  });
+
   test("two of one name are refused", async () => {
     const r = await rig();
     r.list.push({ name: "trip", space: r.own });

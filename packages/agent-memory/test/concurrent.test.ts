@@ -18,6 +18,7 @@ import {
 } from "../src/core/index.ts";
 import { createFsStore } from "../src/fs.ts";
 import {
+  type ApplyResult,
   createMemoryStore,
   createPgStore,
   createSqliteStore,
@@ -86,6 +87,13 @@ const overtaken = (
 });
 
 const backends: [string, () => Promise<MemoryStore>][] = [
+  [
+    "a store without commit",
+    async () => {
+      const { commit: _, revision: _r, ...store } = createMemoryStore();
+      return store;
+    },
+  ],
   ["memory", async () => createMemoryStore()],
   [
     "sqlite",
@@ -97,7 +105,7 @@ const backends: [string, () => Promise<MemoryStore>][] = [
       createPgStore({ client: pglite, space: "a", prefix: `c${pgN++}_` }),
   ],
   [
-    "fs (no commit)",
+    "fs",
     async () => {
       const d = await mkdtemp(join(tmpdir(), "agent-memory-concurrent-"));
       dirs.push(d);
@@ -155,6 +163,50 @@ for (const [name, make] of backends) {
           current: { version: 2 },
         });
       expect(await origins(space)).toEqual({ one: "t0", two: "t1" });
+    });
+
+    test("the order is that of the calls, and so are the versions, however long the store takes to answer", async () => {
+      const store = await make();
+      // The next `list` answers late, with what there is by then.
+      let late = false;
+      const space = openMemory({
+        store: {
+          ...store,
+          async list() {
+            if (late) {
+              late = false;
+              await new Promise((r) => setTimeout(r, 100));
+            }
+            return store.list();
+          },
+        },
+      });
+      const outcome = (r: ApplyResult) => r.ok || r.reason;
+      await space.write("notes/a.md", "- one", by("t0"));
+
+      // The first lands while the second would still be asking for the version.
+      late = true;
+      const two = await Promise.all([
+        space.write("notes/a.md", "- two", by("t1")),
+        space.write("notes/a.md", "- over it", by("t2")),
+      ]);
+      expect(two.map(outcome)).toEqual([true, "conflict"]);
+
+      // One that brings its version does not get ahead of one that does not.
+      late = true;
+      const bases = new Map([["notes/a.md", 2]]);
+      const three = await Promise.all([
+        space.write("notes/b.md", "- b", by("t3")),
+        space.write("notes/a.md", "- three", by("t4")),
+        space.write("notes/a.md", "- ahead", by("t5"), { bases }),
+      ]);
+      expect(three.map(outcome)).toEqual([true, true, "conflict"]);
+      expect(await origins(space)).toEqual({ b: "t3", three: "t4" });
+
+      // Asked for once those are over, it is on what they left.
+      expect((await space.write("notes/a.md", "- four", by("t6"))).ok).toBe(
+        true,
+      );
     });
 
     test("a write on an old version is a conflict, whatever the guard would say of it", async () => {
@@ -241,7 +293,10 @@ for (const [name, make] of backends) {
       space.watch(({ keys }) => heard.push([...keys]));
 
       // Through another object of the same store, as a host's own code has it.
-      await openMemory({ store }).clear?.(by("host", "system"));
+      const [, unseen] = await Promise.all([
+        openMemory({ store }).clear?.(by("host", "system")),
+        space.write("MEMORY.md", "- old fact, longer", by("o", "owner")),
+      ]);
       expect(heard).toEqual([]);
       const [, late] = await Promise.all([
         space.clear?.(by("host", "system")),
@@ -249,7 +304,8 @@ for (const [name, make] of backends) {
           bases: new Map([["notes/a.md", 1]]),
         }),
       ]);
-      expect(late).toMatchObject({ reason: "conflict", current: null });
+      for (const r of [unseen, late])
+        expect(r).toMatchObject({ reason: "conflict", current: null });
       expect(await stage.finish({ attribution: by("j", "job") })).toMatchObject(
         { outcome: "failed", conflict: "MEMORY.md" },
       );
@@ -318,7 +374,9 @@ for (const [name, make] of backends) {
   });
 }
 
-for (const [name, make] of backends.filter(([n]) => !n.startsWith("fs"))) {
+for (const [name, make] of backends.filter(
+  ([n]) => n !== "a store without commit",
+)) {
   describe(`writers in several processes on ${name}`, () => {
     test("one that is overtaken is worked out again from what is there", async () => {
       const store = await make();

@@ -40,7 +40,13 @@ import {
   type HealthPolicy,
 } from "./core/health.ts";
 import { validKey } from "./core/keys.ts";
-import { type Attribution, type LineMeta, lineage } from "./core/lineage.ts";
+import {
+  type Attribution,
+  type LineMeta,
+  lineage,
+  lineMetaOf,
+  lineMetaToKeep,
+} from "./core/lineage.ts";
 import { type Line, type Snapshot, splitLines } from "./core/lines.ts";
 import { links } from "./core/links.ts";
 import {
@@ -96,7 +102,7 @@ export type ApplyResult =
 export interface ApplyOptions {
   /** Default: memoryDefaults.apply.mode. */
   mode?: "turn" | "job";
-  /** Versions the caller based its changes on; defaults to the current ones. */
+  /** Versions the caller based its changes on; defaults to those there are when it calls. */
   bases?: ReadonlyMap<string, number>;
   /** Metadata to store for these lines, instead of what lineage computes; the others keep theirs. */
   meta?: ReadonlyMap<string, LineMeta>;
@@ -182,10 +188,16 @@ export interface Stage {
 
 const CHECKPOINT = "upkeep.checkpoint";
 
+/**
+ * What landed while a write waited its turn: each document written since it
+ * was asked for, with the version that was there then.
+ */
+type Overtaken = Map<string, number>;
+
 /** The writes under way on each store, whichever `MemorySpace` they came through. */
-const writing = new WeakMap<
+const lines = new WeakMap<
   MemoryStore,
-  { count: number; last: Promise<unknown> }
+  { waiting: Set<Overtaken>; last: Promise<unknown> }
 >();
 
 /** What only this file asks of a write. */
@@ -196,18 +208,40 @@ interface OwnOptions extends ApplyOptions {
   standing?: boolean;
 }
 
-/** Runs `fn` once the writes asked for before it are over. */
-async function inTurn<T>(store: MemoryStore, fn: () => Promise<T>): Promise<T> {
-  const line = writing.get(store) ?? { count: 0, last: Promise.resolve() };
-  writing.set(store, line);
-  line.count++;
-  const run = line.last.then(fn);
+/**
+ * Runs `fn` once the writes asked for before it are over. Its place is taken
+ * in the call itself, before anything is awaited, so the order is that of the
+ * calls, and from then on it is told what lands ahead of it.
+ */
+function inTurn<T>(
+  store: MemoryStore,
+  fn: (overtaken: Overtaken) => Promise<T>,
+): Promise<T> {
+  const line = lines.get(store) ?? {
+    waiting: new Set<Overtaken>(),
+    last: Promise.resolve(),
+  };
+  lines.set(store, line);
+  const overtaken: Overtaken = new Map();
+  line.waiting.add(overtaken);
+  const run = line.last.then(() => {
+    line.waiting.delete(overtaken);
+    return fn(overtaken);
+  });
   line.last = run.catch(() => undefined);
-  try {
-    return await run;
-  } finally {
-    line.count--;
-  }
+  return run;
+}
+
+/** Tells the writes that wait on `store` which documents were just written, and the versions they had. */
+function overtake(
+  store: MemoryStore,
+  keys: Iterable<string>,
+  docs: ReadonlyMap<string, DocInfo>,
+): void {
+  const waiting = lines.get(store)?.waiting ?? [];
+  for (const key of keys)
+    for (const w of waiting)
+      if (!w.has(key)) w.set(key, docs.get(key)?.version ?? 0);
 }
 
 export function openMemory(deps: {
@@ -246,48 +280,10 @@ export function openMemory(deps: {
   };
 
   /** Live metadata, filling lines nobody attributed yet (data written before the memory had metadata). */
-  const metaFor = async (
-    snapshot: Snapshot,
-  ): Promise<{ live: Map<string, LineMeta>; tombstones: LineMeta[] }> => {
-    const all = await loadMetaAll();
-    const live = new Map<string, LineMeta>();
-    const tombstones: LineMeta[] = [];
-    for (const m of all) (m.retiredAt ? tombstones : []).push(m);
-    const byId = new Map(all.map((m) => [m.lineId, m]));
-    const unknown: Attribution = {
-      kind: "system",
-      id: "unattributed",
-      author: "system",
-      at: clock().toISOString(),
-    };
-    for (const text of snapshot.values()) {
-      for (const line of splitLines(text)) {
-        if (line.id === null || live.has(line.id)) continue;
-        const m = byId.get(line.id);
-        if (m && !m.retiredAt) live.set(line.id, m);
-        else
-          live.set(line.id, {
-            lineId: line.id,
-            origin: unknown,
-            author: "system",
-            anchors: [],
-          });
-      }
-    }
-    return { live, tombstones };
-  };
+  const metaFor = async (snapshot: Snapshot) =>
+    lineMetaOf(await loadMetaAll(), snapshot, clock().toISOString());
 
-  const persistable = (
-    live: ReadonlyMap<string, LineMeta>,
-    tombstones: readonly LineMeta[],
-  ): LineMeta[] => {
-    const kept = tombstones
-      .filter((t) => !live.has(t.lineId))
-      .sort((a, b) => (b.retiredAt ?? "").localeCompare(a.retiredAt ?? ""))
-      .slice(0, policy.maxTombstones);
-    return [...live.values(), ...kept];
-  };
-
+  /** Not async up to `inTurn`: a write has its place when it is called. */
   const change = async (
     changes: ReadonlyMap<string, string | null>,
     attribution: Attribution,
@@ -298,14 +294,13 @@ export function openMemory(deps: {
         return { ok: false, reason: "rejected", detail: `invalid key ${key}` };
     }
     const bases = new Map(options.bases);
-    const based = (docs: ReadonlyMap<string, DocInfo>) => {
-      for (const key of changes.keys())
-        if (!bases.has(key)) bases.set(key, docs.get(key)?.version ?? 0);
-    };
-    // The current versions are those of now, not those after the writes it waits for.
-    if (writing.get(store)?.count)
-      based(new Map((await store.list()).map((d) => [d.key, d])));
-    return inTurn(store, async () => {
+    return inTurn(store, async (overtaken) => {
+      // The versions there were when this was asked for, not those of the writes it waited for.
+      const based = (docs: ReadonlyMap<string, DocInfo>) => {
+        for (const key of changes.keys())
+          if (!bases.has(key))
+            bases.set(key, overtaken.get(key) ?? docs.get(key)?.version ?? 0);
+      };
       for (let n = 0; n < memoryDefaults.apply.attempts; n++) {
         const r = await attempt(changes, attribution, options, bases, based);
         if (r) return r;
@@ -379,10 +374,11 @@ export function openMemory(deps: {
       live.set(id, amend ? amend(rest) : rest);
     }
     const at = clock().toISOString();
-    const nextMeta = persistable(live, [
-      ...tombstones,
-      ...lin.retired.map((m) => ({ ...m, retiredAt: at })),
-    ]);
+    const nextMeta = lineMetaToKeep(
+      live,
+      [...tombstones, ...lin.retired.map((m) => ({ ...m, retiredAt: at }))],
+      policy.maxTombstones,
+    );
 
     const ops: WriteOp[] = changed.map((key) => ({
       key,
@@ -402,6 +398,7 @@ export function openMemory(deps: {
         revision === undefined ? undefined : { revision },
       );
       if (!r.ok) return r.reason === "stale" ? null : r;
+      overtake(store, changed, docs);
       if (!store.meta) localMeta = nextMeta;
       tell();
       return {
@@ -432,6 +429,7 @@ export function openMemory(deps: {
         ? { ok: false, reason: "conflict", key: op.key, current: r.current }
         : { ok: false, reason: "rejected", detail: r.detail };
     }
+    overtake(store, changed, docs);
     if (store.meta) await store.meta.save(nextMeta);
     else localMeta = nextMeta;
     tell();
@@ -499,10 +497,12 @@ export function openMemory(deps: {
       ? {
           clear: (attribution: Attribution) =>
             inTurn(store, async () => {
-              const keys = (await store.list())
+              const docs = new Map((await store.list()).map((d) => [d.key, d]));
+              const keys = [...docs.values()]
                 .filter((d) => !d.deleted)
                 .map((d) => d.key);
               await store.clear?.();
+              overtake(store, docs.keys(), docs);
               localMeta = [];
               localState = new Map();
               if (keys.length > 0) landed({ keys, attribution });

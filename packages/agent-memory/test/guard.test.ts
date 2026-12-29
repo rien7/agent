@@ -230,7 +230,7 @@ describe("guard", () => {
       r.ok ? [] : r.violations.map((v) => v.kind);
     const rest = `# 要求\n- [ ] 交水电费`;
 
-    test("removed, reworded or struck out: refused for turns and jobs, not for the person", () => {
+    test("removed, reworded or struck out: refused for turns, jobs and the system, not for the person", () => {
       for (const after of [
         rest,
         `${rest}\n- 可以在晚上发消息`,
@@ -241,6 +241,9 @@ describe("guard", () => {
       ]) {
         expect(kinds(check({ "MEMORY.md": after }))).toEqual(["owner_lines"]);
         expect(kinds(check({ "MEMORY.md": after }, "job"))).toEqual([
+          "owner_lines",
+        ]);
+        expect(kinds(check({ "MEMORY.md": after }, "system"))).toEqual([
           "owner_lines",
         ]);
         expect(check({ "MEMORY.md": after }, "owner").ok).toBe(true);

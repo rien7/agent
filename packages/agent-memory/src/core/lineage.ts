@@ -18,6 +18,7 @@ import {
   occurrences,
   type Snapshot,
   similarity,
+  splitLines,
 } from "./lines.ts";
 
 export type Author = "owner" | "agent" | "system";
@@ -64,7 +65,7 @@ export interface LineMeta {
 export const byPerson = (a: Pick<Attribution, "kind" | "author">): boolean =>
   a.kind === "owner" || a.author === "owner";
 
-/** Whether a line is a person's: the guard keeps it from turns and jobs. */
+/** Whether a line is a person's: the guard keeps it from every other writer. */
 export const ownersLine = (m: Pick<LineMeta, "origin" | "author">): boolean =>
   m.author === "owner" || byPerson(m.origin);
 
@@ -94,7 +95,9 @@ export interface LineageResult {
  * from `before` are ignored, so callers can pass a superset (tombstones
  * included: a line restored verbatim gets its old metadata back). Except a
  * person's line they took out: put back by a turn or a job, it is that
- * writer's, or an agent could write in the person's name.
+ * writer's, or an agent could write in the person's name. And what a person
+ * puts in a note is theirs there, also where the same text is or was somebody
+ * else's: only a line they left where it was stays its writer's.
  */
 export function lineage(
   prev: ReadonlyMap<string, LineMeta>,
@@ -107,9 +110,13 @@ export function lineage(
   const afterOcc = occurrences(after);
 
   const person = byPerson(attribution);
+  /** The notes this write put the line in: it was not in them before. */
+  const putIn = (id: string, occ: readonly Occurrence[]) => {
+    const was = pathsOf(beforeOcc.get(id) ?? []);
+    return pathsOf(occ).filter((p) => !was.includes(p));
+  };
   /** A person's line after a write of theirs: also in the notes they added it to, no longer in those they took it from. */
   const inNotes = (m: LineMeta, id: string, occ: readonly Occurrence[]) => {
-    if (!ownersLine(m)) return m;
     const now = pathsOf(occ);
     const was = pathsOf(beforeOcc.get(id) ?? []);
     const theirs = m.notes ?? was;
@@ -130,8 +137,16 @@ export function lineage(
   const added: string[] = [];
   for (const [id, occ] of afterOcc) {
     const kept = prev.get(id);
-    if (kept && (beforeOcc.has(id) || person || !ownersLine(kept))) {
-      meta.set(id, person ? inNotes(kept, id, occ) : kept);
+    const put = person ? putIn(id, occ) : [];
+    if (kept && person && ownersLine(kept)) {
+      meta.set(id, inNotes(kept, id, occ));
+      continue;
+    }
+    if (
+      kept &&
+      (person ? put.length === 0 : beforeOcc.has(id) || !ownersLine(kept))
+    ) {
+      meta.set(id, kept);
       continue;
     }
     const first = occ[0] as (typeof occ)[number];
@@ -150,9 +165,9 @@ export function lineage(
       anchors,
     };
     if (derived.length > 0) line.derivedFrom = derived;
-    if (person) line.notes = pathsOf(occ);
+    if (person) line.notes = kept ? put : pathsOf(occ);
     meta.set(id, line);
-    added.push(id);
+    if (!beforeOcc.has(id)) added.push(id);
   }
 
   const retired: LineMeta[] = [];
@@ -161,6 +176,55 @@ export function lineage(
     if (m) retired.push(m);
   }
   return { meta, added, retired };
+}
+
+/**
+ * Stored metadata as it applies to `snapshot`: an entry for each of its lines,
+ * and those of lines that left (tombstones). A line nothing was stored for
+ * (written before there was metadata) is `unattributed`, as of `at`.
+ */
+export function lineMetaOf(
+  all: readonly LineMeta[],
+  snapshot: Snapshot,
+  at: string,
+): { live: Map<string, LineMeta>; tombstones: LineMeta[] } {
+  const live = new Map<string, LineMeta>();
+  const tombstones = all.filter((m) => m.retiredAt);
+  const stored = new Map(
+    all.filter((m) => !m.retiredAt).map((m) => [m.lineId, m]),
+  );
+  const origin: Attribution = {
+    kind: "system",
+    id: "unattributed",
+    author: "system",
+    at,
+  };
+  for (const text of snapshot.values())
+    for (const { id } of splitLines(text))
+      if (id !== null && !live.has(id))
+        live.set(
+          id,
+          stored.get(id) ?? {
+            lineId: id,
+            origin,
+            author: "system",
+            anchors: [],
+          },
+        );
+  return { live, tombstones };
+}
+
+/** What to store: the lines there are, and the newest tombstones of those there are not. */
+export function lineMetaToKeep(
+  live: ReadonlyMap<string, LineMeta>,
+  tombstones: readonly LineMeta[],
+  maxTombstones = Number.POSITIVE_INFINITY,
+): LineMeta[] {
+  const gone = tombstones
+    .filter((t) => !live.has(t.lineId))
+    .sort((a, b) => (b.retiredAt ?? "").localeCompare(a.retiredAt ?? ""))
+    .slice(0, maxTombstones);
+  return [...live.values(), ...gone];
 }
 
 const pathsOf = (occ: readonly Occurrence[]) => [

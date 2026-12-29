@@ -11,12 +11,13 @@
  *   Notes the policy names (`massDeleteExempt`) are left out of it on both
  *   sides: they may be written over whole, they make no room for deletions in
  *   the others, and a line moved into one has left the notes that count.
- * - `owner_lines`: a turn or a job changed a line a person wrote, or took it
- *   out of the note they wrote it in. Only a person's own write may (`by`),
+ * - `owner_lines`: a write that is not a person's own (`by`: a turn's, a job's
+ *   or the system's) changed a line a person wrote, or took it out of the note
+ *   they wrote it in. Only their own may,
  *   so an agent that wants one changed has to ask. What counts is who wrote
  *   the line, not where it is. Its place in the note, its list marker and
  *   its indentation may change; every other character stays. In notes the
- *   policy names (`ownerLinesExempt`) a turn or a job may change them, and a
+ *   policy names (`ownerLinesExempt`) any write may change them, and a
  *   copy there does not stand for the line in a note that keeps it.
  * - `extension` / `quota`: files the notes space does not hold.
  *
@@ -39,7 +40,7 @@ export interface GuardPolicy {
    */
   massDeleteExempt?: readonly string[];
   /**
-   * Keys of notes in which a person's lines are not kept from turns and jobs:
+   * Keys of notes in which a person's lines are not kept from other writers:
    * a note everyone writes. Only `owner_lines` leaves them out. Default: none.
    */
   ownerLinesExempt?: readonly string[];
@@ -155,7 +156,7 @@ export function guard({
       ratio: removed / total,
     });
   }
-  if (mode === "job" || by === "turn" || by === "job") {
+  if (mode === "job" || by !== "owner") {
     const lines = ownersChanged(
       beforeOcc,
       afterOcc,

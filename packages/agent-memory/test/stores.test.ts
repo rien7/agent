@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import type { Attribution } from "../src/core/index.ts";
+import { openMemory } from "../src/space.ts";
 import {
   createFsStore,
   type ExternalChange,
@@ -182,12 +183,183 @@ describe("fs store", () => {
       (await readdir(dir, { recursive: true })).map(String).sort();
     expect(await files(root)).toEqual(["notes", join("notes", "photo.txt")]);
     expect(await files(stateDir)).toEqual(["index.json", "other.json"]);
-    expect(await readFile(join(stateDir, "index.json"), "utf8")).toBe(
-      '{"docs":{},"floor":2}',
+    expect(await readFile(join(stateDir, "index.json"), "utf8")).toMatch(
+      /^\{"docs":\{\},"moves":\d+,"floor":2\}$/,
     );
     const again = createFsStore(options);
     expect(await again.list()).toEqual([]);
     expect(await again.write(secret)).toMatchObject({ doc: { version: 3 } });
+  });
+
+  describe("lines edited outside the store", () => {
+    const rig = async (options: Partial<FsStoreOptions> = {}) => {
+      const d = await tmp();
+      const root = join(d, "notes");
+      const reopen = () =>
+        createFsStore({ root, stateDir: join(d, "state"), ...options });
+      const space = openMemory({ store: reopen() });
+      const byHand = async (key: string, text: string | null) => {
+        const path = join(root, key);
+        if (text === null) return rm(path);
+        await mkdir(dirname(path), { recursive: true });
+        await writeFile(path, text);
+      };
+      const whose = async (key: string, of = space) =>
+        Object.fromEntries(
+          (await of.blame(key)).map((b) => [
+            b.line.raw.replace(/^- /, ""),
+            `${b.meta?.author} ${b.meta?.origin.id}`,
+          ]),
+        );
+      return { d, reopen, space, byHand, whose };
+    };
+    const agent = (id: string): Attribution => ({
+      kind: "turn",
+      id,
+      author: "agent",
+      at: "2026-12-25T00:00:00.000Z",
+    });
+
+    test("what a person puts in a file is theirs and stays; the agent's lines around it are the agent's", async () => {
+      const { space, byHand, whose, reopen } = await rig();
+      await space.write("MEMORY.md", "- one\n- two", agent("t1"));
+      await byHand("MEMORY.md", "- one\n- a person's\n- two");
+      expect(await whose("MEMORY.md")).toEqual({
+        one: "agent t1",
+        "a person's": "owner external:MEMORY.md",
+        two: "agent t1",
+      });
+      const refused = await space.write("MEMORY.md", "- one", agent("t2"));
+      expect(refused).toMatchObject({
+        ok: false,
+        violations: [
+          { kind: "owner_lines", lines: [{ text: "- a person's" }] },
+        ],
+      });
+      const r = await space.write(
+        "MEMORY.md",
+        "- a person's\n- 3",
+        agent("t2"),
+      );
+      expect(r.ok).toBe(true);
+      // It is stored, not only worked out: another process reads the same.
+      expect(await whose("MEMORY.md", openMemory({ store: reopen() }))).toEqual(
+        {
+          "a person's": "owner external:MEMORY.md",
+          "3": "agent t2",
+        },
+      );
+    });
+
+    test("several files at once: each line is of the edit of its note, and one that moved keeps its writer", async () => {
+      const { space, byHand, whose } = await rig();
+      await space.write("notes/a.md", "- agent's\n- stays", agent("t1"));
+      await byHand("notes/b.md", "- first");
+      await byHand("notes/c.md", "- second");
+      await space.load();
+      await byHand("notes/b.md", null);
+      await byHand("notes/a.md", "- stays\n- first");
+      await byHand("notes/d.md", "- third");
+      expect(await whose("notes/a.md")).toEqual({
+        stays: "agent t1",
+        first: "owner external:notes/b.md",
+      });
+      expect(await whose("notes/c.md")).toEqual({
+        second: "owner external:notes/c.md",
+      });
+      expect(await whose("notes/d.md")).toEqual({
+        third: "owner external:notes/d.md",
+      });
+      // In the note they moved it to, it is kept from then on.
+      expect(
+        await space.write("notes/a.md", "- stays", agent("t2")),
+      ).toMatchObject({ reason: "guard" });
+    });
+
+    test("one the host says a turn made is the turn's; nobody's lines stay nobody's", async () => {
+      let turn: string | null = "t7";
+      const { space, byHand, whose } = await rig({
+        external: () =>
+          turn ? { kind: "turn", id: turn, author: "agent" } : null,
+      });
+      await byHand("notes/a.md", "- from its own file tools");
+      expect(await whose("notes/a.md")).toEqual({
+        "from its own file tools": "agent t7",
+      });
+      // Written straight to the store: no metadata.
+      await space.store.write({ ...secret, key: "notes/b.md" });
+      turn = null;
+      await byHand("notes/b.md", "- the secret\n- a person's");
+      expect(await whose("notes/b.md")).toEqual({
+        "the secret": "system unattributed",
+        "a person's": "owner external:notes/b.md",
+      });
+    });
+
+    test("where the history is lost, lines there is metadata for were there before", async () => {
+      const { d, space, byHand, whose } = await rig();
+      await space.write("a.md", "- agent's", agent("t1"));
+      await rm(join(d, "state", "history"), { recursive: true });
+      await byHand("a.md", "- agent's\n- a person's");
+      expect(await whose("a.md")).toEqual({
+        "agent's": "agent t1",
+        "a person's": "owner external:a.md",
+      });
+    });
+
+    test("one made while a write is under way loses nothing", async () => {
+      const { reopen, byHand, whose } = await rig();
+      const store = reopen();
+      let edited = false;
+      const space = openMemory({
+        store: {
+          ...store,
+          async commit(...args) {
+            if (!edited) await byHand("notes/b.md", "- a person's");
+            edited = true;
+            return (store.commit as NonNullable<typeof store.commit>)(...args);
+          },
+        },
+      });
+      expect((await space.write("notes/a.md", "- mine", agent("t1"))).ok).toBe(
+        true,
+      );
+      expect(await whose("notes/b.md", space)).toEqual({
+        "a person's": "owner external:notes/b.md",
+      });
+      expect(await whose("notes/a.md", space)).toEqual({ mine: "agent t1" });
+    });
+  });
+
+  test("a commit of which one file cannot be written leaves all as it was", async () => {
+    const d = await tmp();
+    const root = join(d, "notes");
+    const s = createFsStore({ root, stateDir: join(d, "state") });
+    await s.write(secret);
+    const before = await s.revision?.();
+    const { key: _, ...op } = secret;
+    const long = `${"n".repeat(300)}.md`;
+    expect(
+      await s.commit?.([
+        { ...op, key: secret.key, content: "other", base: 1 },
+        { ...op, key: "notes/new.md" },
+        { ...op, key: long },
+      ]),
+    ).toMatchObject({ ok: false, reason: "rejected" });
+    // A directory is where the file should be: this one throws.
+    await mkdir(join(root, "taken.md"));
+    await expect(
+      s.commit?.([
+        { ...op, key: secret.key, content: "other", base: 1 },
+        { ...op, key: "taken.md" },
+      ]) as Promise<unknown>,
+    ).rejects.toThrow();
+    expect(await s.revision?.()).toBe(before as string);
+    expect(await s.read(secret.key)).toMatchObject({
+      version: 1,
+      content: secret.content,
+    });
+    expect((await s.list()).map((x) => x.key)).toEqual([secret.key]);
   });
 
   test("edits made outside the store become revisions", async () => {

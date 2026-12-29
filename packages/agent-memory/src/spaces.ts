@@ -40,12 +40,19 @@ export interface NamedSpace {
 
 /** What the tools tell of a session's reading and writing in the named spaces. */
 export interface GivenNotesLog {
+  /**
+   * The notes there are, for `gave`; null: the session knows the space
+   * already. Ask before the note is read or written: one that somebody makes
+   * after that is then told to the session as new.
+   */
+  there(space: string): Promise<readonly string[] | null>;
   listed(space: string, keys: readonly string[]): Promise<void>;
-  /** It has this text of the note; null: it deleted it. */
+  /** It has this text of the note; null: it deleted it. `there`: what `there()` said. */
   gave(
     space: string,
     key: string,
     doc: { version: number; text: string } | null,
+    there: readonly string[] | null,
   ): Promise<void>;
   edited(
     space: string,
@@ -56,7 +63,11 @@ export interface GivenNotesLog {
 }
 
 export interface MemorySpacesOptions {
-  /** The spaces there are now; read at every call and every turn. */
+  /**
+   * The spaces there are now; read at every call and every turn, and whenever
+   * a watched one changes. A watcher follows a space from the first time it is
+   * read here: for one added in between, `names()` reads the list.
+   */
   spaces: () => readonly NamedSpace[];
   /** Where what the session was given is kept, for a session resumed after a restart. Default: in memory. */
   store?: {
@@ -100,12 +111,41 @@ export function memorySpaces(options: MemorySpacesOptions): MemorySpaces {
   const { store } = options;
   const budget =
     options.changesTokens ?? memoryDefaults.memorySource.changesTokens;
+  /** Each `watch`, with its subscription to every space there was when the list was last read. */
+  const watches = new Set<{
+    on: Map<MemorySpace, () => void>;
+    changed: () => void;
+  }>();
+  const follow = (now: ReadonlySet<MemorySpace>) => {
+    for (const w of watches) {
+      for (const [space, off] of w.on)
+        if (!now.has(space)) {
+          off();
+          w.on.delete(space);
+        }
+      for (const space of now)
+        if (!w.on.has(space))
+          w.on.set(
+            space,
+            space.watch(() => {
+              try {
+                all();
+              } catch {
+                // The list is wrong now, which the next call says; this space did change.
+              }
+              // Taken off the list by now: not one of these any more.
+              if (w.on.has(space)) w.changed();
+            }),
+          );
+    }
+  };
   const all = () => {
     const out = new Map<string, NamedSpace>();
     for (const s of options.spaces()) {
       if (out.has(s.name)) throw new Error(`two spaces are named ${s.name}`);
       out.set(s.name, s);
     }
+    follow(new Set([...out.values()].map((s) => s.space)));
     return out;
   };
 
@@ -137,18 +177,23 @@ export function memorySpaces(options: MemorySpacesOptions): MemorySpaces {
     queue = settled;
     return settled;
   };
-  const keysOf = async (space: string) => {
-    const s = all().get(space);
-    return s
-      ? (await s.space.store.list()).filter((d) => !d.deleted).map((d) => d.key)
-      : [];
-  };
-
   const given: GivenNotesLog = {
+    async there(space) {
+      try {
+        await queue;
+        if ((await load()).spaces[space]) return null;
+        const docs = await all().get(space)?.space.store.list();
+        return (docs ?? []).filter((d) => !d.deleted).map((d) => d.key);
+      } catch {
+        // The call itself says what is wrong with the space.
+        return null;
+      }
+    },
     listed: (space, keys) => change(space, async (was) => listed(was, keys)),
-    gave: (space, key, doc) =>
+    gave: (space, key, doc, there) =>
       change(space, async (was) =>
-        gave(was, key, doc, was ? [] : await keysOf(space)),
+        // Neither: a new session began meanwhile, and that one was given nothing.
+        was || there ? gave(was, key, doc, there ?? []) : undefined,
       ),
     edited: (space, key, of, doc) =>
       change(space, async (was) => edited(was, key, of, doc)),
@@ -200,9 +245,18 @@ export function memorySpaces(options: MemorySpacesOptions): MemorySpaces {
       return out;
     },
     watch(_conversation, changed) {
-      const offs = [...all().values()].map((s) => s.space.watch(changed));
+      const w = { on: new Map<MemorySpace, () => void>(), changed };
+      watches.add(w);
+      try {
+        all();
+      } catch (err) {
+        watches.delete(w);
+        throw err;
+      }
       return () => {
-        for (const off of offs) off();
+        watches.delete(w);
+        for (const off of w.on.values()) off();
+        w.on.clear();
       };
     },
   };
@@ -213,10 +267,13 @@ export function memorySpaces(options: MemorySpacesOptions): MemorySpaces {
     source,
     given,
     async read(name, key) {
-      const doc = await all().get(name)?.space.store.read(key);
-      if (!doc || doc.deleted) return null;
-      await given.gave(name, key, { version: doc.version, text: doc.content });
-      return { content: doc.content, version: doc.version };
+      const now = await all().get(name)?.space.load();
+      const content = now?.snapshot.get(key);
+      if (!now || content === undefined) return null;
+      const version = now.docs.get(key)?.version ?? 0;
+      const doc = { version, text: content };
+      await given.gave(name, key, doc, [...now.snapshot.keys()]);
+      return { content, version };
     },
   };
 }

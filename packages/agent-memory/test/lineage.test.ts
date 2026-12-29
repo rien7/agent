@@ -108,6 +108,53 @@ describe("lineage", () => {
     ]);
   });
 
+  test("what a person puts in a note is theirs there, whoever wrote the same before", () => {
+    const owner: Attribution = {
+      ...turn("o"),
+      kind: "owner",
+      author: "owner",
+      anchors: [],
+    };
+    const text = "住在杭州";
+    const a = snap({ "a.md": text });
+    const agents = lineage(new Map(), snap({}), a, turn("t1")).meta;
+    const theirs = { author: "owner", origin: { id: "o" } };
+    // The agent's was removed: its tombstone does not make it the agent's again.
+    const gone = lineage(agents, a, snap({ "a.md": "" }), turn("t2"));
+    const back = lineage(
+      new Map(gone.retired.map((m) => [m.lineId, m])),
+      snap({ "a.md": "" }),
+      a,
+      owner,
+    );
+    expect(back.meta.get(id(text))).toMatchObject({
+      ...theirs,
+      notes: ["a.md"],
+    });
+    expect(back.added).toEqual([id(text)]);
+    // The agent's is still there: theirs is the one they put in the other note.
+    const both = snap({ "a.md": text, "b.md": `- ${text}` });
+    const copied = lineage(agents, a, both, owner);
+    expect(copied.meta.get(id(text))).toMatchObject({
+      ...theirs,
+      notes: ["b.md"],
+    });
+    expect(copied.added).toEqual([]);
+    // Left where it was, whatever else they write, it stays the agent's.
+    const beside = lineage(agents, a, snap({ "a.md": `${text}\n新的` }), owner);
+    expect(beside.meta.get(id(text))).toMatchObject({ origin: { id: "t1" } });
+    // Their own put back is what it was.
+    const first = lineage(new Map(), snap({}), a, owner).meta;
+    const again = lineage(first, snap({}), snap({ "c.md": text }), {
+      ...owner,
+      id: "o2",
+    });
+    expect(again.meta.get(id(text))).toMatchObject({
+      ...theirs,
+      notes: ["c.md"],
+    });
+  });
+
   test("a line restored verbatim gets its old metadata back from the tombstones", () => {
     const first = lineage(
       new Map(),

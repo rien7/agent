@@ -64,7 +64,7 @@ const backends: [string, () => Promise<MemoryStore>][] = [
       createPgStore({ client: pglite, space: "a", prefix: `s${pgN++}_` }),
   ],
   [
-    "fs (no commit)",
+    "fs",
     async () => {
       const d = await tmp();
       return createFsStore({
