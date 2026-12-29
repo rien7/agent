@@ -43,7 +43,7 @@ export interface SkillCall extends SkillRequest {
 export function skillCallOf(e: ViewEntry): SkillCall | null {
   if (e.author.kind !== "person" || (e.editedBy ?? e.author).kind !== "person")
     return null;
-  if (e.retracted || e.wiped || e.kind === "retract") return null;
+  if (e.retracted || e.kind === "retract") return null;
   const asked = e.data?.skill;
   if (!asked || typeof asked !== "object") return null;
   const { name, args } = asked as Record<string, unknown>;

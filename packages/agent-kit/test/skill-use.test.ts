@@ -14,6 +14,7 @@ import {
   checkSkill,
   createAgent,
   fillSkill,
+  inboxScope,
   inlineSkills,
   kitDefaults,
   matchesPath,
@@ -25,6 +26,7 @@ import {
   skillMd,
   skillReadTool,
   skillsCatalogSource,
+  skillUse,
   type TurnScope,
 } from "../src/index.ts";
 import { dirSkills, writeSkills } from "../src/skills-fs.ts";
@@ -401,14 +403,23 @@ describe.each([["chat"], ["inbox"]])("asked for by a person: %s", (mode) => {
     await t.say("by an agent", ask, "b");
     await t.say("by the system", ask, "sys");
     const own = await t.say("mine");
-    const back = await t.say("not after all", ask, "p", { mentions: ["a"] });
+    const back = await t.say("not after all", ask);
     if (own.status === "held" || back.status === "held")
       throw new Error("held");
     await t.say("changed", ask, "b", { kind: "edit", target: own.entry.seq });
+    const agents = await t.say("said by b", undefined, "b");
+    if (agents.status === "held") throw new Error("held");
+    // Nor does a person make an agent's entry theirs.
+    await t.say("put there by p", ask, "p", {
+      kind: "edit",
+      target: agents.entry.seq,
+    });
     await t.say("", undefined, "p", {
       kind: "retract",
       target: back.entry.seq,
     });
+    // Named last, so that all of it is there when the turn starts.
+    await t.say("look", undefined, "p", { mentions: ["a"] });
     await t.active(1);
     expect(t.last()).toContain("by an agent");
     expect(t.last()).toContain("changed");
@@ -532,6 +543,53 @@ describe.each([["chat"], ["inbox"]])("asked for by a person: %s", (mode) => {
     );
     await t.agent.close();
   });
+});
+
+test("the host's own tools for the inbox are not taken away either", async () => {
+  const t = await setup({
+    chat: "chat",
+    inboxTools: false,
+    skills: [skill("ship", { frontmatter: "allowed-tools: []" })],
+    tools: [{ tools: [tool("reply")], scope: inboxScope }, tool("look")],
+  });
+  await t.say("go", { name: "ship" });
+  await t.active(1);
+  expect((await t.agent.call("reply", {})).text).toBe("reply ran");
+  expect((await t.agent.call("look", {})).text).toContain("it uses: none");
+  await t.agent.close();
+});
+
+test("what a turn was asked is read back; a stream it left asks nothing, one that cannot be read is not taken as nothing", async () => {
+  const inbox = createInbox({ store: createMemoryStore() });
+  await inbox.saveStream(CHAT);
+  await inbox.append(
+    "chat",
+    { author: "p", body: { text: "go", data: { skill: { name: "ship" } } } },
+    { basis: null },
+  );
+  const scope: TurnScope = {
+    agent: "a",
+    conversation: "c",
+    turn: "t1",
+    read: [{ stream: "chat", from: 1, to: 1 }],
+  };
+  const skills = inlineSkills([skill("ship")]);
+  const names = async (use = skillUse({ skills, inbox })) =>
+    (await use.given(scope)).map((g) => g.doc.name);
+  expect(await names()).toEqual(["ship"]);
+  await inbox.saveStream({
+    ...CHAT,
+    members: CHAT.members.filter((m) => m.id !== "a"),
+  });
+  expect(await names()).toEqual([]);
+  const down = {
+    earlier: async () => {
+      throw new Error("offline");
+    },
+  };
+  await expect(names(skillUse({ skills, inbox: down }))).rejects.toThrow(
+    "offline",
+  );
 });
 
 describe("asked for while a turn runs", () => {
