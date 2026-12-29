@@ -7,6 +7,7 @@ import {
   fail,
   fromStandard,
   holdWhen,
+  holdWidening,
   invoke,
   MASK,
   ok,
@@ -14,9 +15,11 @@ import {
   redact,
   resultText,
   s,
+  type Tool,
   type ToolEvent,
   ToolFailure,
   toolCatalog,
+  toolDefaults,
 } from "../src/index.ts";
 import { toolContract } from "../src/testkit.ts";
 
@@ -647,4 +650,110 @@ describe("ended events", () => {
       facts: { name: "weather_now", found: true },
     });
   });
+});
+
+describe("holdWidening", () => {
+  const tool = (leeway?: Tool<object>["leeway"]) =>
+    defineTool({
+      name: "set",
+      description: "Set it.",
+      input: s.object({ n: s.integer() }),
+      effect: "write",
+      ...(leeway ? { leeway } : {}),
+      run: ({ n }) => ok({ n }, `set ${n}`),
+    }) as Tool<object>;
+  const go = async (
+    leeway: Tool<object>["leeway"],
+    n = 1,
+    o: Parameters<typeof holdWidening>[0] = {},
+  ) => {
+    const asked: unknown[] = [];
+    const out = await invoke(
+      tool(leeway),
+      { n },
+      {
+        scope: {},
+        policies: [holdWidening<object>(o)],
+        ask: async ({ reason, everyTime, apply, raw }) => {
+          asked.push({ reason, everyTime, apply, raw });
+          return "pending";
+        },
+      },
+    );
+    return { code: out.result.ok ? "ok" : out.result.error.code, asked };
+  };
+
+  test("holds what widens, every time; what narrows or says nothing passes", async () => {
+    expect(await go(undefined)).toEqual({ code: "ok", asked: [] });
+    expect(await go("narrows")).toEqual({ code: "ok", asked: [] });
+    expect(await go("widens")).toEqual({
+      code: "held",
+      asked: [
+        {
+          reason: toolDefaults.holdWidening.reason,
+          everyTime: true,
+          apply: undefined,
+          raw: { n: 1 },
+        },
+      ],
+    });
+  });
+
+  test("by the input, present values included; one that cannot tell lets nothing through", async () => {
+    const raise = async (i: { n: number }) =>
+      i.n > 10
+        ? ("widens" as const)
+        : i.n < 10
+          ? ("narrows" as const)
+          : undefined;
+    expect((await go(raise, 9)).code).toBe("ok");
+    expect((await go(raise, 10)).code).toBe("ok");
+    expect((await go(raise, 11)).code).toBe("held");
+    const broken = () => {
+      throw new Error("no store");
+    };
+    expect(await go(broken)).toEqual({ code: "internal", asked: [] });
+  });
+
+  test("its reason and `apply` are the host's; `holdWhen` takes `apply` too", async () => {
+    const r = await go("widens", 1, { reason: "ask", apply: "on_answer" });
+    expect(r.asked).toMatchObject([{ reason: "ask", apply: "on_answer" }]);
+    const p = holdWhen<object>({
+      match: () => true,
+      reason: "confirm",
+      apply: "on_answer",
+    });
+    expect(
+      await p.before?.({ id: "c", tool: "set", input: {} }, tool(), {}),
+    ).toEqual({ hold: { reason: "confirm", apply: "on_answer" } });
+  });
+});
+
+test("several holds: each is asked, the later ones as further holds of the call", async () => {
+  const seen: unknown[] = [];
+  const t = defineTool({
+    name: "t",
+    description: "T.",
+    input: s.object({}),
+    effect: "write",
+    run: () => ok(null, "ran"),
+  });
+  const hold = (reason: string) => holdWhen({ match: () => true, reason });
+  const out = await invoke(
+    t,
+    {},
+    {
+      scope: undefined,
+      policies: [hold("one"), hold("two")],
+      ask: async ({ reason, further }) => {
+        seen.push([reason, further]);
+        return "allow";
+      },
+    },
+  );
+  expect(out.text).toBe("ran");
+  expect(seen).toEqual([
+    ["one", undefined],
+    ["two", true],
+  ]);
 });

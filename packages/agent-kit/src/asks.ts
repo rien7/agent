@@ -29,6 +29,8 @@ import { kitDefaults } from "./defaults.ts";
 export interface AskOption {
   id: string;
   label: string;
+  /** Choosing it grants beyond this once ("always"); it can never be `recommended`. */
+  lasting?: boolean;
 }
 
 export interface AskData {
@@ -39,6 +41,12 @@ export interface AskData {
   kind: "tool" | "approval" | "question" | "agent";
   title: string;
   options: AskOption[];
+  /**
+   * The option (its id) whoever asks would choose, for a host to show so. It
+   * decides nothing. Never one that grants lastingly: writing such an ask
+   * throws, and one read from the record comes without it.
+   */
+  recommended?: string;
   /** Free text answers it too. */
   text?: boolean;
   /** Member ids who may answer; absent: the stream's people. */
@@ -47,6 +55,8 @@ export interface AskData {
   done?: "answered" | "closed";
   /** The held tool, for `kind: "tool"`. */
   tool?: string;
+  /** The held call is run on an allowing answer; the agent need not call again. */
+  apply?: true;
   /** Where the member it is for waits, when not here: told there when it is over (with `resumed` as data). */
   home?: {
     stream: string;
@@ -56,11 +66,35 @@ export interface AskData {
   };
 }
 
-export const askOf = (e: { data?: Record<string, unknown> }) =>
-  e.data?.ask as AskData | undefined;
+/** Why the ask's `recommended` cannot stand; undefined: it can, or there is none. */
+function badRecommendation(ask: AskData): string | undefined {
+  if (ask.recommended === undefined) return undefined;
+  const o = ask.options.find((x) => x.id === ask.recommended);
+  if (!o) return `no option ${ask.recommended} to recommend`;
+  if (o.lasting || o.id === LASTING)
+    return `option ${o.id} grants lastingly: it cannot be recommended`;
+  return undefined;
+}
 
-/** The ask as an entry body: its title, then its options, so it reads without buttons. */
+/** The id of the option that grants lastingly, in approvals' asks. */
+export const LASTING = "always";
+
+export function askOf(e: {
+  data?: Record<string, unknown>;
+}): AskData | undefined {
+  const ask = e.data?.ask as AskData | undefined;
+  if (!ask || badRecommendation(ask) === undefined) return ask;
+  const { recommended: _, ...rest } = ask;
+  return rest;
+}
+
+/**
+ * The ask as an entry body: its title, then its options, so it reads without
+ * buttons. Throws when `recommended` is no option of it, or a lasting one.
+ */
 export function askBody(ask: AskData, status?: string): EntryBody {
+  const bad = badRecommendation(ask);
+  if (bad) throw new Error(bad);
   const opts = ask.options.map((o) => `[${o.id}] ${o.label}`).join("  ");
   const tail = status ?? opts;
   return {
@@ -69,11 +103,15 @@ export function askBody(ask: AskData, status?: string): EntryBody {
   };
 }
 
-/** For `createInbox({ actions })`: an open ask's options as buttons; none once it is done. */
+/** For `createInbox({ actions })`: an open ask's options as buttons, the recommended one first; none once it is done. */
 export function askActions(entry: Entry): OutAction[] | undefined {
   const ask = askOf(entry.body);
   if (!ask) return undefined;
-  return ask.done ? [] : ask.options.map((o) => ({ ...o }));
+  if (ask.done) return [];
+  const first = (o: AskOption) => (o.id === ask.recommended ? 0 : 1);
+  return [...ask.options]
+    .sort((a, b) => first(a) - first(b))
+    .map(({ id, label }) => ({ id, label }));
 }
 
 /** May `member` answer `ask` in a stream with these members? Agents never do. */

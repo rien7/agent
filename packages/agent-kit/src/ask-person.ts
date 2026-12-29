@@ -38,9 +38,14 @@ const STREAM_PREFIX = "inbox:stream/";
 
 export function askPersonTool(
   inbox: Inbox,
-  /** `prefix` default: kitDefaults.askPerson.prefix. */
-  options: { prefix?: string; now?: () => Date } = {},
+  /** Defaults: kitDefaults.askPerson. `lasting`: which labels grant lastingly, in the host's words; one cannot be recommended. */
+  options: {
+    prefix?: string;
+    lasting?: (label: string) => boolean;
+    now?: () => Date;
+  } = {},
 ): Tool<AskScope> {
+  const lasting = options.lasting ?? kitDefaults.askPerson.lasting;
   const now = options.now ?? (() => new Date());
   return defineTool({
     name: `${options.prefix ?? kitDefaults.askPerson.prefix}ask_person`,
@@ -51,6 +56,12 @@ export function askPersonTool(
       options: s
         .array(s.string(), { min: 1, max: 8 })
         .describe("The choices, as short labels."),
+      recommended: s
+        .string()
+        .describe(
+          "The option you would choose, as in `options`; not one that grants something for good.",
+        )
+        .optional(),
       text: s.boolean().describe("Their own words answer it too.").optional(),
       to: s
         .array(s.string(), { min: 1, max: 10 })
@@ -90,12 +101,28 @@ export function askPersonTool(
           return fail("invalid_input", `${id} is not a person in the stream`, {
             issues: [{ path: "to", message: "not a person here" }],
           });
+      const options = labels.map((label, i) => ({
+        id: String(i + 1),
+        label,
+        ...(lasting(label) ? { lasting: true } : {}),
+      }));
+      const best = input.recommended?.trim();
+      const recommended = options.find((o) => o.label === best);
+      if (best !== undefined && (!recommended || recommended.lasting))
+        return fail(
+          "invalid_input",
+          recommended
+            ? "an option that grants something for good cannot be recommended"
+            : "the recommended option is not one of the options",
+          { issues: [{ path: "recommended", message: "not allowed" }] },
+        );
       const ask: AskData = {
         id: `a${hashKey(`${reader}\u0000${stream}\u0000${question}\u0000${now().toISOString()}`)}`,
         for: reader,
         kind: "agent",
         title: question,
-        options: labels.map((label, i) => ({ id: String(i + 1), label })),
+        options,
+        ...(recommended ? { recommended: recommended.id } : {}),
         ...(input.text ? { text: true } : {}),
         ...(input.to ? { who: [...input.to] } : {}),
       };

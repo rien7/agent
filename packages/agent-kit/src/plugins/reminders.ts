@@ -172,6 +172,7 @@ export function reminders(options: RemindersOptions = {}): AgentPlugin {
                 input: s.object({ id: s.string() }),
                 effect: "write",
                 idempotent: true,
+                leeway: "narrows",
                 run: async (input) => {
                   const t = timers.get(input.id);
                   if (t) clearTimeout(t);

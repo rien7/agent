@@ -374,6 +374,7 @@ Every value a package uses when an option is not given, by package. Each package
 | Key | Default | What |
 | --- | --- | --- |
 | `prefix` | `""` | Before the tool's name (the inbox tools' prefix). |
+| `lasting` | `(label: string) => /^\s*always\b/i.test(label)` | Which labels grant lastingly, so they cannot be recommended. |
 
 ### `asks`: `askAt` (`scan`) and `asksIn` (`limit`).
 
@@ -756,6 +757,12 @@ Every value a package uses when an option is not given, by package. Each package
 | `hits` | `25` | Most hits of a search. |
 | `schemas` | `3` | Hits that come with their full schema. |
 | `prefix` | `""` | Prefix of the catalog's tool names. |
+
+### `holdWidening`: `holdWidening`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `reason` | (text, 62 characters) | Why a call that widens what the agent may do is held. |
 
 ### `summary`: `summary`.
 

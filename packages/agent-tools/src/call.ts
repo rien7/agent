@@ -4,7 +4,7 @@
  * read, report. Whatever happens comes back as a result; nothing throws.
  */
 
-import type { CallInfo, ToolPolicy, Verdict } from "./policy.ts";
+import type { ApplyHold, CallInfo, ToolPolicy, Verdict } from "./policy.ts";
 import { maskTokens, redact, summary } from "./redact.ts";
 import {
   type ErrorCode,
@@ -31,12 +31,18 @@ export type AskAnswer = "allow" | "deny" | "pending" | { pending: string };
 
 export type Ask<S> = (request: {
   call: CallInfo;
+  /** The input as given, before the schema read it: what the same call is made with again. */
+  raw: unknown;
   tool: Tool<S>;
   scope: S;
   reason: string;
   details?: unknown;
   /** No lasting grant answers it. */
   everyTime?: true;
+  /** The hold wants the call run on an allowing answer. */
+  apply?: ApplyHold;
+  /** Another policy's hold on this very call was asked just before, and allowed. */
+  further?: true;
   signal: AbortSignal;
 }) => Promise<AskAnswer>;
 
@@ -216,18 +222,21 @@ export async function invoke<S>(
       }
       if ("hold" in v) holds.push({ id: p.id, hold: v.hold });
     }
-    for (const { id: policy, hold } of holds) {
+    for (const [i, { id: policy, hold }] of holds.entries()) {
       by = policy;
       if (!o.ask) return fail("held", hold.reason, { details: hold.details });
       let answer: AskAnswer;
       try {
         answer = await o.ask({
           call,
+          raw,
           tool,
           scope: o.scope,
           reason: hold.reason,
           ...(hold.details === undefined ? {} : { details: hold.details }),
           ...(hold.everyTime ? { everyTime: true as const } : {}),
+          ...(hold.apply ? { apply: hold.apply } : {}),
+          ...(i > 0 ? { further: true as const } : {}),
           signal,
         });
       } catch (e) {

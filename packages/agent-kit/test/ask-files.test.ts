@@ -9,14 +9,18 @@ import {
   type Stream,
 } from "@rien7/agent-inbox";
 import {
+  type AskData,
   answerAsk,
   askActions,
+  askBody,
+  askOf,
   asksIn,
   createAgent,
   fileCache,
+  inboxApprove,
   localFiles,
 } from "../src/index.ts";
-import { asks } from "../src/plugins/asks.ts";
+import { askPersonTool, asks } from "../src/plugins/asks.ts";
 import { scriptedAdapter } from "../src/testing.ts";
 
 const until = async (
@@ -304,6 +308,116 @@ describe("files", () => {
     expect(
       JSON.stringify(post?.tool.input.json()).includes('"files"'),
     ).toBeFalse();
+    await r.agent.close();
+  });
+});
+
+describe("a recommended option", () => {
+  const ask = (recommended?: string, lasting = false): AskData => ({
+    id: "k",
+    for: "a",
+    kind: "agent",
+    title: "Which?",
+    options: [
+      { id: "1", label: "Red" },
+      { id: "2", label: "Blue", ...(lasting ? { lasting: true } : {}) },
+    ],
+    ...(recommended === undefined ? {} : { recommended }),
+  });
+  const entry = (a: AskData) => ({ body: { text: "", data: { ask: a } } });
+
+  test("is kept with the ask, and its button comes first; the text is as it was", () => {
+    const body = askBody(ask("2"));
+    expect(askOf(body)?.recommended).toBe("2");
+    expect(body.text).toBe(askBody(ask()).text);
+    expect(askActions(entry(ask("2")) as never)).toEqual([
+      { id: "2", label: "Blue" },
+      { id: "1", label: "Red" },
+    ]);
+    expect(askActions(entry(ask()) as never)?.map((o) => o.id)).toEqual([
+      "1",
+      "2",
+    ]);
+  });
+
+  test("never one that grants lastingly, nor one that is not there: written, it throws; read, it is dropped", () => {
+    const always: AskData = {
+      ...ask("always"),
+      options: [
+        { id: "allow", label: "Allow" },
+        { id: "always", label: "Always allow" },
+      ],
+    };
+    for (const bad of [ask("2", true), always, ask("9")]) {
+      expect(() => askBody(bad)).toThrow();
+      expect(askOf({ data: { ask: bad } })).toEqual({
+        ...bad,
+        recommended: undefined,
+      } as never);
+      expect(askActions(entry(bad) as never)?.map((o) => o.id)).toEqual(
+        bad.options.map((o) => o.id),
+      );
+    }
+  });
+
+  test("ask_person: by its label; a lasting one is refused, in the host's words too", async () => {
+    const r = await rig();
+    await r.inbox.append(
+      "chat",
+      { author: "p", body: { text: "go" } },
+      { basis: null },
+    );
+    await until(() => r.agent.run.current()?.state === "active", "turn");
+    const options = ["Once", "Always", "No"];
+    const call = (recommended: string, question = recommended) =>
+      r.agent.call("ask_person", { question, options, recommended });
+    for (const bad of ["Always", "Maybe"])
+      expect((await call(bad)).result).toMatchObject({
+        error: { code: "invalid_input", issues: [{ path: "recommended" }] },
+      });
+    expect(await asksIn(r.inbox, "chat")).toHaveLength(0);
+    expect((await call("Once")).result.ok).toBe(true);
+    const [a] = await asksIn(r.inbox, "chat");
+    expect(a?.ask).toMatchObject({
+      recommended: "1",
+      options: [{ id: "1" }, { id: "2", lasting: true }, { id: "3" }],
+    });
+    await r.agent.close();
+
+    const tool = askPersonTool(r.inbox, { lasting: (l) => l === "Toujours" });
+    const out = await tool.run(
+      { question: "?", options: ["Oui", "Toujours"], recommended: "Toujours" },
+      {
+        call: { id: "1", tool: tool.name },
+        scope: { reader: "a", stream: "chat" },
+        signal: new AbortController().signal,
+        invoke: async () => {
+          throw new Error("unused");
+        },
+      },
+    );
+    expect(out).toMatchObject({ error: { code: "invalid_input" } });
+  });
+
+  test("approvals recommend nothing; their lasting option says it is one", async () => {
+    const r = await rig();
+    const approvals = inboxApprove({ inbox: r.inbox });
+    await approvals.approve({
+      kind: "runtime",
+      agent: "a",
+      turn: { agent: "a", conversation: "c", turn: "t", stream: "chat" },
+      requestId: "q",
+      type: "permission",
+      ask: { kind: "approval" },
+      signal: new AbortController().signal,
+      answer: async () => {},
+    });
+    const [a] = await asksIn(r.inbox, "chat");
+    expect(a?.ask.recommended).toBeUndefined();
+    expect(a?.ask.options.filter((o) => o.lasting).map((o) => o.id)).toEqual([
+      "always",
+    ]);
+    approvals.close();
     await r.agent.close();
   });
 });

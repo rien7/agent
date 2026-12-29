@@ -51,6 +51,8 @@ export const kitDefaults = {
   askPerson: {
     /** Before the tool's name (the inbox tools' prefix). */
     prefix: "",
+    /** Which labels grant lastingly, so they cannot be recommended. */
+    lasting: (label: string) => /^\s*always\b/i.test(label),
   },
   /** `askAt` (`scan`) and `asksIn` (`limit`). */
   asks: {

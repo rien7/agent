@@ -15,6 +15,9 @@
  * - `ctx.call.key` is the call's key, the same when it is done again: pass
  *   it to a system that takes idempotency keys, which then does it once.
  *
+ * A held call run on its answer has a receipt of its own (`once`), beside the
+ * held call: the turn it was made in may be long over.
+ *
  * When the turn has to go on in a new session (the old one could not be
  * resumed), its opening lists what the turn already did (`source`).
  */
@@ -27,6 +30,7 @@ import {
   summary,
   type Tool,
   type ToolContext,
+  ToolFailure,
   type ToolResult,
 } from "@rien7/agent-tools";
 import { kitDefaults } from "./defaults.ts";
@@ -92,6 +96,7 @@ export interface Receipts {
   /** What the turn already did, for a session opening during it. */
   source(turn: () => TurnScope | null): ContextSource;
   read(): Promise<TurnReceipts | null>;
+  clear(): Promise<void>;
 }
 
 export function createReceipts(
@@ -102,6 +107,12 @@ export function createReceipts(
     instance?: string;
     /** Default: kitDefaults.receipts.resultChars. */
     resultChars?: number;
+    /**
+     * For one call run once, ever, whatever became of it: a failure is kept
+     * too, a recorded result comes back as it was, and one cut off is never
+     * run again.
+     */
+    once?: boolean;
   } = {
     agent: "",
   },
@@ -109,7 +120,8 @@ export function createReceipts(
   const now = options.now ?? (() => new Date());
   const resultChars = options.resultChars ?? kitDefaults.receipts.resultChars;
   /** What is kept of a done call's result: a turn's receipts are one record. */
-  const kept = (result: ToolResult & { ok: true }): ToolResult => {
+  const kept = (result: ToolResult): ToolResult => {
+    if (!result.ok) return result;
     const { parts: _parts, ...whole } = result;
     if ((JSON.stringify(whole)?.length ?? 0) <= resultChars) return whole;
     const text = resultText(whole);
@@ -133,7 +145,9 @@ export function createReceipts(
       const r = (await kv.get(KEY)) as TurnReceipts | undefined;
       const calls = r?.turn === turn ? r.calls : {};
       const out = f(calls);
-      await kv.put(KEY, { turn, calls });
+      // A single call's may be cleared before a cut-off run comes back.
+      const none = options.once && Object.keys(calls).length === 0;
+      await kv.put(KEY, none ? undefined : { turn, calls });
       return out;
     });
     chain = next.catch(() => undefined);
@@ -142,6 +156,11 @@ export function createReceipts(
 
   return {
     read: async () => ((await kv.get(KEY)) as TurnReceipts | undefined) ?? null,
+    clear: () => {
+      const next = chain.then(() => kv.put(KEY, undefined));
+      chain = next.catch(() => undefined);
+      return next;
+    },
 
     async run(tool, input, ctx, turn) {
       const own = tool.callKey
@@ -168,7 +187,7 @@ export function createReceipts(
         if (r.state === "done" && r.result)
           return {
             go: false,
-            result: replayed(r.result, r.at),
+            result: options.once ? r.result : replayed(r.result, r.at),
           };
         if (r.state === "started" && r.by === instance)
           return {
@@ -176,12 +195,12 @@ export function createReceipts(
             result: fail("conflict", "the same call is running now"),
           };
         // Started by a process that is gone, or cut off: it may have happened.
-        r.state = "told";
+        if (!options.once) r.state = "told";
         return {
           go: false,
           result: fail(
             "unavailable",
-            `this call started at ${r.at} and its outcome was never recorded (a restart or a cut-off); it may have taken effect. Check with a read before doing it again; calling it again will run it.`,
+            `this call started at ${r.at} and its outcome was never recorded (a restart or a cut-off); it may have taken effect. Check with a read before doing it again${options.once ? "" : "; calling it again will run it"}.`,
             { details: { started: r.at } },
           ),
         };
@@ -192,7 +211,16 @@ export function createReceipts(
         result = await run();
       } catch (e) {
         await update(turn.turn, (calls) => {
-          delete calls[id];
+          const r = calls[id];
+          if (!r || !options.once) {
+            delete calls[id];
+            return;
+          }
+          r.state = "done";
+          r.result =
+            e instanceof ToolFailure
+              ? { ok: false, error: e.error }
+              : fail("internal", e instanceof Error ? e.message : String(e));
         });
         throw e;
       }
@@ -207,7 +235,10 @@ export function createReceipts(
           result.error.code === "cancelled"
         )
           r.state = "unknown";
-        else delete calls[id];
+        else if (options.once) {
+          r.state = "done";
+          r.result = kept(result);
+        } else delete calls[id];
       }).catch(() => undefined);
       return result;
     },

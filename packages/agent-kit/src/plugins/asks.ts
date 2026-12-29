@@ -15,6 +15,8 @@ export * from "../ask-person.ts";
 export interface AsksPluginOptions {
   /** The inbox tools' prefix, so the tool's texts name them right. */
   prefix?: string;
+  /** Which option labels grant something for good (in the language the agent asks in): such a one cannot be recommended. Default: kitDefaults.askPerson.lasting. */
+  lasting?: (label: string) => boolean;
 }
 
 export function asks(o: AsksPluginOptions = {}): AgentPlugin {
@@ -28,6 +30,7 @@ export function asks(o: AsksPluginOptions = {}): AgentPlugin {
             tools: [
               askPersonTool(ctx.inbox, {
                 ...(o.prefix ? { prefix: o.prefix } : {}),
+                ...(o.lasting ? { lasting: o.lasting } : {}),
                 now: ctx.now,
               }),
             ],
