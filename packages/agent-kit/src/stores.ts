@@ -13,7 +13,13 @@
  * not do: a key that is not there yet has no row to lock.
  */
 
-import { type SqlDatabase, sqlQueue, sqlSetup } from "@rien7/agent-index";
+import {
+  type SqlDatabase,
+  sqlQueue,
+  sqlSecureDelete,
+  sqlSetup,
+  sqlTruncateWal,
+} from "@rien7/agent-index";
 import type { PgClient } from "@rien7/agent-index/pg";
 import { kitDefaults } from "./defaults.ts";
 import type { KeyValue } from "./types.ts";
@@ -138,56 +144,142 @@ export interface SqliteKvOptions {
   db: SqlDatabase;
   /** Table name prefix: the table is `<prefix>kv`. Default: kitDefaults.kv.prefix. */
   prefix?: string;
+  /**
+   * Leave nothing of a deleted value in the database's files: `true` for every
+   * key, or those it says. It turns on `secure_delete` for the connection (all
+   * its tables), and empties the WAL after such a key is deleted, and once at
+   * the start. Another connection that is reading keeps the WAL from being
+   * emptied; it is tried again until it is. Default: off, as SQLite does it.
+   */
+  erase?: boolean | ((key: string) => boolean);
+  /**
+   * A second connection to the same file for `get` and `list`, which then do
+   * not wait for what is queued on `db`. It can be opened read-only. The
+   * database has to be in WAL mode. They see what is committed: not a write
+   * that was not awaited, nor one of a transaction still open. Default: none,
+   * everything is in turn on `db`.
+   */
+  reader?: SqlDatabase;
+  /** Call `fn` once, `ms` from now (`erase` trying again). Default: a timer that does not keep the process running. */
+  after?: (ms: number, fn: () => void) => void;
+}
+
+const timer = (ms: number, fn: () => void) => {
+  setTimeout(fn, ms).unref?.();
+};
+
+/** Refuse a reader that would not see, or would hold up, what `db` writes. */
+function checkReader(db: SqlDatabase, reader: SqlDatabase) {
+  if (reader === db)
+    throw new Error(
+      "sqliteKv: `reader` has to be another connection than `db`",
+    );
+  const fileOf = (c: SqlDatabase) =>
+    (
+      c.prepare("PRAGMA database_list").all() as {
+        name: string;
+        file: string;
+      }[]
+    ).find((x) => x.name === "main")?.file;
+  const file = fileOf(db);
+  if (!file || file !== fileOf(reader))
+    throw new Error(
+      "sqliteKv: `reader` has to be open on the same file as `db`",
+    );
+  const { journal_mode: mode } = db.prepare("PRAGMA journal_mode").get() as {
+    journal_mode: string;
+  };
+  if (mode !== "wal")
+    throw new Error(
+      `sqliteKv: \`reader\` needs the database in WAL mode, and it is in \`${mode}\`: a reader and a writer would lock each other out`,
+    );
 }
 
 export function sqliteKv({
   db,
   prefix = kitDefaults.kv.prefix,
+  erase = false,
+  reader,
+  after: wait = timer,
 }: SqliteKvOptions): KeyValue {
   const t = `${checkPrefix(prefix)}kv`;
+  if (reader) checkReader(db, reader);
   sqlSetup(db, () => {
     // Another process may be writing: wait for it instead of failing.
     db.exec(`PRAGMA busy_timeout = ${kitDefaults.kv.busyTimeoutMs}`);
     db.exec(
       `CREATE TABLE IF NOT EXISTS ${t} (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)`,
     );
+    if (erase) sqlSecureDelete(db);
   });
-  const get = db.prepare(`SELECT value FROM ${t} WHERE key = ?`);
+  reader?.exec(`PRAGMA busy_timeout = ${kitDefaults.kv.busyTimeoutMs}`);
+  const source = reader ?? db;
+  const value = `SELECT value FROM ${t} WHERE key = ?`;
+  // `update` reads in its own transaction, so on its own connection.
+  const own = db.prepare(value);
+  const get = reader ? reader.prepare(value) : own;
   const put = db.prepare(
     `INSERT INTO ${t} (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
   );
   const del = db.prepare(`DELETE FROM ${t} WHERE key = ?`);
-  const from = db.prepare(
+  const from = source.prepare(
     `SELECT key, value FROM ${t} WHERE key >= ? ORDER BY key`,
   );
-  const range = db.prepare(
+  const range = source.prepare(
     `SELECT key, value FROM ${t} WHERE key >= ? AND key < ? ORDER BY key`,
   );
-  const read = (k: string) =>
-    (get.get(k) as { value: string } | null | undefined)?.value;
+  const read = (from: typeof get, k: string) =>
+    (from.get(k) as { value: string } | null | undefined)?.value;
   const write = (k: string, v: string | undefined) => {
     if (v === undefined) del.run(k);
     else put.run(k, v, new Date().toISOString());
   };
+  let again = false;
+  /** Empty the WAL, now or as soon as no reader is in the way. What was asked for is done, so it never fails that. */
+  const empty = async () => {
+    // An error is not a reader in the way (the connection was closed, say).
+    if (await sqlTruncateWal(db).catch(() => true)) return;
+    if (again) return;
+    again = true;
+    wait(kitDefaults.kv.eraseRetryMs, () => {
+      again = false;
+      void empty();
+    });
+  };
+  const deleted = async (k: string) => {
+    if (typeof erase === "function" ? erase(k) : erase) await empty();
+  };
+  // What a process that ended before it could, or a busy reader, left.
+  if (erase) void empty();
   return {
-    get: (k) => sqlQueue(db, () => parsed(read(k))),
-    put: (k, v) => sqlQueue(db, () => write(k, JSON.stringify(v))),
-    update: (k, fn) =>
-      sqlQueue(db, () => {
+    get: (k) => sqlQueue(source, () => parsed(read(get, k))),
+    async put(k, v) {
+      const text = JSON.stringify(v);
+      await sqlQueue(db, () => write(k, text));
+      if (text === undefined) await deleted(k);
+    },
+    async update(k, fn) {
+      let gone = false;
+      const out = await sqlQueue(db, () => {
         // Begun and ended without a wait between, so no one meets it open.
         db.exec("BEGIN IMMEDIATE");
         try {
-          const next = changed(fn, read(k));
+          const was = read(own, k);
+          const next = changed(fn, was);
           write(k, next);
           db.exec("COMMIT");
+          gone = was !== undefined && next === undefined;
           return parsed(next);
         } catch (e) {
           db.exec("ROLLBACK");
           throw e;
         }
-      }),
+      });
+      if (gone) await deleted(k);
+      return out;
+    },
     list: (prefix) =>
-      sqlQueue(db, () => {
+      sqlQueue(source, () => {
         const end = after(prefix);
         const rows = (
           end === null ? from.all(prefix) : range.all(prefix, end)

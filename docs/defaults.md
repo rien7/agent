@@ -447,6 +447,7 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `prefix` | `"kit_"` | Table name prefix: the table is `<prefix>kv`. |
 | `busyTimeoutMs` | `5000` | `PRAGMA busy_timeout` (ms) of a SQLite connection: wait this long for another process's write lock. |
+| `eraseRetryMs` | `5000` | `erase`: when a reader kept the WAL from being emptied, try again after this long. |
 
 ### `reminders`: The `reminders` plugin (`RemindersOptions`).
 

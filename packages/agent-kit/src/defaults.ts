@@ -133,6 +133,8 @@ export const kitDefaults = {
     prefix: "kit_",
     /** `PRAGMA busy_timeout` (ms) of a SQLite connection: wait this long for another process's write lock. */
     busyTimeoutMs: 5000,
+    /** `erase`: when a reader kept the WAL from being emptied, try again after this long. */
+    eraseRetryMs: 5000,
   },
   /** The `reminders` plugin (`RemindersOptions`). */
   reminders: {
