@@ -597,7 +597,11 @@ export function createCrew(options: CrewOptions): Crew {
     let recovering = false;
     let started = false;
     const observe = (e: RunEvent) => {
-      if (!started && e.kind === "recovered" && e.action === "resend")
+      if (
+        !started &&
+        e.kind === "recovered" &&
+        (e.action === "resend" || e.action === "restored")
+      )
         recovering = true;
       if (e.kind !== "turn_ended" || e.next) return;
       void (async () => {
