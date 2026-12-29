@@ -207,7 +207,7 @@ Ours, each its own entry point (`@rien7/agent/kit/<name>`), so a host pulls in o
   | `run` | worker run options (`wake`, watchdog…); their `policies` come after the crew's report reminder (default transient retries; no answer reminder: a worker answers by reporting) |
 - `reminders({ store?, stream?, clock? })` adds `remind`, `reminder_list` and `reminder_cancel`. A due reminder is written into the stream the turn was about, as a `system` clock, which wakes the agent. Reminders are kept in the plugin's `kv` by default (or a `ReminderStore`), so they survive restarts when the host's `kv` does; overdue ones fire at start.
 - `asks({ prefix? })` adds `ask_person` (see "Approvals through the inbox").
-- `journal({ keep?, maxSteps? })` keeps the agent's recent turns (see "Journal"); read it through the value.
+- `journal({ keep?, maxSteps?, flushMs? })` keeps the agent's recent turns (see "Journal"); read it through the value.
 - `screen({ judge, instructions, when?, threshold?, perHour?, perDay?, … })` puts streams where nothing waits on the agent to a judge before they cost a turn (`judgeScreen`, "Screening" in `run.md`). `when(item)` picks which of them (default all). Its budget counts in the plugin's kv, so a restart does not reset it.
 
 `postAs(inbox, stream, member, body)` writes as a system member, adding it to the stream first: how reminders and async tools wake the agent.
@@ -388,6 +388,10 @@ A store is a `KeyValue`, four methods over JSON values:
 ## Journal
 
 The `journal()` plugin keeps the newest 50 turns (`keep`) in its kv. Each `TurnJournal` records why the turn ran (`reason`, `focus`, `parent`, a follow-up's `note`), its steps (tool calls with outcome, masked summary and time; notices; approvals; stalls; recoveries), how it ended (`outcome`, `failure`, `why`, `next`), `ms` and `usage`. A resend adds to the same record. `list({ limit? })` returns the newest first, and `get(turn)` returns one record. `screens({ limit? })` gives the screenings between turns, newest first (see "Screening" in `run.md`). It holds no model text, which is the runtime's own record. `judgeScreen({ judge, instructions, store?, … })` (`/screen`) is the screen without the plugin, for `run: { screen }`.
+
+- **When it is stored.** A record is stored as its turn begins and as it ends. The steps between are stored together, at most `flushMs` (default 1 s) after the first unsaved one, and more steps do not put that off. `flushMs: 0` stores each at once. Reading through the plugin's value always has them all.
+- **What a crash can lose:** the last `flushMs` of steps of the turn that was running. Its start is stored, so the turn is listed, without an `endedAt`. Closing the agent stores what is left.
+- **`index`** is one key with the order of the turns, which their own keys do not say, and it is what `keep` counts. It is written once per turn, at its start (at its end only if it is not there). Agents that write to one journal at the same time lose none of each other's turns.
 
 ## Activity
 

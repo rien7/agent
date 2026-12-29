@@ -5,17 +5,19 @@
  * value; read it through the value (`list`, `get`, `screens`).
  */
 
-import { createJournal, type Journal } from "../journal.ts";
+import {
+  createJournal,
+  type Journal,
+  type JournalOptions,
+} from "../journal.ts";
 import type { AgentPlugin } from "../types.ts";
 
 export * from "../journal.ts";
 
-export interface JournalPluginOptions {
-  /** Turns kept. Default: kitDefaults.journal.keep. */
-  keep?: number;
-  /** Steps kept per turn. Default: kitDefaults.journal.maxSteps. */
-  maxSteps?: number;
-}
+export type JournalPluginOptions = Pick<
+  JournalOptions,
+  "keep" | "maxSteps" | "flushMs"
+>;
 
 export type JournalPlugin = AgentPlugin &
   Pick<Journal, "list" | "get" | "screens">;
@@ -34,7 +36,7 @@ export function journal(o: JournalPluginOptions = {}): JournalPlugin {
       j = made;
       return {
         observe: { run: (e) => made.run(e), tool: (e, t) => made.tool(e, t) },
-        close: () => made.flush(),
+        close: () => made.close(),
       };
     },
     list: (q) => of().list(q),

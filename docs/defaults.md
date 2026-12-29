@@ -411,6 +411,7 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `keep` | `50` | Turns kept (and screenings; the page size of `list` and `screens`). |
 | `maxSteps` | `200` | Steps kept per turn. |
+| `flushMs` | `1_000` | A running turn's steps are stored at most this long after the first unsaved one, together; its start and its end at once. |
 
 ### `mcp`: MCP servers the kit serves (`mcpPlugin`, `loadPlugin`; `ServerPolicy`).
 
