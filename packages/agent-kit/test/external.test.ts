@@ -7,7 +7,7 @@ import {
   createMemoryStore,
   type Stream,
 } from "@rien7/agent-inbox";
-import { onlyEffects } from "@rien7/agent-tools";
+import { invoke, onlyEffects } from "@rien7/agent-tools";
 import {
   connectMcp,
   loadPlugin,
@@ -315,5 +315,51 @@ describe("plugin directories", () => {
     await mkdir(join(root, "not-a-plugin"));
     const all = await loadPlugins(root, { env: {} });
     expect(all.map((p) => p.name)).toEqual(["a-one", "b-two"]);
+  });
+});
+
+describe("what a server's result reads as", () => {
+  const RESULTS = join(import.meta.dir, "fixtures", "mcp-results.ts");
+
+  test("structured content alone is read as JSON; blobs, links and audio are a line each, a resource's text is kept", async () => {
+    const mcp = await connectMcp({
+      name: "results",
+      command: process.execPath,
+      args: [RESULTS],
+    });
+    try {
+      const read = async (name: string) => {
+        const tool = mcp.tools.find((t) => t.name === name);
+        if (!tool) throw new Error(`no tool ${name}`);
+        return invoke(tool, {}, { scope: { reader: "a", turn: "t" } as never });
+      };
+      const structured = await read("structured");
+      expect(structured.result).toMatchObject({
+        ok: true,
+        value: { items: [1, 2] },
+      });
+      expect(structured.text).toBe('{"items":[1,2]}');
+      // Text, where there is any, says it itself.
+      expect((await read("both")).text).toBe("two items");
+      expect((await read("failed")).result).toMatchObject({
+        ok: false,
+        error: { message: '{"code":7}' },
+      });
+      // Far past what a result may hold, were it given as it is.
+      const blob = await read("blob");
+      expect(blob.result.ok).toBe(true);
+      expect(blob.text).toBe(
+        "[binary application/pdf, 400000 base64 chars] file:///report.pdf",
+      );
+      expect((await read("mixed")).text).toBe(
+        [
+          "line one\nline two",
+          "[resource The report application/pdf] https://example.test/report.pdf",
+          "[audio audio/wav, 8 base64 chars]",
+        ].join("\n"),
+      );
+    } finally {
+      await mcp.close();
+    }
   });
 });

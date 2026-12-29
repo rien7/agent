@@ -130,6 +130,28 @@ type McpContent =
   | { type: "image"; data: string; mimeType: string }
   | { type: string; [k: string]: unknown };
 
+/** A content block that is neither text nor an image, as text: a resource's own text, else one line saying what is there. Bytes are counted, not shown: base64 tells a model nothing. */
+const blockText = (c: McpContent): string => {
+  const x = c as Record<string, unknown>;
+  const line = (...parts: unknown[]) =>
+    parts
+      .filter((p) => typeof p === "string" && p.trim() !== "")
+      .join(" ")
+      .replace(/\s+/g, " ");
+  const bytes = (what: string, type: unknown, data: unknown) =>
+    `[${line(what, type)}, ${String(data ?? "").length} base64 chars]`;
+  if (c.type === "audio") return bytes("audio", x.mimeType, x.data);
+  if (c.type === "resource_link")
+    return `[${line("resource", x.title ?? x.name, x.mimeType)}] ${line(x.uri)}`;
+  if (c.type === "resource") {
+    const r = (x.resource ?? {}) as Record<string, unknown>;
+    if (typeof r.text === "string") return r.text;
+    if (r.blob !== undefined)
+      return line(bytes("binary", r.mimeType, r.blob), r.uri);
+  }
+  return JSON.stringify(c);
+};
+
 const resultOf = (r: Record<string, unknown>) => {
   const content = (Array.isArray(r.content) ? r.content : []) as McpContent[];
   const texts: string[] = [];
@@ -142,9 +164,13 @@ const resultOf = (r: Record<string, unknown>) => {
         data: String(c.data),
         mediaType: String(c.mimeType),
       });
-    else texts.push(JSON.stringify(c));
+    else texts.push(blockText(c));
   }
-  const text = texts.join("\n");
+  // A server may give structured content alone: the model reads that.
+  const text =
+    texts.length === 0 && r.structuredContent !== undefined
+      ? JSON.stringify(r.structuredContent)
+      : texts.join("\n");
   // A tool's own error is for the model to read and correct.
   if (r.isError)
     return fail("internal", text || "the tool failed", { retry: "fix_input" });
