@@ -670,6 +670,12 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `prefer` | `"append"` | Preferred opening option; the other is used when this one is refused. |
 
+### `host`: `oarHost` (`OarHostOptions`), and the driver's steers.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `imagesText` | `(paths: readonly string[]) => `(Images with this message, as files: ${paths.join(", ")})`` | After a message's text, its images as files, for a session that takes no images (`capabilities.images` false). |
+
 ### `composeInput`: `composeInput`.
 
 | Key | Default | What |

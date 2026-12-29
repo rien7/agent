@@ -15,6 +15,12 @@ export const oarDefaults = {
     /** Preferred opening option; the other is used when this one is refused. */
     prefer: "append",
   },
+  /** `oarHost` (`OarHostOptions`), and the driver's steers. */
+  host: {
+    /** After a message's text, its images as files, for a session that takes no images (`capabilities.images` false). */
+    imagesText: (paths: readonly string[]) =>
+      `(Images with this message, as files: ${paths.join(", ")})`,
+  },
   /** `composeInput`. */
   composeInput: {
     /** Between the packed turn context and the user's text. */
