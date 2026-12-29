@@ -530,9 +530,13 @@ describe("an agent's asks, at a peer", () => {
         );
         await r.agent.call("save", { text: "y" });
         await until(
-          async () => (await kv.get("always|a|tool:save")) === true,
+          async () => (await kv.get("always|a|tool:save")) != null,
           "the grant",
         );
+        expect(await kv.get("always|a|tool:save")).toMatchObject({
+          by: "p",
+          ask: { stream: "chat", seq: next },
+        });
         await r.close();
       });
 
