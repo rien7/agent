@@ -443,6 +443,73 @@ describe("pi host", () => {
     await host.close(id);
   });
 
+  test("a session whose context nears the window, or was refused as too large, is recycled at the idle point", async () => {
+    const long = "word ".repeat(700);
+    for (const [answer, end] of [
+      [fauxAssistantMessage(long), { outcome: "completed" }],
+      [
+        fauxAssistantMessage("", {
+          stopReason: "error",
+          errorMessage: "prompt is too long: 1200 tokens > 1000 maximum",
+        }),
+        { outcome: "failed", failure: "input_too_large" },
+      ],
+      // Any other failure says nothing of the size.
+      [
+        fauxAssistantMessage("", {
+          stopReason: "error",
+          errorMessage: "503 upstream",
+        }),
+        { outcome: "failed" },
+      ],
+    ] as const) {
+      const faux = createFauxCore({
+        models: [{ id: "faux", contextWindow: 1_000 }],
+      });
+      faux.setResponses([answer, fauxAssistantMessage("ok")]);
+      const host = piHost({
+        options: () => ({
+          model: faux.getModel(),
+          streamFn: faux.streamSimple,
+        }),
+        tools: () => [],
+      });
+      const engine = createContext({
+        host,
+        store: memoryContextStore(),
+        sources: [],
+      });
+      const turn = async (id: string) => {
+        await engine.send("c", { id, text: "hi" });
+        const session = (await engine.session("c")) ?? "";
+        const ended = await new Promise<DriverEvent>((r) => {
+          host.live(session)?.events((e) => {
+            if (e.kind === "turn_ended") r(e);
+          });
+        });
+        return { session, ended };
+      };
+      const one = await turn("1");
+      expect(one.ended).toMatchObject(end);
+      if (!("failure" in end)) expect(one.ended).not.toHaveProperty("failure");
+      const { decision } = await engine.idle("c", {
+        kind: "turn_end",
+        queued: false,
+      });
+      const recycled = end.outcome === "completed" || "failure" in end;
+      expect(decision).toEqual(
+        recycled
+          ? { action: "recycle", reason: "window", warm: true }
+          : { action: "none" },
+      );
+      // What comes next goes to a session it fits in.
+      const two = await turn("2");
+      expect(two.ended).toMatchObject({ outcome: "completed" });
+      expect(two.session !== one.session).toBe(recycled);
+      await host.close(two.session);
+    }
+  });
+
   test("an image without a media type gets one by its extension", async () => {
     const dir = await mkdtemp(join(tmpdir(), "pi-img-"));
     await writeFile(join(dir, "a.JPG"), "x");

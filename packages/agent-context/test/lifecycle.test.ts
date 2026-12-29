@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  type Decision,
   decide,
   deriveContextBudget,
   type Ledger,
@@ -55,7 +56,7 @@ describe("lifecycle additions", () => {
       decide({
         event: ended,
         ledger: base,
-        surface: {},
+        surface: { compactionEvents: true },
         budget,
         drift: none,
         observed,
@@ -85,6 +86,49 @@ describe("lifecycle additions", () => {
         observed,
       }),
     ).toEqual({ action: "compact" });
+  });
+
+  test("a runtime that cannot compact is recycled as its context nears the window", () => {
+    const input = {
+      event: ended,
+      ledger: base,
+      surface: {},
+      budget,
+      drift: none,
+      observed: { tokens: 80_000 },
+    };
+    const recycle: Decision = {
+      action: "recycle",
+      reason: "window",
+      warm: true,
+    };
+    expect(decide(input)).toEqual(recycle);
+    expect(decide({ ...input, event: idle(60_000) })).toEqual(recycle);
+    // Below the share, or on unknown usage, nothing.
+    expect(decide({ ...input, observed: { tokens: 70_000 } })).toEqual({
+      action: "none",
+    });
+    expect(decide({ ...input, observed: {} })).toEqual({ action: "none" });
+    // The host's own limit in tokens counts here too.
+    expect(
+      decide({
+        ...input,
+        observed: { tokens: 20_000 },
+        policy: { compactTokens: 20_000 },
+      }),
+    ).toEqual(recycle);
+    expect(decide({ ...input, event: { ...ended, queued: true } })).toEqual({
+      action: "wait",
+      due: "window",
+    });
+    // One that failed holds it back.
+    expect(decide({ ...input, ledger: markRecycleFailed(base, t0) })).toEqual({
+      action: "none",
+    });
+    // A runtime seen to compact by itself is left to it.
+    expect(decide({ ...input, ledger: recordCompaction(base) })).toEqual({
+      action: "none",
+    });
   });
 
   test("a failed recycle holds recycles back, except the host's own", () => {

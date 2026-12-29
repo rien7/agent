@@ -14,7 +14,9 @@
  * The opening replaces the system prompt (pi has none of its own). A new
  * opening on resume is appended as a system message, which pi applies at
  * once, so the earlier transcript (and the provider's cache of it) stays.
- * pi has no compaction: the engine recycles a session that grows too big.
+ * pi has no compaction: at an idle point the engine recycles a session whose
+ * context nears the window (`window`), or that the provider refused as too
+ * large (`input_too_large`), which counts as a full window.
  *
  * Each session keeps the events since its last send, so a driver that
  * binds after a turn has ended still sees it end.
@@ -30,12 +32,13 @@ import {
   type StreamFn,
   type ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
-import type {
-  AssistantMessage,
-  ImageContent,
-  Model,
-  TextContent,
-  Usage,
+import {
+  type AssistantMessage,
+  type ImageContent,
+  isContextOverflow,
+  type Model,
+  type TextContent,
+  type Usage,
 } from "@earendil-works/pi-ai";
 import type { ContextHost, OpenRequest } from "@rien7/agent-context";
 import type {
@@ -170,7 +173,7 @@ export function openingIn(messages: readonly AgentMessage[]): string | null {
   return null;
 }
 
-/** How a pi run ended, from its last answer. */
+/** How a pi run ended, from its last answer. A request the provider refused as larger than the context window fails as `input_too_large`. */
 export function endOf(messages: readonly AgentMessage[]): DriverEvent {
   const last = [...messages].reverse().find(isAssistant);
   if (last?.stopReason === "aborted")
@@ -179,6 +182,7 @@ export function endOf(messages: readonly AgentMessage[]): DriverEvent {
     return {
       kind: "turn_ended",
       outcome: "failed",
+      ...(isContextOverflow(last) ? { failure: "input_too_large" } : {}),
       ...(last.errorMessage ? { reason: last.errorMessage } : {}),
     };
   return { kind: "turn_ended", outcome: "completed" };
@@ -379,6 +383,12 @@ export function piHost(input: PiHostOptions): ContextHost & {
             e.message.stopReason !== "aborted"
           )
             s.tokens = size;
+          // Refused as too large: whatever was counted last, the window is full.
+          else if (isContextOverflow(e.message))
+            s.tokens = Math.max(
+              s.tokens ?? 0,
+              agent.state.model.contextWindow || 0,
+            );
           emit(modelCall(e.message, callStart, now()));
           callStart = null;
           emit({ kind: "usage", tokens: s.usage, session: id });

@@ -94,7 +94,7 @@ Every value a package uses when an option is not given, by package. Each package
 | `coldIdleMs` | `60 * 60_000` | Idle this long with a large context: recycle instead of recomputing the cache. |
 | `coldIdleShortCacheMs` | `12 * 60_000` | The same, when the runtime reports a five-minute cache. |
 | `coldShare` | `0.5` | "Large": context tokens at least this share of the window. |
-| `compactShare` | `0.6` | Ask for a compaction at an idle point past this share of the window. |
+| `compactShare` | `0.6` | At an idle point past this share of the window, ask for a compaction, or recycle where the runtime cannot compact. |
 | `retryMs` | `6 * 60 * 60_000` | After a recycle failed, hold further recycles back this long. |
 
 ### `rates`: Token estimates (`TokenRates`, `ContextOptions.rates`).

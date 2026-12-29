@@ -8,13 +8,18 @@
  * 1. A recycle, unless one failed within `retryMs` (then the session goes
  *    on; a host-requested `switch` or `restart` is never held back):
  *    marked earlier, too many compactions, the epoch's turn context spent,
- *    stable drift (a refresh where the runtime applies one at once), or a
- *    cold session (idle past the cache's life with a large context).
+ *    stable drift (a refresh where the runtime applies one at once), a cold
+ *    session (idle past the cache's life with a large context), or a context
+ *    past `compactShare` of the window in a runtime that cannot compact.
  * 2. A compaction, where the host can ask for one: the context is past
  *    `compactShare` of the window and none was asked for in this epoch.
  *
+ * A runtime can compact when the host can ask it to, or when it reports
+ * compactions of its own (declared, or seen in this session): that one is
+ * left to do it itself.
+ *
  * Nothing is decided on unknown facts: without a reported token count there
- * is no cold recycle and no compaction.
+ * is no cold recycle, no window recycle and no compaction.
  *
  * A recycle is `warm` unless the session went cold: the agent was working
  * recently, so its own notes and todo list are still worth carrying over.
@@ -39,7 +44,7 @@ export interface LifecyclePolicy {
   coldShare: number;
   /** "Large" in tokens, in place of `coldShare`. */
   coldTokens?: number;
-  /** Ask for a compaction at an idle point past this share of the window. */
+  /** At an idle point past this share of the window, ask for a compaction, or recycle where the runtime cannot compact. */
   compactShare: number;
   /** The same in tokens, in place of `compactShare`. */
   compactTokens?: number;
@@ -117,12 +122,15 @@ export function decide(input: DecideInput): Decision {
         return "cold";
     }
     if (
-      input.surface.manualCompaction &&
       tokens !== null &&
-      tokens >= (p.compactTokens ?? p.compactShare * budget.window) &&
-      ledger.compactAsked !== ledger.epoch
-    )
-      return "compact";
+      tokens >= (p.compactTokens ?? p.compactShare * budget.window)
+    ) {
+      if (input.surface.manualCompaction)
+        return ledger.compactAsked === ledger.epoch ? null : "compact";
+      const compactsItself =
+        input.surface.compactionEvents || ledger.used.compactions > 0;
+      if (!held && !compactsItself) return "window";
+    }
     return null;
   })();
 
