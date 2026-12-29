@@ -1,10 +1,11 @@
 /**
  * SQLite store over an injected connection: `bun:sqlite` or `node:sqlite`
  * (`DatabaseSync`). Transactions are `BEGIN IMMEDIATE`, one at a time per
- * store; several inboxes share a file by `prefix`.
+ * connection (`sqlTransaction`), whichever store on it starts them; several
+ * inboxes share a file by `prefix`.
  */
 
-import type { SqlDatabase } from "@rien7/agent-index";
+import { type SqlDatabase, sqlSetup, sqlTransaction } from "@rien7/agent-index";
 import { inboxDefaults } from "../defaults.ts";
 import {
   bridgeMigration,
@@ -65,11 +66,13 @@ export function createSqliteStore({
 }: SqliteInboxOptions): InboxStore {
   const p = checkPrefix(prefix);
   const last = revBefore(firstRev);
-  // Other processes may hold the write lock for a moment: wait, do not fail.
-  db.exec(`PRAGMA busy_timeout = ${inboxDefaults.sqliteStore.busyTimeoutMs}`);
-  migrate(db, p);
-  for (const s of [...schema(p, "sqlite"), ...startAfter(p, "sqlite", last)])
-    db.exec(s);
+  sqlSetup(db, () => {
+    // Other processes may hold the write lock for a moment: wait, do not fail.
+    db.exec(`PRAGMA busy_timeout = ${inboxDefaults.sqliteStore.busyTimeoutMs}`);
+    migrate(db, p);
+    for (const s of [...schema(p, "sqlite"), ...startAfter(p, "sqlite", last)])
+      db.exec(s);
+  });
   const exec: Exec = async (sql, params = []) => {
     const st = db.prepare(sql);
     if (/^\s*SELECT/i.test(sql))
@@ -78,22 +81,7 @@ export function createSqliteStore({
     return [];
   };
   const tx: InboxTx = sqlTx(exec, "sqlite", p);
-  let chain: Promise<unknown> = Promise.resolve();
   return {
-    transaction<T>(fn: (t: InboxTx) => Promise<T>): Promise<T> {
-      const run = chain.then(async () => {
-        db.exec("BEGIN IMMEDIATE");
-        try {
-          const out = await fn(tx);
-          db.exec("COMMIT");
-          return out;
-        } catch (e) {
-          db.exec("ROLLBACK");
-          throw e;
-        }
-      });
-      chain = run.catch(() => undefined);
-      return run;
-    },
+    transaction: (fn) => sqlTransaction(db, () => fn(tx)),
   };
 }

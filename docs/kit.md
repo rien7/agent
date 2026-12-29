@@ -287,6 +287,8 @@ Pass `inboxApprove` a part of it too (`prefixKv(store, "approvals/")`) for lasti
 
 Not kept, since it ends with the process: the runtime's session, a runtime's wait for an approval, timers, inbox listeners. A restart recovers from the record: the run resends an interrupted turn (`recover`), the context sends its blocks again to a new session, jobs left running are written as interrupted, and `inboxApprove` closes the runtime asks an earlier process left open (`ready`).
 
+One SQLite connection can hold the inbox and the kv: `sqliteKv` waits for the connection's queue, so a write is never part of an inbox transaction that rolls back (see the SQLite connection note in `memory.md`).
+
 `kvContract` (`/testkit`) is what every store passes: JSON values by key, copies out, `undefined` deletes.
 
 ## Journal

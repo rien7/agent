@@ -145,7 +145,7 @@ inbox.removeStream(id) / unbind(bridge, reason)
 inbox.unattached(uris, use)                                   // use(free): no kept entry has these
 ```
 
-- **Stores:** `createMemoryStore()`, `createSqliteStore({ db })` (`bun:sqlite` or `node:sqlite`) and `createPgStore({ client })` (PGlite, node-postgres, Bun.sql), each also with `firstRev` (decision 13). Every rule lives above the store port, and every backend passes `storeContract` (`/testkit`).
+- **Stores:** `createMemoryStore()`, `createSqliteStore({ db })` (`bun:sqlite` or `node:sqlite`) and `createPgStore({ client })` (PGlite, node-postgres, Bun.sql), each also with `firstRev` (decision 13). Its SQLite transactions await between statements, so other stores on the same connection wait for them (`sqlTransaction`, "Persistence" in `kit.md`). Every rule lives above the store port, and every backend passes `storeContract` (`/testkit`).
 - **Tools** (`@rien7/agent/tools`): `inboxTools(inbox, { prefix?, files? })` gives `inbox_check`, `inbox_read`, `message_post` and `inbox_done`, with scope `{ reader, stream?, turn? }`. With `files.attach`, `message_post` takes `files`. With `files.open`, `attachment_open` gives an entry's files as local paths.
   - The scope's stream is the default target.
   - `inbox_read({ before })` pages back through history (newest that fit, oldest first) and marks nothing read.

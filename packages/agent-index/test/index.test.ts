@@ -5,6 +5,9 @@ import {
   createMemoryIndex,
   createSqliteIndex,
   type IndexDoc,
+  sqlQueue,
+  sqlSetup,
+  sqlTransaction,
   syncIndex,
   terms,
 } from "../src/index.ts";
@@ -47,6 +50,71 @@ test("sqlite ranks denser matches first", async () => {
   expect(
     (await index.search({ text: "tea", limit: 5 })).map((h) => h.chunkId),
   ).toEqual(["short", "long"]);
+});
+
+describe("one queue per connection", () => {
+  const setup = () => {
+    const db = new Database(":memory:");
+    db.exec("CREATE TABLE t (x TEXT)");
+    const rows = () =>
+      (db.prepare("SELECT x FROM t ORDER BY x").all() as { x: string }[]).map(
+        (r) => r.x,
+      );
+    let release = () => {};
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const failing = sqlTransaction(db, async () => {
+      db.prepare("INSERT INTO t VALUES ('rolled back')").run();
+      await gate;
+      throw new Error("boom");
+    }).catch((e: Error) => e.message);
+    return { db, rows, release, failing };
+  };
+
+  test("work queued while a transaction waits runs after it, outside it", async () => {
+    const { db, rows, release, failing } = setup();
+    const order: string[] = [];
+    const write = sqlQueue(db, () => {
+      order.push("write");
+      db.prepare("INSERT INTO t VALUES ('kept')").run();
+    });
+    const other = sqlTransaction(db, () => {
+      order.push("transaction");
+      db.prepare("INSERT INTO t VALUES ('also kept')").run();
+      return 7;
+    });
+    await Promise.resolve();
+    expect(order).toEqual([]);
+    release();
+    expect(await failing).toBe("boom");
+    await write;
+    expect(await other).toBe(7);
+    expect(order).toEqual(["write", "transaction"]);
+    expect(rows()).toEqual(["also kept", "kept"]);
+  });
+
+  test("connections do not wait for each other; a failure does not stop the queue", async () => {
+    const { db, release, failing } = setup();
+    const elsewhere = new Database(":memory:");
+    expect(await sqlQueue(elsewhere, () => 1)).toBe(1);
+    const thrown = sqlQueue(db, () => {
+      throw new Error("bad");
+    });
+    release();
+    await failing;
+    await expect(thrown).rejects.toThrow("bad");
+    expect(await sqlQueue(db, () => 2)).toBe(2);
+  });
+
+  test("setup refuses while a transaction is open", async () => {
+    const { db, release, failing } = setup();
+    await Promise.resolve();
+    expect(() => sqlSetup(db, () => 1)).toThrow("transaction is open");
+    release();
+    await failing;
+    expect(sqlSetup(db, () => 1)).toBe(1);
+  });
 });
 
 describe("syncIndex", () => {

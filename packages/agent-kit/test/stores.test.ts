@@ -9,6 +9,8 @@ import {
   createSqliteStore,
   type Stream,
 } from "@rien7/agent-inbox";
+import { createSqliteIndex } from "@rien7/agent-index";
+import { createSqliteStore as createSqliteMemory } from "@rien7/agent-memory";
 import { ok, s } from "@rien7/agent-tools";
 import {
   type AgentPlugin,
@@ -34,6 +36,71 @@ describe.each([
   ["pg", async () => pgKv({ client: pglite, prefix: `k${pgN++}_` })],
 ] as const)("kv contract: %s", (_name, make) => {
   kvContract((name, fn) => test(name, fn), make);
+});
+
+describe("one SQLite connection, several stores", () => {
+  // An inbox transaction that waits between its statements, and fails.
+  const failing = (db: Database) => {
+    const inbox = createSqliteStore({ db });
+    let release = () => {};
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const done = inbox
+      .transaction(async (tx) => {
+        await tx.saveStream(chat);
+        await gate;
+        throw new Error("boom");
+      })
+      .then(
+        () => "committed",
+        (e: Error) => e.message,
+      );
+    return { inbox, release, done };
+  };
+  const tick = () => new Promise((r) => setTimeout(r, 5));
+
+  test("a kv write while the inbox is in a transaction is kept when that rolls back", async () => {
+    const db = new Database(":memory:");
+    const kv = sqliteKv({ db });
+    const { inbox, release, done } = failing(db);
+    await tick();
+    const put = kv.put("k", { v: 1 });
+    await tick();
+    release();
+    expect(await done).toBe("boom");
+    await put;
+    expect(await kv.get("k")).toEqual({ v: 1 });
+    expect(await inbox.transaction((tx) => tx.stream("chat"))).toBeNull();
+  });
+
+  test("another store's transaction waits for the inbox's, and is kept", async () => {
+    const db = new Database(":memory:");
+    const index = createSqliteIndex({ db });
+    const memory = createSqliteMemory({ db, space: "a" });
+    const { release, done } = failing(db);
+    await tick();
+    const at = "2026-12-25T00:00:00.000Z";
+    const attribution = { kind: "turn", id: "t", author: "agent", at } as const;
+    const wrote = memory.write({
+      key: "k.md",
+      content: "x",
+      base: 0,
+      attribution,
+    });
+    const upserted = index.upsert([
+      { source: "s", key: "k", chunks: [{ id: "c", text: "hello world" }] },
+    ]);
+    await tick();
+    release();
+    expect(await done).toBe("boom");
+    expect(await wrote).toMatchObject({ ok: true });
+    await upserted;
+    expect((await memory.read("k.md"))?.content).toBe("x");
+    expect(
+      (await index.search({ text: "hello", limit: 5 })).map((h) => h.key),
+    ).toEqual(["k"]);
+  });
 });
 
 const until = async (

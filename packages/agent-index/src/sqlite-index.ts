@@ -6,10 +6,19 @@
  * trigram index and fall back to `instr` on the normalised text, so matching
  * stays identical to the in-memory index. Ranking is BM25 when at least one
  * term used the index.
+ *
+ * Every call waits for the connection's queue (`sqlQueue`), so the index can
+ * share a connection with other stores.
  */
 
 import { indexDefaults } from "./defaults.ts";
-import type { SqlDatabase, SqlValue } from "./sql.ts";
+import {
+  type SqlDatabase,
+  type SqlValue,
+  sqlQueue,
+  sqlSetup,
+  sqlTransaction,
+} from "./sql.ts";
 import { type AttrValue, type Hit, type SearchIndex, terms } from "./types.ts";
 
 const SCHEMA = `
@@ -37,9 +46,11 @@ export function createSqliteIndex({
   /** Default: indexDefaults.sqlite.id. */
   id?: string;
 }): SearchIndex {
-  // Other processes may hold the write lock for a moment: wait, do not fail.
-  db.exec(`PRAGMA busy_timeout = ${indexDefaults.sqlite.busyTimeoutMs}`);
-  db.exec(SCHEMA);
+  sqlSetup(db, () => {
+    // Other processes may hold the write lock for a moment: wait, do not fail.
+    db.exec(`PRAGMA busy_timeout = ${indexDefaults.sqlite.busyTimeoutMs}`);
+    db.exec(SCHEMA);
+  });
   const q = {
     docPut: db.prepare(
       "INSERT INTO idx_doc (source, key, version) VALUES (?, ?, ?) ON CONFLICT (source, key) DO UPDATE SET version = excluded.version",
@@ -61,17 +72,8 @@ export function createSqliteIndex({
     ),
   };
 
-  const tx = <T>(fn: () => T): T => {
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      const out = fn();
-      db.exec("COMMIT");
-      return out;
-    } catch (err) {
-      db.exec("ROLLBACK");
-      throw err;
-    }
-  };
+  const tx = <T>(fn: () => T): Promise<T> => sqlTransaction(db, fn);
+  const queued = <T>(fn: () => T): Promise<T> => sqlQueue(db, fn);
 
   const drop = (source: string, key: string) => {
     for (const r of q.chunkRids.all(source, key) as { rid: number }[])
@@ -82,7 +84,7 @@ export function createSqliteIndex({
   return {
     id: id ?? indexDefaults.sqlite.id,
     async upsert(docs) {
-      tx(() => {
+      await tx(() => {
         for (const d of docs) {
           drop(d.source, d.key);
           q.docPut.run(d.source, d.key, JSON.stringify(d.version ?? null));
@@ -103,7 +105,7 @@ export function createSqliteIndex({
       });
     },
     async remove(source, keys) {
-      tx(() => {
+      await tx(() => {
         for (const key of keys) {
           drop(source, key);
           q.docDel.run(source, key);
@@ -179,7 +181,7 @@ export function createSqliteIndex({
       const sql = `SELECT c.source, c.key, c.chunk_id, c.text, c.at, c.attrs, ${score} AS score FROM ${from}
         WHERE ${where.join(" AND ")} ORDER BY ${order} LIMIT ?`;
       params.push(query.limit);
-      const rows = db.prepare(sql).all(...params) as {
+      const rows = (await queued(() => db.prepare(sql).all(...params))) as {
         source: string;
         key: string;
         chunk_id: string;
@@ -203,7 +205,7 @@ export function createSqliteIndex({
       });
     },
     async versions(source) {
-      const rows = q.versions.all(source) as {
+      const rows = (await queued(() => q.versions.all(source))) as {
         key: string;
         version: string | null;
       }[];
@@ -218,15 +220,17 @@ export function createSqliteIndex({
     },
     state: {
       async get(source) {
-        const r = (q.stateGet.get(source) ?? null) as { value: string } | null;
+        const r = (await queued(() => q.stateGet.get(source) ?? null)) as {
+          value: string;
+        } | null;
         return r ? JSON.parse(r.value) : undefined;
       },
       async set(source, value) {
-        q.stateSet.run(source, JSON.stringify(value));
+        await queued(() => q.stateSet.run(source, JSON.stringify(value)));
       },
     },
     async clear(source) {
-      tx(() => {
+      await tx(() => {
         db.prepare(
           "DELETE FROM idx_fts WHERE rowid IN (SELECT rid FROM idx_chunk WHERE source = ?)",
         ).run(source);
