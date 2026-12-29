@@ -2,7 +2,8 @@
  * The driver over oar: follows the conversation's current session as the
  * context engine opens and recycles it (`engine.session`, then the host's
  * `live`), reads the root agent's events, steers and aborts. Nothing here
- * names a runtime: whether it can steer is whether the session has `steer`.
+ * names a runtime: whether it can steer is whether the session has `steer`,
+ * and stop a background task, `stopTask`.
  *
  * On binding to a new session the driver replays that session's retained
  * events first, so a turn that ended before the bind is not missed.
@@ -336,6 +337,8 @@ export function oarDriver(options: OarDriverOptions): Driver {
   };
   /** What the current session asked and nobody answered. */
   const asked = new Set<string>();
+  /** The current session's background tasks. */
+  const running = new Set<string>();
   /** Whether a turn is open in the current session: ours from its prompt, else the runtime's own. */
   let open = false;
   /** Our prompt, until the runtime shows a turn for it: by its request id. */
@@ -417,6 +420,11 @@ export function oarDriver(options: OarDriverOptions): Driver {
     open = false;
     prompted = null;
     loseAll();
+    // Its background work went with it.
+    for (const taskId of [...running]) {
+      running.delete(taskId);
+      emit({ kind: "task_ended", taskId, status: "lost" });
+    }
     // Nobody can answer a session that was left: its requests are withdrawn.
     for (const requestId of [...asked]) {
       asked.delete(requestId);
@@ -460,7 +468,12 @@ export function oarDriver(options: OarDriverOptions): Driver {
           if (d?.kind === "turn_ended" || d?.kind === "exited") open = false;
           if (d?.kind === "approval") asked.add(d.requestId);
           else if (d?.kind === "approval_answered") asked.delete(d.requestId);
-          else if (d?.kind === "exited") asked.clear();
+          else if (d?.kind === "task_started") running.add(d.taskId);
+          else if (d?.kind === "task_ended") running.delete(d.taskId);
+          else if (d?.kind === "exited") {
+            asked.clear();
+            running.clear();
+          }
           // A child session's usage is counted under its own id: each grows on its own.
           if (d)
             emit(
@@ -513,6 +526,12 @@ export function oarDriver(options: OarDriverOptions): Driver {
     },
     async abort() {
       await current?.session.abort();
+    },
+    get stopTask() {
+      const s = current?.session;
+      if (!s?.stopTask) return undefined;
+      return async (taskId: string) =>
+        (await s.stopTask?.(taskId))?.kind === "accepted";
     },
     async close() {
       detach();

@@ -358,7 +358,7 @@ Facts only: what is the case, and since when (epoch milliseconds). Nothing is sc
 | `next` | a turn due by itself, and when: a resend, a follow-up, one owed to background work | `turn_ended`, `recovered`, `task` |
 | `held` | streams with something unread that wake nobody now, the rule that holds each (`by`), and until when | `held` |
 | `approvals` | the runtime's requests nobody answered yet (`requestId`, `type`, `since`, and the `turn` it was asked in, if in one) | `approval`, `approval_ended` |
-| `tasks`, `background` | the runtime's background work; the idle work running, with `cancellable` or `stopping` | `task`, `background` |
+| `tasks`, `background` | the runtime's background work; the idle work running; each with `cancellable` or `stopping` | `task`, `background` |
 | `calls` | tool calls in flight: `id`, `tool`, `title?`, `origin` (`kit`, or `runtime` for the runtime's own), `stream?` (its scope's, for the kit's), `startedAt`, `parent?`, and `askedAt` while `approve` is being asked about it | `tool`: `started`, `asked`, `answered`, `ended` with its `outcome` |
 | `work` | what plugins have under way beside turns: an async tool's job, a crew's task with its `status` and the `agent` that does it; `cancellable`, or `stopping` once it was cancelled | `work`: `started`, `changed`, `ended` |
 | `workers` | the agents it spawned and did not close, each as its own `activity()` | `worker`: `{ agent, event }`, where `event` is `opened`, `closed`, or any event of that agent's |
@@ -376,7 +376,7 @@ The part of the run is `Run.activity()` (`run.md`, "What it is doing now"). A pe
 
 ### Cancelling
 
-`agent.cancel(item, { by?, reason?, agent? })` stops one thing the snapshot lists. `item` is the item as it is listed, or only what names it: `{ plugin, id }` for `work`, `{ name, startedAt? }` for `background`. For what a worker has under way, `agent` is that worker's id. What is `cancellable: true` can be; what does not say so cannot.
+`agent.cancel(item, { by?, reason?, agent? })` stops one thing the snapshot lists. `item` is the item as it is listed, or only what names it: `{ plugin, id }` for `work`, `{ name, startedAt? }` for `background`, `{ taskId }` for `tasks`. For what a worker has under way, `agent` is that worker's id. What is `cancellable: true` can be; what does not say so cannot.
 
 ```ts
 for (const w of agent.activity().work)
@@ -395,7 +395,7 @@ for (const w of agent.activity().work)
 | an `asyncTool` job | its `signal` aborts, and its outcome is written at once, as a finished job's is: an entry in the stream that wakes the agent, with `data: { job, tool, ok: false, error: "cancelled", by }` | the stream |
 | a crew's task, queued or running | `crew.stop(task, reason, { by })`: the crew writes `cancelled` in the task's stream, which wakes the lead as a failure does, and its worker is released | the task's stream; `crew.timeline`: `stopped`, by whom |
 | idle work | its `signal` aborts; the next idle work begins once it has stopped (`run.md`, decision 9) | the `background` event `cancelled` with `by` and `reason`; telemetry keeps `by` |
-| the runtime's `tasks` | nothing: `not_cancellable`. The driver port has no way to stop one | |
+| the runtime's `tasks` | the runtime is asked to stop it, where the driver has `stopTask` and the session can; otherwise nothing: `not_cancellable`. If the runtime does not agree to, the run says so (`error`), and the task is listed as `cancellable` again | the `task` event `cancelled` with `by` and `reason`, then `ended` once it stopped; the journal and telemetry keep `by` |
 
 - **It is `cancel`, not `stop`.** `run.stop()` is the turn, which goes on to policies and follow-ups; a cancel ends one piece of work for good. The outcome was already called `cancelled`, as a tool's error and as a task's status.
 - **Stopping is listed.** From the call on, the item says `stopping` instead of `cancellable`, and it leaves the snapshot when the work has in fact stopped: work that ignores its signal stays there. The agent is told of a cancelled job at once all the same, and what the job still returns is dropped. As with a timeout, what it had done by then is done.

@@ -17,6 +17,8 @@ export interface ScriptedDriver extends Driver {
   binds: number;
   /** Whether `steer` is taken; default true. */
   canSteer: boolean;
+  /** Tasks it was asked to stop. */
+  stopped: string[];
   /** On abort, end the turn `aborted` by itself; default true. */
   abortEnds: boolean;
 }
@@ -27,6 +29,7 @@ export function scriptedDriver(): ScriptedDriver {
     steered: [],
     steeredImages: [],
     steerIds: [],
+    stopped: [],
     aborts: 0,
     closes: 0,
     binds: 0,

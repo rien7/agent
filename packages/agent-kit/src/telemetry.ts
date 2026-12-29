@@ -761,8 +761,16 @@ export function watchAgent(
           point("task", {
             state: e.state,
             task: e.taskId,
-            ...(e.status ? { status: e.status } : {}),
-            ...(masked && e.summary ? { summary: maskTokens(e.summary) } : {}),
+            ...(e.state === "cancelled"
+              ? e.by === undefined
+                ? {}
+                : { by: e.by }
+              : {
+                  ...(e.status ? { status: e.status } : {}),
+                  ...(masked && e.summary
+                    ? { summary: maskTokens(e.summary) }
+                    : {}),
+                }),
           });
           return;
         case "usage": {

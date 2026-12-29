@@ -249,6 +249,14 @@ export type RunEvent =
       status?: TaskEnd["status"];
       summary?: string;
     }
+  /** Someone cancelled it (`Run.cancel`, `by` whom and why): the runtime is asked to stop it, and `ended` follows once it has. When the runtime does not agree to, `error` says so and `started` is said again: it goes on. */
+  | {
+      kind: "task";
+      state: "cancelled";
+      taskId: string;
+      by?: string;
+      reason?: string;
+    }
   /** Tokens used since the last report: in a turn, or between turns (`turn` null: a compaction, a background job). */
   /**
    * A session's usage grew: by `tokens`. `unattributed`: the part of it no
@@ -325,8 +333,13 @@ export interface RunActivity {
     /** The turn it was asked in; absent: between turns. */
     turn?: string;
   }[];
-  /** The runtime's background work. The driver port cannot stop one, so none is `cancellable`. */
-  tasks: { taskId: string; startedAt: number; type?: string; title?: string }[];
+  /** The runtime's background work; `cancellable` where the driver can stop one. */
+  tasks: ({
+    taskId: string;
+    startedAt: number;
+    type?: string;
+    title?: string;
+  } & Cancellable)[];
   /** Idle work (`Run.background`) running now. */
   background: ({ name: string; startedAt: number } & Cancellable) | null;
 }
@@ -465,7 +478,7 @@ export interface Run {
   activity(): RunActivity;
   /** Run `task` while idle; it is aborted (and given `graceMs`) when a turn is due. */
   background(name: string, task: (signal: AbortSignal) => Promise<void>): void;
-  /** Cancel work `activity()` lists: idle work is aborted; the runtime's own cannot be. */
+  /** Cancel work `activity()` lists: idle work is aborted; the runtime is asked to stop its own, where the driver can. */
   cancel(work: RunWork, options?: CancelOptions): CancelOutcome;
   /** Decide again now (the host saw something the inbox did not report). */
   poke(): void;
@@ -665,6 +678,8 @@ export function createRun(options: RunOptions): Run {
   // The runtime's background work, and what ended since the last turn began.
   const tasks: NonNullable<RunRecord["tasks"]> = {};
   let owed: RunRecord["owed"];
+  /** Those the runtime was asked to stop. */
+  const stopping = new Set<string>();
   /** Closed for good: whatever is still being settled, no turn comes again. */
   let forgotten = false;
   /** The record is ahead of what is told: a restart must know that the runtime has it. */
@@ -1154,6 +1169,7 @@ export function createRun(options: RunOptions): Run {
         } catch (e) {
           report(e);
         }
+        loseTasks();
         await finish(
           {
             kind: "turn_ended",
@@ -1463,9 +1479,54 @@ export function createRun(options: RunOptions): Run {
     if (late) {
       await driver.close().catch(report);
       unasked(null, asked.keys());
+      loseTasks();
     }
     if (bg === job) bg = null;
     ended(`idle:${job.name}`);
+  }
+
+  /** Background work ended: a turn is owed for it. */
+  function endTask(end: TaskEnd) {
+    delete tasks[end.taskId];
+    stopping.delete(end.taskId);
+    ended(`task:${end.taskId}`);
+    owed = {
+      since: owed?.since ?? now(),
+      ended: [...(owed?.ended ?? []), end],
+    };
+    emit({ kind: "task", state: "ended", ...end });
+    void save().catch(report);
+    if (!turn) pump();
+  }
+
+  /** The runtime's process or session is gone, and its background work with it. */
+  function loseTasks() {
+    for (const taskId of Object.keys(tasks))
+      endTask({ taskId, status: "lost" });
+  }
+
+  function stopTask(taskId: string, how: CancelOptions) {
+    stopping.add(taskId);
+    emit({
+      kind: "task",
+      state: "cancelled",
+      taskId,
+      ...(how.by === undefined ? {} : { by: how.by }),
+      ...(how.reason === undefined ? {} : { reason: how.reason }),
+    });
+    void (async () => {
+      let why = "it did not agree to";
+      try {
+        if (await driver.stopTask?.(taskId)) return;
+      } catch (e) {
+        why = e instanceof Error ? e.message : String(e);
+      }
+      const task = tasks[taskId];
+      if (closed || !task || !stopping.delete(taskId)) return;
+      report(`the runtime did not stop ${taskId}: ${why}`);
+      const { startedAt: _, ...what } = task;
+      emit({ kind: "task", state: "started", taskId, ...what });
+    })();
   }
 
   function onDriver(e: DriverEvent) {
@@ -1495,20 +1556,11 @@ export function createRun(options: RunOptions): Run {
       case "task_ended": {
         // Only background work this run saw start (a foreground task ends inside its turn).
         if (!tasks[e.taskId]) return;
-        delete tasks[e.taskId];
-        ended(`task:${e.taskId}`);
-        const end: TaskEnd = {
+        endTask({
           taskId: e.taskId,
           status: e.status,
           ...(e.summary ? { summary: e.summary } : {}),
-        };
-        owed = {
-          since: owed?.since ?? now(),
-          ended: [...(owed?.ended ?? []), end],
-        };
-        emit({ kind: "task", state: "ended", ...end });
-        void save().catch(report);
-        if (!turn) pump();
+        });
         return;
       }
       case "usage": {
@@ -1562,6 +1614,7 @@ export function createRun(options: RunOptions): Run {
         return;
       case "turn_ended":
       case "exited":
+        if (e.kind === "exited") loseTasks();
         if (!turn) {
           unasked(null, asked.keys());
           if (e.kind === "exited") void driver.close().catch(report);
@@ -1715,7 +1768,15 @@ export function createRun(options: RunOptions): Run {
             : null,
         held,
         approvals: [...asked].map(([requestId, a]) => ({ requestId, ...a })),
-        tasks: Object.entries(tasks).map(([taskId, t]) => ({ taskId, ...t })),
+        tasks: Object.entries(tasks).map(([taskId, t]) => ({
+          taskId,
+          ...t,
+          ...(stopping.has(taskId)
+            ? { stopping: true as const }
+            : driver.stopTask
+              ? { cancellable: true as const }
+              : {}),
+        })),
         background: bg
           ? {
               name: bg.name,
@@ -1737,10 +1798,17 @@ export function createRun(options: RunOptions): Run {
       if (closed) return "not_found";
       const late = (key: string) =>
         over.has(key) ? "already_over" : "not_found";
-      if ("taskId" in work)
-        return Object.hasOwn(tasks, work.taskId)
-          ? "not_cancellable"
-          : late(`task:${work.taskId}`);
+      if ("taskId" in work) {
+        const { taskId } = work;
+        if (!Object.hasOwn(tasks, taskId)) return late(`task:${taskId}`);
+        if (stopping.has(taskId)) return "already_over";
+        if (!driver.stopTask) return "not_cancellable";
+        stopTask(taskId, {
+          ...(by === undefined ? {} : { by }),
+          ...(reason === undefined ? {} : { reason }),
+        });
+        return "cancelled";
+      }
       const job = bg;
       if (
         !job ||

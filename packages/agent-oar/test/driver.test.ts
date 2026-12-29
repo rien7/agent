@@ -124,6 +124,69 @@ describe("oar driver: requests of a session that is left", () => {
   });
 });
 
+describe("oar driver: background tasks", () => {
+  test("stopped where the session can; lost with a session that is left", async () => {
+    const heard: DriverEvent[] = [];
+    const asked: string[] = [];
+    let id = "one";
+    const sinks = new Map<string, (e: unknown) => void>();
+    const driver = oarDriver({
+      conversation: "c",
+      engine: { session: async () => id, recycle: async () => undefined },
+      live: (session: string) => ({
+        id: session,
+        events: (l: (e: unknown) => void) => {
+          sinks.set(session, l);
+          return () => sinks.delete(session);
+        },
+        ...(session === "one"
+          ? {
+              stopTask: async (taskId: string) => {
+                asked.push(taskId);
+                return { kind: taskId === "t1" ? "accepted" : "rejected" };
+              },
+            }
+          : {}),
+      }),
+    } as unknown as Parameters<typeof oarDriver>[0]);
+    driver.events((e) => heard.push(e));
+    const say = (body: Record<string, unknown>) =>
+      sinks.get(id)?.({ sessionId: id, agentPath: [], ...body });
+    const start = (taskId: string) =>
+      say({
+        kind: "task_started",
+        taskId,
+        taskType: "shell",
+        background: true,
+      });
+    const ended = () =>
+      heard.flatMap((e) =>
+        e.kind === "task_ended" ? [[e.taskId, e.status]] : [],
+      );
+    expect(driver.stopTask).toBeUndefined();
+    await driver.bind();
+    for (const t of ["t1", "t2", "t3"]) start(t);
+    expect(await driver.stopTask?.("t1")).toBe(true);
+    expect(await driver.stopTask?.("t2")).toBe(false);
+    expect(asked).toEqual(["t1", "t2"]);
+    say({ kind: "task_ended", taskId: "t1", status: "stopped" });
+    expect(ended()).toEqual([["t1", "stopped"]]);
+    id = "two";
+    await driver.bind();
+    expect(ended().slice(1)).toEqual([
+      ["t2", "lost"],
+      ["t3", "lost"],
+    ]);
+    // This session's runtime cannot stop one.
+    expect(driver.stopTask).toBeUndefined();
+    // On an exit the run says it of all there are.
+    start("t4");
+    say({ kind: "exited", code: 1 });
+    await driver.close();
+    expect(ended()).toHaveLength(3);
+  });
+});
+
 describe("oar driver: inputs", () => {
   /** A driver on a session the test plays; `answer` holds the runtime's answer to a steer back. */
   async function steering(answer?: Promise<void>) {

@@ -117,10 +117,11 @@ export type DriverEvent =
   | { kind: "runtime_turn" }
   /** Background work the runtime runs beside the turn that started it (a shell command, a sub-agent). */
   | { kind: "task_started"; taskId: string; type?: string; title?: string }
+  /** `lost`: the session it ran in is gone; a driver that leaves a session says it for what still ran there. */
   | {
       kind: "task_ended";
       taskId: string;
-      status: "completed" | "failed" | "stopped";
+      status: "completed" | "failed" | "stopped" | "lost";
       summary?: string;
     };
 
@@ -140,6 +141,12 @@ export interface Driver {
   ): Promise<boolean>;
   /** Stop the running turn; it ends `aborted`. */
   abort(): Promise<void>;
+  /**
+   * Ask the runtime to stop one background task; false when it did not agree
+   * to. That it stopped comes as `task_ended`. Absent: this session's runtime
+   * has no way to (read it each time: it can change with the session).
+   */
+  readonly stopTask?: ((taskId: string) => Promise<boolean>) | undefined;
   /** Replace the session (a runtime that ignores abort, or exited). */
   close(): Promise<void>;
 }
