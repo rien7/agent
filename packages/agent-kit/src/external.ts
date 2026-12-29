@@ -1430,6 +1430,14 @@ async function served(
     );
     return {
       ...rest,
+      // Taken when any of them would: its own server's schema decides below.
+      input: {
+        ...first.input,
+        check: (v, path) => {
+          const all = same.map((t) => t.input.check(v, path));
+          return all.find((x) => x.ok) ?? (all[0] as (typeof all)[number]);
+        },
+      },
       effect,
       ...(external ? { external: true } : {}),
       ...(same.every((t) => t.idempotent) ? { idempotent: true } : {}),
@@ -1832,8 +1840,17 @@ async function served(
         m.param,
         args.map((a) => a.name),
       );
+      /** The mount point it is asked of. */
+      const which = (given: Record<string, string>) =>
+        names.length < 2 ? names[0] : given[param];
       return {
         prefix: g.prefix,
+        ...(g.terms.resources
+          ? {
+              refOf: (uri: string, given: Record<string, string>) =>
+                resourceRef(kind, `${g.name}@${which(given)}`, uri),
+            }
+          : {}),
         prompts: [
           names.length < 2
             ? prompt
@@ -1850,10 +1867,8 @@ async function served(
               },
         ],
         get: async (name, given) => {
-          const { [param]: which, ...rest } = given;
-          const s = at.get(
-            names.length < 2 ? (names[0] as string) : (which ?? ""),
-          );
+          const { [param]: _, ...rest } = given;
+          const s = at.get(which(given) ?? "");
           if (!s) throw new Error(`${param} is one of ${names.join(", ")}`);
           return s.mcp.prompt(name, names.length < 2 ? given : rest);
         },
@@ -1929,6 +1944,16 @@ async function served(
             mounts: {
               has: (tool: string, mount: string) =>
                 serving(g, mount)?.mine.some((t) => t.name === tool) ?? false,
+              fields: (tool: string) =>
+                of(g).flatMap((s) =>
+                  s.mine
+                    .filter((t) => t.name === tool)
+                    .flatMap((t) =>
+                      Object.keys(
+                        (t.input.json().properties as object | undefined) ?? {},
+                      ),
+                    ),
+                ),
             },
           }
         : {}),

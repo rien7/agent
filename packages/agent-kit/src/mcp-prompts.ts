@@ -20,7 +20,8 @@ export interface PromptServer {
     name: string,
     args: Record<string, string>,
   ): Promise<readonly { role: string; content: McpContent }[]>;
-  refOf?(uri: string): string | undefined;
+  /** The reference a resource in it can be read by; `args`: those it was asked with. */
+  refOf?(uri: string, args: Record<string, string>): string | undefined;
 }
 
 /** The arguments a prompt declares, out of what a person gave: a line is its words in order, and the last argument has the rest of them. */
@@ -85,10 +86,11 @@ export function promptSkills(
       const hit = all().get(name);
       if (!hit) return null;
       const { server, prompt } = hit;
-      const messages = await server.get(prompt.name, promptArgs(prompt, args));
+      const given = promptArgs(prompt, args);
+      const messages = await server.get(prompt.name, given);
       return {
         ...metaOf(name, prompt),
-        body: promptText(messages, server.refOf),
+        body: promptText(messages, (uri) => server.refOf?.(uri, given)),
       };
     },
   };

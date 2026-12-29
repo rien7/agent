@@ -184,6 +184,11 @@ export interface ToolSet<S = unknown> {
     as?: "one" | "label" | "none";
     /** Whether a mount point the plugin is at has this tool now. Default: each has all. */
     has?(tool: string, mount: string): boolean;
+    /**
+     * Fields a tool's input has at some mount point, besides those its
+     * schema names: the parameter is not called as one of them.
+     */
+    fields?(tool: string): readonly string[];
   };
 }
 
@@ -563,7 +568,11 @@ export interface PluginContext {
   bridges: readonly Bridge[];
   /** Decide again now whether to wake: something `classify` reads changed. */
   poke(): void;
-  /** A conversation's stored trace (what its agent did), where the kit keeps contexts; null: none kept. */
+  /**
+   * A conversation's trace (what its agent did); null: none. This agent's own
+   * is as it is now, with the running turn's calls so far; another's is what
+   * is stored of it, where the kit keeps contexts.
+   */
   trace(conversation: string): Promise<Trace | null>;
   /** Work for idle time: given way to when a turn is due (the agent's run); a worker runs it at once. */
   background(name: string, task: (signal: AbortSignal) => Promise<void>): void;

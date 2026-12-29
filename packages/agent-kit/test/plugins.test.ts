@@ -23,6 +23,7 @@ import {
   createAgent,
   type KeyValue,
   memoryKv,
+  type PluginContext,
   withPrefix,
 } from "../src/index.ts";
 import { reminders } from "../src/plugins/reminders.ts";
@@ -566,6 +567,85 @@ describe("tool shapes", () => {
     expect((await r.agent.call("gh_search", { text: "x" })).text).toBe(
       "search:x",
     );
+    await r.end();
+    await r.agent.close();
+  });
+
+  test("withPrefix: the plugin's own policies know its tools by its own names, and others' by theirs", async () => {
+    const seen: string[] = [];
+    const r = await rig({
+      tools: [echo("search")],
+      plugins: [
+        withPrefix(
+          plugin("a", {
+            tools: [{ tools: [echo("find")], scope: () => ({}) }],
+            toolPolicies: [
+              {
+                id: "own",
+                before: (call, tool) => {
+                  seen.push(`before ${call.tool} ${tool.name}`);
+                  return call.tool === "find"
+                    ? { deny: "not that" }
+                    : { allow: true };
+                },
+                after: (call, tool) =>
+                  void seen.push(`after ${call.tool} ${tool.name}`),
+              },
+            ],
+          }),
+          "gh_",
+        ),
+      ],
+    });
+    await r.turn();
+    expect((await r.agent.call("gh_find", { text: "x" })).result).toMatchObject(
+      { error: { code: "denied", message: "not that" } },
+    );
+    expect((await r.agent.call("search", { text: "x" })).text).toBe("search:x");
+    expect(seen).toEqual([
+      "before find find",
+      "after find find",
+      "before search search",
+      "after search search",
+    ]);
+    await r.end();
+    await r.agent.close();
+  });
+
+  test("a plugin reads the agent's trace as it is in the turn, and before there is one", async () => {
+    let trace: PluginContext["trace"] | undefined;
+    let first: unknown;
+    const r = await rig({
+      plugins: [
+        {
+          name: "a",
+          setup: async (ctx) => {
+            trace = ctx.trace;
+            first = await ctx.trace(ctx.conversation);
+            return {};
+          },
+        },
+      ],
+    });
+    expect(first).toBeNull();
+    await r.turn();
+    const { host } = r.conv();
+    const sink = host.sink(host.opens[0]?.session ?? "");
+    sink.record({
+      kind: "tool_started",
+      at: new Date().toISOString(),
+      callId: "1",
+      tool: "Edit",
+      input: "{}",
+    });
+    await until(
+      async () => (await trace?.("agent:a"))?.open["1"]?.tool === "Edit",
+      "the call under way",
+      // Sooner than it is stored.
+      300,
+    );
+    // Of another conversation it is what is stored.
+    expect(await trace?.("agent:b")).toBeNull();
     await r.end();
     await r.agent.close();
   });

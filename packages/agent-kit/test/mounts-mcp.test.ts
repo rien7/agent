@@ -18,6 +18,7 @@ import {
   type AgentPlugin,
   createAgent,
   type MountPoint,
+  withPrefix,
 } from "../src/index.ts";
 import { scriptedAdapter } from "../src/testing.ts";
 
@@ -47,7 +48,12 @@ const point = (id: string, more: Partial<MountPoint> = {}): MountPoint => ({
   ...more,
 });
 
-async function rig(plugin: AgentPlugin, points: MountPoint[]) {
+async function rig(
+  plugin: AgentPlugin,
+  points: MountPoint[],
+  more: Partial<Parameters<typeof createAgent>[0]> = {},
+  data?: Record<string, unknown>,
+) {
   const inbox = createInbox({ store: createMemoryStore() });
   await inbox.saveStream(CHAT);
   const runtime = scriptedAdapter();
@@ -60,11 +66,12 @@ async function rig(plugin: AgentPlugin, points: MountPoint[]) {
     mounts: { points: () => points, plugins: ["fx"] },
     wake: { quietMs: 5, maxWaitMs: 20 },
     run: { noticeMs: 5, tickMs: 0 },
+    ...more,
   });
   await agent.start();
   await inbox.append(
     "chat",
-    { author: "p", body: { text: "hi" } },
+    { author: "p", body: { text: "hi", ...(data ? { data } : {}) } },
     { basis: null },
   );
   const end = Date.now() + 5_000;
@@ -83,7 +90,9 @@ async function rig(plugin: AgentPlugin, points: MountPoint[]) {
     );
   const opening = () =>
     JSON.stringify(runtime.conversations.get("agent:a")?.host.opens[0]);
-  return { agent, call, parts, points, opening };
+  const sent = () =>
+    runtime.conversations.get("agent:a")?.sent().join("\n") ?? "";
+  return { agent, call, parts, points, opening, sent };
 }
 /** A server whose environment is `values` of the mount point. */
 const served = (
@@ -232,6 +241,84 @@ describe("MCP servers by mount point", () => {
     await r.agent.close();
   });
 
+  test("the parameter has a name that none of their servers uses, whichever comes first", async () => {
+    const dir = await temp();
+    const put = async (name: string, inputSchema: object) => {
+      const f = join(dir, name);
+      await writeFile(f, JSON.stringify([{ name: "put", inputSchema }]));
+      return { EXTRAS: f };
+    };
+    const without = await put("1.json", {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    });
+    const has = await put("2.json", {
+      type: "object",
+      properties: { mount: { type: "string" } },
+      required: ["mount"],
+      additionalProperties: false,
+    });
+    for (const values of [
+      { "1": without, "2": has },
+      { "1": has, "2": without },
+    ] as Record<string, Record<string, string>>[]) {
+      const r = await rig(served(join(dir, "log"), values), [
+        point("1"),
+        point("2"),
+      ]);
+      const own = values["2"] === has ? "2" : "1";
+      const other = own === "2" ? "1" : "2";
+      expect(await r.call("s-put", { at_mount: other })).toMatchObject({
+        text: "ran put",
+      });
+      // Its own field reaches it, also where the other server knows none.
+      expect(
+        await r.call("s-put", { at_mount: own, mount: "x" }),
+      ).toMatchObject({ text: "ran put" });
+      // Each call is checked as its own server has it.
+      for (const wrong of [{ at_mount: own }, { at_mount: other, mount: "x" }])
+        expect(await r.call("s-put", wrong)).toMatchObject({
+          error: { code: "invalid_input" },
+        });
+      await r.agent.close();
+    }
+  });
+
+  test("with its tools renamed: each goes to its own, and a person is asked as the policy says", async () => {
+    const log = join(await temp(), "log");
+    const asked: unknown[] = [];
+    const r = await rig(
+      withPrefix(
+        served(
+          log,
+          { "2": { GREETING: "two " } },
+          { policy: { allServers: { ask: "always" } } },
+        ),
+        "x_",
+      ),
+      [point("1"), point("2")],
+      {
+        approve: async (q) => {
+          if (q.kind === "tool") asked.push([q.tool.name, q.turn.mount]);
+          return "allow";
+        },
+      },
+    );
+    for (const [mount, text] of [
+      ["1", "plain x"],
+      ["2", "two x"],
+    ])
+      expect(await r.call("x_s-echo", { mount, text: "x" })).toMatchObject({
+        text,
+      });
+    expect(asked).toEqual([
+      ["x_s-echo", "1"],
+      ["x_s-echo", "2"],
+    ]);
+    await r.agent.close();
+  });
+
   test("as a domain: its instructions and values are of the open ones", async () => {
     const log = join(await temp(), "log");
     const r = await rig(
@@ -310,6 +397,51 @@ describe("MCP servers by mount point", () => {
     expect(JSON.stringify(await read("2"))).not.toContain("two");
     expect((await plan())?.arguments).toEqual([{ name: "of" }]);
     await r.agent.close();
+  });
+
+  test("a resource in a prompt has the reference of the mount point it was asked of", async () => {
+    const dir = await temp();
+    const f = join(dir, "shelf");
+    await writeFile(
+      f,
+      JSON.stringify({
+        prompts: [
+          {
+            name: "plan",
+            messages: [
+              {
+                role: "user",
+                content: {
+                  type: "resource_link",
+                  uri: "file:///docs/a.md",
+                  name: "a",
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    const words = async (resources: boolean, points: MountPoint[]) => {
+      const r = await rig(
+        served(
+          join(dir, "log"),
+          { "1": { SHELF: f }, "2": { SHELF: f, GREETING: "two" } },
+          resources ? {} : { policy: { allServers: { resources: false } } },
+        ),
+        points,
+        {},
+        { skill: { name: "s-plan", args: { mount: "2" } } },
+      );
+      const text = r.sent();
+      await r.agent.close();
+      return text;
+    };
+    const ref = "mcp:fx/s_402/file_3A_2F_2F/docs/a.md";
+    // Asked of one of several, and of the only one.
+    expect(await words(true, [point("1"), point("2")])).toContain(ref);
+    expect(await words(true, [point("2")])).toContain(ref);
+    expect(await words(false, [point("2")])).not.toContain("mcp:fx/");
   });
 
   test("a plugin's directory: values for its variables, also where the plugin itself has none", async () => {

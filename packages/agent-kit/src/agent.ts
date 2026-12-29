@@ -174,9 +174,10 @@ export interface KitCalls {
      * The list of domains every session has in its context; its changes
      * reach a running one as any stable context's. Default:
      * `domainsText(prefix)`. False: none, as the host tells of them itself
-     * (`Agent.domains`).
+     * (`Agent.domains`). `param`: what the tools' parameter for a mount point
+     * is called, but for a tool that has a field of that name.
      */
-    list?: false | ((domains: readonly DomainInfo[]) => string);
+    list?: false | ((domains: readonly DomainInfo[], param: string) => string);
   };
 }
 
@@ -458,7 +459,10 @@ export async function assemble(
       if (!installed.has(r))
         throw new Error(`plugin ${p.name} requires plugin ${r}`);
   const mounts = spec.mounts ? mountState(spec.mounts, installed) : null;
-  mounts?.read();
+  // Until they can be read there are none, and the turns and calls that read them say why.
+  quiet(() => mounts?.read());
+  /** Set at the end; a plugin may ask for its trace before. */
+  let engine: ContextEngine | null = null;
   /** Plugins with something to do when the mount points change. */
   const following = new Set<() => void | Promise<void>>();
 
@@ -505,6 +509,7 @@ export async function assemble(
       bridges: spec.bridges ?? [],
       poke: () => spec.poke?.(),
       trace: async (c) => {
+        if (engine && c === spec.conversation) return engine.trace(c);
         const store = contextStoreOf(kit, c);
         return store ? readTrace(store, c) : null;
       },
@@ -615,7 +620,6 @@ export async function assemble(
 
   const { list: listDomains, ...catalogOptions } = kit.calls?.catalog ?? {};
   let catalog: Catalog<TurnScope> | null = null;
-  let engine: ContextEngine | null = null;
   // Writes done in a turn are not done again when it is resumed.
   const receipts = !(spec.receipts ?? kitDefaults.agent.receipts)
     ? undefined
@@ -643,8 +647,11 @@ export async function assemble(
       : [
           domainsSource(
             () => domainsNow(),
-            listDomains ??
-              ((all) => domainsText(catalogOptions.prefix)(all, mounts?.param)),
+            (all) =>
+              (listDomains ?? domainsText(catalogOptions.prefix))(
+                all,
+                mounts?.param ?? kitDefaults.mounts.param,
+              ),
           ),
         ]),
     ...parts.flatMap((p) => p.sources ?? []),
@@ -972,10 +979,12 @@ export async function assemble(
         : set.tools) {
         if (all.has(own.name))
           throw new Error(`two tools are named ${own.name}`);
+        const fields = at ? set.mounts?.fields?.(own.name) : undefined;
         const wrap = (closed: boolean) =>
           at && mounts
             ? mountedTool(own, {
                 param: mounts.param,
+                fields,
                 about: mounts.about,
                 as: at.as,
                 choices: () => at.choices(own.name, closed),
@@ -990,7 +999,9 @@ export async function assemble(
           // What a person allowed may be run for a mount point that was closed since.
           tool: wrap(true),
           set,
-          ...(at && mounts ? { mounted: mountParam(own, mounts.param) } : {}),
+          ...(at && mounts
+            ? { mounted: mountParam(own, mounts.param, fields) }
+            : {}),
         });
         if (at?.as === "one") one.add(tool.name);
         if (watch.on) surface.push(surfaceOf(tool, giver, exposure));
@@ -1049,10 +1060,15 @@ export async function assemble(
       call: (input, o) => run(tool, input, o),
     }));
   };
+  /** The tools, and who follows, are not of the mount points as last read: until a build is done. */
+  let stale = false;
   /** Take the mount points as they are now. The tools a session carries stay: they are checked at the call. */
   const sync = () => {
-    if (!mounts?.read()) return;
+    if (!mounts) return;
+    if (mounts.read()) stale = true;
+    if (!stale) return;
     build();
+    stale = false;
     for (const fn of following)
       void Promise.resolve()
         .then(fn)
@@ -1105,8 +1121,11 @@ export async function assemble(
     domains: domainsNow,
     async mountsChanged() {
       if (!mounts) return;
+      // One that fails is made up for by the next turn or call.
+      stale = true;
       mounts.read();
       build();
+      stale = false;
       await Promise.allSettled([...following].map(async (fn) => fn()));
     },
     hooks: {

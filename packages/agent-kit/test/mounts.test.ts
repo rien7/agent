@@ -11,12 +11,15 @@ import {
   answerAsk,
   asksIn,
   createAgent,
+  type DomainInfo,
+  domainsText,
   inboxApprove,
   type MountPoint,
   type Mounts,
   memoryKv,
   type ToolSet,
   type TurnScope,
+  withPrefix,
 } from "../src/index.ts";
 import { crew } from "../src/plugins/crew.ts";
 import { reminders } from "../src/plugins/reminders.ts";
@@ -332,21 +335,125 @@ describe("tools by mount point", () => {
     await r.agent.close();
   });
 
+  test("a list of the host's own words is told what the parameter is called", async () => {
+    const texts: string[] = [];
+    for (const list of [
+      domainsText(),
+      (_: readonly DomainInfo[], param: string) => `they are by ${param}`,
+    ]) {
+      const { plugin } = notes();
+      const r = await rig(
+        [point("1", ["notes"])],
+        { plugins: [plugin], calls: { catalog: { list } } },
+        { param: "place" },
+      );
+      await r.turn();
+      texts.push(JSON.stringify(r.conv().host.opens[0]?.opening));
+      await r.agent.close();
+    }
+    expect(texts[0]).toContain("- notes (2 tools; place: 1)");
+    expect(texts[1]).toContain("they are by place");
+  });
+
+  test("a plugin whose tools were renamed says of its own names which mount point has what", async () => {
+    const { plugin } = notes({
+      mounts: {
+        has: (tool, mount) => tool !== "note_add" || mount === "2",
+        fields: (tool) => (tool === "note_add" ? ["mount"] : []),
+      },
+    });
+    const r = await rig([point("1", ["notes"]), point("2", ["notes"])], {
+      plugins: [withPrefix(plugin, "x_")],
+    });
+    await r.turn();
+    const [add] = (await r.open("notes")).value.tools;
+    expect(add?.inputSchema.properties.at_mount?.enum).toEqual(["2"]);
+    expect(await r.call("x_note_add", { text: "x" })).toMatchObject({
+      value: { at: "2" },
+    });
+    await r.agent.close();
+  });
+
+  test("mount points that cannot be keep no agent from starting: the calls say so, until they can", async () => {
+    const { plugin, data } = notes();
+    const points = [point("1", ["notes"]), point("1", ["notes"])];
+    const r = await rig(points, { plugins: [plugin] });
+    await r.turn();
+    expect(await r.agent.call("note_add", { text: "x" })).toMatchObject({
+      result: {
+        error: { message: expect.stringContaining("have the id 1") },
+      },
+    });
+    expect(data.size).toBe(0);
+    await expect(r.agent.mountsChanged()).rejects.toThrow("have the id 1");
+    points.pop();
+    expect(
+      (await r.agent.call("note_add", { text: "x" })).result,
+    ).toMatchObject({ value: { at: "1" } });
+    await r.agent.close();
+  });
+
+  test("when the tools cannot be read for new mount points, the next call tries again", async () => {
+    let broken = false;
+    let told = 0;
+    const { plugin, data } = notes();
+    const more: AgentPlugin = {
+      name: "more",
+      setup: (ctx) => {
+        ctx.mounts?.onChange(() => void told++);
+        return {
+          tools: [
+            {
+              tools: () => {
+                if (broken) throw new Error("not now");
+                return [];
+              },
+              scope: (t: TurnScope) => t,
+            },
+          ],
+        };
+      },
+    };
+    const r = await rig(
+      [point("1", ["notes"])],
+      { plugins: [plugin, more] },
+      { plugins: ["notes", "more"] },
+    );
+    await r.turn();
+    broken = true;
+    r.points.splice(0, 1, point("2", ["notes"]));
+    for (const _ of [1, 2])
+      expect(await r.agent.call("note_add", { text: "x" })).toMatchObject({
+        result: { error: { message: "not now" } },
+      });
+    expect([data.size, told]).toEqual([0, 0]);
+    broken = false;
+    expect(r.agent.domains()).toEqual([
+      { name: "notes", tools: 2, mounts: ["2"] },
+    ]);
+    await until(() => told === 1, "followed");
+    expect(await r.call("note_add", { text: "x" })).toMatchObject({
+      value: { at: "2" },
+    });
+    // So does one that `mountsChanged` could not take.
+    broken = true;
+    r.points.splice(0, 1, point("3", ["notes"]));
+    await expect(r.agent.mountsChanged()).rejects.toThrow("not now");
+    broken = false;
+    expect(r.agent.domains()).toMatchObject([{ mounts: ["3"] }]);
+    await r.agent.close();
+  });
+
   test("what cannot be is refused: a plugin nobody installed, two of one name", async () => {
     const { plugin } = notes();
     await expect(
       rig([], { plugins: [plugin] }, { plugins: ["nots"] }),
     ).rejects.toThrow("no plugin nots");
-    await expect(
-      rig([point("1", []), point("2", [], { name: "1" })], {
-        plugins: [plugin],
-      }),
-    ).rejects.toThrow("two mount points are named 1");
     const r = await rig([point("1", ["notes"])], { plugins: [plugin] });
     await r.turn();
-    r.points.push(point("1", ["notes"]));
-    expect(await r.call("note_add", { text: "x" })).toMatchObject({
-      ok: false,
+    r.points.push(point("2", ["notes"], { name: "1" }));
+    expect(await r.agent.call("note_add", { text: "x" })).toMatchObject({
+      result: { error: { message: "two mount points are named 1" } },
     });
     await r.agent.close();
   });

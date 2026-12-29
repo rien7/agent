@@ -45,14 +45,20 @@ const list = (points: readonly MountPoint[]) =>
   points.map(mountName).join(", ");
 
 /** The parameter that says which mount point a call is for, as this tool has it. */
-export const mountParam = (tool: AnyTool, param: string) =>
-  freeName(param, fieldsOf(tool));
+export const mountParam = (
+  tool: AnyTool,
+  param: string,
+  /** Fields it has beside those its schema names (`ToolSet.mounts`). */
+  more: readonly string[] = [],
+) => freeName(param, [...fieldsOf(tool), ...more]);
 
 /** `tool` with the parameter: it is taken off before the tool sees its input, and the call's scope has it (`mount`). */
 export function mountedTool(
   tool: AnyTool,
   o: {
     param: string;
+    /** Fields it has beside those its schema names. */
+    fields?: readonly string[] | undefined;
     about: string;
     /** `one`: every call is for one; `label`: a call may name one. */
     as: "one" | "label";
@@ -63,7 +69,7 @@ export function mountedTool(
   },
 ): AnyTool {
   const { choices } = o;
-  const param = mountParam(tool, o.param);
+  const param = mountParam(tool, o.param, o.fields);
   const own = (input: Record<string, unknown>) => {
     const { [param]: _, ...rest } = input;
     return rest;

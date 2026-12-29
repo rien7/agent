@@ -2,32 +2,82 @@
  * A plugin with its tools renamed `<prefix><name>`: two plugins with the
  * same tool names, installed side by side. Descriptions are unchanged, so a
  * plugin whose texts name its own tools is better given its own `prefix`
- * option when it has one.
+ * option when it has one. What it says of its tools by name (`ToolSet.mounts`)
+ * and its tool policies go on with its own names: another's tool is what the
+ * agent calls it.
  */
 
-import { renamed, type Tool } from "@rien7/agent-tools";
-import type { AgentPlugin, ToolEntry } from "./types.ts";
+import {
+  type CallInfo,
+  renamed,
+  type Tool,
+  type ToolPolicy,
+} from "@rien7/agent-tools";
+import { kitDefaults } from "./defaults.ts";
+import type { AgentPlugin, ToolEntry, ToolSet, TurnScope } from "./types.ts";
 
 export function withPrefix<P extends AgentPlugin>(
   plugin: P,
   prefix: string,
 ): P {
-  // biome-ignore lint/suspicious/noExplicitAny: a set of any scope type
-  const all = (tools: readonly Tool<any>[]) =>
-    tools.map((t) => renamed(t, `${prefix}${t.name}`));
-  const rename = (set: ToolEntry): ToolEntry => {
-    if ("run" in set) return renamed(set, `${prefix}${set.name}`);
-    const { tools } = set;
-    return {
-      ...set,
-      tools: typeof tools === "function" ? () => all(tools()) : all(tools),
-    };
-  };
   return {
     ...plugin,
     async setup(ctx) {
       const parts = await plugin.setup(ctx);
-      return parts.tools ? { ...parts, tools: parts.tools.map(rename) } : parts;
+      /** The plugin's own name for each it gave, by the agent's. */
+      const names = new Map<string, string>();
+      const own = (name: string) => names.get(name) ?? name;
+      const rename = <S>(t: Tool<S>) => {
+        const name = `${prefix}${t.name}`;
+        names.set(name, t.name);
+        return renamed(t, name);
+      };
+      const mountsOf = ({
+        has,
+        fields,
+        ...rest
+      }: NonNullable<ToolSet["mounts"]>): NonNullable<ToolSet["mounts"]> => ({
+        ...rest,
+        ...(has ? { has: (tool, mount) => has(own(tool), mount) } : {}),
+        ...(fields ? { fields: (tool) => fields(own(tool)) } : {}),
+      });
+      const entry = (set: ToolEntry): ToolEntry => {
+        if ("run" in set) return rename(set);
+        const { tools, mounts } = set;
+        return {
+          ...set,
+          // It may change with the tools there are.
+          get exposure() {
+            return set.exposure ?? kitDefaults.toolSet.exposure;
+          },
+          tools:
+            typeof tools === "function"
+              ? () => tools().map(rename)
+              : tools.map(rename),
+          ...(mounts ? { mounts: mountsOf(mounts) } : {}),
+        };
+      };
+      const policy = (p: ToolPolicy<TurnScope>): ToolPolicy<TurnScope> => {
+        const as = (call: CallInfo, tool: Tool<TurnScope>) =>
+          [
+            { ...call, tool: own(call.tool) },
+            names.has(tool.name) ? renamed(tool, own(tool.name)) : tool,
+          ] as const;
+        return {
+          id: p.id,
+          before: (call, tool, scope) =>
+            p.before?.(...as(call, tool), scope) ?? { allow: true },
+          after: (call, tool, scope, result) =>
+            p.after?.(...as(call, tool), scope, result),
+        };
+      };
+      return {
+        ...parts,
+        ...(parts.tools ? { tools: parts.tools.map(entry) } : {}),
+        ...(parts.toolPolicies
+          ? { toolPolicies: parts.toolPolicies.map(policy) }
+          : {}),
+      };
     },
   };
 }
