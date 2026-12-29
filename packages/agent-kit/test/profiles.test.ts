@@ -6,7 +6,12 @@ import {
   type Stream,
 } from "@rien7/agent-inbox";
 import { defineTool, ok, onlyEffects, s } from "@rien7/agent-tools";
-import { type ApprovalRequest, createAgent, withPrefix } from "../src/index.ts";
+import {
+  type ApprovalRequest,
+  createAgent,
+  memoryKv,
+  withPrefix,
+} from "../src/index.ts";
 import { crew } from "../src/plugins/crew.ts";
 import { scriptedAdapter } from "../src/testing.ts";
 
@@ -281,11 +286,7 @@ describe("workers are agents", () => {
       plugins: [team],
       kv: (ns) => {
         spaces.push(ns);
-        const m = new Map<string, unknown>();
-        return {
-          get: async (k) => m.get(k),
-          put: async (k, v) => void m.set(k, v),
-        };
+        return memoryKv();
       },
       approve: async (r) => {
         asked.push(r);

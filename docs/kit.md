@@ -154,7 +154,7 @@ interface AgentPlugin { name: string; about?: PluginAbout; requires?: string[]; 
 | Member | What it is |
 | --- | --- |
 | `agent`, `conversation`, `plugin`, `inbox`, `runtime`, `now()`, `turn()` | where it is installed |
-| `kv(name?)` | its own storage, under `kv/<agent>/<plugin>[/<name>]/` in the kit's `store` |
+| `kv(name?)` | its own storage, under `kv/<agent>/<plugin>[/<name>]/` in the kit's `store` (a `KeyValue`, see "Persistence") |
 | `background(name, task)` | idle-time work: the run gives way to a turn (`task(signal)` is aborted) |
 | `toolsChanged()` | read the tool sets again |
 | `bridges` | the agent's bridges; the kit runs their inbound side |
@@ -354,7 +354,24 @@ Not kept, since it ends with the process: the runtime's session, a runtime's wai
 
 One SQLite connection can hold the inbox and the kv: `sqliteKv` waits for the connection's queue, so a write is never part of an inbox transaction that rolls back (see the SQLite connection note in `memory.md`).
 
-`kvContract` (`/testkit`) is what every store passes: JSON values by key, copies out, `undefined` deletes.
+A store is a `KeyValue`, four methods over JSON values:
+
+| Method | |
+| --- | --- |
+| `get(key)` | a copy of the value; `undefined`: no such key |
+| `put(key, value)` | `undefined` deletes the key; `null` is a value like any other |
+| `update(key, fn)` | what the value is becomes what `fn` makes of it, atomically against every other write of the key, other processes' too. `fn` is synchronous, does nothing else, and may be called again. A throw changes nothing. Returns what is stored now |
+| `list(prefix)` | every key that starts with `prefix`, with its value, in no promised order. No character is special |
+
+- **All four are needed.** A store without `update` or `list` is refused where it is given (`checkKv`: `createAgent`, `prefixKv`…). There is no fallback to a `get` and a `put`: that loses writes, between processes unseen, and a store that cannot be atomic should be known at the start. A host's own store gets `update` from what it stands on: a transaction, a compare-and-set, a version column.
+- **`sqliteKv`** updates in a transaction of its own (`BEGIN IMMEDIATE`), begun and ended in one turn of the connection's queue. It sets `busy_timeout` on the connection (kitDefaults.kv.busyTimeoutMs), as the inbox and the index do.
+- **`pgKv`** writes over the row version it read (`xmin`) and reads again when another writer was first. It has an index on `key COLLATE "C"` for `list`, made at creation on a table that lacks it. The table itself is as it was.
+- **`kvContract(test, make, { again? })`** (`/testkit`) is what every store passes. With `again`, a second store over the same table, it checks between the two as well.
+
+**Names in keys.** A key joins its parts with `/` or `|`, and some parts are anyone's to choose. So each name goes in as a segment (`keySegment`), with `%`, `/` and `|` escaped, and two lists of names never make one key. A plugin does the same with names of its own; the `name` it gives to `ctx.kv(name)` is a path of its making, left as it is. With the `kv` option the host gets the namespace with its names already escaped.
+
+- A name without those three characters is its own segment, so keys written before names were escaped are the same as now.
+- An agent, a plugin, a bridge or a conversation with one of them in its name had its keys under another prefix. When the store still has some there, the agent does not start, and says what to move: `moveKeys(store, from, to)`, once, while nothing else uses them. It is not done by itself, because the old prefix may be another agent's as well. With the `kv` option, moving is the host's to check.
 
 ## Journal
 

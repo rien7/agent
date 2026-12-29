@@ -769,14 +769,8 @@ describe("a worker's held call, and its task cancelled", () => {
   async function team(w = work()) {
     const inbox = createInbox({ store: createMemoryStore() });
     await inbox.saveStream(chat("lead"));
-    const kept = new Map<string, unknown>();
-    const kv: KeyValue = {
-      get: async (k) => structuredClone(kept.get(k)),
-      put: async (k, v) =>
-        void (v === undefined
-          ? kept.delete(k)
-          : kept.set(k, structuredClone(v))),
-    };
+    const kv = memoryKv();
+    const kept = kv.data;
     const approvals = inboxApprove({ inbox, store: kv });
     const runtime = scriptedAdapter();
     const plugin = crew({
@@ -828,7 +822,7 @@ describe("a worker's held call, and its task cancelled", () => {
       },
     };
   }
-  const nothingKept = (kept: Map<string, unknown>) =>
+  const nothingKept = (kept: Map<string, string>) =>
     [...kept.keys()].every((k) => !/^(held|apply|applied)\|/.test(k));
 
   test("not answered: the ask closes, the call is never run, and the lead is told both", async () => {

@@ -16,6 +16,7 @@ import {
   createAgent,
   type InboxApproveOptions,
   inboxApprove,
+  memoryKv,
   sqliteKv,
 } from "../src/index.ts";
 import { crew } from "../src/plugins/crew.ts";
@@ -188,11 +189,7 @@ describe("inboxApprove: held tool calls", () => {
   });
 
   test("the record decides: another approver over the same store reads the answer; a lost index asks again", async () => {
-    const store = new Map<string, unknown>();
-    const kv = {
-      get: async (k: string) => store.get(k),
-      put: async (k: string, v: unknown) => void store.set(k, v),
-    };
+    const kv = memoryKv();
     const r = await rig({ approve: { store: kv } });
     await r.agent.call("save", { text: "x" });
     const [a] = await openAsks(r.inbox);
@@ -222,7 +219,7 @@ describe("inboxApprove: held tool calls", () => {
       pending: expect.any(String),
     });
     expect(await openAsks(r.inbox)).toHaveLength(1);
-    store.clear();
+    kv.data.clear();
     await again.approve(req);
     expect(await openAsks(r.inbox)).toHaveLength(2);
     again.close();
