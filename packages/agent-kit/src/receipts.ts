@@ -8,8 +8,8 @@
  *   turn's first write starts afresh, so the record stays small. Across
  *   turns, telling "the same piece of work" apart is the tool's business
  *   (an idempotency key of its own, its system's).
- * - A call left `started` by an earlier process (or one that timed out or
- *   was cancelled) may or may not have taken effect: the model is told so
+ * - A call left `started` by an earlier process (or one that timed out, was
+ *   cancelled, or failed saying that it may have run) may or may not have taken effect: the model is told so
  *   once, to check before doing it again; the next call goes through.
  * - Reads, idempotent tools, dispatchers and `callKey: false` have none.
  * - `ctx.call.key` is the call's key, the same when it is done again: pass
@@ -77,6 +77,10 @@ function hash(s: string): string {
   }
   return ((h1 >>> 0).toString(36) + (h2 >>> 0).toString(36)).padStart(12, "0");
 }
+
+/** A failure that says the call may have taken effect all the same (`delivery`, of a call to a server). */
+const mayHaveRun = (details: unknown) =>
+  (details as { delivery?: unknown } | undefined)?.delivery === "may_have_run";
 
 /** Whether calls of `tool` get receipts. */
 export const hasReceipts = (tool: Tool<never>) =>
@@ -238,7 +242,8 @@ export function createReceipts(
         else if (options.once) {
           r.state = "done";
           r.result = kept(result);
-        } else delete calls[id];
+        } else if (mayHaveRun(result.error.details)) r.state = "unknown";
+        else delete calls[id];
       }).catch(() => undefined);
       return result;
     },

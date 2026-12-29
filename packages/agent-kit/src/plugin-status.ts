@@ -12,8 +12,9 @@
  * How a part stands.
  * - `starting`: being started (an MCP server connecting).
  * - `ready`: in use.
+ * - `idle`: known, not running (an MCP server not needed yet, or closed for want of calls); the next use starts it.
  * - `disconnected`: was ready, went away; the next use tries again.
- * - `failed`: could not be started or read; left out.
+ * - `failed`: could not be started or read. What is known of it stays: a server's tools are listed, and calls to them fail at once until `retryAt`.
  * - `off`: the host's policy turned it off.
  * - `needs_setup`: something the host has to give is missing (`missing`).
  * - `unsupported`: the plugin has it; the kit does not run it.
@@ -21,13 +22,14 @@
 export type PartState =
   | "starting"
   | "ready"
+  | "idle"
   | "disconnected"
   | "failed"
   | "off"
   | "needs_setup"
   | "unsupported";
 
-/** Why a part is not `ready`. */
+/** Why a part is not `ready`, or not all of it is. */
 export type PartReason =
   /** The manifest cannot be read, or is not an object. */
   | "manifest_unreadable"
@@ -43,7 +45,7 @@ export type PartReason =
   | "missing_env"
   /** The connection or its tool list failed. */
   | "connect_failed"
-  /** Its tools' names are taken by another part. */
+  /** Its tools' names are taken by another part. On a part that is not `failed`: only those are left out (`message`). */
   | "name_clash"
   /** A skill folder that could not be read as a skill. */
   | "skill_invalid"
@@ -66,13 +68,27 @@ export interface PartFacts {
   missing?: readonly string[];
   /** For an MCP server: how many of its tools the agent has. */
   tools?: number;
+  /** For `failed`: when the next use tries again, instead of failing at once (epoch milliseconds). */
+  retryAt?: number;
 }
 
 /** A part, and since when it is as it is (epoch milliseconds). */
 export interface PartStatus extends PartFacts {
   id: string;
   since: number;
+  /** The host can have it connected to now (`Agent.reconnect`). */
+  reconnectable?: true;
 }
+
+/** A part, as what names it. */
+export interface PartRef {
+  plugin: string;
+  /** The part's id. */
+  id: string;
+}
+
+/** What came of `Agent.reconnect`: `ready`; `failed` (the part says why); `not_found`: no such part, or one that has no connection. */
+export type ReconnectOutcome = "ready" | "failed" | "not_found";
 
 /** What a plugin says about itself (`AgentPlugin.about`). */
 export interface PluginAbout {
@@ -100,7 +116,13 @@ export interface PluginActivity {
 export interface PluginWatch {
   /** An installed plugin, before its setup. */
   installed(plugin: string, about?: PluginAbout): void;
-  set(plugin: string, id: string, facts: PartFacts | null): void;
+  set(
+    plugin: string,
+    id: string,
+    facts: PartFacts | null,
+    reconnect?: () => Promise<void>,
+  ): void;
+  reconnect(part: PartRef): Promise<ReconnectOutcome>;
   list(): PluginStatus[];
 }
 
@@ -113,6 +135,8 @@ export function watchPlugins(
     string,
     { about?: PluginAbout; parts: Map<string, PartStatus> }
   >();
+  const reconnects = new Map<string, () => Promise<void>>();
+  const refKey = (plugin: string, id: string) => JSON.stringify([plugin, id]);
   const of = (plugin: string) => {
     let p = plugins.get(plugin);
     if (!p) {
@@ -126,8 +150,10 @@ export function watchPlugins(
       const p = of(plugin);
       if (about) p.about = about;
     },
-    set(plugin, id, facts) {
+    set(plugin, id, facts, reconnect) {
       const p = of(plugin);
+      if (facts && reconnect) reconnects.set(refKey(plugin, id), reconnect);
+      else reconnects.delete(refKey(plugin, id));
       const had = p.parts.get(id);
       if (!facts) {
         if (!had) return;
@@ -136,10 +162,24 @@ export function watchPlugins(
         return;
       }
       const { since: _, id: __, ...was } = had ?? ({} as Partial<PartStatus>);
-      if (had && JSON.stringify(was) === JSON.stringify(facts)) return;
-      const part: PartStatus = { id, ...facts, since: now() };
+      const is = {
+        ...facts,
+        ...(reconnect ? { reconnectable: true as const } : {}),
+      };
+      if (had && JSON.stringify(was) === JSON.stringify(is)) return;
+      const part: PartStatus = { id, ...is, since: now() };
       p.parts.set(id, part);
       emit({ kind: "plugin", plugin, id, part: { ...part } });
+    },
+    async reconnect({ plugin, id }) {
+      const reconnect = reconnects.get(refKey(plugin, id));
+      if (!reconnect) return "not_found";
+      try {
+        await reconnect();
+        return "ready";
+      } catch {
+        return "failed";
+      }
     },
     list: () =>
       [...plugins].map(([plugin, p]) => ({

@@ -111,7 +111,7 @@ An `error` or `aborted` span has status code 2 and `error.type` (the tool's outc
 | --- | --- |
 | `memory` | `memory.hint` (`findings`, `keys`, `entryTokens`); an upkeep job as a `memory.upkeep` span (`trigger`, `evidence`; at the end `outcome`, `violations`, `warnings`, `retired`, `added`, `edited`, `removed`, `confirmed`, `unsourced`, `conflict`), or a `memory.upkeep` point when nothing was planned |
 | `crew` | `crew.worker` (`task`, `worker`, `conversation`, `profile`, `state`: started, closed). The worker's own traces carry its agent id and `conversation` |
-| `mcpPlugin`, `loadPlugin` | `<plugin>.mcp.connected` (`server`, `tools`, `ms`), `.closed`, `.reconnected` (`ms`), `.reconnect_failed` (`error`), `.stderr` (`chars`) |
+| `mcpPlugin`, `loadPlugin` | `<plugin>.mcp.connected` (`server`, `tools`, `ms`), `.closed`, `.idle`, `.reconnected` (`ms`), `.reconnect_failed` (`error`, `retryAt`), `.tools_changed` (`tools`), `.stderr` (`chars`) |
 
 ## Where each part lives
 

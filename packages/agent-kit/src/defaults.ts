@@ -98,6 +98,14 @@ export const kitDefaults = {
     instructionsChars: 2_000,
     /** Why a call is held when a plugin's policy asks before it (`ServerPolicy.ask`). */
     askReason: "the host's policy for this plugin asks before this call",
+    /** After a connect failed, calls fail at once for this long, without trying (`failFastMs`). */
+    failFastMs: 60_000,
+    /** A server with no call in flight for this long is closed (`idleMs`); the next call connects again. */
+    idleMs: 10 * 60_000,
+    /** How long after a server said its tools changed they are read again, so that several changes are one. */
+    relistMs: 100,
+    /** What the call path allows a call over its own limit (`timeoutMs`), so that the failure says whether it was sent. */
+    timeoutGraceMs: 1_000,
   },
   /** `skillsCatalogSource`. */
   skillsCatalog: {

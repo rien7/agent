@@ -82,7 +82,11 @@ import {
 } from "./activity.ts";
 import { routeApprove } from "./approvals.ts";
 import { kitDefaults } from "./defaults.ts";
-import type { PluginStatus } from "./plugin-status.ts";
+import type {
+  PartRef,
+  PluginStatus,
+  ReconnectOutcome,
+} from "./plugin-status.ts";
 import {
   type AgentPeers,
   agentPeers,
@@ -368,7 +372,8 @@ export async function assemble(
       signal: closing.signal,
       telemetry: watch.plugin(p.name),
       work: (id, facts, cancel) => live.work(p.name, id, facts, cancel),
-      status: (id, facts) => live.plugins.set(p.name, id, facts),
+      status: (id, facts, reconnect) =>
+        live.plugins.set(p.name, id, facts, reconnect),
       ...(kit.approve ? { approve: kit.approve } : {}),
       spawn: async (s) =>
         live.spawned(await createAgent({ ...kitOf(kit), ...s })),
@@ -758,6 +763,8 @@ export async function assemble(
     activity: live.activity,
     cancel: live.cancel,
     cancelIn: live.cancelIn,
+    reconnect: live.plugins.reconnect,
+    reconnectIn: live.reconnectIn,
     on: live.on,
     plugins: () => live.plugins.list(),
     mayWrite: (stream, to) => mayWrite(spec, parts, stream, to),
@@ -945,6 +952,16 @@ export interface Agent {
   activity(): Activity;
   /** Its plugins and how each of their parts stands (`plugin` events tell each change). */
   plugins(): PluginStatus[];
+  /**
+   * Connect to a part `plugins()` lists as `reconnectable` now (an MCP
+   * server that failed, say), instead of when it is next tried. One that is
+   * connected is left as it is. `agent`: whose part it is, when it is told of
+   * by one of `workers`.
+   */
+  reconnect(
+    part: PartRef,
+    options?: { agent?: string },
+  ): Promise<ReconnectOutcome>;
   /**
    * Cancel work `activity()` lists: an item of `work`, `background` or
    * `tasks`, as it is listed. One of `tasks` is the runtime's: it is asked to
@@ -1197,6 +1214,12 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
       await a.close();
     },
     plugins: () => a.plugins(),
+    reconnect: async (part, { agent } = {}) =>
+      closed
+        ? "not_found"
+        : agent !== undefined && agent !== o.id
+          ? a.reconnectIn(agent, part)
+          : a.reconnect(part),
     activity: () => ({
       agent: o.id,
       conversation,
