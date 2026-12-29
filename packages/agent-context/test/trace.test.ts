@@ -3,6 +3,7 @@ import {
   applyTrace,
   openTrace,
   TRACE_ACTIONS,
+  TRACE_PATHS,
   type Trace,
   type TraceEvent,
   traceSession,
@@ -76,5 +77,41 @@ describe("trace", () => {
     expect(
       applyTrace(u, { kind: "tool_ended", at, callId: "open", failed: false }),
     ).toBe(u);
+  });
+
+  const call = (id: string, input: unknown, failed = false): TraceEvent[] => [
+    {
+      kind: "tool_started",
+      at,
+      callId: id,
+      tool: "t",
+      input: typeof input === "string" ? input : JSON.stringify(input),
+    },
+    { kind: "tool_ended", at, callId: id, failed },
+  ];
+
+  test("files calls were about: path and file_path, each once, not of failed calls", () => {
+    expect(run(call("0", { command: "ls" })).paths).toBeUndefined();
+    const t = run([
+      ...call("1", { file_path: "/r/a.ts" }),
+      ...call("2", { path: "b.ts", command: "x" }),
+      ...call("3", { path: "gone.ts" }, true),
+      ...call("4", "not json"),
+      ...call("5", { path: ["c.ts"], file_path: 4 }),
+      ...call("6", { path: "two\nlines" }),
+      ...call("7", { file_path: "/r/a.ts" }),
+    ]);
+    expect(t.paths).toEqual(["b.ts", "c.ts", "/r/a.ts"]);
+    // What the conversation was about outlives the session.
+    expect(traceSession(t, "s2").paths).toEqual(t.paths);
+  });
+
+  test("the files kept are bounded, the latest last", () => {
+    const events: TraceEvent[] = [];
+    for (let i = 0; i < TRACE_PATHS + 3; i++)
+      events.push(...call(`${i}`, { path: `f${i}` }));
+    const paths = run(events).paths ?? [];
+    expect(paths).toHaveLength(TRACE_PATHS);
+    expect([paths[0], paths.at(-1)]).toEqual(["f3", `f${TRACE_PATHS + 2}`]);
   });
 });

@@ -19,6 +19,7 @@ import {
   noteWake,
   park,
   type RunEvent,
+  type RunOptions,
   type RunRecord,
   type ScreenVerdict,
   type WakePolicy,
@@ -267,6 +268,7 @@ function setup(
     failSend?: () => boolean;
     store?: ReturnType<typeof memoryRunStore>;
     chat?: boolean;
+    carry?: RunOptions["carry"];
   } = {},
 ) {
   let n = 0;
@@ -325,6 +327,7 @@ function setup(
     graceMs: 30,
     tickMs: 0,
     ...(opts.chat ? { chat: "s1" } : {}),
+    ...(opts.carry ? { carry: opts.carry } : {}),
   });
   run.on((e) => events.push(e));
   const say = (text: string) =>
@@ -766,6 +769,27 @@ describe("chat mode", () => {
     driver.emit({ kind: "turn_ended", outcome: "completed" });
     await until(() => ends().length === 1, "end");
     expect(sends).toHaveLength(1);
+  });
+
+  test("what goes with the texts follows them, in the turn's text and in a steered one", async () => {
+    const asked: string[] = [];
+    const { inbox, driver, run, sends, say } = setup({
+      chat: true,
+      carry: async (entries, turn) => {
+        asked.push(turn.state);
+        return entries.map((e) => ({ text: `WITH ${e.text}` }));
+      },
+    });
+    await inbox.saveStream(S1);
+    await run.start();
+    await say("one");
+    await until(() => run.current()?.state === "active", "active");
+    expect(sends[0]?.text).toMatch(/\] one\n\nWITH one$/);
+    await say("two");
+    await until(() => driver.steered.length === 1, "steered");
+    expect(driver.steered[0]).toMatch(/\] two\n\nWITH two$/);
+    expect(asked).toEqual(["starting", "active"]);
+    await run.close();
   });
 
   test("a steer the runtime lost is unread again and wakes a turn of its own; the others stay read", async () => {

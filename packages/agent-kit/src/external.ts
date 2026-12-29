@@ -75,7 +75,7 @@ import type {
   PartFacts,
   PartReason,
 } from "./plugin-status.ts";
-import { combineSkills, type SkillSource } from "./skills.ts";
+import { combineSkills, type SkillMeta, type SkillSource } from "./skills.ts";
 import { dirSkills } from "./skills-fs.ts";
 import { TrustError, type TrustStore, type TrustSubject } from "./trust.ts";
 import { type StdioSpec, subjectOf, trustOf } from "./trust-subject.ts";
@@ -1705,6 +1705,34 @@ function onlySkills(
   };
 }
 
+/**
+ * A plugin's skills with the MCP tools their `allowed-tools` name by the
+ * runtime's convention (`mcp__<server>__<tool>`) named as the kit names them.
+ */
+function toolsNamed(
+  source: SkillSource,
+  servers: readonly { names: readonly string[]; prefix: string }[],
+): SkillSource {
+  const own = (entry: string) => {
+    for (const { names, prefix } of servers)
+      for (const n of names) {
+        if (entry === `mcp__${n}`) return `${prefix}-*`;
+        if (entry.startsWith(`mcp__${n}__`))
+          return `${prefix}-${entry.slice(`mcp__${n}__`.length)}`;
+      }
+    return entry;
+  };
+  const named = <T extends SkillMeta>(m: T): T =>
+    m.allowedTools ? { ...m, allowedTools: m.allowedTools.map(own) } : m;
+  return {
+    list: async () => (await source.list()).map(named),
+    read: async (name) => {
+      const d = await source.read(name);
+      return d && named(d);
+    },
+  };
+}
+
 const problemPart = (
   id: string,
   kind: string,
@@ -1946,13 +1974,14 @@ export async function loadPlugin(
           message: s.reason,
         });
 
+      const toolPrefix = (server: string) =>
+        ready.length > 1
+          ? `${prefix}-${server.replace(TOOL_NAME, "_")}`
+          : prefix;
       const parts = await served(
         ready.map((s) => ({
           spec: s.spec,
-          prefix:
-            ready.length > 1
-              ? `${prefix}-${s.spec.name.replace(TOOL_NAME, "_")}`
-              : prefix,
+          prefix: toolPrefix(s.spec.name),
           cwd: s.cwd ?? root,
           root,
         })),
@@ -1965,7 +1994,18 @@ export async function loadPlugin(
       const fromServers = parts.instructions;
       return {
         ...parts,
-        skills: [skills],
+        skills: [
+          toolsNamed(
+            skills,
+            ready.map((s) => {
+              const n = s.spec.name.replace(TOOL_NAME, "_");
+              return {
+                names: [n, `plugin_${name.replace(TOOL_NAME, "_")}_${n}`],
+                prefix: toolPrefix(s.spec.name),
+              };
+            }),
+          ),
+        ],
         ...(own || fromServers
           ? {
               instructions: async () =>

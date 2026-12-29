@@ -364,6 +364,18 @@ export function skillStoreContract(
     eq(d?.hash, m.hash, "hash");
   });
 
+  test("skills: the other frontmatter keys are kept, and their terms listed", async () => {
+    const store = await make();
+    const frontmatter =
+      "license: MIT\ndisable-model-invocation: true\nallowed-tools: [a, b]";
+    const m = await store.put({ ...skill("x"), frontmatter });
+    eq([m.invocation, m.allowedTools], ["user", ["a", "b"]], "terms");
+    eq(await store.list(), [m], "listed with them");
+    const d = await store.read("x");
+    eq(d?.frontmatter, frontmatter, "as written");
+    eq([d?.invocation, d?.hash], ["user", m.hash], "read with them");
+  });
+
   test("skills: the hash follows content; base guards edits; remove", async () => {
     const store = await make();
     const a = await store.put(skill("a"));

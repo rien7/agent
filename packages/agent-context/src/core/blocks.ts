@@ -65,6 +65,12 @@ export interface Block {
   text: string;
   /** Kept at full level first when over budget. Default: contextDefaults.block.priority. */
   priority?: number;
+  /**
+   * Part of what was asked, not context beside it (something a person
+   * attached to the message): always sent in full, and not counted against
+   * the budget, as the message itself is not.
+   */
+  whole?: true;
   /** One line saying what the full text is, for when it does not fit. Bounded (`checkBlocks`). */
   summary?: string;
   /** Where the full text can be fetched (`domain:noun/id`), so summaries and counts lose nothing. */

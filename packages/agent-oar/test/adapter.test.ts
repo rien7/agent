@@ -135,7 +135,13 @@ test("with the oar adapter's skills root: written under the session's cwd, nothi
     inbox,
     runtime: adapter,
     chat: "chat",
-    skills: [skill("inline-one"), store],
+    skills: [
+      {
+        ...skill("inline-one"),
+        frontmatter: "argument-hint: [x]\nallowed-tools: Bash(*)",
+      },
+      store,
+    ],
     // No answer reminder: each message is one turn here.
     turnPolicies: [],
     ...fast,
@@ -153,6 +159,13 @@ test("with the oar adapter's skills root: written under the session's cwd, nothi
     "utf8",
   );
   expect(md).toContain("name: db-skill");
+  const own = await readFile(
+    join(cwd, ".runtime/skills/inline-one/SKILL.md"),
+    "utf8",
+  );
+  // The runtime reads its own keys, but gets no tool allowed by a skill.
+  expect(own).toContain("\nargument-hint: [x]\n");
+  expect(own).not.toContain("allowed-tools");
   expect(agent.tools().map((t) => t.tool.name)).not.toContain("skill_read");
   expect(inputs[0]).not.toContain("inline-one");
   // An edit is written before the next turn.

@@ -293,16 +293,24 @@ Instructions describe mechanisms; the longer how-to is a skill. `instructions` i
 
 **Skills** are the common `SKILL.md` layout (frontmatter `name`, `description`; a markdown body; files beside it). A skill grants nothing: what the agent may do is still its tools and their policies. Where one is kept does not matter (`SkillSource { list, read }`):
 
-- written in place: `skills: [{ name, description, body, files? }]`, or `inlineSkills([...])`;
+- written in place: `skills: [{ name, description, body, frontmatter?, files? }]`, or `inlineSkills([...])`;
 - `kvSkills(kv)`: in any key-value store, the kit's included (SQLite, Postgres), editable by the host (`SkillStore { put(skill, { base }), remove }`; `base` is the hash it was edited from, and a skill changed since fails `SkillConflict`);
 - `dirSkills(dir)` (`/skills-fs`): a directory of skill folders, read again on each `list`.
+
+The other frontmatter keys are kept as written (`frontmatter`), and say on what terms the skill is used (`plugins.md`, decision 13): `disable-model-invocation` and `user-invocable` (who may), `argument-hint` and `arguments`, `paths` (files it is about), `allowed-tools` (what it is held to; it grants none).
+
+**A person asks for a skill** when the host puts `data.skill: { name, args? }` on their entry, however they typed it. The turn that is given the entry gets the skill's text with it, arguments in place. Only a person's entry counts. `agent.skills()` lists what there is to offer: each skill with `invocation` (`model`, `user` or `both`), `argumentHint`, `arguments`, and its `source` (`host`, or the plugin's name).
+
+```ts
+await inbox.append(chat, { author: person, body: { text: "/release v2", data: { skill: { name: "release", args: "v2" } } } });
+```
 
 The host's, the profiles' and the plugins' skills are combined; two with one name fail assembly. `skillStoreContract` (`/testkit`) is the store contract. The agent has no tool to write skills: what people teach it goes into its notes.
 
 How they reach the runtime is the adapter's:
 
-- **The runtime finds them itself** (`carries.skills`): the adapter gets them in `wants.skills`. `oarAdapter({ skills: { root } })` writes them under `<cwd>/<root>` (where that runtime looks, which the host knows) before each session opens and each turn starts, when they changed. A manifest (`.agent-skills.json`) records what it wrote; it changes and removes only that, and leaves another folder of the same name alone (reported through `onWrite`). Conversations sharing a cwd share the folder.
-- **Otherwise**, the kit puts a catalog in the opening (one line per skill, at most 16,000 characters) and adds `skill_read({ name, file? })`. An edited skill changes the catalog, which the context engine handles as drift.
+- **The runtime finds them itself** (`carries.skills`): the adapter gets them in `wants.skills`. `oarAdapter({ skills: { root } })` writes them under `<cwd>/<root>` (where that runtime looks, which the host knows) before each session opens and each turn starts, when they changed. A manifest (`.agent-skills.json`) records what it wrote; it changes and removes only that, and leaves another folder of the same name alone (reported through `onWrite`). The frontmatter goes along as written, but for `allowed-tools` and `hooks`, by which a runtime would allow or run something. Conversations sharing a cwd share the folder.
+- **Otherwise**, the kit puts a catalog in the opening (one line per skill the model may use, within 4% of the window and 16,000 characters) and adds `skill_read({ name, file? })`. One with `paths` is listed once the agent worked on a file they match. An edited skill changes the catalog, which the context engine handles as drift.
 
 `crew` gives the lead its instructions and the `crew-delegation` skill; `memory` gives `memory-notes`. Each takes `instructions` and `skill` (`false` for none, or a replacement).
 
@@ -504,6 +512,7 @@ const agent = await createAgent({
 agent.start() / close() / call(name, input) / tools() / answer(id, decision) / run / engine
 agent.activity() / on(listener)   // what it is doing now, and every change ("Activity")
 agent.plugins()                   // its plugins and how their parts stand ("External plugins", plugins.md)
+agent.skills()                    // its skills: who gave each, who may use it, what it takes ("Instructions and skills")
 agent.reconnect({ plugin, id })   // connect to a `reconnectable` part now: "ready" | "failed" | "not_found"
 agent.login({ plugin, id }, { redirectUrl?, agent? })   // begin a person's login to a `loginable` part: { url, state, expiresAt }
 agent.completeLogin(state, callback)   // the address the browser was sent back to, or the code
@@ -513,7 +522,7 @@ agent.trust({ plugin, id }, { hash, by })   // a person's approval of what they 
 agent.untrust({ plugin, id })     // revoke it, and stop what runs
 agent.cancel(item, { by?, reason?, agent? })   // stop work it lists: "cancelled" | "already_over" | "not_cancellable" | "not_found"
 
-assemble(kit, spec)   // the parts without a run: { engine, driver, source, tools(), classify, turnPolicies, call, answer?, activity, cancel, cancelIn, on, mayWrite, observeRun, bindRun, start, close }
+assemble(kit, spec)   // the parts without a run: { engine, driver, source, tools(), classify, turnPolicies, call, answer?, activity, cancel, cancelIn, on, skills, carry?, mayWrite, observeRun, bindRun, start, close }
 ```
 
 `answered(post, answers)` is what follows when a post answers entries of other streams (`message_post({ answers })`). The default marks those streams done up to them, so they get no reminder and no longer wait; a host may replace it.

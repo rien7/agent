@@ -33,6 +33,8 @@ export interface ContextScope {
   conversation: string;
   /** ISO time of the moment. */
   now: string;
+  /** The context window in tokens, as far as it is known now: for limits relative to it. */
+  window?: number;
   /**
    * Present when a new session's opening is being built: sources may then
    * return `opening` blocks. Absent at every turn and on a refresh.

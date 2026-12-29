@@ -85,6 +85,7 @@ Entries not addressed to the agent (outside events, a group's other talk) can be
 `createRun({ chat: streamId })` is for an agent people text, like messaging a contact. The person texts; the agent answers with as many messages as it wants (`message_post`, one call per message), at the moments it chooses, or with none. Its own output text is not sent: it is its thinking.
 
 - **Input:** the chat's new messages are the turn's own text, as they were written, one per line with the time, attachments named. Images among the attachments go with it (`image(attachment)` maps one to a path; default: an image media type with an absolute path as uri). Give the inbox source `inline: () => [chat]` so the messages are not repeated in the context; the chat's recent read messages still repeat once per session.
+- **What goes with a text** (`carry(entries, turn)`): something the host has for it, such as a skill it asks for, follows the messages, in the turn's text and in a steered one.
 - **During a turn:** a new text is steered in as it is, and counts as read. Where the runtime cannot steer, it waits for the next turn; a post written before the agent saw it is held (`held`) so the agent can reconsider.
 - **A steer that was lost:** a runtime can take a text and then drop it, or end the turn without it. The driver says so (`steer_dropped`), and the run takes the reading back: the entries are unread again, the turn's `read` no longer has them, and they wake a turn of their own. The run's `steer_dropped` event names them. It can come after the turn's end. A lost notice needs nothing: its entries were never marked read.
 - **Replies:** the tools' default target is the chat. No reply is a choice: `inbox_done`; a turn that ends with neither is reminded once.
@@ -190,7 +191,7 @@ Wiring: give the lead's run `wake: { classify: taskClassify() }`, its tools `cre
 ```ts
 const run = createRun({
   reader, conversation, inbox, engine, driver, source?,
-  wake?, policies?, store?, text?, words?, chat?, image?, onApproval?,
+  wake?, policies?, store?, text?, words?, chat?, image?, carry?, onApproval?,
   watchdogMs?, noticeMs?, graceMs?, tickMs?, recoverAttempts?, now?, id?,
 })
 run.start() / stop() / close({ forget? }) / poke()   // forget: no turn of it comes again at the next start

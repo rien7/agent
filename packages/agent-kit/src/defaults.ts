@@ -119,7 +119,9 @@ export const kitDefaults = {
   },
   /** `skillsCatalogSource`. */
   skillsCatalog: {
-    /** Characters of catalog lines in the opening; the rest are counted, not listed. */
+    /** Tokens of catalog lines in the opening, of the context window; the rest are counted, not listed. */
+    share: 0.04,
+    /** Most characters of them, whatever the window. */
     chars: 16_000,
   },
   /** `skillReadTool`. */

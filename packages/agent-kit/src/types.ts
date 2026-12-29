@@ -69,7 +69,13 @@ import type {
   PluginAbout,
   PluginStatus,
 } from "./plugin-status.ts";
-import type { SkillInput, SkillSource } from "./skills.ts";
+import type { SkillUse } from "./skill-use.ts";
+import type {
+  SkillInput,
+  SkillInvocation,
+  SkillMeta,
+  SkillSource,
+} from "./skills.ts";
 
 /** The one scope every plugin's tools are derived from: the turn running now. */
 export interface TurnScope {
@@ -494,6 +500,13 @@ export type SpawnOptions = Omit<AgentOptions, keyof KitOptions> & {
 /** A skill source, or one skill written in place. */
 export type SkillEntry = SkillSource | SkillInput;
 
+/** A skill of an agent, as `Agent.skills()` lists it. */
+export interface SkillListing extends SkillMeta {
+  invocation: SkillInvocation;
+  /** Who gave it: a plugin's name, or `host`. */
+  source: string;
+}
+
 /**
  * Text every session of the agent starts with (stable context, before
  * anything else): what the host or a plugin says about how things work.
@@ -693,6 +706,10 @@ export interface Assembled {
   on(listener: (event: PartsEvent) => void): () => void;
   /** The installed plugins and how their parts stand. */
   plugins(): PluginStatus[];
+  /** Its skills as they are now. */
+  skills(): Promise<SkillListing[]>;
+  /** What goes with the entries of a chat (skills people ask for). Absent: it has no skills. */
+  carry?: SkillUse["carry"];
   /** Whether `writesTo` lets it write in a stream to these chats. */
   mayWrite(stream: Stream, to: readonly Binding[]): Promise<boolean>;
   /** Tell the plugins' run observers (and the kit's telemetry). */

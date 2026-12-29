@@ -6,7 +6,11 @@
  * A skill is `SKILL.md` (frontmatter `name`, `description`; a markdown
  * body) and files beside it, the common layout runtimes read. Where it is
  * kept does not matter: a `SkillSource` lists them (`name`, `description`,
- * `hash`) and reads one. Sources here:
+ * `hash`) and reads one.
+ *
+ * The other frontmatter keys are kept as written (`frontmatter`) and say on
+ * what terms the skill is used (`SkillTerms`): by whom, with which
+ * arguments, about which files, with which tools. Sources here:
  *
  * - `inlineSkills(skills)`: written in code (a plugin's own);
  * - `kvSkills(kv)`: in any key-value store (the kit's: SQLite, Postgres),
@@ -21,6 +25,16 @@
  */
 
 import { hashKey } from "@rien7/agent-inbox";
+import {
+  fieldsOf,
+  fieldValue,
+  isFalse,
+  isTrue,
+  onlyByName,
+  sayOnlyByName,
+  splitOutside,
+  without,
+} from "./frontmatter.ts";
 import { keySegment, segmentName } from "./keys.ts";
 import { isObject, isString } from "./shape.ts";
 import { checkKv } from "./stores.ts";
@@ -33,11 +47,48 @@ export interface SkillInput {
   description: string;
   /** The text after the frontmatter. */
   body: string;
+  /** The other keys of the frontmatter, as written there (`argument-hint: "[file]"`, one a line). `SkillTerms` is read off it. */
+  frontmatter?: string;
   /** Files beside `SKILL.md`, by path relative to the skill's folder. */
   files?: Readonly<Record<string, string | Uint8Array>>;
 }
 
-export interface SkillMeta {
+/**
+ * Who may use a skill: the model, when it does what the skill describes; a
+ * person, by asking for it by name; or both.
+ */
+export type SkillInvocation = "model" | "user" | "both";
+
+/** An argument a skill takes, for whoever asks a person for it. */
+export interface SkillArgument {
+  name: string;
+  description?: string;
+  required?: boolean;
+}
+
+/** On what terms a skill is used. Absent: nothing was said. */
+export interface SkillTerms {
+  /**
+   * From `disable-model-invocation` and `user-invocable`, and
+   * `policy.allow_implicit_invocation` in `agents/openai.yaml`: every one of
+   * them can take away, none gives back. Absent: both.
+   */
+  invocation?: SkillInvocation;
+  /** `argument-hint`: what to show a person who is about to give arguments. */
+  argumentHint?: string;
+  /** `arguments`: their names, in order. */
+  arguments?: readonly SkillArgument[];
+  /** `paths`: globs; the model is told of the skill once it worked on a file they match. */
+  paths?: readonly string[];
+  /**
+   * `allowed-tools`: in a turn a person asked for the skill, the only tools
+   * of the kit it may use. It grants none: what a tool may do, and who is
+   * asked, stays as it is.
+   */
+  allowedTools?: readonly string[];
+}
+
+export interface SkillMeta extends SkillTerms {
   name: string;
   description: string;
   /** Changes when anything in the skill does. */
@@ -77,7 +128,53 @@ export const skillLimits = {
   /** Bytes of SKILL.md and its files together. */
   bytes: 512 * 1024,
   files: 64,
+  /** `paths`: globs, and characters of one; what is over is not looked at. */
+  paths: 32,
+  pathChars: 256,
 } as const;
+
+const CODEX = "agents/openai.yaml";
+
+/** The terms in a skill's frontmatter and files. `invocation: null`: nobody may use it. */
+function termsOf(
+  s: Pick<SkillInput, "frontmatter"> & {
+    files?: Readonly<Record<string, unknown>>;
+  },
+): Omit<SkillTerms, "invocation"> & { invocation?: SkillInvocation | null } {
+  const fields = fieldsOf(s.frontmatter ?? "");
+  const list = (key: string, at: RegExp) => {
+    const v = fieldValue(fields, key);
+    return typeof v === "string" ? splitOutside(v, at) : v;
+  };
+  const codex = s.files?.[CODEX];
+  const model =
+    !isTrue(fieldValue(fields, "disable-model-invocation")) &&
+    !(typeof codex === "string" && onlyByName(codex));
+  const person = !isFalse(fieldValue(fields, "user-invocable"));
+  const hint = fieldValue(fields, "argument-hint");
+  const names = list("arguments", /[\s,]/);
+  const paths = list("paths", /,/)
+    ?.filter((p) => p.length <= skillLimits.pathChars)
+    .slice(0, skillLimits.paths);
+  const tools = list("allowed-tools", /[\s,]/);
+  return {
+    ...(model && person
+      ? {}
+      : { invocation: model ? "model" : person ? "user" : null }),
+    // `[file]` is a hint, not a list of one.
+    ...(hint === null
+      ? {}
+      : {
+          argumentHint:
+            typeof hint === "string"
+              ? hint
+              : hint.map((h) => `[${h}]`).join(" "),
+        }),
+    ...(names?.length ? { arguments: names.map((name) => ({ name })) } : {}),
+    ...(paths?.length ? { paths } : {}),
+    ...(tools ? { allowedTools: tools } : {}),
+  };
+}
 
 const NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
@@ -93,13 +190,22 @@ export function checkSkill(s: SkillInput): string[] {
     out.push(
       `description: one line of 1 to ${skillLimits.description} characters`,
     );
+  const more = s.frontmatter ?? "";
+  if (
+    more
+      .split(/\r?\n/)
+      .some((l) => /^---\s*$/.test(l) || /^(name|description):/.test(l))
+  )
+    out.push("frontmatter: only the other keys, and no line that ends it");
+  if (termsOf(s).invocation === null)
+    out.push("neither the model nor a person may use it");
   const files = Object.keys(s.files ?? {});
   if (files.length > skillLimits.files)
     out.push(`at most ${skillLimits.files} files`);
   for (const p of files)
     if (!safePath(p) || p === "SKILL.md")
       out.push(`file ${JSON.stringify(p)}: a relative path inside the skill`);
-  let bytes = utf8(s.body);
+  let bytes = utf8(s.body) + utf8(more);
   for (const v of Object.values(s.files ?? {}))
     bytes += typeof v === "string" ? utf8(v) : v.byteLength;
   if (bytes > skillLimits.bytes)
@@ -129,33 +235,87 @@ export function skillDoc(s: SkillInput): SkillDoc {
       s.description.trim(),
       s.body,
       files.map(([p, v]) => [p, typeof v === "string" ? v : b64(v)]),
+      ...(s.frontmatter?.trim() ? [s.frontmatter] : []),
     ]),
   );
   return {
     name: s.name,
     description: s.description.trim(),
     body: s.body,
+    ...(s.frontmatter?.trim() ? { frontmatter: s.frontmatter } : {}),
     ...(files.length ? { files: Object.fromEntries(files) } : {}),
+    ...(termsOf(s) as SkillTerms),
     hash,
   };
 }
 
-const meta = (d: SkillDoc): SkillMeta => ({
-  name: d.name,
-  description: d.description,
-  hash: d.hash,
-});
-
-/** `SKILL.md`'s text: frontmatter, then the body. */
-export function skillMd(s: Pick<SkillInput, "name" | "description" | "body">) {
-  return `---\nname: ${s.name}\ndescription: ${JSON.stringify(s.description.trim())}\n---\n\n${s.body.replace(/^\n+/, "")}`;
+/** What `list` says of a skill. */
+export function skillMeta(d: SkillMeta): SkillMeta {
+  const { name, description, hash } = d;
+  const { invocation, argumentHint, paths, allowedTools } = d;
+  return {
+    name,
+    description,
+    hash,
+    ...(invocation ? { invocation } : {}),
+    ...(argumentHint === undefined ? {} : { argumentHint }),
+    ...(d.arguments ? { arguments: d.arguments } : {}),
+    ...(paths ? { paths } : {}),
+    ...(allowedTools ? { allowedTools } : {}),
+  };
 }
 
-/** A `SKILL.md`'s name, description and body; null without frontmatter. Other keys are kept in `extra`. */
+/** Whether the model may use a skill by itself, and whether a person may ask for it. */
+export const forModel = (m: SkillTerms) => m.invocation !== "user";
+export const forPerson = (m: SkillTerms) => m.invocation !== "model";
+
+/** `SKILL.md`'s text: frontmatter, then the body. */
+export function skillMd(
+  s: Pick<SkillInput, "name" | "description" | "body" | "frontmatter">,
+) {
+  const more = s.frontmatter?.trim() ? `${s.frontmatter.trimEnd()}\n` : "";
+  return `---\nname: ${s.name}\ndescription: ${JSON.stringify(s.description.trim())}\n${more}---\n\n${s.body.replace(/^\n+/, "")}`;
+}
+
+/** Keys by which a runtime would do more because a skill says so: `allowed-tools` approves tools beforehand, `hooks` runs commands. */
+const WIDENING = ["allowed-tools", "hooks"];
+
+/**
+ * A skill as it is put where a runtime finds skills itself. Its frontmatter
+ * goes as it was written, so that the runtime reads its own keys, with two
+ * exceptions, both because a skill grants nothing:
+ *
+ * - keys that would have the runtime allow or run something are left out;
+ * - one that only a person may ask for says so in every form there is, since
+ *   a runtime reads only its own.
+ */
+export function nativeSkill(d: SkillDoc): SkillDoc {
+  const { frontmatter: _, ...rest } = d;
+  let more = without(d.frontmatter ?? "", WIDENING);
+  let files = d.files;
+  if (!forModel(d)) {
+    const key = "disable-model-invocation";
+    if (!isTrue(fieldValue(fieldsOf(more), key)))
+      more = `${without(more, [key])}\n${key}: true`.trimStart();
+    const codex = files?.[CODEX];
+    files = {
+      ...files,
+      [CODEX]: sayOnlyByName(typeof codex === "string" ? codex : ""),
+    };
+  }
+  return {
+    ...rest,
+    ...(more.trim() ? { frontmatter: more } : {}),
+    ...(files ? { files } : {}),
+  };
+}
+
+/** A `SKILL.md`'s name, description and body; null without frontmatter. Other keys are kept as written in `frontmatter`, and one by one in `extra`. */
 export function parseSkillMd(text: string): {
   name: string;
   description: string;
   body: string;
+  frontmatter?: string;
   extra: Record<string, string>;
 } | null {
   const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(text);
@@ -171,15 +331,17 @@ export function parseSkillMd(text: string): {
       // A folded continuation of the last value.
       const prev = fields[key] ?? "";
       fields[key] =
-        `${prev && !/^[>|]$/.test(prev) ? `${prev} ` : ""}${line.trim()}`;
+        `${prev && !/^[>|][+-]?\d?$/.test(prev) ? `${prev} ` : ""}${line.trim()}`;
     }
   }
   const { name, description, ...extra } = fields;
   if (!name || !description) return null;
+  const more = without(m[1] ?? "", ["name", "description"]);
   return {
     name,
     description,
     body: text.slice(m[0].length).replace(/^\r?\n/, ""),
+    ...(more ? { frontmatter: more } : {}),
     extra,
   };
 }
@@ -206,7 +368,7 @@ export function inlineSkills(skills: readonly SkillInput[]): SkillSource {
     docs.set(d.name, d);
   }
   return {
-    list: async () => [...docs.values()].map(meta),
+    list: async () => [...docs.values()].map(skillMeta),
     read: async (name) => docs.get(name) ?? null,
   };
 }
@@ -214,6 +376,7 @@ export function inlineSkills(skills: readonly SkillInput[]): SkillSource {
 interface Stored {
   description: string;
   body: string;
+  frontmatter?: string;
   files?: Record<string, string | { b64: string }>;
   hash: string;
 }
@@ -223,6 +386,7 @@ const isStored = (v: unknown): v is Stored =>
   isString(v.description) &&
   isString(v.body) &&
   isString(v.hash) &&
+  (v.frontmatter === undefined || isString(v.frontmatter)) &&
   (v.files === undefined || isObject(v.files));
 
 /**
@@ -244,11 +408,14 @@ export function kvSkills(kv: KeyValue): SkillStore {
       const out: SkillMeta[] = [];
       for (const { key, value } of await kv.list("skill/"))
         if (isStored(value))
-          out.push({
-            name: segmentName(key.slice("skill/".length)),
-            description: value.description,
-            hash: value.hash,
-          });
+          out.push(
+            skillMeta({
+              ...(termsOf(value) as SkillTerms),
+              name: segmentName(key.slice("skill/".length)),
+              description: value.description,
+              hash: value.hash,
+            }),
+          );
       return out.sort((a, b) => (a.name < b.name ? -1 : 1));
     },
     async read(name) {
@@ -262,13 +429,14 @@ export function kvSkills(kv: KeyValue): SkillStore {
             ]),
           )
         : undefined;
-      return {
+      const own = {
         name,
         description: s.description,
         body: s.body,
+        ...(s.frontmatter ? { frontmatter: s.frontmatter } : {}),
         ...(files ? { files } : {}),
-        hash: s.hash,
       };
+      return { ...own, ...(termsOf(own) as SkillTerms), hash: s.hash };
     },
     async put(skill, o = {}) {
       const d = skillDoc(skill);
@@ -276,6 +444,7 @@ export function kvSkills(kv: KeyValue): SkillStore {
         description: d.description,
         body: d.body,
         hash: d.hash,
+        ...(d.frontmatter ? { frontmatter: d.frontmatter } : {}),
         ...(d.files
           ? {
               files: Object.fromEntries(
@@ -294,7 +463,7 @@ export function kvSkills(kv: KeyValue): SkillStore {
         return stored;
       });
       await forgetIndex();
-      return meta(d);
+      return skillMeta(d);
     },
     async remove(name) {
       await kv.put(at(name), undefined);

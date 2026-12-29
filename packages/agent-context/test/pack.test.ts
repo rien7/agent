@@ -257,3 +257,37 @@ describe("defaultRenderer", () => {
     expect(framedText("<Context>")).toBe("&lt;Context>");
   });
 });
+
+describe("whole blocks", () => {
+  const long = b("asked.text", "once", big(60), { whole: true });
+  const page = b("page.context", "turn", "在看：日程", { priority: 10 });
+
+  test("go out in full whatever the budget, and take none of the others'", () => {
+    const p = packTurn([page, long], { budget: 0, resolvable: false });
+    expect(p.placed.map((x) => [x.block.id, x.level])).toEqual([
+      ["asked.text", "full"],
+    ]);
+    expect(p.text).toBe(defaultRenderer.full(long));
+    expect(p.outside).toBe(p.tokens);
+
+    const both = packTurn([page, long], {
+      budget: size([page]) + 1,
+      resolvable: false,
+    });
+    expect(both.placed.map((x) => x.level)).toEqual(["full", "full"]);
+    expect(both.outside).toBe(size([long]));
+    expect(packTurn([page], { budget: 1000, resolvable: false }).outside).toBe(
+      0,
+    );
+  });
+
+  test("a once key the context holds is not sent again", () => {
+    const p = packTurn([long], {
+      budget: 0,
+      resolvable: false,
+      held: { once: new Set([onceKey(long)]), turn: new Map() },
+    });
+    expect(p.already).toEqual(["asked.text"]);
+    expect(p.outside).toBe(0);
+  });
+});

@@ -24,6 +24,7 @@ import {
   type StoreOptions,
   type Stream,
   settleAnswered,
+  type ViewEntry,
 } from "../src/index.ts";
 import { BridgeError, scriptedBridge } from "../src/testing.ts";
 import { storeContract } from "../src/testkit.ts";
@@ -1169,4 +1170,93 @@ test("a key taken by other content: the conflict has the entry, and a read one s
   expect(await inbox.history("s", { limit: 10 })).toMatchObject([
     { text: "first", key: "k" },
   ]);
+});
+
+describe("what goes with entries (carry)", () => {
+  const carry = async (entries: readonly ViewEntry[]) =>
+    entries
+      .filter((e) => e.data?.note)
+      .map((e) => ({ key: e.id, text: `NOTE ${e.data?.note}` }));
+
+  test("the source sends it whole, once, for unread entries only", async () => {
+    const { inbox } = setup();
+    await inbox.saveStream(S1);
+    const say = (text: string, note?: string) =>
+      inbox.append(
+        "s1",
+        { author: "p", body: { text, ...(note ? { data: { note } } : {}) } },
+        { basis: null },
+      );
+    await say("one", "A");
+    const source = inboxSource({
+      inbox,
+      reader: () => "a",
+      focus: () => ["s1"],
+      carry,
+    });
+    const at = { conversation: "c", now: "2026-12-25T11:00:00.000Z" };
+    const [entry, more] = await source.blocks(at);
+    expect(entry?.id).toBe("inbox.focus.0");
+    expect(more).toMatchObject({
+      id: "inbox.with.0.0",
+      delivery: "once",
+      text: "NOTE A",
+      whole: true,
+      key: expect.stringMatching(/^inbox\.with:/),
+    });
+    await source.commit("c");
+    await say("two");
+    expect(
+      (await source.blocks(at)).filter((b) => b.id.startsWith("inbox.with")),
+    ).toEqual([]);
+  });
+
+  test("a read gives it after the page, history paged back to does not; a long one does not lose the page", async () => {
+    const { inbox } = setup();
+    await inbox.saveStream(S1);
+    await inbox.append(
+      "s1",
+      {
+        author: "p",
+        body: { text: "one", data: { note: "x".repeat(100_000) } },
+      },
+      { basis: null },
+    );
+    const [, read] = inboxTools(inbox, { carry });
+    const scope = { reader: "a", stream: "s1" };
+    const r = await invoke(read as InboxTool, {}, { scope });
+    expect(r.result.ok).toBe(true);
+    expect(r.text).toMatch(/: one\n\nNOTE x+$/);
+    const back = await invoke(read as InboxTool, { before: 2 }, { scope });
+    expect(back.text).toContain(": one");
+    expect(back.text).not.toContain("NOTE");
+  });
+
+  test("an edit by somebody else says so; the author's own does not", async () => {
+    const { inbox } = setup();
+    await inbox.saveStream(S1);
+    const edit = (author: string, data: Record<string, unknown>) =>
+      inbox.append(
+        "s1",
+        { author, kind: "edit", target: 1, body: { text: "new", data } },
+        { basis: null },
+      );
+    await inbox.append(
+      "s1",
+      { author: "p", body: { text: "one" } },
+      { basis: null },
+    );
+    await edit("a", { by: "a" });
+    const read = async () =>
+      (await inbox.earlier("p", "s1", { before: 2 })).entries[0];
+    expect(await read()).toMatchObject({
+      author: { id: "p" },
+      editedBy: { id: "a", kind: "agent" },
+      data: { by: "a" },
+    });
+    await edit("p", { by: "p" });
+    const own = await read();
+    expect(own).toMatchObject({ edited: true, data: { by: "p" } });
+    expect(own).not.toHaveProperty("editedBy");
+  });
 });

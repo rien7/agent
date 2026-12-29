@@ -248,6 +248,7 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `prefix` | `""` | Tool name prefix: none. |
 | `pageChars` | `8000` | Characters per read page. |
+| `carryChars` | `1_000_000` | Most characters a read may give when something can go with the entries (`carry`). |
 
 ### `agents`: Conversations with other agents.
 
@@ -434,7 +435,8 @@ Every value a package uses when an option is not given, by package. Each package
 
 | Key | Default | What |
 | --- | --- | --- |
-| `chars` | `16_000` | Characters of catalog lines in the opening; the rest are counted, not listed. |
+| `share` | `0.04` | Tokens of catalog lines in the opening, of the context window; the rest are counted, not listed. |
+| `chars` | `16_000` | Most characters of them, whatever the window. |
 
 ### `skillRead`: `skillReadTool`.
 

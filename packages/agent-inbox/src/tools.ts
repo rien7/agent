@@ -37,7 +37,7 @@ import {
   type InboxItem,
   type Page,
 } from "./inbox.ts";
-import type { ViewEntry } from "./project.ts";
+import type { Carry, ViewEntry } from "./project.ts";
 import { type Attachment, type Entry, ref } from "./types.ts";
 
 export interface InboxScope {
@@ -68,6 +68,8 @@ export interface InboxToolsOptions {
   files?: InboxFiles;
   /** What a page with other agents' messages is followed by (`fromAgents`). Default: `inboxText(prefix)`. */
   text?: InboxText;
+  /** What goes with the unread entries a read gives (not with history paged back to). */
+  carry?: Carry;
   /**
    * A post said which entries of other streams it answers (`answers`; the
    * entry keeps them as `data.answers`). What follows from that is the
@@ -386,6 +388,10 @@ export function inboxTools(
       effect: "write",
       // Each read moves on: the same input reads the next page.
       callKey: false,
+      // A page has its own bound; what goes with it must not lose the page.
+      ...(options.carry
+        ? { maxChars: inboxDefaults.inboxTools.carryChars }
+        : {}),
       run: async (input, ctx) => {
         const stream = streamOf(input.target, ctx.scope);
         if (!stream) return noTarget();
@@ -405,7 +411,14 @@ export function inboxTools(
           const note = hasAgents(page.entries, ctx.scope.reader)
             ? say.fromAgents()
             : "";
-          return ok(page, pageText(page) + (note ? `\n${note}` : ""));
+          const more = (await options.carry?.(page.entries)) ?? [];
+          return ok(
+            page,
+            [
+              pageText(page) + (note ? `\n${note}` : ""),
+              ...more.map((c) => c.text),
+            ].join("\n\n"),
+          );
         } catch (e) {
           return denied(e);
         }
