@@ -3,8 +3,8 @@
  * same tool names, installed side by side. Descriptions are unchanged, so a
  * plugin whose texts name its own tools is better given its own `prefix`
  * option when it has one. What it says of its tools by name (`ToolSet.mounts`)
- * and its tool policies go on with its own names: another's tool is what the
- * agent calls it.
+ * and its tool policies go on with its own names. Another's tool is to them
+ * what the agent calls it, and `other:<name>` where that is a name of its own.
  */
 
 import {
@@ -27,6 +27,13 @@ export function withPrefix<P extends AgentPlugin>(
       /** The plugin's own name for each it gave, by the agent's. */
       const names = new Map<string, string>();
       const own = (name: string) => names.get(name) ?? name;
+      /**
+       * A tool's name as the plugin's policies see it. Another's that is
+       * called as one of its own is, is not that one.
+       */
+      const seen = (name: string) =>
+        names.get(name) ??
+        ([...names.values()].includes(name) ? `other:${name}` : name);
       const rename = <S>(t: Tool<S>) => {
         const name = `${prefix}${t.name}`;
         names.set(name, t.name);
@@ -60,8 +67,8 @@ export function withPrefix<P extends AgentPlugin>(
       const policy = (p: ToolPolicy<TurnScope>): ToolPolicy<TurnScope> => {
         const as = (call: CallInfo, tool: Tool<TurnScope>) =>
           [
-            { ...call, tool: own(call.tool) },
-            names.has(tool.name) ? renamed(tool, own(tool.name)) : tool,
+            { ...call, tool: seen(call.tool) },
+            { ...tool, name: seen(tool.name) },
           ] as const;
         return {
           id: p.id,

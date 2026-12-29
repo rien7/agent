@@ -612,6 +612,57 @@ describe("tool shapes", () => {
     await r.agent.close();
   });
 
+  test("withPrefix: another's tool of the same name is not the plugin's to its policies; what is of every tool still is", async () => {
+    const seen: string[] = [];
+    const r = await rig({
+      tools: [echo("search"), echo("write", "write")],
+      plugins: [
+        withPrefix(
+          plugin("a", {
+            tools: [
+              {
+                tools: [echo("search"), echo("write", "write")],
+                scope: () => ({}),
+              },
+            ],
+            toolPolicies: [
+              denyNames([{ match: /^search$/, reason: "not that" }]),
+              {
+                id: "all",
+                before: (_call, tool) =>
+                  tool.effect === "write"
+                    ? { deny: "read only" }
+                    : { allow: true },
+                after: (call, tool) =>
+                  void seen.push(`${call.tool === tool.name} ${tool.name}`),
+              },
+            ],
+          }),
+          "gh_",
+        ),
+      ],
+    });
+    await r.turn();
+    const call = async (name: string) =>
+      (await r.agent.call(name, { text: "x" })).result;
+    expect(await call("gh_search")).toMatchObject({
+      error: { message: "not that" },
+    });
+    expect(await call("search")).toMatchObject({ ok: true });
+    for (const name of ["gh_write", "write"])
+      expect(await call(name)).toMatchObject({
+        error: { message: "read only" },
+      });
+    expect(seen).toEqual([
+      "true search",
+      "true other:search",
+      "true write",
+      "true other:write",
+    ]);
+    await r.end();
+    await r.agent.close();
+  });
+
   test("a plugin reads the agent's trace as it is in the turn, and before there is one", async () => {
     let trace: PluginContext["trace"] | undefined;
     let first: unknown;

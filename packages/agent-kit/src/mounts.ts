@@ -52,6 +52,11 @@ export const mountParam = (
   more: readonly string[] = [],
 ) => freeName(param, [...fieldsOf(tool), ...more]);
 
+/** Whether the parameter is called this for some tool (`freeName`), or for this one before its fields changed. */
+const aParam = (name: string, param: string) =>
+  name === param ||
+  (name.startsWith(`at_${param}`) && /^_*$/.test(name.slice(3 + param.length)));
+
 /** `tool` with the parameter: it is taken off before the tool sees its input, and the call's scope has it (`mount`). */
 export function mountedTool(
   tool: AnyTool,
@@ -90,11 +95,29 @@ export function mountedTool(
       ? undefined
       : { type: "string", enum: names, description: o.about };
   };
-  const check = (given: unknown): Checked<unknown> => {
+  const check = (
+    given: unknown,
+    others: Readonly<Record<string, unknown>>,
+  ): Checked<unknown> => {
     const all = choices();
     // Without any, a policy says so (`mountPolicy`), whatever was given.
     if (o.as === "one" && all.length === 0)
       return { ok: true, value: undefined };
+    // Named as it was before the tool's fields changed, or as another's is: it is not left out.
+    const stray =
+      given === undefined && o.as === "one"
+        ? Object.keys(others).find((k) => aParam(k, o.param))
+        : undefined;
+    if (stray !== undefined)
+      return {
+        ok: false,
+        issues: [
+          {
+            path: "",
+            message: `required: this field, not ${stray}, says which ${o.param} the call is for; one of ${list(all)}`,
+          },
+        ],
+      };
     if (given === undefined)
       return o.as === "label" || all.length === 1
         ? {

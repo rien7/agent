@@ -7,6 +7,7 @@
 //   (`{ resources, templates, prompts }`), read at each request; `reshelve`
 //   writes it and says that the lists it gives changed;
 // - READS: a file it adds a line to for each resource read or prompt made.
+// - PIDS: a file it adds its process id to.
 // - ASKS: it has `ask`, which sends `requests` as elicitations, one after
 //   the other (`at: "once"`: all at once; "after": once the call is over, to READS), and returns what each got; `waitMs`: it goes on that long after.
 import {
@@ -28,8 +29,9 @@ import {
   ReadResourceRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 
-const { LOG, GATE, EXTRAS, SHELF, READS, ASKS } = process.env;
+const { LOG, GATE, EXTRAS, SHELF, READS, ASKS, PIDS } = process.env;
 if (LOG) appendFileSync(LOG, "start\n");
+if (PIDS) appendFileSync(PIDS, `${process.pid}\n`);
 if (GATE && existsSync(GATE)) process.exit(1);
 
 const any = { type: "object", properties: {} };

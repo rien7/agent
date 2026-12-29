@@ -446,6 +446,8 @@ export interface HeldCall {
   input: unknown;
   /** The scope it was made in, and is run in. */
   turn: TurnScope;
+  /** The field of `input` that said which mount point (`turn.mount`) it is for. */
+  param?: string;
 }
 
 /**

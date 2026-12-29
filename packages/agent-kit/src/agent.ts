@@ -773,7 +773,7 @@ export async function assemble(
   );
   const approve = kit.approve;
   /** Tools it carries by name: a call held in another tool's own is not one to run by itself. */
-  const carried = new WeakSet<Tool<TurnScope>>();
+  const carried = new WeakMap<Tool<TurnScope>, { param?: string }>();
   let given = new Map<
     string,
     { tool: Tool<unknown>; set: ToolSet; mounted?: string }
@@ -804,6 +804,7 @@ export async function assemble(
                     tool: r.tool.name,
                     input: r.raw,
                     turn: r.scope,
+                    ...carried.get(r.tool),
                   },
                 }
               : {}),
@@ -906,10 +907,15 @@ export async function assemble(
     const t = given.get(held.tool);
     const { mount } = held.turn;
     // The mount point it was held for, by its name now: whether it was named then, or is open now, is all the same.
-    const input =
-      t?.mounted && mount !== undefined
-        ? { ...(held.input as object), [t.mounted]: mounts?.name(mount) }
-        : held.input;
+    let input = held.input;
+    if (t?.mounted && mount !== undefined) {
+      // The field may have been called otherwise then.
+      const { [held.param ?? t.mounted]: _, ...rest } = input as Record<
+        string,
+        unknown
+      >;
+      input = { ...rest, [t.mounted]: mounts?.name(mount) };
+    }
     let out: CallOutcome;
     if (t)
       out = await run(
@@ -960,6 +966,8 @@ export async function assemble(
     domains.set(name, d);
     return d;
   };
+  /** Sessions carry a tool whose parameter for a mount point is called otherwise now. */
+  let resend = false;
   const build = () => {
     const always: Tool<TurnScope>[] = [];
     const domains = new Map<string, Domain>();
@@ -968,6 +976,7 @@ export async function assemble(
     const one = new Set<string>();
     /** A session needs the catalog for tools that no open mount point has, too. */
     let found = false;
+    let renamed = false;
     const surface: SurfaceTool[] = [];
     for (const set of sets) {
       const giver = setFrom.get(set) ?? "host";
@@ -994,14 +1003,17 @@ export async function assemble(
         const tool = wrap(false);
         const t = scoped(tool, set, receipts);
         all.set(tool.name, t);
-        carried.add(t);
+        const mounted =
+          at && mounts ? mountParam(own, mounts.param, fields) : undefined;
+        carried.set(t, mounted === undefined ? {} : { param: mounted });
+        const was = given.get(own.name);
+        if (exposure === "always" && was && was.mounted !== mounted)
+          renamed = true;
         from.set(tool.name, {
           // What a person allowed may be run for a mount point that was closed since.
           tool: wrap(true),
           set,
-          ...(at && mounts
-            ? { mounted: mountParam(own, mounts.param, fields) }
-            : {}),
+          ...(mounted === undefined ? {} : { mounted }),
         });
         if (at?.as === "one") one.add(tool.name);
         if (watch.on) surface.push(surfaceOf(tool, giver, exposure));
@@ -1049,6 +1061,7 @@ export async function assemble(
     if (watch.on) quiet(() => watch.surface(surface));
     every = all;
     given = from;
+    if (renamed) resend = true;
     forOne = one;
     domainMounts = new Map(
       [...domains.values()].flatMap((d) =>
@@ -1060,32 +1073,42 @@ export async function assemble(
       call: (input, o) => run(tool, input, o),
     }));
   };
+  const hand = async () => {
+    await attached.setTools(bound);
+    resend = false;
+  };
   /** The tools, and who follows, are not of the mount points as last read: until a build is done. */
   let stale = false;
-  /** Take the mount points as they are now. The tools a session carries stay: they are checked at the call. */
+  /**
+   * Take the mount points as they are now. The tools a session carries stay,
+   * since they are checked at the call, but for one whose parameter has
+   * another name.
+   */
   const sync = () => {
     if (!mounts) return;
     if (mounts.read()) stale = true;
     if (!stale) return;
     build();
     stale = false;
+    if (resend) void hand().catch(() => undefined);
     for (const fn of following)
       void Promise.resolve()
         .then(fn)
         .catch(() => undefined);
   };
   const domainsNow = (): DomainInfo[] => {
-    sync();
+    // When they cannot be read, the calls say so.
+    quiet(sync);
     return (catalog?.domains() ?? []).map((d) => {
       const at = domainMounts.get(d.name);
       return at ? { ...d, mounts: at } : d;
     });
   };
   build();
-  await attached.setTools(bound);
+  await hand();
   refresh = async () => {
     build();
-    await attached.setTools(bound);
+    await hand();
   };
 
   const inboxObservers = parts.flatMap((p) =>
@@ -1126,6 +1149,7 @@ export async function assemble(
       mounts.read();
       build();
       stale = false;
+      if (resend) await hand();
       await Promise.allSettled([...following].map(async (fn) => fn()));
     },
     hooks: {
@@ -1277,7 +1301,8 @@ function instructionsSource(
   return {
     id: "instructions",
     async blocks() {
-      sync();
+      // What is said of others is said all the same; the calls tell what is wrong.
+      quiet(sync);
       const out = [];
       for (const [i, s] of said.entries()) {
         const text = typeof s.text === "string" ? s.text : await s.text();

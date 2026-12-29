@@ -460,6 +460,8 @@ interface McpServer extends McpTools {
   /** A call is on its way from now until `release`: held for a person, say. */
   hold(call: string): void;
   release(call: string): void;
+  /** Close it once no call is in flight: at once, when none is. Resolves when it is closed. */
+  retire(): Promise<void>;
   /** Absent: it has no login, or there is no store for one. */
   login?: PartActions["login"];
   logout?: PartActions["logout"];
@@ -692,9 +694,18 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
     holds.add(call);
     lease?.hold(call);
   };
+  /** Set once it is to close after its calls. */
+  let retired: (() => void) | undefined;
   const release = (call: unknown) => {
     holds.delete(call);
     lease?.release(call);
+    if (holds.size === 0) retired?.();
+  };
+  const close = async () => {
+    closed = true;
+    unwatch?.();
+    await saving;
+    await lease?.leave();
   };
   let closed = false;
   /** Counts what people approved and revoked: what was found out before that is of the past. */
@@ -1064,12 +1075,14 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
       if (!started) await start();
       await connect(true);
     },
-    async close() {
-      closed = true;
-      unwatch?.();
-      await saving;
-      await lease?.leave();
+    async retire() {
+      if (holds.size > 0)
+        await new Promise<void>((done) => {
+          retired = done;
+        });
+      await close();
     },
+    close,
   };
 }
 
@@ -1652,11 +1665,14 @@ async function served(
     return s;
   };
 
+  /** Those nobody needs any more, which may have calls in flight. */
+  const leaving = new Set<Served>();
   /** The parts told of last that no server is behind. */
   let problems = new Set<string>();
   /**
    * Have a server for every mount point, as it is to be started for it now:
-   * those started the same way share one, and one nobody needs is closed. A
+   * those started the same way share one, and one nobody needs is closed
+   * after the calls in flight on it, which nothing here waits for. A
    * mount point is its new server's at once, whether that starts or not.
    */
   const follow = async (points: () => readonly { id: string }[]) => {
@@ -1723,7 +1739,14 @@ async function served(
       if (!had) fresh.push(s);
     }
     const over = old.filter((s) => !list.includes(s));
-    for (const s of over) s.gone = true;
+    for (const s of over) {
+      s.gone = true;
+      leaving.add(s);
+      void s.mcp
+        .retire()
+        .catch(() => undefined)
+        .finally(() => leaving.delete(s));
+    }
     for (const s of list) for (const id of s.ids.keys()) told.delete(id);
     for (const [id, facts] of wrong) {
       told.delete(id);
@@ -1733,10 +1756,7 @@ async function served(
     problems = new Set(wrong.keys());
     if (ready) changed();
     else for (const s of list) tellPart(s);
-    await Promise.allSettled([
-      ...fresh.map((s) => reconnect(s, "start")),
-      ...over.map((s) => s.mcp.close()),
-    ]);
+    await Promise.allSettled([...fresh.map((s) => reconnect(s, "start"))]);
     if (ready) await taking;
   };
   let following: Promise<void> = Promise.resolve();
@@ -1899,7 +1919,8 @@ async function served(
         return { allow: true };
       },
       after: (call) => {
-        for (const s of of(g)) s.mcp.release(call.id);
+        for (const s of [...of(g), ...leaving])
+          if (s.group === g) s.mcp.release(call.id);
       },
     },
     ...(g.terms.ask === "never"
@@ -2021,7 +2042,7 @@ async function served(
       : {}),
     async close() {
       closed = true;
-      await Promise.allSettled(list.map((s) => s.mcp.close()));
+      await Promise.allSettled([...list, ...leaving].map((s) => s.mcp.close()));
     },
   };
 }

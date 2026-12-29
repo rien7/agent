@@ -9,6 +9,7 @@ import {
   createMemoryStore,
   type Stream,
 } from "@rien7/agent-inbox";
+import { holdWhen } from "@rien7/agent-tools";
 import {
   loadPlugin,
   type McpPluginOptions,
@@ -16,7 +17,10 @@ import {
 } from "../src/external.ts";
 import {
   type AgentPlugin,
+  answerAsk,
+  asksIn,
   createAgent,
+  inboxApprove,
   type MountPoint,
   withPrefix,
 } from "../src/index.ts";
@@ -54,7 +58,7 @@ async function rig(
   more: Partial<Parameters<typeof createAgent>[0]> = {},
   data?: Record<string, unknown>,
 ) {
-  const inbox = createInbox({ store: createMemoryStore() });
+  const inbox = more.inbox ?? createInbox({ store: createMemoryStore() });
   await inbox.saveStream(CHAT);
   const runtime = scriptedAdapter();
   const agent = await createAgent({
@@ -283,6 +287,127 @@ describe("MCP servers by mount point", () => {
         });
       await r.agent.close();
     }
+  });
+
+  test("a call held before the parameter got another name is run as it was allowed", async () => {
+    const dir = await temp();
+    const put = async (name: string, properties: object) => {
+      const f = join(dir, name);
+      await writeFile(
+        f,
+        JSON.stringify([
+          {
+            name: "put",
+            inputSchema: {
+              type: "object",
+              properties,
+              additionalProperties: false,
+            },
+          },
+        ]),
+      );
+      return { EXTRAS: f };
+    };
+    const inbox = createInbox({ store: createMemoryStore() });
+    const { approve } = inboxApprove({ inbox });
+    const r = await rig(
+      served(join(dir, "log"), {
+        "1": await put("1.json", { text: { type: "string" } }),
+        "2": await put("2.json", { mount: { type: "string" } }),
+      }),
+      [point("1"), point("3")],
+      {
+        inbox,
+        approve,
+        calls: {
+          policies: [
+            holdWhen({
+              match: (t) => t.name === "s-put",
+              reason: "it writes",
+              apply: "on_answer",
+            }),
+          ],
+        },
+      },
+    );
+    expect(await r.call("s-put", { mount: "1", text: "x" })).toMatchObject({
+      error: { code: "held" },
+    });
+    r.points.push(point("2"));
+    await r.agent.mountsChanged();
+    expect(await r.call("s-put", { mount: "1", text: "x" })).toMatchObject({
+      error: { code: "invalid_input" },
+    });
+    const [open] = await asksIn(inbox, "chat");
+    if (!open) throw new Error("nothing asked");
+    await answerAsk(inbox, "chat", {
+      ask: open.ask,
+      seq: open.seq,
+      by: "p",
+      choice: "allow",
+    });
+    const history = () => inbox.history("chat", { after: 0, limit: 50 });
+    const end = Date.now() + 4_000;
+    const text = async () => (await history()).map((e) => e.text).join("\n");
+    while (!(await text()).includes("ran put")) {
+      if (Date.now() > end) throw new Error(`not run: ${await text()}`);
+      await new Promise((x) => setTimeout(x, 5));
+    }
+    await r.agent.close();
+  });
+
+  test("a server no mount point needs any more ends its calls, and is closed then", async () => {
+    const pids = join(await temp(), "pids");
+    const r = await rig(
+      served(join(await temp(), "log"), { "2": { PIDS: pids, ASKS: "1" } }),
+      [point("1"), point("2")],
+    );
+    const pid = Number(readFileSync(pids, "utf8"));
+    const alive = () => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    let over = false;
+    const call = r
+      .call("s-ask", { mount: "2", requests: [], waitMs: 500 })
+      .finally(() => {
+        over = true;
+      });
+    await new Promise((x) => setTimeout(x, 100));
+    r.points.pop();
+    await r.agent.mountsChanged();
+    // Its part is gone at once, and nothing waits for the call.
+    expect([over, alive()]).toEqual([false, true]);
+    expect(r.parts()).toEqual({ "server:s": ["ready", ["1"]] });
+    expect(await call).toMatchObject({ ok: true });
+    const end = Date.now() + 4_000;
+    while (alive()) {
+      if (Date.now() > end) throw new Error("still running");
+      await new Promise((x) => setTimeout(x, 5));
+    }
+    await r.agent.close();
+  });
+
+  test("closing the agent does not wait for the calls of such a server", async () => {
+    const pids = join(await temp(), "pids");
+    const r = await rig(
+      served(join(await temp(), "log"), { "2": { PIDS: pids, ASKS: "1" } }),
+      [point("1"), point("2")],
+    );
+    const pid = Number(readFileSync(pids, "utf8"));
+    const call = r
+      .call("s-ask", { mount: "2", requests: [], waitMs: 60_000 })
+      .catch(() => undefined);
+    await new Promise((x) => setTimeout(x, 50));
+    r.points.pop();
+    await r.agent.mountsChanged();
+    await r.agent.close();
+    expect(() => process.kill(pid, 0)).toThrow();
+    await call;
   });
 
   test("with its tools renamed: each goes to its own, and a person is asked as the policy says", async () => {

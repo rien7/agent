@@ -377,8 +377,19 @@ describe("tools by mount point", () => {
   test("mount points that cannot be keep no agent from starting: the calls say so, until they can", async () => {
     const { plugin, data } = notes();
     const points = [point("1", ["notes"]), point("1", ["notes"])];
-    const r = await rig(points, { plugins: [plugin] });
+    const r = await rig(points, {
+      plugins: [
+        { name: "says", setup: () => ({ instructions: "OF A PLUGIN." }) },
+        plugin,
+      ],
+      instructions: "OF THE HOST.",
+    });
     await r.turn();
+    // A session that opens meanwhile is told all the same.
+    const opening = JSON.stringify(r.conv().host.opens[0]?.opening);
+    expect(opening).toContain("OF THE HOST.");
+    expect(opening).toContain("OF A PLUGIN.");
+    expect(r.agent.domains()).toEqual([]);
     expect(await r.agent.call("note_add", { text: "x" })).toMatchObject({
       result: {
         error: { message: expect.stringContaining("have the id 1") },
@@ -441,6 +452,53 @@ describe("tools by mount point", () => {
     await expect(r.agent.mountsChanged()).rejects.toThrow("not now");
     broken = false;
     expect(r.agent.domains()).toMatchObject([{ mounts: ["3"] }]);
+    await r.agent.close();
+  });
+
+  test("the parameter gets another name when the tool gets a field of that one: sessions are given it, and the old one is not taken for the field", async () => {
+    const taken = new Set<string>();
+    const { plugin, data } = notes({
+      exposure: "always",
+      mounts: { fields: () => [...taken] },
+    });
+    const r = await rig([point("1", ["notes"]), point("2", ["notes"])], {
+      plugins: [plugin],
+    });
+    await r.turn();
+    const fields = () => {
+      const t = r.conv().tools.find((x) => x.tool.name === "note_add");
+      return Object.keys((t?.tool.input.json().properties as object) ?? {});
+    };
+    const call = async (input: object) =>
+      (await r.agent.call("note_add", input)).result;
+    expect(fields()).toEqual(["mount", "text"]);
+    taken.add("mount");
+    // One left, so that it may be left out: what names the other does not become this one's.
+    r.points.splice(0, 1);
+    r.agent.domains();
+    expect(await call({ mount: "1", text: "x" })).toMatchObject({
+      error: {
+        code: "invalid_input",
+        issues: [
+          { path: "at_mount", message: expect.stringContaining("not mount") },
+          expect.anything(),
+        ],
+      },
+    });
+    expect(data.size).toBe(0);
+    await until(() => fields().includes("at_mount"), "given to the session");
+    expect(await call({ text: "x" })).toMatchObject({ value: { at: "2" } });
+    // And back.
+    taken.clear();
+    r.points.push(point("3", ["notes"], { open: false }));
+    r.agent.domains();
+    expect(await call({ at_mount: "3", text: "x" })).toMatchObject({
+      error: { code: "invalid_input" },
+    });
+    await until(() => fields().includes("mount"), "given again");
+    expect(await call({ mount: "2", text: "x" })).toMatchObject({
+      value: { at: "2" },
+    });
     await r.agent.close();
   });
 
