@@ -28,7 +28,9 @@ import { reminders } from "../src/plugins/reminders.ts";
 import { scriptedAdapter } from "../src/testing.ts";
 import { kvContract } from "../src/testkit.ts";
 
-const pglite = new PGlite();
+// Awaited before any test: starting one takes seconds, which would count
+// against the first test's timeout.
+const pglite = await PGlite.create();
 let pgN = 0;
 
 describe.each([

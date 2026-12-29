@@ -28,7 +28,9 @@ describe("sqlite store", () =>
     createSqliteStore({ db: new Database(":memory:"), space: "agent-1" }),
   ));
 
-const pg = new PGlite();
+// Awaited before any test: starting one takes seconds, which would count
+// against the first test's timeout.
+const pg = await PGlite.create();
 afterAll(() => pg.close());
 let pgN = 0;
 describe("pg store", () => {

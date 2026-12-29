@@ -6,7 +6,9 @@ import { createPgIndex } from "../src/pg.ts";
 import { indexContract } from "../src/testkit.ts";
 
 // One PGlite per file: each case gets fresh tables through a unique prefix.
-const db = new PGlite({ extensions: { pg_trgm } });
+// Awaited before any test: starting one takes seconds, which would count
+// against the first test's timeout.
+const db = await PGlite.create({ extensions: { pg_trgm } });
 afterAll(() => db.close());
 let n = 0;
 const fresh = (trigram = false) =>

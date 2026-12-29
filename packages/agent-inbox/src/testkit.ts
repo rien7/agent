@@ -12,8 +12,8 @@
 import type { Bridge, BridgeState, BridgeTarget } from "./bridges.ts";
 import { createInbox, type IngestInput } from "./inbox.ts";
 import { createMemoryStore } from "./store/memory.ts";
-import type { InboxStore, StoreOptions } from "./store/types.ts";
-import type { Stream } from "./types.ts";
+import type { InboxStore, InboxTx, StoreOptions } from "./store/types.ts";
+import type { Delivery, Stream } from "./types.ts";
 
 type Register = (name: string, fn: () => Promise<void>) => void;
 
@@ -326,6 +326,129 @@ export function storeContract(
       "throws",
     );
     eq(await store.transaction((tx) => tx.stream("s1")), null, "rolled back");
+  });
+
+  register("a failed transaction takes every kind of write back", async () => {
+    const store = await make();
+    const at = "2026-12-25T10:00:00.000Z";
+    const later = "2026-12-26T10:00:00.000Z";
+    const add = async (tx: InboxTx, stream: string, seq: number) => {
+      await tx.insert({
+        stream,
+        seq,
+        rev: await tx.nextRev(),
+        id: `${stream}/${seq}`,
+        key: `k${seq}`,
+        author: { id: "p", kind: "person" },
+        at,
+        kind: "message",
+        body: { text: `${stream} ${seq}` },
+      });
+      await tx.addExternal({
+        bridge: "tg",
+        chat: stream,
+        externalId: `x${seq}`,
+        stream,
+        seq,
+      });
+      await tx.addDelivery(delivery(stream, seq));
+    };
+    const delivery = (stream: string, seq: number): Delivery => ({
+      stream,
+      seq,
+      bridge: "tg",
+      chat: stream,
+      state: "pending",
+      externalIds: [],
+      attempts: 0,
+      nextAt: at,
+    });
+    const cursor = { reader: "a", stream: "s1", seen: 1, told: 1, done: 0 };
+    const ids = ["s1", "s2", "s3"];
+    /** All that can be read. */
+    const all = () =>
+      store.transaction(async (tx) => {
+        const of = async (id: string) => ({
+          stream: await tx.stream(id),
+          bound: await tx.bound("tg", id, null),
+          entries: await tx.entries(id, { limit: 10 }),
+          byId: await tx.byId(`${id}/1`),
+          byKey: await tx.byKey(id, "k2"),
+          external: await tx.external("tg", id, "x1"),
+          externals: await tx.externalsOf(id, 1),
+          deliveries: await tx.deliveries(id, 1),
+          cursor: await tx.cursor("a", id),
+        });
+        return JSON.stringify({
+          streams: await Promise.all(ids.map(of)),
+          of: (await tx.streamsOf("p")).sort(),
+          head: await tx.head(),
+          changes: await tx.changes(0, 10),
+          kept: await tx.kept(0, 10),
+          due: await tx.due(later, 10),
+          position: await tx.position("c"),
+          other: await tx.position("d"),
+        });
+      });
+    const bind = (id: string, title: string): Stream => ({
+      ...pair,
+      id,
+      title,
+      bindings: [{ bridge: "tg", chat: id }],
+    });
+    await store.transaction(async (tx) => {
+      for (const id of ["s1", "s2"]) {
+        await tx.saveStream(bind(id, "before"));
+        for (const seq of [1, 2]) await add(tx, id, seq);
+      }
+      await tx.wipe("s2", 1, { at, hash: "h" });
+      await tx.saveCursor(cursor);
+      await tx.savePosition("c", 1);
+    });
+    const before = await all();
+    const writes: Record<string, (tx: InboxTx) => Promise<unknown>> = {
+      "a stream": (tx) => tx.saveStream(bind("s1", "after")),
+      "a new stream and its entry": async (tx) => {
+        await tx.saveStream(bind("s3", "new"));
+        await add(tx, "s3", 1);
+      },
+      "an entry": (tx) => add(tx, "s1", 3),
+      "an outside id": (tx) =>
+        tx.addExternal({
+          bridge: "tg",
+          chat: "s1",
+          externalId: "x9",
+          stream: "s1",
+          seq: 1,
+        }),
+      "a delivery": (tx) =>
+        tx.saveDelivery({ ...delivery("s1", 1), state: "done", attempts: 1 }),
+      "a cursor": (tx) => tx.saveCursor({ ...cursor, seen: 2 }),
+      "a new cursor": (tx) => tx.saveCursor({ ...cursor, stream: "s2" }),
+      "a position": (tx) => tx.savePosition("c", 2),
+      "a new position": (tx) => tx.savePosition("d", 2),
+      "a position gone": (tx) => tx.removePosition("c"),
+      "a wipe": (tx) => tx.wipe("s1", 1, { at, hash: "h" }),
+      "a purge": async (tx) => ok((await tx.purge(later)) > 0, "purged"),
+      "a stream gone": (tx) => tx.removeStream("s1"),
+    };
+    const failing = (fns: ((tx: InboxTx) => Promise<unknown>)[]) =>
+      store.transaction(async (tx) => {
+        for (const fn of fns) await fn(tx);
+        throw new Error("boom");
+      });
+    for (const [what, fn] of Object.entries(writes)) {
+      const p = failing([fn]).catch((e: Error) => e.message);
+      eq(await p, "boom", what);
+      eq(await all(), before, `${what}: taken back`);
+    }
+    // One over the other, too.
+    const p = failing(Object.values(writes)).catch((e: Error) => e.message);
+    eq(await p, "boom", "all of them");
+    eq(await all(), before, "all of them: taken back");
+    // And the record goes on from where it was.
+    await store.transaction((tx) => add(tx, "s1", 3));
+    eq((await store.transaction((tx) => tx.stream("s1")))?.seq, 3, "goes on");
   });
 
   register("the change log: rev across streams, head, positions", async () => {

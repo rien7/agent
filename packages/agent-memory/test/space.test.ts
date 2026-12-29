@@ -21,7 +21,9 @@ import {
   stageTools,
 } from "../src/index.ts";
 
-const pglite = new PGlite();
+// Awaited before any test: starting one takes seconds, which would count
+// against the first test's timeout.
+const pglite = await PGlite.create();
 afterAll(() => pglite.close());
 let pgN = 0;
 const dirs: string[] = [];
