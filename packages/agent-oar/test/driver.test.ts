@@ -29,6 +29,15 @@ const until = async (
   }
 };
 
+/** A host's `live` over sessions the test plays: one object per id, as a session is. */
+const sessions = <T>(make: (id: string) => T) => {
+  const made = new Map<string, T>();
+  return (id: string) => {
+    if (!made.has(id)) made.set(id, make(id));
+    return made.get(id);
+  };
+};
+
 async function rig(
   turn: Parameters<typeof scriptedRuntime>[0]["turn"],
   sources: Parameters<typeof createContext>[0]["sources"] = [],
@@ -79,6 +88,47 @@ describe("oar driver", () => {
   );
 });
 
+describe("oar driver: a session resumed under the same id", () => {
+  test("is another session to follow: its turns are heard, and it is the one aborted", async () => {
+    const r = await rig(waitOrSay);
+    const ends: string[] = [];
+    r.driver.events((e) => {
+      if (e.kind === "turn_ended") ends.push(e.outcome);
+    });
+    const send = async (text: string) => {
+      await r.engine.open("c");
+      await r.driver.bind();
+      await r.engine.send("c", { id: text, text });
+      await r.driver.bind();
+    };
+    await send("hi");
+    await until(() => ends.length === 1, "first turn");
+    const id = (await r.engine.session("c")) ?? "";
+    const before = r.host.live(id);
+    await r.host.resume?.({
+      conversation: "c",
+      session: id,
+      opening: { kind: "option", mode: "append", text: "SECOND" },
+      owns: {},
+      sink: {
+        record: () => {},
+        compacted: () => {},
+        started: () => {},
+        withdrawn: () => {},
+      },
+    });
+    expect(await r.engine.session("c")).toBe(id);
+    expect(r.host.live(id)).not.toBe(before);
+    await send("again");
+    await until(() => ends.length === 2, "turn after the resume");
+    await send("wait");
+    await r.driver.abort();
+    await until(() => ends.length === 3, "abort");
+    expect(ends).toEqual(["completed", "completed", "aborted"]);
+    await r.stop();
+  });
+});
+
 describe("oar driver: requests of a session that is left", () => {
   test("those nobody answered are withdrawn, when the session changes and when it is closed", async () => {
     const heard: DriverEvent[] = [];
@@ -87,13 +137,13 @@ describe("oar driver: requests of a session that is left", () => {
     const driver = oarDriver({
       conversation: "c",
       engine: { session: async () => id, recycle: async () => undefined },
-      live: (session: string) => ({
+      live: sessions((session) => ({
         id: session,
         events: (l: (e: unknown) => void) => {
           sinks.set(session, l);
           return () => sinks.delete(session);
         },
-      }),
+      })),
     } as unknown as Parameters<typeof oarDriver>[0]);
     driver.events((e) => heard.push(e));
     const say = (kind: string, requestId: string) =>
@@ -133,7 +183,7 @@ describe("oar driver: background tasks", () => {
     const driver = oarDriver({
       conversation: "c",
       engine: { session: async () => id, recycle: async () => undefined },
-      live: (session: string) => ({
+      live: sessions((session) => ({
         id: session,
         events: (l: (e: unknown) => void) => {
           sinks.set(session, l);
@@ -147,7 +197,7 @@ describe("oar driver: background tasks", () => {
               },
             }
           : {}),
-      }),
+      })),
     } as unknown as Parameters<typeof oarDriver>[0]);
     driver.events((e) => heard.push(e));
     const say = (body: Record<string, unknown>) =>
@@ -198,7 +248,7 @@ describe("oar driver: inputs", () => {
       conversation: "c",
       steerGraceMs: 30,
       engine: { session: async () => session, recycle: async () => undefined },
-      live: (id: string) => ({
+      live: sessions((id) => ({
         id,
         events: (l: (e: unknown) => void) => {
           sinks.set(id, l);
@@ -209,7 +259,7 @@ describe("oar driver: inputs", () => {
           await answer;
           return { kind: "accepted", requestId: `r${inputs.length}` };
         },
-      }),
+      })),
     } as unknown as Parameters<typeof oarDriver>[0]);
     driver.events((e) => heard.push(e));
     await driver.bind();

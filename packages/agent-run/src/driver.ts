@@ -68,7 +68,7 @@ export type DriverEvent =
   | { kind: "steer_dropped"; id: string }
   /** Answered, or withdrawn; a driver that leaves a session says it for what that session still asked. */
   | { kind: "approval_answered"; requestId: string }
-  /** The runtime process ended. */
+  /** The runtime process ended by itself; not said of a session its host closed while no turn ran (a refresh, a recycle). */
   | { kind: "exited"; reason?: string }
   /**
    * What the session has used: a running total since it was opened here.
@@ -126,7 +126,11 @@ export type DriverEvent =
     };
 
 export interface Driver {
-  /** Follow the conversation's current session (called before and after each send). */
+  /**
+   * Follow the conversation's current session (called before and after each
+   * send). A session resumed under the same id (a refresh) is another one:
+   * tell them apart by the live session, not by its id.
+   */
   bind(): Promise<void>;
   events(listener: (event: DriverEvent) => void): () => void;
   /**

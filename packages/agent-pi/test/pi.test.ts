@@ -116,6 +116,65 @@ describe("pi driver", () => {
   );
 });
 
+describe("pi driver: a session resumed under the same id", () => {
+  test("is another session to follow: its turns are heard, and it is the one steered and aborted", async () => {
+    const m = fauxModel();
+    const host = piHost({ options: m.session, tools: () => [] });
+    const sink = {
+      record: () => {},
+      compacted: () => {},
+      started: () => {},
+      withdrawn: () => {},
+    };
+    const opening = (text: string) =>
+      ({ kind: "option", mode: "replace", text }) as const;
+    const id = await host.open({
+      conversation: "c",
+      opening: opening("FIRST"),
+      owns: {},
+      sink,
+    });
+    const driver = piDriver({
+      conversation: "c",
+      live: host.live,
+      engine: { session: async () => id, recycle: async () => undefined },
+    });
+    const ends: string[] = [];
+    driver.events((e) => {
+      if (e.kind === "turn_ended") ends.push(e.outcome);
+    });
+    const send = async (text: string) => {
+      await driver.bind();
+      await host.send({
+        conversation: "c",
+        session: id,
+        messageId: text,
+        text,
+      });
+      await driver.bind();
+    };
+    await send("hi");
+    await until(() => ends.length === 1, "first turn");
+    await host.live(id)?.agent.waitForIdle();
+    await host.resume?.({
+      conversation: "c",
+      session: id,
+      opening: opening("SECOND"),
+      owns: {},
+      sink,
+    });
+    await send("again");
+    await until(() => ends.length === 2, "turn after the resume");
+    await host.live(id)?.agent.waitForIdle();
+    await send("wait");
+    expect(await driver.steer("more")).toBe(true);
+    await driver.abort();
+    await until(() => ends.length === 3, "abort");
+    expect(ends).toEqual(["completed", "completed", "aborted"]);
+    await host.close(id);
+  });
+});
+
 describe("pi adapter contract", () => {
   runtimeAdapterContract(
     (name, fn) => test(name, fn),

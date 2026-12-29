@@ -32,9 +32,14 @@ export function piDriver(o: PiDriverOptions): Driver {
   return {
     async bind() {
       const id = await o.engine.session(o.conversation);
-      if (id === current?.session.id) return;
-      detach();
       const session = id ? o.live(id) : undefined;
+      // A refresh resumes the session under its id: that is another one to follow.
+      if (
+        id === current?.session.id &&
+        (!session || session === current?.session)
+      )
+        return;
+      detach();
       if (!session) return;
       const off = session.events((e) => {
         for (const l of listeners) l(e);

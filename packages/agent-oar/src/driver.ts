@@ -48,7 +48,10 @@ export interface OarDriverOptions {
       reason: "switch" | "restart",
     ): Promise<unknown>;
   };
-  /** The live session by id (`oarHost(...).live`). */
+  /**
+   * The live session by id (`oarHost(...).live`): the same object for as long
+   * as it is live, another once it was resumed, none once its host closed it.
+   */
   live: (session: string) => Session | undefined;
   conversation: string;
   /** How long the runtime has to take up a steer its turn ended without. Default: oarDefaults.driver.steerGraceMs. */
@@ -434,14 +437,21 @@ export function oarDriver(options: OarDriverOptions): Driver {
   return {
     async bind() {
       const id = await options.engine.session(options.conversation);
-      if (id === current?.id) return;
+      const session = id ? options.live(id) : undefined;
+      // A refresh resumes the session under its id: that is another one to follow.
+      if (id === current?.id && (!session || session === current?.session))
+        return;
       detach();
-      if (!id) return;
-      const session = options.live(id);
-      if (!session) return;
+      if (!id || !session) return;
       const subs = subagentTasks();
       const off = session.events(
         (e) => {
+          // Its host closed it (for a refresh, or a new session in its place):
+          // the runtime did not exit on anyone.
+          if (e.kind === "exited" && !open && options.live(id) !== session) {
+            if (current?.session === session) detach();
+            return;
+          }
           if (e.agentPath.length === 0 && e.sessionId === session.id) {
             const handled =
               e.kind === "input_handled" && open && e.requestId === prompted;

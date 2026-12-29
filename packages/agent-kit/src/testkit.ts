@@ -292,6 +292,78 @@ export function runtimeAdapterContract(
     }
   });
 
+  test("a turn after the opening changed ends too: the driver follows the session that has the new one", async () => {
+    const f = await make();
+    let text = "one";
+    let refreshes = false;
+    const { adapter } = f;
+    const r = await adapterRig(f, {
+      runtime: {
+        ...(adapter.carries ? { carries: adapter.carries } : {}),
+        attach: async (...of) => {
+          const attached = await adapter.attach(...of);
+          refreshes =
+            attached.host.resume !== undefined &&
+            attached.host.surface.opening?.refresh === "immediate";
+          return attached;
+        },
+      },
+      // Any change of the stable context calls for the runtime's remedy.
+      context: { limits: { drift: 1 } },
+      plugins: [
+        {
+          name: "changing",
+          setup: () => ({
+            sources: [
+              {
+                id: "changing",
+                blocks: async () => [
+                  {
+                    id: "changing",
+                    source: "changing",
+                    delivery: "stable" as const,
+                    text,
+                    priority: 1,
+                  },
+                ],
+              },
+            ],
+          }),
+        },
+      ],
+    });
+    try {
+      let ended = 0;
+      r.agent.run.on((e) => {
+        if (e.kind === "turn_ended") ended++;
+      });
+      const turn = async (n: number) => {
+        await r.say(`hello ${n}`);
+        await waitFor(() => ended === n, `turn ${n} ended`);
+        await waitFor(() => r.agent.run.current() === null, "idle");
+      };
+      await turn(1);
+      const session = await r.agent.engine.session(r.agent.conversation);
+      text = "two";
+      // It is told of the change, and the session is refreshed or replaced as it ends.
+      await turn(2);
+      await waitFor(async () => {
+        const l = await r.agent.engine.ledger(r.agent.conversation);
+        return [...(l?.opening.active.values() ?? [])].includes("two");
+      }, "the new opening");
+      await turn(3);
+      if (refreshes)
+        eq(
+          await r.agent.engine.session(r.agent.conversation),
+          session,
+          "a refresh keeps the session",
+        );
+    } finally {
+      await r.agent.close();
+      await f.close?.();
+    }
+  });
+
   test("what the adapter does not carry fails assembly", async () => {
     const f = await make();
     try {
