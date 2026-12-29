@@ -103,7 +103,8 @@ export interface ServeBridgeOptions {
   /**
    * What a peer may see of what the agents followed (`ServedBridge.follow`)
    * are doing in its chats: all, nothing, or some parts. Asked again now and
-   * then while an event stream is open. Default: nothing.
+   * then while an event stream is open. Where it throws, nothing is shown
+   * until it answers again (`onError` hears of it once). Default: nothing.
    */
   activity?:
     | ActivityShare
@@ -132,7 +133,7 @@ export interface ServedBridge {
   /**
    * Tell peers what this agent is doing in their chats, and the agents it
    * spawns in theirs, as far as `activity` lets them see it. It is told of
-   * streams the agent is a member of too. Returns how to stop.
+   * streams the agent is a member of too. Returns how to stop; `close` does too.
    */
   follow(agent: ActivitySource): () => void;
   /**
@@ -141,7 +142,7 @@ export interface ServedBridge {
    * leaving it in the record: the peer gets it from its event stream.
    */
   bridge(peer: Peer): Bridge;
-  /** End the event streams. */
+  /** End the event streams, and follow no agent any more. */
   close(): void;
 }
 
@@ -214,8 +215,25 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
     for (const c of connections) c.stir();
   });
   const { activity: share = false, asks } = options;
-  const partsFor = async (peer: Peer): Promise<ReadonlySet<ActivityPart>> =>
-    partsOf(typeof share === "function" ? await share(peer) : share);
+  /** Peers `activity` failed for when it was last asked. */
+  const unsure = new Set<string>();
+  /** What a peer may see. It is never why something else fails. */
+  async function partsFor(peer: Peer): Promise<ReadonlySet<ActivityPart>> {
+    if (typeof share !== "function") return partsOf(share);
+    const id = bridgeOf(peer);
+    try {
+      const parts = partsOf(await share(peer));
+      unsure.delete(id);
+      return parts;
+    } catch (e) {
+      if (!unsure.has(id)) options.onError?.(e);
+      unsure.add(id);
+      return partsOf(false);
+    }
+  }
+  /** Whether it may be told something: a peer hears this once, so not knowing is no "no". */
+  const mayTell = async (peer: Peer) =>
+    (await partsFor(peer)).size > 0 || unsure.has(bridgeOf(peer));
 
   const about = async (peer: Peer): Promise<WireAbout> => ({
     protocol: 1,
@@ -227,7 +245,7 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
       read: true,
       open: options.open !== undefined,
       events: true,
-      ...((await partsFor(peer)).size > 0 ? { activity: true } : {}),
+      ...((await mayTell(peer)) ? { activity: true } : {}),
       ...(asks ? { asks: true } : {}),
     },
   });
@@ -523,15 +541,25 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
     const outgoing = bridge(peer);
     let controller: ReadableStreamDefaultController<Uint8Array>;
     let ended = false;
-    /** Wakes the loop, and a write waiting for the reader. */
+    /** Wakes the loops, and the writes waiting for the reader. */
     let wake = () => {};
-    let drained = () => {};
-    /** Something changed since the loop last looked: in the record, or only in what an agent does. */
+    let wakeActivity = () => {};
+    const waiting = new Set<() => void>();
+    const drained = () => {
+      for (const go of waiting) go();
+      waiting.clear();
+    };
+    /** Something changed since the loop last looked: in the record, or in what an agent does. */
     let again = true;
-    let stirred = false;
+    let stirred = true;
+    const stir = () => {
+      stirred = true;
+      wakeActivity();
+    };
     const nudge = () => {
       again = true;
       wake();
+      stir();
     };
     const end = () => {
       if (ended) return;
@@ -541,6 +569,7 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
       clearInterval(beat);
       clearInterval(tick);
       wake();
+      wakeActivity();
       drained();
       try {
         controller.close();
@@ -555,16 +584,13 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
       put(s);
       while (!ended && (controller.desiredSize ?? 0) <= 0)
         await new Promise<void>((ok) => {
-          drained = ok;
+          waiting.add(ok);
         });
     };
     const connection = {
       peer,
       say: (e: WireEvent) => put(frame({ data: JSON.stringify(e) })),
-      stir: () => {
-        stirred = true;
-        wake();
-      },
+      stir,
       end,
     };
 
@@ -753,19 +779,32 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
     async function run() {
       while (!ended) {
         const all = moved === null;
-        const news = again;
         again = false;
-        stirred = false;
         // A token taken back ends what it opened.
         if (all && (await options.peer(token))?.id !== peer.id) break;
-        if (news) {
-          await catchUp();
-          await receipts();
-        }
-        await activities();
-        if (again || stirred || ended) continue;
+        await catchUp();
+        await receipts();
+        if (again || ended) continue;
         await new Promise<void>((ok) => {
           wake = ok;
+        });
+      }
+    }
+
+    /** Beside the other: what is said of an agent neither holds up a message nor ends the stream. */
+    async function runActivity() {
+      while (!ended) {
+        stirred = false;
+        try {
+          await activities();
+        } catch (e) {
+          // All of it is looked at again, at the next change or in a while.
+          touched = null;
+          if (!ended) options.onError?.(e);
+        }
+        if (stirred || ended) continue;
+        await new Promise<void>((ok) => {
+          wakeActivity = ok;
         });
       }
     }
@@ -779,6 +818,7 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
         run()
           .catch((e) => options.onError?.(e))
           .finally(end);
+        if (share !== false) void runActivity();
       },
       pull: () => drained(),
       cancel: end,
@@ -874,6 +914,7 @@ export function serveBridge(options: ServeBridgeOptions): ServedBridge {
 
     close() {
       for (const c of [...connections]) c.end();
+      agents.close();
     },
   };
 }

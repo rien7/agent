@@ -165,11 +165,13 @@ async function serving(o: Partial<ServeBridgeOptions> = {}) {
 async function connected(
   served: { fetch(r: Request): Promise<Response> },
   token = "here",
+  onError: (e: unknown) => void = () => undefined,
 ) {
   const bridge = await protocolBridge({
     id: "there",
     url: "http://there.test",
     token,
+    onError,
     fetch: (r) => served.fetch(r),
   });
   const inbox = createInbox({ store: createMemoryStore() });
@@ -487,6 +489,147 @@ describe("what an agent is doing, on the wire", () => {
   });
 });
 
+describe("what it holds on to, and what it cannot break", () => {
+  const stalledTurn = {
+    ...turnOn("s"),
+    state: "stopping" as const,
+  };
+  const worker = (turn: Turn): SourceActivity => ({
+    agent: "worker",
+    turn,
+    held: [],
+    approvals: [],
+  });
+
+  test("closing lets go of the agents followed; so does unfollowing, with what was noted of their workers", async () => {
+    const { agent, served, inbox, unfollow, listen } = await serving();
+    await inbox.saveStream(stream("s", "c1", WORKER, PEER));
+    const stalled = {
+      turn: { state: "stopping", since: AT, stalled: { quietMs: 9 } },
+    };
+    agent.set(
+      { workers: [worker(stalledTurn)] },
+      {
+        kind: "worker",
+        agent: "worker",
+        event: { kind: "stalled", turn: stalledTurn, quietMs: 9 },
+      },
+    );
+    const l = await listen();
+    await l.says(stalled);
+    unfollow();
+    await l.says({});
+    served.follow(agent.source);
+    await l.says({ turn: { state: "stopping", since: AT } });
+    expect(agent.listeners.size).toBe(1);
+    served.close();
+    expect(agent.listeners.size).toBe(0);
+  });
+
+  test("a hook that throws stops no message; it is heard of once, and asked again", async () => {
+    let down = true;
+    const errors: unknown[] = [];
+    const s = await serving({
+      activity: async () => {
+        if (down) throw new Error("down");
+        return true;
+      },
+      onError: (e) => errors.push(e),
+    });
+    const about = await s.ask("/bridge");
+    expect(about.status).toBe(200);
+    // A peer hears this once: it may be told later.
+    expect(((await about.json()) as { can: object }).can).toMatchObject({
+      activity: true,
+    });
+    s.agent.set({ turn: turnOn("s") });
+    const l = await s.listen();
+    const got = () =>
+      l.events().flatMap((e) => (e.type === "message" ? [e.text] : []));
+    for (const text of ["one", "two"]) {
+      await s.inbox.append("s", { author: "there", body: { text } });
+      await until(() => got().at(-1) === text, text);
+    }
+    await sleep(50);
+    expect([l.activity(), errors.length]).toEqual([[], 1]);
+    down = false;
+    await l.says({ turn: { state: "active", since: AT } });
+    down = true;
+    await l.says({});
+    expect(errors).toHaveLength(2);
+    await l.stop();
+  });
+
+  test("neither does one that never answers, nor an agent whose snapshot fails", async () => {
+    const hangs = await serving({ activity: () => new Promise(() => {}) });
+    const errors: unknown[] = [];
+    const fails = await serving({ onError: (e) => errors.push(e) });
+    let broken = false;
+    fails.served.follow({
+      activity: () => {
+        if (broken) throw new Error("no snapshot");
+        return { agent: "x", turn: null, held: [], approvals: [] };
+      },
+      on: () => () => undefined,
+    });
+    broken = true;
+    for (const s of [hangs, fails]) {
+      const l = await s.listen();
+      await s.inbox.append("s", { author: "there", body: { text: "hi" } });
+      await until(() => l.events().some((e) => e.type === "message"), "it");
+      await l.stop();
+    }
+    expect(errors.length).toBeGreaterThan(0);
+  });
+
+  test("a change that is none to the peer sends nothing, and without `messages` no history is read", async () => {
+    const real = createInbox({ store: createMemoryStore() });
+    let reads = 0;
+    const inbox: Inbox = {
+      ...real,
+      history: (...a) => {
+        reads++;
+        return real.history(...a);
+      },
+    };
+    const s = await serving({ inbox, activity: ["turn", "calls"] });
+    const l = await s.listen();
+    s.agent.set({ turn: turnOn("s") });
+    await l.says({ turn: { state: "active", since: AT } });
+    const frames_ = l.frames.length;
+    for (let i = 0; i < 20; i++) {
+      s.agent.set({ turn: { ...turnOn("s", "s2") } });
+      await sleep(1);
+    }
+    await sleep(40);
+    expect([l.frames.length - frames_, reads]).toEqual([0, 0]);
+    await l.stop();
+  });
+
+  test("a call made for another chat is not told here; one that names none is", async () => {
+    const s = await serving();
+    const l = await s.listen();
+    const o = await s.listen("other");
+    const at = { startedAt: T0 };
+    s.agent.set({
+      turn: turnOn("s", "s2"),
+      calls: [
+        { id: "r", tool: "mcp__host__a", origin: "runtime", ...at },
+        { id: "a", parent: "r", tool: "a", origin: "kit", stream: "s", ...at },
+        { id: "b", tool: "b", origin: "kit", stream: "s2", ...at },
+        { id: "c", tool: "shell", origin: "runtime", ...at },
+      ],
+    });
+    const turn = { state: "active", since: AT };
+    const calls = (...tools: string[]) =>
+      tools.map((tool) => ({ tool, since: AT }));
+    await l.says({ turn, calls: calls("a", "shell") });
+    await o.says({ turn, calls: calls("b", "shell") });
+    await l.stop();
+    await o.stop();
+  });
+});
+
 describe("what became of a peer's message", () => {
   test("unread, told, shown and steered; once the turn is over only the receipt", async () => {
     const { agent, listen, inbox, write } = await serving();
@@ -681,6 +824,111 @@ describe("the client", () => {
     expect(sorted(now)).toEqual(sorted(old));
   });
 
+  test("activity is taken only from a side that said it may tell, and is bounded", async () => {
+    const max = bridgesDefaults.protocolClient;
+    const by = (id: string) => ({ id, kind: "agent" });
+    const turn = { state: "active" };
+    const events = [
+      ...Array.from({ length: max.activityAgents + 5 }, (_, i) => ({
+        type: "activity",
+        chat: "c1",
+        by: by(`a${i}`),
+        turn,
+      })),
+      // One that is known is still heard.
+      {
+        type: "activity",
+        chat: "c1",
+        by: by("a0"),
+        calls: Array.from({ length: max.activityItems + 5 }, (_, i) => ({
+          tool: `t${i}`,
+        })),
+        messages: Array.from({ length: max.activityItems + 5 }, (_, i) => ({
+          id: `m${i}`,
+          state: "unread",
+        })),
+      },
+      ...Array.from({ length: max.activityChats + 5 }, (_, i) => ({
+        type: "activity",
+        chat: `x${i}`,
+        by: by("a0"),
+        turn,
+      })),
+    ];
+    const taken = async (can: object) => {
+      const bridge = await protocolBridge({
+        id: "there",
+        url: "http://there.test",
+        token: "here",
+        about: {
+          protocol: 1,
+          id: "there",
+          kind: "agent",
+          limits: { maxChars: 9, attachments: false },
+          can: {
+            edit: false,
+            retract: false,
+            read: false,
+            open: false,
+            events: true,
+            ...can,
+          },
+        },
+        fetch: async () =>
+          new Response(
+            new ReadableStream({
+              start(c) {
+                const all = [
+                  ...events,
+                  { type: "read", chat: "c1", id: "z", by: by("there") },
+                ];
+                c.enqueue(
+                  new TextEncoder().encode(
+                    all.map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""),
+                  ),
+                );
+              },
+            }),
+          ),
+      });
+      const ctrl = new AbortController();
+      let through = false;
+      const inbox = createInbox({ store: createMemoryStore() });
+      const port = inbox.port("there", {
+        kv: { get: async () => undefined, set: async () => undefined },
+      });
+      const ended = bridge.connect?.(
+        {
+          ...port,
+          read: async () => {
+            through = true;
+          },
+        },
+        ctrl.signal,
+      );
+      await until(() => through, "all of it");
+      const now = bridge.activity();
+      ctrl.abort();
+      await ended;
+      return now;
+    };
+    expect(await taken({})).toEqual([]);
+    const now = await taken({ activity: true });
+    const here = now.filter((a) => a.chat === "c1");
+    expect(here).toHaveLength(max.activityAgents);
+    expect(new Set(now.map((a) => a.chat)).size).toBe(max.activityChats);
+    const first = here.find((a) => a.by.id === "there/a0");
+    expect([first?.calls?.length, first?.calls?.[0]?.tool]).toEqual([
+      max.activityItems,
+      "t0",
+    ]);
+    // Of messages the newest stay.
+    expect([first?.messages?.length, first?.messages?.at(-1)?.id]).toEqual([
+      max.activityItems,
+      `m${max.activityItems + 4}`,
+    ]);
+  });
+
   test("what makes no sense is passed over, and a listener that throws stops nothing", async () => {
     const at = { type: "activity", chat: "c1", by: SELF };
     for (const bad of [
@@ -830,7 +1078,58 @@ describe("asks as data", () => {
     expect(read({})?.recommended).toBe("1");
     expect(read({ recommended: "2" })?.recommended).toBeUndefined();
     expect(read({ recommended: "3" })?.recommended).toBeUndefined();
-    expect(() => read({ who: "here" })).toThrow();
-    expect(() => read({ done: "maybe" })).toThrow();
+  });
+
+  test("a message is kept when its ask cannot be read, and an edit does not leave the old one", async () => {
+    let ask: unknown = ASK;
+    const { inbox, served } = await serving({
+      asks: {
+        of: () => ask as WireAsk,
+        reply: () => undefined,
+        open: async () => true,
+      },
+    });
+    const errors: unknown[] = [];
+    const c = await connected(served, "here", (e) => errors.push(e));
+    const stop = c.connect();
+    const say = (text: string) =>
+      inbox.append("s", { author: "there", body: { text } }, { basis: null });
+    const bad: unknown[] = [
+      { ...ASK, done: "expired" },
+      { ...ASK, options: [{ id: "1" }] },
+      { ...ASK, who: "here" },
+      "what",
+    ];
+    for (const [i, x] of bad.entries()) {
+      ask = x;
+      await say(`bad ${i}`);
+      await until(
+        async () => (await c.inbox.stream("h"))?.seq === i + 1,
+        `message ${i}`,
+      );
+    }
+    const all = await c.inbox.history("h", { limit: 9 });
+    expect(all.map((e) => [e.text, peerAskOf(e)])).toEqual(
+      bad.map((_, i) => [`bad ${i}`, undefined]),
+    );
+    expect(errors).toHaveLength(bad.length);
+    // One that was open is not shown open when what became of it is not known.
+    ask = ASK;
+    await say("good");
+    const last = async () => (await c.inbox.history("h", { limit: 9 })).at(-1);
+    await until(async () => (await last())?.text === "good", "the good one");
+    const good = await last();
+    expect(good && peerAskOf(good)).toBeDefined();
+    ask = { ...ASK, done: "expired" };
+    await inbox.append(
+      "s",
+      { author: "there", kind: "edit", target: 5, body: { text: "over" } },
+      { basis: null },
+    );
+    await until(async () => (await last())?.text === "over", "the edit");
+    const over = await last();
+    expect(over).toMatchObject({ seq: 5, edited: true });
+    expect(over && peerAskOf(over)).toBeUndefined();
+    await stop();
   });
 });

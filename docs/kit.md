@@ -74,6 +74,7 @@ The inbox has no approvals (see decision 11 in `inbox.md`). An ask is an ordinar
 - **Who.** `who(request, stream)`, else the stream's people.
 - **Held tool calls do not wait.** A held call fails `held`, and the model reads `text.held(reason)`: a person was asked; do not call again or work around it; you are told when they answer. The reply wakes the requester when the ask is in its own stream (a reply to a card is for whoever the card mentions). The agent calls again, and the decision is read from the record then: allowed or refused once, for `onceMs` (default 1 h). A second hold of the same call before the answer reuses the open ask. "Always" grants the tool to the request's `principal`, which defaults to the agent.
 - **`waitMs`** (default 0): wait this long for an answer before failing `held`, for when someone is right there. An answer inside the window lets the call through; a later one goes the usual way.
+- **"Always" is a person's to say.** Where the host lets an agent answer (`who`), its "always" allows that one call and grants nothing for good. The grant is stored only after looking at who wrote the answer, so it does not matter how the answer came: by option, as text, live or read later.
 - **`everyTime`** holds (`holdWhen({ everyTime: true })`): no "always" option, and no lasting grant answers them.
 - **Several holds on one call.** Policies' holds are asked in order. A person's answer covers the call, so further holds on it are not asked again; a lasting grant covers only the holds it answers.
 - **Deny and stop** (option `stop`, on tool and runtime asks). It refuses the request and stops the requester's work, so it does not try another way.
@@ -358,7 +359,7 @@ Facts only: what is the case, and since when (epoch milliseconds). Nothing is sc
 | `held` | streams with something unread that wake nobody now, the rule that holds each (`by`), and until when | `held` |
 | `approvals` | the runtime's requests nobody answered yet (`requestId`, `type`, `since`, and the `turn` it was asked in, if in one) | `approval`, `approval_ended` |
 | `tasks`, `background` | the runtime's background work; the idle work running, with `cancellable` or `stopping` | `task`, `background` |
-| `calls` | tool calls in flight: `id`, `tool`, `title?`, `origin` (`kit`, or `runtime` for the runtime's own), `startedAt`, `parent?`, and `askedAt` while `approve` is being asked about it | `tool`: `started`, `asked`, `answered`, `ended` with its `outcome` |
+| `calls` | tool calls in flight: `id`, `tool`, `title?`, `origin` (`kit`, or `runtime` for the runtime's own), `stream?` (its scope's, for the kit's), `startedAt`, `parent?`, and `askedAt` while `approve` is being asked about it | `tool`: `started`, `asked`, `answered`, `ended` with its `outcome` |
 | `work` | what plugins have under way beside turns: an async tool's job, a crew's task with its `status` and the `agent` that does it; `cancellable`, or `stopping` once it was cancelled | `work`: `started`, `changed`, `ended` |
 | `workers` | the agents it spawned and did not close, each as its own `activity()` | `worker`: `{ agent, event }`, where `event` is `opened`, `closed`, or any event of that agent's |
 

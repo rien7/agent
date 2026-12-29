@@ -23,6 +23,12 @@ export const bridgesDefaults = {
     timeoutMs: 30_000,
     /** An event stream silent this long is taken for dead: longer than a server's heartbeat. */
     silenceMs: 30_000,
+    /** Most chats the other side's activity is kept of; of more it is not taken. */
+    activityChats: 500,
+    /** Most agents of the other side whose activity is kept in one chat; of more it is not taken. */
+    activityAgents: 32,
+    /** Most items of each list in an activity; the rest is cut (of messages, the oldest). */
+    activityItems: 100,
   },
   /** What `telegramBridge` and `wechatBridge` have in common. */
   messenger: {

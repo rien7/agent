@@ -77,7 +77,7 @@ const served = serveBridge({
   …,
   activity: (peer) => (peer.kind === "person" ? true : ["turn", "messages"]),   // default: nothing
 })
-const unfollow = served.follow(agent)     // the kit's Agent as it is, once there is one
+const unfollow = served.follow(agent)     // the kit's Agent as it is, once there is one; served.close() unfollows too
 ```
 
 ```
@@ -92,7 +92,7 @@ data: {"type":"activity","chat":"c1","by":{"id":"b","kind":"agent"},
 | Field | What | Part |
 | --- | --- | --- |
 | `turn` | `state` (`starting`, `active`, `stopping`, `ending`), `since`, and `stalled { quietMs }` once the watchdog stops it. Only a turn whose focus has this chat | `turn` |
-| `calls` | that turn's tool calls in flight: `tool`, the tool's own `title`, `since`, and `asked` while a person is asked about one | `calls` |
+| `calls` | that turn's tool calls in flight: `tool`, the tool's own `title`, `since`, and `asked` while a person is asked about one. Less those made in another chat's scope (below) | `calls` |
 | `approvals` | what the runtime waits for a person to answer in that turn: `id`, `kind`, `since` | `approvals` |
 | `held` | what is unread here starts no turn now: the rule (`by`), and `until` when time alone ends it | `held` |
 | `work` | what goes on beside turns, when its result comes to this chat or it was started from it: an async tool's job, a crew's task, with `status`, `agent`, and `cancellable` or `stopping` | `work` |
@@ -102,11 +102,15 @@ data: {"type":"activity","chat":"c1","by":{"id":"b","kind":"agent"},
 - **What became of a message.** `unread`: the agent was not given it (with a `turn`, it is behind that; with `held`, that rule holds it). `told`: it was told in its turn that there is more. `shown`: the turn there is was begun with it. `steered`: it was put into the turn while it ran. After the turn, `read` says all that is left to say. Of what is unread and of what the turn was given, the newest `messages` entries (50) are looked through.
 - **Steering is not in the record.** `seen` is: the agent was given it. Which way it got into a turn matters while that turn runs, and there it is told, to whoever connects meanwhile too. Kept, it would be one more position beside `seen` that nothing decides by. The run says it in its `notice` event (`read`), and the handler keeps it until the turn ends.
 - **Never on the wire:** what a call was given or gave, a turn's text, what a memory holds. A tool's name and title are the `calls` part, also for the job a tool began: without that part its job has neither.
-- **What a peer may see is the host's.** `activity` is `true`, `false` or the parts, for all or by peer; it is asked again while a stream is open, and what is taken back is said to be over. `can.activity` is there for a peer that may see something. Nothing is said of agents that are not followed, nor of one in a stream it is not a member of. A followed agent's workers speak for themselves, in streams they and the peer are both in.
+- **The calls of a turn about several chats.** A call on the kit's path has a scope, and the scope's stream is the turn's own: its chat, else the first it is about. The call is told in that chat only. It is not what the call's input names: a call that acts on another chat still shows where its turn belongs. A call the runtime reports itself names no stream, so it is told in every chat the turn is about, and so is the runtime's own record of a kit call until the kit has it. The same goes for `approvals`. A host that may not show one peer what is done for another leaves `calls` and `approvals` out for it.
+- **What a peer may see is the host's.** `activity` is `true`, `false` or the parts, for all or by peer; it is asked again while a stream is open, and what is taken back is said to be over. `can.activity` is there for a peer that may see something, and where the host could not say: a client asks for it once, when it is made. One that may see nothing then and something later is told, but its client takes no activity until it is made again. Nothing is said of agents that are not followed, nor of one in a stream it is not a member of. A followed agent's workers speak for themselves, in streams they and the peer are both in.
 - **Do not add a peer to a crew's task stream to show it the task.** With a third member the lead's messages there wait on nobody (`awaits`), and the worker is not woken. The task is told in the chat it was started from.
 - A turn that is about no stream (the runtime's own) is told to nobody, and so is a request asked between turns. A turn about other streams that a chat's message was steered into shows at that message only.
+- **It is never why a message does not come.** Activity goes its own way beside messages. When the host's `activity` throws, `onError` hears of it once, that peer is shown nothing until it answers again, and messages and `GET /bridge` go on. The same holds when an agent's snapshot or a read of the record fails. (One that never settles still holds up `GET /bridge` for that peer: give it a time limit.)
 
 **The client.** `protocolBridge` gives `activity()`, all of it now, and `on(listener)`, each change. `by` is who their messages name here, and the ids in `messages` are those of our record (`inbox.find`). When the connection ends, everything is said to be over. None of it reaches the inbox. A client that does not know the event passes over it.
+
+It takes none from a side without `can.activity`, and keeps no more than `bridgesDefaults.protocolClient` says: `activityChats`, `activityAgents` in each, `activityItems` in each list (of `messages` the newest). Whether a chat is bound here is not checked: a bridge's port does not tell, and a chat may be bound only once something comes in it. A host that shows activity looks a chat up by its binding anyway.
 
 ## Asks
 
@@ -123,8 +127,10 @@ serveBridge({ …, asks: servedAsks(inbox) })     // servedAsks: @rien7/agent/ki
 ```
 
 - `ask` has `kind`, `title`, `options` (`lasting` on one that grants for good), `recommended?`, `text?` (free text answers it), `who?`, `mayAnswer` (whether the peer that gets it may) and `done?`. When it ends, the edit of the message has it with `done`. What the kit keeps for itself in `data.ask` (the tool, where the asker waits) stays there.
+- **An ask that cannot be read costs no message.** The client takes the message without it (its text says the same) and tells `onError`. When an edit has one, the ask it had is dropped too: a card that may be over is not left open.
 - `POST /messages/<id>/answer` chooses an option by its id. It becomes the peer's message in reply to the ask, with the option's label as text, as `answerAsk` writes it, so the record decides as ever. Refused: 403 when the peer may not answer (`mayAnswer`), 409 `over` when it was answered or closed, 400 for no such option. The same `key` again is the same answer.
 - A plain message in reply to the ask, with the option's label, is the same answer; free text is only that.
+- An option that grants for good does so when a person chooses it. From an agent the host lets answer it allows once (`kit.md`), by either way of answering.
 - **An ask has to be sent at all.** Those of approvals are events, which by default go nowhere outside: `createInbox({ deliver })` says that they do.
 
   ```ts

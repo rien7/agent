@@ -38,6 +38,8 @@ export interface ToolCall {
   title?: string;
   /** `kit`: on the kit's call path; `runtime`: the runtime's own, as it reports it. */
   origin: "kit" | "runtime";
+  /** The stream of the scope it was made in (`TurnScope.stream`: the turn's own, not what its input names). Absent for the runtime's own. */
+  stream?: string;
   startedAt: number;
   /** A policy held it, and `approve` was asked then and has not said yet. */
   askedAt?: number;
@@ -109,7 +111,7 @@ export interface PartsWatch {
   activity(): PartsActivity;
   on(listener: (e: PartsEvent) => void): () => void;
   /** A call on the kit's path. */
-  tool(e: ToolEvent): void;
+  tool(e: ToolEvent, stream?: string): void;
   /** `approve` is being asked about a call; returns what to say its answer to. */
   asking(call: string): (answer?: AskAnswer) => void;
   /** The runtime's own record. */
@@ -242,7 +244,7 @@ export function watchParts(now: () => number): PartsWatch {
       return () => listeners.delete(listener);
     },
 
-    tool(e) {
+    tool(e, stream) {
       const had = calls.get(e.id);
       if (e.kind === "ended") {
         if (had) end(had, e.at, e.outcome);
@@ -255,6 +257,7 @@ export function watchParts(now: () => number): PartsWatch {
         tool: e.tool,
         ...(e.title === undefined ? {} : { title: e.title }),
         origin: "kit",
+        ...(stream === undefined ? {} : { stream }),
         startedAt: had?.startedAt ?? e.at,
       });
     },

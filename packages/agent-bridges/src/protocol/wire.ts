@@ -51,7 +51,7 @@ export interface WireAbout {
     read: boolean;
     open: boolean;
     events: boolean;
-    /** It says what goes on in the peer's chats (`activity` events). Absent: it does not. */
+    /** It may say what goes on in the peer's chats (`activity` events). Absent: it does not. */
     activity?: boolean;
     /** Its asks come as data too (`WireAsk`), and are answered by option. Absent: as text only. */
     asks?: boolean;
@@ -143,7 +143,7 @@ export interface WireDoing {
     /** Nothing was heard from the runtime for so long that the turn is being stopped. */
     stalled?: { quietMs: number };
   };
-  /** Tool calls in flight in that turn. */
+  /** Tool calls in flight in that turn, less those known to be made in another chat's scope. */
   calls?: {
     tool: string;
     /** The tool's own title. */
@@ -342,8 +342,20 @@ export function bodyOf(said: {
   };
 }
 
-function readAsk(v: unknown): { ask?: WireAsk } {
+/**
+ * The ask of a message. One that cannot be read (a later version's, say) is
+ * left out and the message is kept: its text says the same.
+ */
+function askIn(v: unknown): { ask?: WireAsk } {
   if (v === undefined || v === null) return {};
+  try {
+    return { ask: readAsk(v) };
+  } catch {
+    return {};
+  }
+}
+
+function readAsk(v: unknown): WireAsk {
   const o = fields(v, "ask");
   const options = (listOf(o, "options", (x) => x) ?? []).map((x) => ({
     id: text(x, "id"),
@@ -358,18 +370,16 @@ function readAsk(v: unknown): { ask?: WireAsk } {
   )
     throw new WireError("who: a list of ids is needed");
   return {
-    ask: {
-      kind: text(o, "kind"),
-      title: text(o, "title", true),
-      options,
-      ...(best ? { recommended: best.id } : {}),
-      ...(flag(o, "text") ? { text: true as const } : {}),
-      ...(who === undefined ? {} : { who: who as string[] }),
-      mayAnswer: flag(o, "mayAnswer"),
-      ...(o.done === undefined
-        ? {}
-        : { done: oneOf(o, "done", ["answered", "closed"]) }),
-    },
+    kind: text(o, "kind"),
+    title: text(o, "title", true),
+    options,
+    ...(best ? { recommended: best.id } : {}),
+    ...(flag(o, "text") ? { text: true as const } : {}),
+    ...(who === undefined ? {} : { who: who as string[] }),
+    mayAnswer: flag(o, "mayAnswer"),
+    ...(o.done === undefined
+      ? {}
+      : { done: oneOf(o, "done", ["answered", "closed"]) }),
   };
 }
 
@@ -469,7 +479,7 @@ export function readEvent(v: unknown): WireEvent | null {
         author: readAuthor(o.author, "author"),
         at: text(o, "at"),
         ...readContent(o),
-        ...readAsk(o.ask),
+        ...askIn(o.ask),
         ...(replyTo === undefined ? {} : { replyTo }),
       };
     }
@@ -481,7 +491,7 @@ export function readEvent(v: unknown): WireEvent | null {
         author: readAuthor(o.author, "author"),
         at: text(o, "at"),
         ...readContent(o),
-        ...readAsk(o.ask),
+        ...askIn(o.ask),
       };
     case "retract":
       return {

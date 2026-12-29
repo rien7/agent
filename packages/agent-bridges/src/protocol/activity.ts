@@ -69,6 +69,8 @@ export interface SourceActivity {
     tool: string;
     title?: string;
     origin: "kit" | "runtime";
+    /** The stream of the scope it was made in: told only there. Absent: not known, and told wherever the turn is. */
+    stream?: string;
     startedAt: number;
     askedAt?: number;
   }[];
@@ -98,6 +100,7 @@ export interface ActivitySource {
 
 /** What the running turn's snapshot does not say of it. */
 interface Noted {
+  source: ActivitySource;
   turn: string;
   quietMs?: number;
   steered: ReadSpan[];
@@ -111,18 +114,23 @@ const inSpan = (spans: readonly ReadSpan[], stream: string, seq: number) =>
 
 /** The agents followed, and what is told of each. `changed` is called on each change. */
 export function follower(changed: () => void) {
-  const sources = new Set<ActivitySource>();
+  /** Each with how to stop listening to it. */
+  const sources = new Map<ActivitySource, () => void>();
   const noted = new Map<string, Noted>();
 
-  const note = (agent: string, turn: string) => {
+  const note = (source: ActivitySource, agent: string, turn: string) => {
     const had = noted.get(agent);
     if (had?.turn === turn) return had;
-    const made: Noted = { turn, steered: [] };
+    const made: Noted = { source, turn, steered: [] };
     noted.set(agent, made);
     return made;
   };
 
-  function hear(agent: string, event: { kind: string }): boolean {
+  function hear(
+    source: ActivitySource,
+    agent: string,
+    event: { kind: string },
+  ): boolean {
     const e = event as {
       kind: string;
       agent?: string;
@@ -132,12 +140,12 @@ export function follower(changed: () => void) {
       read?: readonly ReadSpan[];
     };
     if (e.kind === "worker" && e.agent !== undefined && e.event)
-      return hear(e.agent, e.event);
+      return hear(source, e.agent, e.event);
     if (e.kind === "turn_ended" || e.kind === "closed") noted.delete(agent);
     else if (e.kind === "stalled" && e.turn && e.quietMs !== undefined)
-      note(agent, e.turn.id).quietMs = e.quietMs;
+      note(source, agent, e.turn.id).quietMs = e.quietMs;
     else if (e.kind === "notice" && e.turn && e.read)
-      note(agent, e.turn.id).steered.push(...e.read);
+      note(source, agent, e.turn.id).steered.push(...e.read);
     return !IGNORED.has(e.kind);
   }
 
@@ -146,21 +154,32 @@ export function follower(changed: () => void) {
     return n && n.turn === a.turn?.id ? n : undefined;
   };
 
+  function unfollow(source: ActivitySource) {
+    const off = sources.get(source);
+    if (!off) return;
+    sources.delete(source);
+    off();
+    // Its workers' with its own.
+    for (const [agent, n] of noted)
+      if (n.source === source) noted.delete(agent);
+    changed();
+  }
+
   return {
     follow(source: ActivitySource): () => void {
       if (sources.has(source)) throw new Error("it is followed already");
       const { agent } = source.activity();
       const off = source.on((e) => {
-        if (hear(agent, e)) changed();
+        if (hear(source, agent, e)) changed();
       });
-      sources.add(source);
+      sources.set(source, off);
       changed();
-      return () => {
-        if (!sources.delete(source)) return;
-        off();
-        noted.delete(agent);
-        changed();
-      };
+      return () => unfollow(source);
+    },
+
+    /** Follow none any more. */
+    close() {
+      for (const s of [...sources.keys()]) unfollow(s);
     },
 
     /** Every agent followed, and those they spawned, as they are now. */
@@ -170,7 +189,7 @@ export function follower(changed: () => void) {
         if (!out.has(a.agent)) out.set(a.agent, a);
         for (const w of a.workers ?? []) add(w);
       };
-      for (const s of sources) add(s.activity());
+      for (const s of sources.keys()) add(s.activity());
       return [...out.values()];
     },
 
@@ -210,6 +229,7 @@ export function follower(changed: () => void) {
         );
         const calls = all
           .filter((c) => c.origin === "kit" || !served.has(c.id))
+          .filter((c) => c.stream === undefined || c.stream === stream)
           .map((c) => ({
             tool: c.tool,
             ...(c.title === undefined ? {} : { title: c.title }),

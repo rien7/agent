@@ -30,6 +30,7 @@ import {
   asyncTool,
   createAgent,
   inboxApprove,
+  memoryKv,
   servedAsks,
 } from "../src/index.ts";
 import { asks } from "../src/plugins/asks.ts";
@@ -438,6 +439,102 @@ describe("an agent's asks, at a peer", () => {
     expect((await r.agent.call("save", { text: "x" })).result.ok).toBe(true);
     await r.close();
   });
+
+  for (const way of ["by option", "as text"] as const)
+    for (const apply of [false, true])
+      test(`"always" from an agent the host lets answer allows once, never for good (${way}${apply ? ", run on the answer" : ""})`, async () => {
+        const B: Member = { id: "b", kind: "agent" };
+        const kv = memoryKv();
+        let ran = 0;
+        const save = defineTool({
+          name: "save",
+          description: "Save.",
+          input: s.object({ text: s.string() }),
+          effect: "write",
+          run: ({ text }) => {
+            ran++;
+            return ok({ text }, "saved");
+          },
+        });
+        const r = await rig({
+          serve: { peer: (t) => (t === "app" ? APP : t === "b" ? B : null) },
+          agent: (inbox) => ({
+            tools: [save],
+            calls: {
+              policies: [
+                holdWhen({
+                  match: (t) => t.name === "save",
+                  reason: "confirmed",
+                  ...(apply ? { apply: "on_answer" as const } : {}),
+                }),
+              ],
+            },
+            approve: inboxApprove({ inbox, store: kv, who: () => ["b", "p"] })
+              .approve,
+          }),
+        });
+        await r.say("save it");
+        await r.active();
+        // Once its turn runs: with a third in the chat a message wakes nobody.
+        const st = await r.inbox.stream("chat");
+        if (!st) throw new Error("no chat");
+        await r.inbox.saveStream({
+          ...st,
+          members: [...st.members, B],
+          bindings: [...st.bindings, { bridge: "b", chat: "cb" }],
+        });
+        const post = (path: string, body: object) =>
+          r.served.fetch(
+            new Request(`http://agent.test${path}`, {
+              method: "POST",
+              headers: { authorization: "Bearer b" },
+              body: JSON.stringify({ chat: "cb", ...body }),
+            }),
+          );
+        const held = async (text: string) => {
+          expect((await r.agent.call("save", { text })).result).toMatchObject({
+            ok: false,
+            error: { code: "held" },
+          });
+          const all = await r.inbox.history("chat", { limit: 50 });
+          return all.filter((e) => askOf(e)).at(-1)?.seq as number;
+        };
+        const seq = await held("x");
+        await r.inbox.sync([r.served.bridge(B)]);
+        const id = (await r.inbox.refs("chat", seq)).find(
+          (x) => x.bridge === "b",
+        )?.externalId as string;
+        const res =
+          way === "by option"
+            ? await post(`/messages/${encodeURIComponent(id)}/answer`, {
+                key: "k",
+                option: "always",
+              })
+            : await post("/messages", {
+                key: "k",
+                text: "always",
+                replyTo: id,
+              });
+        expect(res.status).toBe(200);
+        await r.agent.call("save", { text: "x" });
+        await until(() => ran === 1, "allowed once");
+        // Another call is asked about again: nothing was granted for good.
+        const next = await held("y");
+        expect(next).toBeGreaterThan(seq);
+        expect(await kv.get("always|a|tool:save")).toBeUndefined();
+        // From a person the same answer is one for good.
+        await r.inbox.append(
+          "chat",
+          { author: "p", body: { text: "always" }, replyTo: next },
+          { basis: null },
+        );
+        await r.agent.call("save", { text: "y" });
+        await until(
+          async () => (await kv.get("always|a|tool:save")) === true,
+          "the grant",
+        );
+        await r.close();
+      });
 
   test("who may answer is `mayAnswer`: neither an agent nor who was not asked", async () => {
     const r = await rig();
