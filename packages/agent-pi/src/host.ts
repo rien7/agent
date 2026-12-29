@@ -7,7 +7,9 @@
  * held while its `Agent` lives here, and one recorded in the store can be
  * resumed after a restart. With the default in-memory store a restart
  * loses them and the engine opens a new session instead. A session another
- * one replaced is forgotten when it is closed.
+ * one replaced is forgotten when it is closed. A transcript cut off between
+ * a tool call and its result is repaired as the session resumes
+ * (`repairTranscript`), and `onError` is told.
  *
  * The opening replaces the system prompt (pi has none of its own). A new
  * opening on resume is appended as a system message, which pi applies at
@@ -44,6 +46,7 @@ import type {
 } from "@rien7/agent-context/core";
 import type { DriverEvent, Tokens } from "@rien7/agent-run";
 import { piDefaults } from "./defaults.ts";
+import { repairTranscript } from "./transcript.ts";
 
 /** What a session runs on: the model and how pi reaches it. */
 export interface PiSessionOptions {
@@ -71,7 +74,7 @@ export interface PiHostOptions {
   tools(conversation: string): AgentTool[];
   store?: PiStore;
   now?: () => number;
-  /** A transcript that could not be saved (the run goes on). Default: piDefaults.host.onError. */
+  /** A transcript that could not be saved, or that was repaired as its session resumed (the run goes on). Default: piDefaults.host.onError. */
   onError?: (error: unknown) => void;
 }
 
@@ -299,9 +302,19 @@ export function piHost(input: PiHostOptions): ContextHost & {
   async function start(
     request: OpenRequest,
     id: string,
-    messages: AgentMessage[],
+    recorded: AgentMessage[],
   ): Promise<void> {
     const o = input.options(request.conversation);
+    const { messages, answered, dropped } = repairTranscript(recorded);
+    if (answered.length > 0 || dropped.length > 0) {
+      const names = (xs: typeof answered) =>
+        xs.map((x) => `${x.tool} (${x.callId})`).join(", ") || "none";
+      onError(
+        new Error(
+          `the transcript of session ${id} was repaired: calls without a result: ${names(answered)}; results without a call: ${names(dropped)}`,
+        ),
+      );
+    }
     const text =
       request.opening.kind === "option"
         ? request.opening.text

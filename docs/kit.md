@@ -456,6 +456,7 @@ Every adapter passes `runtimeAdapterContract` (`/testkit`). Its fixture gives th
 - `piAdapter({ session(conversation, meta) => ({ model, streamFn, thinkingLevel?, getApiKey? }), store? })` (`@rien7/agent/pi`). One pi `Agent` is one session.
   - The opening is the system prompt's `opening` section. A refresh appends a system message that replaces that section, so the transcript and the provider's cache of it stay.
   - pi keeps no transcript, so the adapter keeps one per session in `store` (pass the kit's kv, `prefixKv(kv, "pi/")`). A session recorded there resumes after a restart; with the default in-memory store a restart opens a new one. A session that a newer one replaced is forgotten when it is closed.
+  - A process that dies within a tool call leaves the call without its result. As the session resumes, `repairTranscript` gives it one marked as an error, which says that the outcome is unknown and to check first. The tool is not run again. A result without its call is dropped. `onError` is told what was repaired.
   - pi has no compaction, so the engine recycles instead.
   - It carries only `deny`, since pi has no tools of its own to disable. MCP servers go through the kit (`mcpPlugin`), and skills are listed in the opening with `skill_read`.
   - `meta.session` is laid over the session options, for example a profile's model. `adapter.host` gives the live pi sessions.

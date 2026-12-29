@@ -19,7 +19,14 @@ import { runtimeAdapterContract } from "@rien7/agent-kit/testkit";
 import type { DriverEvent } from "@rien7/agent-run";
 import { driverContract } from "@rien7/agent-run/testkit";
 import { defineTool, denyNames, ok, s } from "@rien7/agent-tools";
-import { piAdapter, piDriver, piHost, userMessage } from "../src/index.ts";
+import {
+  LOST_RESULT,
+  piAdapter,
+  piDriver,
+  piHost,
+  repairTranscript,
+  userMessage,
+} from "../src/index.ts";
 
 const until = async (
   cond: () => boolean | Promise<boolean>,
@@ -526,5 +533,172 @@ describe("the kit on pi", () => {
     expect(seen[1]?.[1]).toContain("second");
     await until(() => two.run.current() === null, "idle");
     await two.close();
+  });
+});
+
+describe("repairTranscript", () => {
+  const user = (text: string) => ({
+    role: "user" as const,
+    content: text,
+    timestamp: 1,
+  });
+  const calls = (
+    ids: string[],
+    stopReason: "toolUse" | "aborted" | "error" = "toolUse",
+  ) => ({
+    ...fauxAssistantMessage(
+      ids.map((id) => ({ ...fauxToolCall("act", {}), id })),
+      { stopReason },
+    ),
+    timestamp: 2,
+  });
+  const result = (toolCallId: string) => ({
+    role: "toolResult" as const,
+    toolCallId,
+    toolName: "act",
+    content: [{ type: "text" as const, text: "did it" }],
+    isError: false,
+    timestamp: 3,
+  });
+  const system = { role: "system" as const, content: "", timestamp: 4 };
+  const shape = (messages: readonly unknown[]) =>
+    messages.map((m) => {
+      const x = m as { role: string; toolCallId?: string; isError?: boolean };
+      return x.toolCallId
+        ? `${x.isError ? "lost" : "result"}:${x.toolCallId}`
+        : x.role;
+    });
+
+  test("a call without a result gets one that says the outcome is unknown, beside the results there are", () => {
+    const r = repairTranscript([
+      user("go"),
+      calls(["a", "b"]),
+      result("a"),
+      system,
+      user("and?"),
+      calls(["c"]),
+    ]);
+    expect(shape(r.messages)).toEqual([
+      "user",
+      "assistant",
+      "result:a",
+      "lost:b",
+      "system",
+      "user",
+      "assistant",
+      "lost:c",
+    ]);
+    expect(r.answered.map((x) => x.callId)).toEqual(["b", "c"]);
+    expect(r.dropped).toEqual([]);
+    expect(r.messages[3]).toMatchObject({
+      toolName: "act",
+      isError: true,
+      timestamp: 2,
+      content: [{ type: "text", text: LOST_RESULT }],
+    });
+    // Repaired, it is valid.
+    const again = repairTranscript(r.messages);
+    expect(again).toEqual({ messages: r.messages, answered: [], dropped: [] });
+  });
+
+  test("a result without its call, or a second one, is dropped", () => {
+    const r = repairTranscript([
+      result("x"),
+      user("go"),
+      calls(["a"]),
+      result("a"),
+      result("a"),
+      user("and?"),
+      result("a"),
+    ]);
+    expect(shape(r.messages)).toEqual([
+      "user",
+      "assistant",
+      "result:a",
+      "user",
+    ]);
+    expect(r.dropped.map((x) => x.callId)).toEqual(["x", "a", "a"]);
+  });
+
+  test("the calls of an answer that failed or was aborted never ran: they get no result", () => {
+    for (const stop of ["aborted", "error"] as const) {
+      const messages = [user("go"), calls(["a"], stop), user("again")];
+      expect(repairTranscript(messages)).toEqual({
+        messages,
+        answered: [],
+        dropped: [],
+      });
+    }
+  });
+
+  test("a session cut off within a tool call resumes repaired: the tool is not run again, the host is told, the repair is saved", async () => {
+    let seen: readonly unknown[] = [];
+    const m = fauxModel([
+      (context) => {
+        seen = context.messages;
+        return fauxAssistantMessage("ok");
+      },
+    ]);
+    let ran = 0;
+    const store = memoryKv();
+    await store.put("pi/session/s", {
+      conversation: "c",
+      messages: [user("go"), calls(["a"])],
+    });
+    const told: unknown[] = [];
+    const host = piHost({
+      options: m.session,
+      tools: () => [
+        {
+          name: "act",
+          label: "act",
+          description: "Acts.",
+          parameters: { type: "object", properties: {} },
+          execute: async () => {
+            ran++;
+            return { content: [], details: undefined };
+          },
+        },
+      ],
+      store,
+      onError: (e) => told.push(e),
+    });
+    await host.resume?.({
+      conversation: "c",
+      session: "s",
+      opening: { kind: "option", mode: "replace", text: "SYS" },
+      owns: {},
+      sink: {
+        record: () => {},
+        compacted: () => {},
+        started: () => {},
+        withdrawn: () => {},
+      },
+    });
+    expect(told.map(String)).toEqual([
+      expect.stringContaining("calls without a result: act (a)"),
+    ]);
+    const saved = (await store.get("pi/session/s")) as { messages: unknown[] };
+    expect(shape(saved.messages).slice(0, 4)).toEqual([
+      "system",
+      "user",
+      "assistant",
+      "lost:a",
+    ]);
+    const ended = new Promise<string>((r) =>
+      host.live("s")?.events((e) => {
+        if (e.kind === "turn_ended") r(e.outcome);
+      }),
+    );
+    await host.send({
+      conversation: "c",
+      session: "s",
+      messageId: "1",
+      text: "still there?",
+    });
+    expect(await ended).toBe("completed");
+    expect(shape(seen)).toContain("lost:a");
+    expect(ran).toBe(0);
+    await host.close("s");
   });
 });

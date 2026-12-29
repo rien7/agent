@@ -31,7 +31,7 @@ export interface PiAdapterOptions {
   /** Where transcripts are kept, so sessions resume after a restart (the kit's `kv`); default in memory. */
   store?: PiStore;
   now?: () => number;
-  /** A transcript that could not be saved (the run goes on). Default: piDefaults.host.onError. */
+  /** A transcript that could not be saved, or that was repaired as its session resumed (the run goes on). Default: piDefaults.host.onError. */
   onError?: (error: unknown) => void;
 }
 

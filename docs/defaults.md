@@ -649,7 +649,7 @@ Every value a package uses when an option is not given, by package. Each package
 
 | Key | Default | What |
 | --- | --- | --- |
-| `onError` | `(error: unknown): void => console.error(error)` | Where a failure to save a transcript goes (the run goes on). |
+| `onError` | `(error: unknown): void => console.error(error)` | Where a failure to save a transcript, or a repair of one, goes (the run goes on). |
 
 ## @rien7/agent/run: `runDefaults`
 
