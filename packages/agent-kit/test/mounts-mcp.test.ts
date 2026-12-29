@@ -347,58 +347,138 @@ describe("MCP servers by mount point", () => {
     await r.agent.close();
   });
 
-  test("a prompt takes the arguments that the server it is asked of declares", async () => {
-    const dir = await temp();
-    const shelf = async (name: string, args: object[]) => {
-      const f = join(dir, name);
-      await writeFile(
-        f,
-        JSON.stringify({ prompts: [{ name: "plan", arguments: args }] }),
-      );
-      return { SHELF: f };
+  describe("a prompt at several mount points", () => {
+    /** The skills listed, and what is made of each thing asked. */
+    const asked = async (
+      args: [object[], object[]],
+      asks: { name: string; args?: string | Record<string, string> }[],
+      names: [string, string] = ["first", "second"],
+    ) => {
+      const dir = await temp();
+      const shelf = async (name: string, own: object[]) => {
+        const f = join(dir, name);
+        await writeFile(
+          f,
+          JSON.stringify({
+            prompts: [{ name: "plan", description: "Plans.", arguments: own }],
+          }),
+        );
+        return { SHELF: f };
+      };
+      const values = {
+        "1": await shelf("1", args[0]),
+        "2": await shelf("2", args[1]),
+      };
+      const one = async (skill?: object) => {
+        const r = await rig(
+          served(join(dir, "log"), values),
+          [point("1", { name: names[0] }), point("2", { name: names[1] })],
+          {},
+          skill && { skill },
+        );
+        const listed = (await r.agent.skills())
+          .filter((x) => x.name.startsWith("s-plan"))
+          .map((x) => [
+            x.name,
+            x.description,
+            x.mount,
+            (x.arguments ?? []).map((a) => a.name),
+          ]);
+        const text = r.sent();
+        await r.agent.close();
+        return { listed, text };
+      };
+      const [first, ...rest] = await Promise.all([one(), ...asks.map(one)]);
+      return { listed: first?.listed, texts: rest.map((x) => x.text) };
     };
-    const values = {
-      "1": await shelf("1", [{ name: "a", required: true }, { name: "c" }]),
-      "2": await shelf("2", [
-        { name: "b", required: true },
-        { name: "c", required: true },
-      ]),
-    };
-    const asked = async (args: string | Record<string, string>) => {
-      const r = await rig(
-        served(join(dir, "log"), values),
-        [point("1"), point("2", { name: "second" })],
-        {},
-        { skill: { name: "s-plan", args } },
+
+    test("other arguments at each: a skill for each, by its id, which reads them as its server has them", async () => {
+      const { listed, texts } = await asked(
+        [
+          [{ name: "a", required: true }, { name: "c" }],
+          [{ name: "c", required: true }, { name: "b" }],
+        ],
+        [
+          { name: "s-plan@1", args: "x y z" },
+          { name: "s-plan@2", args: "x y z" },
+          { name: "s-plan@2", args: { b: "x" } },
+          { name: "s-plan", args: "second x" },
+        ],
       );
-      const [plan] = (await r.agent.skills()).filter(
-        (x) => x.name === "s-plan",
-      );
-      // What any of them takes; required is what all of them need.
-      expect(
-        plan?.arguments?.map((a) => [a.name, a.required ?? false]),
-      ).toEqual([
-        ["mount", true],
-        ["a", false],
-        ["c", false],
-        ["b", false],
+      expect(listed).toEqual([
+        ["s-plan@1", "Plans. (mount: first)", "1", ["a", "c"]],
+        ["s-plan@2", "Plans. (mount: second)", "2", ["c", "b"]],
       ]);
-      const text = r.sent();
-      await r.agent.close();
-      return text;
-    };
-    const [object, line, first, missing, nowhere] = await Promise.all([
-      asked({ mount: "second", b: "x", c: "y" }),
-      asked("second x y z"),
-      asked({ mount: "1", a: "x" }),
-      asked({ mount: "second", a: "x", b: "y" }),
-      asked("attic x"),
-    ]);
-    expect(object).toContain('plan: {"b":"x","c":"y"}');
-    expect(line).toContain('plan: {"b":"x","c":"y z"}');
-    expect(first).toContain('plan: {"a":"x"}');
-    expect(missing).toContain("it needs the argument c");
-    expect(nowhere).toContain("mount is one of 1, second");
+      expect(texts[0]).toContain('plan: {"a":"x","c":"y z"}');
+      expect(texts[1]).toContain('plan: {"c":"x","b":"y z"}');
+      expect(texts[2]).toContain("it needs the argument c");
+      expect(texts[3]).not.toContain("plan: {");
+    });
+
+    test("the same but for their order, or for what is required, are others", async () => {
+      const a = { name: "a" };
+      const b = { name: "b" };
+      for (const other of [
+        [b, a],
+        [a, { ...b, required: true }],
+      ])
+        expect((await asked([[a, b], other], [])).listed).toHaveLength(2);
+    });
+
+    test("each keeps its id when the names change places", async () => {
+      const { texts } = await asked(
+        [[{ name: "a" }], []],
+        [{ name: "s-plan@1", args: "x" }],
+        ["2", "1"],
+      );
+      expect(texts[0]).toContain('plan: {"a":"x"}');
+    });
+
+    test("the same arguments: one skill, which takes the mount point first", async () => {
+      const own = [
+        { name: "a", required: true, description: "One." },
+        { name: "c" },
+      ];
+      const { listed, texts } = await asked(
+        // What is said of them makes no other arguments.
+        [
+          own,
+          [
+            { name: "a", required: true },
+            { name: "c", required: false },
+          ],
+        ],
+        [
+          { name: "s-plan", args: "second x y z" },
+          { name: "s-plan", args: { mount: "first", a: "x" } },
+          { name: "s-plan", args: "attic x" },
+        ],
+      );
+      expect(listed).toEqual([
+        ["s-plan", "Plans.", undefined, ["mount", "a", "c"]],
+      ]);
+      expect(texts[0]).toContain('plan: {"a":"x","c":"y z"}');
+      expect(texts[1]).toContain('plan: {"a":"x"}');
+      expect(texts[2]).toContain("mount is one of first, second");
+    });
+
+    test("no arguments: the mount point is the first word, whatever follows", async () => {
+      const { listed, texts } = await asked(
+        [[], []],
+        [
+          { name: "s-plan", args: "'the second' foo bar" },
+          { name: "s-plan", args: "first" },
+          { name: "s-plan", args: { mount: "first foo" } },
+          { name: "s-plan" },
+        ],
+        ["first", "the second"],
+      );
+      expect(listed).toEqual([["s-plan", "Plans.", undefined, ["mount"]]]);
+      expect(texts[0]).toContain("plan: {}");
+      expect(texts[1]).toContain("plan: {}");
+      expect(texts[2]).toContain("mount is one of first, the second");
+      expect(texts[3]).toContain("it needs the argument mount");
+    });
   });
 
   test("an input that only one of the servers knows gets to that one, checked as it has it", async () => {

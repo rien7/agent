@@ -100,7 +100,6 @@ import type {
   PartFacts,
   PartReason,
 } from "./plugin-status.ts";
-import { argWords } from "./skill-args.ts";
 import { combineSkills, type SkillMeta, type SkillSource } from "./skills.ts";
 import { dirSkills } from "./skills-fs.ts";
 import { TrustError, type TrustStore, type TrustSubject } from "./trust.ts";
@@ -1905,79 +1904,82 @@ async function served(
           : of(g).map((s) => ({ name: g.name, label: g.name, s })),
     );
   /**
-   * A server's prompts, once each: where several open mount points have one,
-   * it takes the mount point as its first argument.
+   * A server's prompts at the open mount points. One that takes the same
+   * arguments at all of them is one, with the mount point as its first
+   * argument where there are several. One that does not is one for each.
    */
   const promptsAt = (g: ServerGroup, m: PluginMounts): PromptServer[] => {
     const all = new Map<
       string,
-      Map<string, { id: string; s: Served; prompt: McpPrompt }>
+      { id: string; s: Served; prompt: McpPrompt }[]
     >();
-    for (const p of openNow()) {
-      const s = serving(g, p.id);
-      if (!s) continue;
-      for (const prompt of promptsOf(s)) {
-        const at = all.get(prompt.name) ?? new Map();
-        at.set(m.name(p.id), { id: p.id, s, prompt });
-        all.set(prompt.name, at);
-      }
+    for (const { id } of openNow()) {
+      const s = serving(g, id);
+      for (const prompt of s ? promptsOf(s) : [])
+        all.set(prompt.name, [
+          ...(all.get(prompt.name) ?? []),
+          { id, s: s as Served, prompt },
+        ]);
     }
-    return [...all.values()].map((at) => {
-      const names = [...at.keys()];
-      const own = [...at.values()].map((x) => x.prompt);
-      const [prompt] = own as [McpPrompt];
-      const { param } = m;
-      const point = {
-        name: param,
-        description: `${m.about} One of ${names.join(", ")}.`,
-        required: true,
-      };
-      const args = new Map(
-        own.flatMap((p) => p.arguments ?? []).map((a) => [a.name, a]),
-      );
-      /** What any of its servers takes; required is what all of them need. */
-      const listed = [...args.values()].map((a) => ({
-        ...a,
-        required: own.every((p) =>
-          p.arguments?.some((x) => x.name === a.name && x.required),
+    const refAt = (id: string, uri: string) =>
+      resourceRef(kind, shelfAt(g, id), uri);
+    return [...all.values()].flatMap((at): PromptServer[] => {
+      const takes = at.map(({ prompt }) =>
+        JSON.stringify(
+          (prompt.arguments ?? []).map((a) => [a.name, a.required === true]),
         ),
-      }));
-      /** The mount point it is asked of, by the name the person gave. */
+      );
+      const differ = new Set(takes).size > 1;
+      if (at.length === 1 || differ)
+        return at.map(({ id, s, prompt }) => ({
+          prefix: g.prefix,
+          prompts: [prompt],
+          ...(differ
+            ? { mount: { id, called: `${m.param}: ${m.name(id)}` } }
+            : {}),
+          get: s.mcp.prompt,
+          ...(g.terms.resources
+            ? { refOf: (uri: string) => refAt(id, uri) }
+            : {}),
+        }));
+      const { param } = m;
+      const names = at.map(({ id }) => m.name(id)).join(", ");
       const which = (given: Record<string, string>) =>
-        at.get((names.length < 2 ? names[0] : given[param]) ?? "");
-      return {
-        prefix: g.prefix,
-        ...(g.terms.resources
-          ? {
-              refOf: (uri: string, given: Record<string, string>) => {
-                const at = which(given);
-                return at && resourceRef(kind, shelfAt(g, at.id), uri);
-              },
-            }
-          : {}),
-        prompts: [
-          names.length < 2
-            ? prompt
-            : { ...prompt, arguments: [point, ...listed] },
-        ],
-        // As the server it is asked of has it.
-        taking: (p, given) => {
-          if (names.length < 2) return p;
-          const name =
-            typeof given === "string" ? argWords(given)[0] : given?.[param];
-          const one = at.get(name ?? "");
-          return {
-            ...p,
-            arguments: [point, ...(one?.prompt.arguments ?? [])],
-          };
+        at.find(({ id }) => m.name(id) === given[param]);
+      const [{ prompt }] = at as [(typeof at)[number]];
+      return [
+        {
+          prefix: g.prefix,
+          prompts: [
+            {
+              ...prompt,
+              arguments: [
+                {
+                  name: param,
+                  description: `${m.about} One of ${names}.`,
+                  required: true,
+                },
+                ...(prompt.arguments ?? []),
+              ],
+            },
+          ],
+          leads: true,
+          get: async (name, given) => {
+            const { [param]: _, ...rest } = given;
+            const one = which(given);
+            if (!one) throw new Error(`${param} is one of ${names}`);
+            return one.s.mcp.prompt(name, rest);
+          },
+          ...(g.terms.resources
+            ? {
+                refOf: (uri: string, given: Record<string, string>) => {
+                  const one = which(given);
+                  return one && refAt(one.id, uri);
+                },
+              }
+            : {}),
         },
-        get: async (name, given) => {
-          const { [param]: _, ...rest } = given;
-          const one = which(given);
-          if (!one) throw new Error(`${param} is one of ${names.join(", ")}`);
-          return one.s.mcp.prompt(name, rest);
-        },
-      };
+      ];
     });
   };
   /** A resource, for the tool that resolves its reference; a failure as that tool's. */
