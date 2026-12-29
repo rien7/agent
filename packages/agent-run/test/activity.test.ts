@@ -394,6 +394,65 @@ describe("activity", () => {
     await r.run.close();
   });
 
+  const nothing = {
+    turn: null,
+    next: null,
+    held: [],
+    approvals: [],
+    tasks: [],
+    background: null,
+  };
+
+  test("closed while it decides: what would be held is not said", async () => {
+    const r = await setup({ wake: { quietMs: 60_000, maxWaitMs: 60_000 } });
+    await r.run.start();
+    let release = () => {};
+    const released = new Promise<void>((done) => {
+      release = done;
+    });
+    let looking = false;
+    const list = r.inbox.list;
+    r.inbox.list = async (...a) => {
+      looking = true;
+      await released;
+      return list(...a);
+    };
+    await r.say();
+    await until(() => looking, "a decision under way");
+    await r.run.close();
+    release();
+    await new Promise((done) => setTimeout(done, 20));
+    expect(r.events).toEqual([]);
+    expect(r.run.activity()).toEqual(nothing);
+  });
+
+  test("closed by a listener: at `held` no turn is starting; at `turn_starting` it is not sent, and no more is said of it", async () => {
+    for (const at of ["held", "turn_starting"] as const) {
+      const sends: string[] = [];
+      const r = await setup({
+        engine: { send: async (_c, m) => void sends.push(m.text) },
+      });
+      const after: unknown[] = [];
+      r.run.on((e) => {
+        // `held` with nothing: the turn is about to begin.
+        if (e.kind !== at || (e.kind === "held" && e.held.length > 0)) return;
+        void r.run.close();
+        after.push(r.run.activity());
+      });
+      await r.run.start();
+      await r.say();
+      await until(() => after.length > 0, `closed at ${at}`);
+      await until(() => r.run.current() === null, "let go");
+      await new Promise((done) => setTimeout(done, 20));
+      expect(after).toEqual([nothing]);
+      expect(r.run.activity()).toEqual(nothing);
+      expect(sends).toEqual([]);
+      expect(r.kinds()).toEqual(
+        at === "held" ? ["held", "held"] : ["held", "held", "turn_starting"],
+      );
+    }
+  });
+
   test("closed, it does nothing", async () => {
     const r = await setup();
     await r.run.start();

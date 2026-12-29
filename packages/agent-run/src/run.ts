@@ -195,7 +195,7 @@ export function retryTransient(
 }
 
 export type RunEvent =
-  /** A turn is being sent: the session opens, the context is packed. A send that fails ends it (`turn_ended`) without `turn_started`. */
+  /** A turn is being sent: the session opens, the context is packed. A send that fails ends it (`turn_ended`) without `turn_started`; a run closed before the send says nothing more of it. */
   | { kind: "turn_starting"; turn: Turn }
   /** The runtime took it. */
   | { kind: "turn_started"; turn: Turn }
@@ -464,6 +464,8 @@ export function createRun(options: RunOptions): Run {
   const totals = new Map<string, Tokens>();
   let started = false;
   let closed = false;
+  /** The screen in flight; `close` aborts it. */
+  let screening: AbortController | null = null;
   let pumping = false;
   let again = false;
   /** Requests that pause the watchdog in this turn. */
@@ -506,7 +508,9 @@ export function createRun(options: RunOptions): Run {
   };
   const report = (e: unknown) =>
     emit({ kind: "error", error: e instanceof Error ? e.message : String(e) });
+  /** What a decision under way when the run closed would hold is not said: closed, nothing is. */
   const holding = (now: Held[]) => {
+    if (closed) return;
     if (JSON.stringify(now) === JSON.stringify(held)) return;
     held = now;
     emit({ kind: "held", held: held.map((h) => ({ ...h })) });
@@ -677,8 +681,9 @@ export function createRun(options: RunOptions): Run {
       const entries = await inbox.history(s, { after: item.seen, limit: 50 });
       batch.push({ item, entries });
     }
-    if (batch.length === 0) return null;
+    if (batch.length === 0 || closed) return null;
     const ctrl = new AbortController();
+    screening = ctrl;
     let timer: Timer | undefined;
     let verdicts: readonly ScreenVerdict[];
     let error: string | undefined;
@@ -711,7 +716,10 @@ export function createRun(options: RunOptions): Run {
       );
     } finally {
       if (timer) clearTimeout(timer);
+      if (screening === ctrl) screening = null;
     }
+    // Closed meanwhile: the verdicts are dropped, the items stay unseen.
+    if (closed) return null;
     const at = now();
     const notes: Parameters<typeof noteScreen>[1][number][] = [];
     const results: Extract<RunEvent, { kind: "screened" }>["results"] = [];
@@ -770,8 +778,14 @@ export function createRun(options: RunOptions): Run {
     return parts.join("\n\n");
   }
 
+  /**
+   * Every turn of ours starts here: a wake, a follow-up, a resend, a
+   * recovery. Nothing is sent once the run is closed.
+   */
   async function begin(t: Turn, items: readonly InboxItem[]) {
     holding([]);
+    // After what a listener did just now.
+    if (closed) return;
     turn = { ...t, state: "starting" };
     stalled = false;
     pendingEnd = null;
@@ -831,14 +845,22 @@ export function createRun(options: RunOptions): Run {
       (work ? `\n\n${work}` : "");
     sentAt = now();
     try {
-      if (engine.open) await engine.open(conversation);
-      await driver.bind();
+      if (!closed && engine.open) await engine.open(conversation);
+      if (!closed) await driver.bind();
+      // Closed while it was starting: not sent, nothing committed. Its record
+      // stays `starting`, which a restart drops.
+      if (closed) {
+        turn = null;
+        return;
+      }
       await engine.send(conversation, {
         id,
         text,
         ...(said?.images.length ? { images: said.images } : {}),
       });
       await driver.bind();
+      // Closed during the send: `close` aborted before the runtime had it.
+      if (closed) await driver.abort().catch(report);
     } catch (e) {
       if (turn?.id === id)
         await finish({
@@ -905,8 +927,9 @@ export function createRun(options: RunOptions): Run {
 
   /** A turn the runtime began itself, while idle: it is the run's turn like any other. */
   function adopt() {
-    if (turn || closed) return;
+    if (turn) return;
     holding([]);
+    if (closed) return;
     const t = now();
     turn = {
       id: newId(),
@@ -1342,6 +1365,7 @@ export function createRun(options: RunOptions): Run {
       for (const k of Object.keys(timers) as (keyof typeof timers)[]) clear(k);
       for (const off of offs.splice(0)) off();
       bg?.ctrl.abort();
+      screening?.abort();
       if (turn) await driver.abort().catch(report);
     },
 

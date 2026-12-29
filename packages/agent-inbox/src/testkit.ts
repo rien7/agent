@@ -663,17 +663,22 @@ export function storeContract(
     eq(await free(), ["x", "z"], "one of two has it still");
     await inbox.wipe("s1", 5);
     eq(await free(), ["x", "y", "z"], "none has");
-    // What comes while it is being decided waits.
+    // What comes from elsewhere while it is being decided waits.
     const order: string[] = [];
-    let coming: Promise<unknown> | undefined;
-    await inbox.unattached(["x"], async (uris) => {
-      coming = say("c", {
-        body: { text: "", attachments: [file("x")] },
-      }).then(() => order.push("came"));
+    let begin = () => {};
+    const begun = new Promise<void>((r) => {
+      begin = r;
+    });
+    const dropping = inbox.unattached(["x"], async (uris) => {
+      begin();
       await new Promise((r) => setTimeout(r, 20));
       order.push(`dropped ${uris}`);
     });
-    await coming;
+    await begun;
+    const coming = say("c", {
+      body: { text: "", attachments: [file("x")] },
+    }).then(() => order.push("came"));
+    await Promise.all([dropping, coming]);
     eq(order, ["dropped x", "came"], "no entry comes in between");
     await rejects(
       inbox.unattached([], () => {

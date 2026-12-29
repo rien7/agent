@@ -19,6 +19,8 @@ import {
   noteWake,
   park,
   type RunEvent,
+  type RunRecord,
+  type ScreenVerdict,
   type WakePolicy,
 } from "../src/index.ts";
 import { scriptedDriver } from "../src/testing.ts";
@@ -998,10 +1000,18 @@ describe("screen", () => {
     );
     await run.close();
 
+    // Its own inbox: what the first run still had in flight cannot reach it.
+    const quiet = createInbox({ store: createMemoryStore() });
+    await quiet.saveStream(G);
+    await quiet.append(
+      "g",
+      { author: "p", body: { text: "x" } },
+      { basis: null },
+    );
     const hung = createRun({
       reader: "a",
       conversation: "c2",
-      inbox,
+      inbox: quiet,
       driver: scriptedDriver(),
       engine: { send: async () => {} },
       wake: {
@@ -1020,14 +1030,294 @@ describe("screen", () => {
     await hung.start();
     await until(() => seen.some((x) => x.kind === "screened"), "hung screened");
     const cut = seen.find((x) => x.kind === "screened");
-    const results = cut?.kind === "screened" ? cut.results : [];
-    expect(results.length).toBeGreaterThan(0);
-    for (const r of results)
-      expect(r).toMatchObject({
+    expect(cut?.kind === "screened" && cut.results).toEqual([
+      {
+        stream: "g",
         verdict: "skip",
+        from: 1,
+        to: 1,
         error: "the screen timed out",
-      });
+      },
+    ]);
     await hung.close();
+  });
+
+  // What the screen answers once `close` aborts it; null: it fails.
+  const answers: [string, ScreenVerdict | null][] = [
+    ["skip", "skip"],
+    ["wake", "wake"],
+    ["later", { laterMs: 1 }],
+    ["a failure", null],
+  ];
+  for (const [name, verdict] of answers)
+    test(`a run closed during a screen drops its verdict (${name}): no wake, nothing marked, nothing screened`, async () => {
+      const inbox = createInbox({ store: createMemoryStore() });
+      await inbox.saveStream(G);
+      await inbox.append(
+        "g",
+        { author: "p", body: { text: "x" } },
+        { basis: null },
+      );
+      const events: RunEvent[] = [];
+      const sends: string[] = [];
+      const store = memoryRunStore();
+      let asked = 0;
+      let aborted = false;
+      const run = createRun({
+        reader: "a",
+        conversation: "c",
+        inbox,
+        store,
+        driver: scriptedDriver(),
+        engine: { send: async (_c, m) => void sends.push(m.text) },
+        wake: {
+          quietMs: 5,
+          maxWaitMs: 20,
+          screenWindowMs: 5,
+          classify: () => "screen",
+        },
+        screen: (items, signal) => {
+          asked++;
+          return new Promise((resolve, reject) =>
+            signal.addEventListener("abort", () => {
+              aborted = true;
+              if (verdict === null) reject(new Error("cut off"));
+              else resolve(items.map(() => verdict));
+            }),
+          );
+        },
+        // A failed screen would wake, were its verdict not dropped.
+        screenOnError: "wake",
+        screenTimeoutMs: 60_000,
+        tickMs: 0,
+      });
+      run.on((e) => events.push(e));
+      await run.start();
+      await until(() => asked === 1, "screening");
+      const before = structuredClone(await store.get());
+      // Only why it waited, until now; from the close on, nothing.
+      expect(
+        events.splice(0).map((e) => e.kind === "held" && e.held[0]?.by),
+      ).toEqual(["screen_window", "screening"]);
+      await run.close();
+      expect(aborted).toBe(true);
+      await sleep(20);
+      expect(events).toEqual([]);
+      expect(sends).toEqual([]);
+      expect(run.current()).toBeNull();
+      expect(asked).toBe(1);
+      expect((await inbox.cursor("a", "g")).seen).toBe(0);
+      expect(await store.get()).toEqual(before);
+    });
+});
+
+describe("close while a turn is about to start", () => {
+  /** Holds the first call that `when` picks until `release`. */
+  const gate = () => {
+    let open = () => {};
+    const released = new Promise<void>((r) => {
+      open = r;
+    });
+    const g = {
+      held: false,
+      release: () => open(),
+      pass: async (when: boolean) => {
+        if (!when || g.held) return;
+        g.held = true;
+        await released;
+      },
+    };
+    return g;
+  };
+  /** A store that holds the first record `when` picks, before keeping it. */
+  const gatedStore = (
+    g: ReturnType<typeof gate>,
+    when: (r: RunRecord) => boolean,
+    record: RunRecord | null = null,
+  ) => {
+    const s = memoryRunStore();
+    s.record = record;
+    const put = s.put;
+    s.put = async (r) => {
+      await g.pass(when(r));
+      await put(r);
+    };
+    return s;
+  };
+
+  test("a screen's wake verdict being saved starts no turn", async () => {
+    const g = gate();
+    let answered = false;
+    const inbox = createInbox({ store: createMemoryStore() });
+    await inbox.saveStream(S1);
+    await inbox.append(
+      "s1",
+      { author: "p", body: { text: "x" } },
+      { basis: null },
+    );
+    const store = gatedStore(g, () => answered);
+    const sends: string[] = [];
+    const events: RunEvent[] = [];
+    const run = createRun({
+      reader: "a",
+      conversation: "c",
+      inbox,
+      store,
+      driver: scriptedDriver(),
+      engine: { send: async (_c, m) => void sends.push(m.text) },
+      wake: {
+        quietMs: 5,
+        maxWaitMs: 20,
+        screenWindowMs: 5,
+        classify: () => "screen",
+      },
+      screen: async (items) => {
+        answered = true;
+        return items.map(() => "wake" as const);
+      },
+      tickMs: 0,
+    });
+    run.on((e) => events.push(e));
+    await run.start();
+    await until(() => g.held, "verdict being saved");
+    await run.close();
+    g.release();
+    await sleep(20);
+    expect(sends).toEqual([]);
+    expect(events.filter((e) => e.kind === "turn_started")).toEqual([]);
+    expect(run.current()).toBeNull();
+    expect(store.record?.turn).toBeNull();
+    expect((await inbox.cursor("a", "s1")).seen).toBe(0);
+  });
+
+  test("a person's wake whose timer has fired starts no turn", async () => {
+    const g = gate();
+    const store = memoryRunStore();
+    const r = setup({ store });
+    await r.inbox.saveStream(S1);
+    await r.run.start();
+    // The first look only sets the timer; the one after it decides to wake.
+    const list = r.inbox.list;
+    let looks = 0;
+    r.inbox.list = async (...a) => {
+      await g.pass(++looks === 2);
+      return list(...a);
+    };
+    await r.say("hi");
+    await until(() => g.held, "timer fired");
+    // Only why it waited, until now; from the close on, nothing.
+    expect(
+      r.events.splice(0).map((e) => e.kind === "held" && e.held[0]?.by),
+    ).toEqual(["burst"]);
+    await r.run.close();
+    // Long past the burst's quiet: it would wake.
+    await sleep(20);
+    g.release();
+    await sleep(20);
+    expect(r.sends).toEqual([]);
+    expect(r.events).toEqual([]);
+    expect(r.run.current()).toBeNull();
+    expect(store.record?.turn ?? null).toBeNull();
+    expect((await r.inbox.cursor("a", "s1")).seen).toBe(0);
+  });
+
+  const old = {
+    id: "t-old",
+    focus: ["s1"],
+    reason: "person" as const,
+    attempt: 1,
+    startedAt: 0,
+    state: "active" as const,
+  };
+  // The turn is already being prepared: its record is being saved.
+  const starts: [string, (r: RunRecord) => boolean, RunRecord | null][] = [
+    ["wake", (r) => r.turn?.reason === "person", null],
+    ["follow-up", (r) => r.turn?.reason === "follow_up", null],
+    [
+      "recovery",
+      (r) => r.turn?.reason === "recover",
+      { turn: old, wake: emptyWakeState() },
+    ],
+  ];
+  for (const [name, when, record] of starts)
+    test(`a turn being prepared is not sent (${name})`, async () => {
+      const g = gate();
+      const r = setup({ store: gatedStore(g, when, record) });
+      await r.inbox.saveStream(S1);
+      await r.run.start();
+      if (!record) await r.say("hi");
+      if (name === "follow-up") {
+        await until(() => r.run.current()?.state === "active", "turn");
+        // No reply: it is reminded.
+        r.driver.emit({ kind: "turn_ended", outcome: "completed" });
+      }
+      await until(() => g.held, "being saved");
+      const sent = r.sends.length;
+      const started = r.events.filter((e) => e.kind === "turn_started").length;
+      expect(sent).toBe(name === "follow-up" ? 1 : 0);
+      const binds = r.driver.binds;
+      await r.run.close();
+      g.release();
+      await until(() => r.run.current() === null, "let go");
+      await sleep(20);
+      expect(r.sends).toHaveLength(sent);
+      expect(r.events.filter((e) => e.kind === "turn_started")).toHaveLength(
+        started,
+      );
+      // No session is opened for it either.
+      expect(r.driver.binds).toBe(binds);
+    });
+
+  test("a resend whose session is opening is not sent; a send in flight is aborted once taken", async () => {
+    for (const at of ["open", "send"] as const) {
+      const g = gate();
+      const inbox = createInbox({ store: createMemoryStore() });
+      await inbox.saveStream(S1);
+      await inbox.append(
+        "s1",
+        { author: "p", body: { text: "x" } },
+        { basis: null },
+      );
+      const driver = scriptedDriver();
+      let opens = 0;
+      const sends: string[] = [];
+      const run = createRun({
+        reader: "a",
+        conversation: "c",
+        inbox,
+        driver,
+        engine: {
+          open: async () => g.pass(at === "open" && ++opens === 2),
+          send: async (_c, m) => {
+            await g.pass(at === "send");
+            sends.push(m.id);
+          },
+        },
+        policies: [
+          (end) =>
+            end.outcome === "failed" ? { resend: true, delayMs: 0 } : null,
+        ],
+        wake: { quietMs: 5, maxWaitMs: 20 },
+        tickMs: 0,
+      });
+      await run.start();
+      if (at === "open") {
+        await until(() => run.current()?.state === "active", "turn");
+        driver.emit({ kind: "turn_ended", outcome: "failed" });
+      }
+      await until(() => g.held, `held at ${at}`);
+      await run.close();
+      expect(driver.aborts).toBe(1);
+      g.release();
+      if (at === "open") {
+        await until(() => run.current() === null, "let go");
+        expect(sends).toHaveLength(1);
+        expect(driver.aborts).toBe(1);
+      } else {
+        await until(() => driver.aborts === 2, "aborted once taken");
+        expect(sends).toHaveLength(1);
+      }
+    }
   });
 });
 

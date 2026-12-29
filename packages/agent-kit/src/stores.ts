@@ -3,10 +3,12 @@
  * JSON values, beside the inbox's tables in the same database. The kit
  * splits it by key prefix (`run/`, `ctx/`, `kv/`, `jobs/`); see `kitStore`.
  *
- * `put(key, undefined)` deletes. Values come back as copies.
+ * `put(key, undefined)` deletes. Values come back as copies. On SQLite every
+ * call waits for the connection's queue (`sqlQueue`), so a write never lands
+ * in the inbox's open transaction.
  */
 
-import type { SqlDatabase } from "@rien7/agent-index";
+import { type SqlDatabase, sqlQueue, sqlSetup } from "@rien7/agent-index";
 import type { PgClient } from "@rien7/agent-index/pg";
 import { kitDefaults } from "./defaults.ts";
 import type { KeyValue } from "./types.ts";
@@ -52,8 +54,10 @@ export function sqliteKv({
   prefix = kitDefaults.kv.prefix,
 }: SqliteKvOptions): KeyValue {
   const t = `${checkPrefix(prefix)}kv`;
-  db.exec(
-    `CREATE TABLE IF NOT EXISTS ${t} (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+  sqlSetup(db, () =>
+    db.exec(
+      `CREATE TABLE IF NOT EXISTS ${t} (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+    ),
   );
   const get = db.prepare(`SELECT value FROM ${t} WHERE key = ?`);
   const put = db.prepare(
@@ -61,14 +65,16 @@ export function sqliteKv({
   );
   const del = db.prepare(`DELETE FROM ${t} WHERE key = ?`);
   return {
-    get: async (k) => {
-      const row = get.get(k) as { value: string } | null | undefined;
-      return row ? JSON.parse(row.value) : undefined;
-    },
-    put: async (k, v) => {
-      if (v === undefined) del.run(k);
-      else put.run(k, JSON.stringify(v), new Date().toISOString());
-    },
+    get: (k) =>
+      sqlQueue(db, () => {
+        const row = get.get(k) as { value: string } | null | undefined;
+        return row ? JSON.parse(row.value) : undefined;
+      }),
+    put: (k, v) =>
+      sqlQueue(db, () => {
+        if (v === undefined) del.run(k);
+        else put.run(k, JSON.stringify(v), new Date().toISOString());
+      }),
   };
 }
 

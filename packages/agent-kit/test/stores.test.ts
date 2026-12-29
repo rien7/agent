@@ -7,8 +7,11 @@ import { PGlite } from "@electric-sql/pglite";
 import {
   createInbox,
   createSqliteStore,
+  type Deliver,
   type Stream,
 } from "@rien7/agent-inbox";
+import { createSqliteIndex } from "@rien7/agent-index";
+import { createSqliteStore as createSqliteMemory } from "@rien7/agent-memory";
 import { ok, s } from "@rien7/agent-tools";
 import {
   type AgentPlugin,
@@ -34,6 +37,149 @@ describe.each([
   ["pg", async () => pgKv({ client: pglite, prefix: `k${pgN++}_` })],
 ] as const)("kv contract: %s", (_name, make) => {
   kvContract((name, fn) => test(name, fn), make);
+});
+
+describe("one SQLite connection, several stores", () => {
+  // An inbox transaction that waits between its statements, and fails.
+  const failing = (db: Database) => {
+    const inbox = createSqliteStore({ db });
+    let release = () => {};
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const done = inbox
+      .transaction(async (tx) => {
+        await tx.saveStream(chat);
+        await gate;
+        throw new Error("boom");
+      })
+      .then(
+        () => "committed",
+        (e: Error) => e.message,
+      );
+    return { inbox, release, done };
+  };
+  const tick = () => new Promise((r) => setTimeout(r, 5));
+
+  test("a kv write while the inbox is in a transaction is kept when that rolls back", async () => {
+    const db = new Database(":memory:");
+    const kv = sqliteKv({ db });
+    const { inbox, release, done } = failing(db);
+    await tick();
+    const put = kv.put("k", { v: 1 });
+    await tick();
+    release();
+    expect(await done).toBe("boom");
+    await put;
+    expect(await kv.get("k")).toEqual({ v: 1 });
+    expect(await inbox.transaction((tx) => tx.stream("chat"))).toBeNull();
+  });
+
+  test("another store's transaction waits for the inbox's, and is kept", async () => {
+    const db = new Database(":memory:");
+    const index = createSqliteIndex({ db });
+    const memory = createSqliteMemory({ db, space: "a" });
+    const { release, done } = failing(db);
+    await tick();
+    const at = "2026-12-25T00:00:00.000Z";
+    const attribution = { kind: "turn", id: "t", author: "agent", at } as const;
+    const wrote = memory.write({
+      key: "k.md",
+      content: "x",
+      base: 0,
+      attribution,
+    });
+    const upserted = index.upsert([
+      { source: "s", key: "k", chunks: [{ id: "c", text: "hello world" }] },
+    ]);
+    await tick();
+    release();
+    expect(await done).toBe("boom");
+    expect(await wrote).toMatchObject({ ok: true });
+    await upserted;
+    expect((await memory.read("k.md"))?.content).toBe("x");
+    expect(
+      (await index.search({ text: "hello", limit: 5 })).map((h) => h.key),
+    ).toEqual(["k"]);
+  });
+
+  // Host code inside an inbox transaction, on the inbox's own connection.
+  const nested = { name: "SqlError", code: "nested" };
+  // Not `.rejects`: on a promise that never settles it blocks the runner, and no timeout fires.
+  const errorOf = (p: Promise<unknown>) =>
+    p.then(
+      () => null,
+      (e: unknown) => e,
+    );
+  const hosted = async (deliver: Deliver) => {
+    const db = new Database(":memory:");
+    const kv = sqliteKv({ db });
+    const index = createSqliteIndex({ db });
+    const memory = createSqliteMemory({ db, space: "a" });
+    const inbox = createInbox({ store: createSqliteStore({ db }), deliver });
+    await inbox.saveStream(chat);
+    const say = (text: string) =>
+      inbox.append("chat", { author: "a", body: { text } });
+    return { db, kv, index, memory, inbox, say };
+  };
+
+  test("a `deliver` hook that writes the kv: refused, and the entry is not written", async () => {
+    let write = async () => {};
+    const { kv, inbox, say } = await hosted(async () => {
+      await write();
+      return [];
+    });
+    write = () => kv.put("k", 1);
+    expect(await errorOf(say("one"))).toMatchObject(nested);
+    expect(await inbox.history("chat", { limit: 5 })).toEqual([]);
+    expect(await kv.get("k")).toBeUndefined();
+    // Nothing is stuck.
+    write = async () => {};
+    await say("two");
+    await kv.put("k", 2);
+    expect(await kv.get("k")).toBe(2);
+    expect(await inbox.history("chat", { limit: 5 })).toHaveLength(1);
+  }, 2000);
+
+  test("`unattached`'s `use`: every store on the connection refuses, a kv of its own does not", async () => {
+    const { kv, index, memory, inbox } = await hosted(() => []);
+    const elsewhere = sqliteKv({ db: new Database(":memory:") });
+    await inbox.unattached(["x"], async (free) => {
+      for (const call of [
+        () => kv.get("k"),
+        () => kv.put("k", 1),
+        () => index.versions("s"),
+        () => index.remove("s", ["k"]),
+        () => memory.list(),
+        () => inbox.head(),
+      ])
+        expect(await errorOf(call())).toMatchObject(nested);
+      await elsewhere.put("dropped", free);
+    });
+    expect(await elsewhere.get("dropped")).toEqual(["x"]);
+    expect(await kv.get("k")).toBeUndefined();
+  }, 2000);
+
+  test("a kv write from elsewhere while a hook runs waits, and is kept when the hook fails", async () => {
+    let begin = () => {};
+    const begun = new Promise<void>((r) => {
+      begin = r;
+    });
+    const order: string[] = [];
+    const { kv, say } = await hosted(async () => {
+      begin();
+      await tick();
+      order.push("hook");
+      throw new Error("boom");
+    });
+    const said = say("one").catch((e: Error) => e.message);
+    await begun;
+    const put = kv.put("k", 1).then(() => order.push("put"));
+    expect(await said).toBe("boom");
+    await put;
+    expect(order).toEqual(["hook", "put"]);
+    expect(await kv.get("k")).toBe(1);
+  }, 2000);
 });
 
 const until = async (
