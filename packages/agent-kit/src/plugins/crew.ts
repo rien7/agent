@@ -88,8 +88,8 @@ export interface CrewPluginOptions {
   profiles?: Readonly<Record<string, WorkerProfile>>;
   /** The profile when the lead names none. */
   choose?: (input: { title: string; brief: string }) => string | undefined;
-  /** Reports that wake the lead. Default: runDefaults.taskClassify.on (`@rien7/agent/run`). */
-  wakeOn?: readonly Report[];
+  /** Reports that wake the lead (`cancelled`: someone else stopped the task). Default: runDefaults.taskClassify.on (`@rien7/agent/run`). */
+  wakeOn?: readonly (Report | "cancelled")[];
   /** Tool name prefix. Default: runDefaults.crew.prefix (`@rien7/agent/run`). */
   prefix?: string;
   text?: Partial<CrewText>;

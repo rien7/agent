@@ -385,6 +385,26 @@ describe("cancel: a crew's task", () => {
     await r.agent.close();
   });
 
+  test("the lead learns of it; with nobody named, it is not said to be the lead", async () => {
+    const plugin = team();
+    const r = await rig({ plugins: [plugin] });
+    for (const [i, by] of (["p", undefined] as const).entries()) {
+      const t = await plugin.crew().create({ title: "one", brief: "x" });
+      expect(r.c.sent()).toHaveLength(i);
+      const item = { plugin: "crew", id: t.id };
+      expect(await r.agent.cancel(item, by ? { by } : {})).toBe("cancelled");
+      await until(() => r.c.sent().length === i + 1, "the lead is woken");
+      expect(r.agent.run.current()?.focus).toEqual([t.id]);
+      const [end] = (await r.inbox.history(t.id, { limit: 50 })).slice(-1);
+      expect(end?.author.id).toBe("crew");
+      expect(end?.data).toEqual({ task: "cancelled", ...(by ? { by } : {}) });
+      await until(() => r.agent.run.current()?.state === "active", "its turn");
+      await r.inbox.seen("a", t.id, end?.seq ?? 0);
+      await r.end();
+    }
+    await r.agent.close();
+  });
+
   test("reported done: already over, and its record stays as it is", async () => {
     const plugin = team();
     const r = await rig({ plugins: [plugin] });

@@ -14,7 +14,7 @@
  * - The worker reports with `task_report`: `progress`, `question`, `done`
  *   with the result, `failed`. Reports are events, so they never wait on
  *   anyone (any `awaits` works); `taskClassify` wakes the lead for the last
- *   three. What to tell the person, if anything, is the lead's call, and an
+ *   three, and for a stop that was not its own. What to tell the person, if anything, is the lead's call, and an
  *   open question stays in its task list until answered. A report other
  *   than progress is held when the lead wrote since the worker last read.
  * - A worker whose turns end without a report is reminded once, then the
@@ -71,7 +71,7 @@ import type { RunStore } from "./store.ts";
 import { defaultWakePolicy, type WakeClass } from "./wake.ts";
 
 export const TASK_KIND = "task";
-/** The crew itself, a system member of every task: it writes restarts and failures it saw. */
+/** The crew itself, a system member of every task: it writes restarts, failures it saw, and stops that are not the lead's. */
 export const CREW: Member = { id: "crew", kind: "system", name: "crew" };
 
 export type Report = "progress" | "question" | "done" | "failed";
@@ -234,7 +234,11 @@ export interface Crew {
   }): Promise<Task>;
   /** A message from the lead to the worker, `quote` as at `create`; to a finished task, it reopens it. */
   send(task: string, text: string, quote?: Quote): ReturnType<Inbox["append"]>;
-  /** Stop a task; `by`: who stopped it (a person from a UI), for the timeline. */
+  /**
+   * Stop a task; `by`: who stopped it (a person from a UI). By anyone but the
+   * lead, the crew writes it, and the lead is told as it is of a failure.
+   * Without `by` it names nobody: the host did it.
+   */
   stop(task: string, reason?: string, options?: { by?: string }): Promise<void>;
   /** What happened in a task, oldest first: for a UI (metadata and text, no tool calls). */
   timeline(
@@ -283,7 +287,7 @@ export interface TimelineItem {
     | "restarted"
     | "reopened";
   text: string;
-  /** Who: the lead, the worker, the crew, or whoever stopped it. */
+  /** Who: the lead, the worker, the crew, or whoever stopped it (the crew when nobody was named). */
   by: string;
   /** A brief or an instruction: the entries its text quotes as written (after the lead's own words). */
   quoted?: Quote;
@@ -312,10 +316,10 @@ const reportOf = (e: { data?: Record<string, unknown> }) => {
   return typeof r === "string" ? r : undefined;
 };
 
-/** A worker's reports in `on` wake the lead now; else as `base`. Default `on`: runDefaults.taskClassify.on. */
+/** A task's reports in `on` wake the lead now (`cancelled`: someone else stopped it); else as `base`. Default `on`: runDefaults.taskClassify.on. */
 export function taskClassify(
   base: (item: InboxItem) => WakeClass = defaultWakePolicy.classify,
-  on: readonly Report[] = runDefaults.taskClassify.on,
+  on: readonly (Report | "cancelled")[] = runDefaults.taskClassify.on,
 ): (item: InboxItem) => WakeClass {
   const wakes = new Set<string>(on);
   return (item) => {
@@ -473,6 +477,7 @@ export function createCrew(options: CrewOptions): Crew {
   const live = new Map<string, WorkerHandle>();
   const queue: string[] = [];
   const retiring = new Set<string>();
+  const halting = new Map<string, Promise<void>>();
   let closed = false;
 
   const emit = (e: CrewEvent) => {
@@ -660,8 +665,14 @@ export function createCrew(options: CrewOptions): Crew {
     await changed(id);
   }
 
-  /** Stop a task's live worker, after the record says it is stopped. */
-  async function halt(id: string) {
+  /** Stop a task's live worker, after the record says it is stopped: once, for all who ask meanwhile. */
+  function halt(id: string): Promise<void> {
+    const now =
+      halting.get(id) ?? release(id).finally(() => halting.delete(id));
+    halting.set(id, now);
+    return now;
+  }
+  async function release(id: string) {
     const qi = queue.indexOf(id);
     if (qi >= 0) queue.splice(qi, 1);
     const w = live.get(id);
@@ -828,15 +839,20 @@ export function createCrew(options: CrewOptions): Crew {
       const id = taskId(task);
       const qi = queue.indexOf(id);
       if (qi >= 0) queue.splice(qi, 1);
-      const by = o.by && o.by !== lead ? ` by ${o.by}` : "";
+      const own = o.by === lead;
+      const by = own ? undefined : o.by;
+      // Held posts do not cover this: an event is not checked against a
+      // `basis`, nor counted as newer. A report that lands after the caller
+      // looked is followed by this one.
       await inbox.append(
         id,
         {
-          author: lead,
+          // What is the lead's own is not news to it.
+          author: own ? lead : CREW.id,
           kind: "event",
           body: {
-            text: `stopped${by}${reason ? `: ${reason}` : ""}`,
-            data: { task: "cancelled", ...(o.by ? { by: o.by } : {}) },
+            text: `stopped${by ? ` by ${by}` : ""}${reason ? `: ${reason}` : ""}`,
+            data: { task: "cancelled", ...(by ? { by } : {}) },
           },
         },
         { basis: null },
@@ -1078,7 +1094,8 @@ export function createCrew(options: CrewOptions): Crew {
             if (denied) return denied;
             const t = await crew.get(input.task);
             if (!t) return fail("not_found", `no task ${input.task}`);
-            if (!FINISHED.has(t.status)) await crew.stop(t.id, input.reason);
+            if (!FINISHED.has(t.status))
+              await crew.stop(t.id, input.reason, { by: lead });
             return ok({ task: t.ref }, "Stopped.");
           },
         }),

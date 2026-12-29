@@ -100,7 +100,9 @@ Entries not addressed to the agent (outside events, a group's other talk) can be
   | `done` (the complete result) | event | yes |
   | `failed` | event | yes |
 
-  Reports are events, so they never wait on anyone and any inbox `awaits` works; `taskClassify` wakes the lead for the last three. A report other than progress is held when the lead wrote since the worker last read. Whether to tell the person, and what, is the lead's call. An open question stays in the lead's task list (`leadSource()`, `[question, …] · asks: …`) until the lead answers it with `task_send`.
+  A stop by anyone but the lead is written by the crew as `cancelled`, an event too, and wakes the lead the same way.
+
+  Reports are events, so they never wait on anyone and any inbox `awaits` works; `taskClassify` wakes the lead for the last three and for `cancelled`. A report other than progress is held when the lead wrote since the worker last read. Whether to tell the person, and what, is the lead's call. An open question stays in the lead's task list (`leadSource()`, `[question, …] · asks: …`) until the lead answers it with `task_send`.
 - **The lead's tools:** `task_start({ title, brief, from? })`, `task_send({ task, text, from? })`, `task_stop({ task, reason? })` and `task_list({ all? })`. A task's whole exchange reads with `inbox_read` on its ref.
 - **People's words go as written.** The worker is not in the origin, so a brief that retells what people asked loses their words and their files. `task_start` and `task_send` add the entries they come from after the lead's text, as written (`text.quoted`), with their attachments:
   - by default, what people said in the turn's stream in this turn (the run's `read`), less what the task was already given from there, so a `task_send` in the same turn does not repeat the brief's;
@@ -112,12 +114,12 @@ Entries not addressed to the agent (outside events, a group's other talk) can be
   - Done, failed and stopped tasks release their worker.
   - A worker whose turn ends without a report is reminded once; if it still has not reported, or its turn failed for good, the crew fails the task (an event by `crew`).
   - Not while it waits on a person: an entry with `taskWaiting(id)` as its data in the task stream makes the task `waiting` (no reminder, no failure, `[waiting, …]` in the lead's list) until one with `taskResumed(id)` arrives there. Whoever asks for the worker writes them (the kit's approvals do); the crew only reads them.
-  - Stopped from elsewhere: an entry with `taskStopped(by?)` as its data (`task: "cancelled"`) stops the task, whoever writes it except the lead. Its worker is stopped and the timeline shows `stopped` by `by`. A person's "deny and stop" on a worker's approval writes one, and so can a UI.
+  - Stopped from elsewhere: an entry with `taskStopped(by?)` as its data (`task: "cancelled"`) stops the task, whoever writes it except the lead. Its worker is stopped and the timeline shows `stopped` by `by`. A person's "deny and stop" on a worker's approval writes one, and so can a UI. It wakes the lead, as every stop that is not its own does.
   - `start()` picks up unfinished tasks after a restart. A worker with nothing to wake it is told the task was interrupted.
 
 **Reopening.** A message to a finished task (done, failed or stopped) reopens it. `task_send` to it, or `crew.send`, writes the message with `data.task: "reopened"`. The task queues again, and its worker comes back on the same conversation, so it picks up where it left off and reports as before.
 
-**Watching a task.** The task stream is its record, so a UI reads it without being a member (`history` asks for no reader; who may see a task is the host's rule, such as whoever sees its `origin`). `crew.timeline(task, { before?, limit? })` reads it as items `{ seq, at, kind, text, by, quoted? }` (`quoted`: the entries a brief or instruction quotes): `brief`, `instruction` (the lead's later messages), `progress`, `question`, `done`, `failed`, `waiting` / `resumed`, `stopped`, `restarted`, `reopened`. Metadata and text only, no tool calls. A person stops a task with `crew.stop(task, reason, { by })`, which the timeline shows. There is no way for people to talk to a worker: what they want goes to the lead, in the origin, and the lead says it with `task_send`.
+**Watching a task.** The task stream is its record, so a UI reads it without being a member (`history` asks for no reader; who may see a task is the host's rule, such as whoever sees its `origin`). `crew.timeline(task, { before?, limit? })` reads it as items `{ seq, at, kind, text, by, quoted? }` (`quoted`: the entries a brief or instruction quotes): `brief`, `instruction` (the lead's later messages), `progress`, `question`, `done`, `failed`, `waiting` / `resumed`, `stopped`, `restarted`, `reopened`. Metadata and text only, no tool calls. A person stops a task with `crew.stop(task, reason, { by })`, which the timeline shows, and which wakes the lead: it may have told someone the work is under way. The crew writes that entry. Without `by` it has no `data.by`, and the timeline shows `crew`: the host did it, and no member is named. The lead's own `task_stop` is written by the lead and wakes nobody. There is no way for people to talk to a worker: what they want goes to the lead, in the origin, and the lead says it with `task_send`.
 
 Options:
 - `profiles` (name → description): the lead picks one at `task_start({ profile })`, and it is kept in the brief's data;
@@ -125,7 +127,9 @@ Options:
 - `prefix`: the tool names;
 - `text`: the reminder, resume, worker and quoted texts;
 - `quote`: `{ max?, maxChars? }`, how much of what people said goes with a brief or an instruction;
-- `taskClassify(base, on)`: which reports wake the lead.
+- `taskClassify(base, on)`: which reports wake the lead (default `question`, `done`, `failed`, and `cancelled`: someone else stopped it).
+
+**A report and a stop at the same moment** can both be written: a worker's `done` that lands after `task_stop` or a cancel looked at the task, and before its `cancelled` is written, is followed by it, and the task counts as cancelled. The report stays in the record and the lead reads both. The inbox's held posts cannot prevent it: `basis` holds a message for newer messages, and both of these are events, which are neither held nor counted.
 
 Wiring: give the lead's run `wake: { classify: taskClassify() }`, its tools `crew.leadTools()`, its context `crew.leadSource()`, and each worker, in `start`, `crew.workerTools()` with `crew.workerSource()`, `chat: task.id` and the request's `policy` and `observe`.
 

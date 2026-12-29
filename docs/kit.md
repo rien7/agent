@@ -150,7 +150,7 @@ Ours, each its own entry point (`@rien7/agent/kit/<name>`), so a host pulls in o
   | `worker: { plugins?, tools?, mcp?, …, recall?, toolPolicies?, approvals?, member? }` | what every worker gets; its member in the task |
   | `approvals: "owner" \| "deny"` (worker or profile) | `owner` (default): the worker's holds and runtime requests go to the kit's `approve`, with the task's origin as `where`, `<lead>/crew/<profile>` as `principal` and the task as `context`. People decide in the stream the task came from. The worker waits (its task is `waiting`, by `taskWaiting` / `taskResumed` in its stream), and the lead sees the ask there without being woken by it. `deny`: refused without asking. There is no "lead" mode: an agent's approval is no approval. |
   | `max` | workers at once (default 3); the rest queue |
-  | `wakeOn` | reports that wake the lead (default question, done, failed) |
+  | `wakeOn` | reports that wake the lead (default question, done, failed, and cancelled: someone else stopped the task). A list of your own without `cancelled` leaves such a stop unread until the next turn |
   | `prefix`, `text` | tool names; the reminder, resume, worker and quoted texts |
   | `quote` | how much of what people said goes with a brief or an instruction as written (`run.md`, "People's words go as written") |
   | `run` | worker run options (`wake`, watchdog…); their `policies` come after the crew's report reminder (default transient retries; no answer reminder: a worker answers by reporting) |
@@ -358,15 +358,15 @@ for (const w of agent.activity().work)
 | Work | What a cancel does | Where it can be read |
 | --- | --- | --- |
 | an `asyncTool` job | its `signal` aborts, and its outcome is written at once, as a finished job's is: an entry in the stream that wakes the agent, with `data: { job, tool, ok: false, error: "cancelled", by }` | the stream |
-| a crew's task, queued or running | `crew.stop(task, reason, { by })`: the same entry, and its worker is released | `crew.timeline`: `stopped`, by whom |
+| a crew's task, queued or running | `crew.stop(task, reason, { by })`: the crew writes `cancelled` in the task's stream, which wakes the lead as a failure does, and its worker is released | the task's stream; `crew.timeline`: `stopped`, by whom |
 | idle work | its `signal` aborts; the next idle work begins once it has stopped (`run.md`, decision 9) | the `background` event `cancelled` with `by` and `reason`; telemetry keeps `by` |
 | the runtime's `tasks` | nothing: `not_cancellable`. The driver port has no way to stop one | |
 
 - **It is `cancel`, not `stop`.** `run.stop()` is the turn, which goes on to policies and follow-ups; a cancel ends one piece of work for good. The outcome was already called `cancelled`, as a tool's error and as a task's status.
 - **Stopping is listed.** From the call on, the item says `stopping` instead of `cancellable`, and it leaves the snapshot when the work has in fact stopped: work that ignores its signal stays there. The agent is told of a cancelled job at once all the same, and what the job still returns is dropped. As with a timeout, what it had done by then is done.
-- **Two at once:** one gets `cancelled`, the other `already_over`. The record has one end, by the first.
+- **Two at once:** one gets `cancelled`, the other `already_over`. The record has one end, by the first. A crew's worker that reports `done` in the moment between the look and the stop is the exception: both are in the record (`run.md`, "Crew").
 - **It rejects** when the cancel could not be done or recorded. The item is then `cancellable` again.
-- **It is a person's or the host's act, not the agent's.** Tool policies and `approve` do not see it: they decide what the agent may do in a turn (`agent.call` is a call as the current turn, and fails between turns). Like `run.stop`, `crew.stop` and `agent.answer`, who may do it is the host's to check. `by` is recorded as given. Without one, a job's entry names nobody, and a task's timeline shows the lead.
+- **It is a person's or the host's act, not the agent's.** Tool policies and `approve` do not see it: they decide what the agent may do in a turn (`agent.call` is a call as the current turn, and fails between turns). Like `run.stop`, `crew.stop` and `agent.answer`, who may do it is the host's to check. `by` is recorded as given. Without one the entry has no `by`: the host did it, and no member is named (a task's timeline shows `crew`, which wrote it).
 
 ## Telemetry
 

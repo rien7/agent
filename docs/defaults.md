@@ -712,7 +712,7 @@ Every value a package uses when an option is not given, by package. Each package
 
 | Key | Default | What |
 | --- | --- | --- |
-| `on` | `["question", "done", "failed"]` | Worker reports that wake the lead now. |
+| `on` | `["question", "done", "failed", "cancelled"]` | Task reports that wake the lead now; `cancelled`: someone else stopped it. |
 
 ## @rien7/agent/telemetry: `telemetryDefaults`
 
