@@ -28,11 +28,12 @@ One SQLite file can hold the inbox, the kit's table, the notes and the index. Co
 
 ## The inbox
 
-Tables, by the prefix `inbox_`: `stream`, `member`, `binding`, `entry`, `rev`, `consumer`, `external`, `delivery`, `cursor`. Written by the inbox only, for everyone: the agent's posts, people's messages through bridges, the asks, the crew's tasks.
+Tables, by the prefix `inbox_`: `stream`, `member`, `binding`, `entry`, `rev`, `consumer`, `external`, `delivery`, `cursor`, `mark`. Written by the inbox only, for everyone: the agent's posts, people's messages through bridges, the asks, the crew's tasks.
 
 - **Nothing is removed by itself.** Forgetting is the host's: `wipe` empties an entry and keeps its place, `purge` drops what was wiped, `removeStream` a whole stream (`inbox.md`).
 - Rows are not to be deleted by hand. `external` is why a message is taken once: without it, what a bridge reads back comes in again. `cursor` is what each member has read: without it, everything is unread.
 - `consumer` is the place of each thing that follows the record: `approvals/<member>`, `asks/<agent>`, `crew/<lead>`, and one per watched reader. A consumer whose row is gone starts at the end, so what happened in between is passed over.
+- `mark` holds which entries are in a set (`inbox.marked`), and `mark:<set>` in `consumer` how far that is. Both are derived: with both gone, the next call makes them again from the record. Not one without the other.
 
 **After a restart**
 - A delivery that was waiting is tried again at the next `sync`, with its count of attempts. One sent in part goes on at the first part that has no outside id.

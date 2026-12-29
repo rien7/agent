@@ -386,6 +386,8 @@ export function storeContract(
           changes: await tx.changes(0, 10),
           kept: await tx.kept(0, 10),
           due: await tx.due(later, 10),
+          about: await tx.about("s1", 1),
+          marks: await tx.marked("m"),
           position: await tx.position("c"),
           other: await tx.position("d"),
         });
@@ -404,6 +406,7 @@ export function storeContract(
       await tx.wipe("s2", 1, { at, hash: "h" });
       await tx.saveCursor(cursor);
       await tx.savePosition("c", 1);
+      await tx.mark("m", "s1", 1, true);
     });
     const before = await all();
     const writes: Record<string, (tx: InboxTx) => Promise<unknown>> = {
@@ -428,6 +431,8 @@ export function storeContract(
       "a position": (tx) => tx.savePosition("c", 2),
       "a new position": (tx) => tx.savePosition("d", 2),
       "a position gone": (tx) => tx.removePosition("c"),
+      "a mark": (tx) => tx.mark("m", "s2", 1, true),
+      "a mark gone": (tx) => tx.mark("m", "s1", 1, false),
       "a wipe": (tx) => tx.wipe("s1", 1, { at, hash: "h" }),
       "a purge": async (tx) => ok((await tx.purge(later)) > 0, "purged"),
       "a stream gone": (tx) => tx.removeStream("s1"),
@@ -716,6 +721,7 @@ export function storeContract(
     await inbox.saveStream({ ...pair, id: "s2", bindings: [] });
     await inbox.append("s2", { author: "p", body: { text: "stays" } });
     await inbox.seen("a", "s1", 2);
+    await store.transaction((tx) => tx.mark("m", "s1", 1, true));
     await inbox.removeStream("s1");
     await inbox.removeStream("s1");
     eq(await inbox.stream("s1"), null, "no stream");
@@ -734,6 +740,7 @@ export function storeContract(
       eq(await tx.external("tg", "123", "one"), null, "no outside ids");
       eq(await tx.due("9999", 9), [], "nothing to send");
       eq(await tx.cursor("a", "s1"), null, "no positions");
+      eq(await tx.marked("m"), [], "no marks");
     });
     await inbox.saveStream(pair);
     const r = await say("one");
@@ -809,6 +816,124 @@ export function storeContract(
       }),
       "what `use` throws is thrown",
     );
+  });
+
+  register(
+    "about: an entry and the replies to it, as they read now",
+    async () => {
+      const inbox = await setup();
+      const say = (text: string, over: object = {}) =>
+        inbox.append(
+          "s1",
+          { author: "p", body: { text }, ...over },
+          { basis: null },
+        );
+      await say("one");
+      await say("two");
+      await say("yes", { replyTo: 1 });
+      await say("no", { replyTo: 2 });
+      await say("ONE", { kind: "edit", target: 1 });
+      await say("YES", { kind: "edit", target: 3 });
+      await say("oh", { replyTo: 1 });
+      await say("", { kind: "retract", target: 7 });
+      const at = await inbox.about("s1", 1);
+      eq(at?.entry.text, "ONE", "the entry, edited");
+      eq(
+        at?.replies.map((r) => [r.seq, r.text, r.retracted ?? false]),
+        [
+          [3, "YES", false],
+          [7, "", true],
+        ],
+        "its replies, in order",
+      );
+      eq((await inbox.about("s1", 4))?.replies, [], "no replies");
+      eq(await inbox.about("s1", 99), null, "no such entry");
+      eq(await inbox.about("none", 1), null, "no such stream");
+    },
+  );
+
+  register("marked: a set kept by a rule, from the record", async () => {
+    let n = 0;
+    const store = await make();
+    const inbox = createInbox({ store, id: () => `id${++n}` });
+    // Another process on the same record.
+    const other = createInbox({ store, id: () => `other${++n}` });
+    await inbox.saveStream(pair);
+    await inbox.saveStream({ ...pair, id: "s2", bindings: [] });
+    await inbox.saveStream({
+      id: "s3",
+      kind: "chat",
+      members: [{ id: "q", kind: "person" }],
+      bindings: [],
+    });
+    let asked = 0;
+    const rule = {
+      name: "open",
+      may: (e: { body: { text: string } }) => e.body.text !== "never?",
+      has: (
+        { entry, replies }: { entry: { text: string }; replies: unknown[] },
+        _: Stream,
+      ) => {
+        asked++;
+        return entry.text.endsWith("?") && replies.length === 0;
+      },
+    };
+    const say = (stream: string, text: string, over: object = {}, by = inbox) =>
+      by.append(
+        stream,
+        { author: stream === "s3" ? "q" : "p", body: { text }, ...over },
+        { basis: null },
+      );
+    const open = async (
+      of: Parameters<typeof inbox.marked>[1] = { member: "a" },
+      by = inbox,
+    ) =>
+      (await by.marked(rule, of)).map((m) => `${m.stream.id}/${m.entry.seq}`);
+    eq(await open(), [], "an empty record");
+    // From before anyone asked, and more than one page back.
+    await say("s1", "first?");
+    await say("s1", "second?");
+    for (let i = 0; i < 450; i++) await say("s1", `line ${i}`);
+    await say("s2", "third?");
+    await say("s2", "never?");
+    await say("s3", "not theirs?");
+    eq((await open()).sort(), ["s1/1", "s1/2", "s2/1"], "a member's streams");
+    eq(await open({ stream: "s1" }), ["s1/1", "s1/2"], "one stream");
+    eq(await open({ stream: "s3" }), ["s3/1"], "another");
+    eq(await open({ stream: "none" }), [], "no such stream");
+    eq(await open({ member: "nobody" }), [], "no such member");
+    asked = 0;
+    await open();
+    eq(asked, 3, "only what is in the set is read again");
+
+    await say("s1", "yes", { replyTo: 1 });
+    eq(await open({ stream: "s1" }), ["s1/2"], "answered");
+    await say("s1", "second", { kind: "edit", target: 2 });
+    eq(await open({ stream: "s1" }), [], "changed, long after");
+    await say("s1", "second??", { kind: "edit", target: 2 });
+    eq(await open({ stream: "s1" }), ["s1/2"], "and back");
+    // Whoever wrote it, and whoever asks.
+    await say("s2", "yes", { replyTo: 1 }, other);
+    eq(await open(), ["s1/2"], "written elsewhere");
+    await say("s2", "still never?", { kind: "edit", target: 2 });
+    await say("s2", "more?");
+    const [a, b] = await Promise.all([open(), open(undefined, other)]);
+    eq(a.sort(), ["s1/2", "s2/5"], "two at once");
+    eq(b.sort(), a, "see the same");
+
+    // What was forgotten is in no set, and says nothing in the log.
+    await inbox.wipe("s2", 5);
+    eq(await open(), ["s1/2"], "wiped");
+    await say("s2", "last?");
+    await inbox.wipe("s2", 6);
+    await inbox.purge({ wipedBefore: "9999" });
+    eq(await open(), ["s1/2"], "purged before it was looked at");
+    await inbox.removeStream("s1");
+    eq(await open(), [], "removed");
+    await inbox.saveStream(pair);
+    await say("s1", "no");
+    await say("s1", "again?");
+    eq(await open(), ["s1/2"], "made again");
   });
 
   register("position: a consumer's, and none", async () => {

@@ -61,10 +61,8 @@ export const kitDefaults = {
     /** Before the tool's name (the inbox tools' prefix). */
     prefix: "",
   },
-  /** `askAt` (`scan`) and `asksIn` (`limit`). */
+  /** `asksIn` (`limit`). */
   asks: {
-    /** Entries read after an ask for its answer. */
-    scan: 200,
     /** Recent entries searched for asks. */
     limit: 200,
   },

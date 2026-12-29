@@ -64,9 +64,9 @@ import {
   type AskOption,
   askAt,
   askBody,
-  asksIn,
   type Decision,
   LASTING,
+  openAsks,
 } from "./asks.ts";
 import { kitDefaults } from "./defaults.ts";
 import { keySegment } from "./keys.ts";
@@ -1392,19 +1392,17 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
   // A runtime's wait does not survive its process: what an earlier one left open is closed.
   const ready = replies.ready
     .then(async () => {
-      for (const st of await inbox.streams(member.id))
-        for (const s of await asksIn(inbox, st.id)) {
-          if (s.by !== member.id) continue;
-          if (s.ask.kind === "tool") {
-            // Whether or not its agent comes back, it does not stay open past its time.
-            if (s.ask.apply && !s.ask.done) await sweep(s.ask.for);
-            continue;
-          }
-          if (s.decision.state !== "open" || live.has(s.ask.id)) continue;
-          const p: Posted = { ask: s.ask, stream: st.id, seq: s.seq };
-          await mark(p, "closed", text.closed);
-          await tellHome(s.ask, text.closed, false);
+      for (const s of await openAsks(inbox, { member: member.id })) {
+        if (s.by !== member.id) continue;
+        if (s.ask.kind === "tool") {
+          // Whether or not its agent comes back, it does not stay open past its time.
+          if (s.ask.apply) await sweep(s.ask.for);
+          continue;
         }
+        if (live.has(s.ask.id)) continue;
+        await mark(s, "closed", text.closed);
+        await tellHome(s.ask, text.closed, false);
+      }
       await tidy();
     })
     .catch(() => undefined);

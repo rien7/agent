@@ -32,6 +32,7 @@ interface State {
   /** Every entry still here, in rev order: [stream, seq]. */
   log: [string, number][];
   positions: Map<string, number>;
+  marks: Map<string, { name: string; stream: string; seq: number }>;
 }
 
 const empty = (rev: number): State => ({
@@ -44,6 +45,7 @@ const empty = (rev: number): State => ({
   rev,
   log: [],
   positions: new Map(),
+  marks: new Map(),
 });
 
 const copy = <T>(v: T): T => structuredClone(v);
@@ -162,6 +164,10 @@ export function createMemoryStore({ firstRev }: StoreOptions = {}): InboxStore {
           "cursors",
           without(s.cursors, (c) => c.stream === id),
         );
+        replace(
+          "marks",
+          without(s.marks, (m) => m.stream === id),
+        );
       },
       async insert(entry) {
         const st = s.streams.get(entry.stream);
@@ -256,6 +262,13 @@ export function createMemoryStore({ firstRev }: StoreOptions = {}): InboxStore {
       async byKey(stream, key) {
         const e = (s.entries.get(stream) ?? []).find((x) => x.key === key);
         return e ? copy(e) : null;
+      },
+      async about(stream, seq) {
+        return copy(
+          (s.entries.get(stream) ?? []).filter(
+            (e) => e.replyTo === seq || e.target === seq,
+          ),
+        );
       },
       async count(stream, after, notAuthor) {
         return (s.entries.get(stream) ?? []).filter(
@@ -352,6 +365,28 @@ export function createMemoryStore({ firstRev }: StoreOptions = {}): InboxStore {
           "positions",
           without(s.positions, (_, k) => k === name),
         );
+      },
+      async mark(name, stream, seq, on) {
+        const key = JSON.stringify([name, stream, seq]);
+        if (s.marks.has(key) === on) return;
+        if (on) put(s.marks, key, { name, stream, seq });
+        else
+          replace(
+            "marks",
+            without(s.marks, (_, k) => k === key),
+          );
+      },
+      async marked(name) {
+        return [...s.marks.values()]
+          .filter((m) => m.name === name)
+          .map(({ stream, seq }) => ({ stream, seq }))
+          .sort((a, b) =>
+            a.stream === b.stream
+              ? a.seq - b.seq
+              : a.stream < b.stream
+                ? -1
+                : 1,
+          );
       },
     };
   };

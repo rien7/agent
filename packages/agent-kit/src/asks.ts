@@ -19,7 +19,9 @@
 import type {
   Entry,
   EntryBody,
+  Exchange,
   Inbox,
+  MarkRule,
   Member,
   ViewEntry,
 } from "@rien7/agent-inbox";
@@ -196,30 +198,77 @@ export interface AskState {
   decision: Decision;
 }
 
-/** The ask at `seq` in `stream` and what was decided on it; null: no ask there. `scan` default: kitDefaults.asks.scan. */
+const stateOf = (
+  { entry, replies }: Exchange,
+  members: readonly Member[],
+): AskState | null => {
+  const ask = askOf(entry);
+  return ask
+    ? {
+        ask,
+        seq: entry.seq,
+        by: entry.author.id,
+        decision: decisionOf(entry, replies, members),
+      }
+    : null;
+};
+
+/** The ask at `seq` in `stream` and what was decided on it, however long after it; null: no ask there. */
 export async function askAt(
   inbox: Inbox,
   stream: string,
   seq: number,
-  scan: number = kitDefaults.asks.scan,
 ): Promise<AskState | null> {
   const st = await inbox.stream(stream);
-  if (!st) return null;
-  const [entry, ...after] = await inbox.history(stream, {
-    after: seq - 1,
-    limit: scan,
-  });
-  const ask = entry && entry.seq === seq ? askOf(entry) : undefined;
-  if (!entry || !ask) return null;
-  return {
-    ask,
-    seq,
-    by: entry.author.id,
-    decision: decisionOf(entry, after, st.members),
-  };
+  const at = st && (await inbox.about(stream, seq));
+  return at ? stateOf(at, st.members) : null;
 }
 
-/** The asks in a stream's recent entries, with what was decided on each. `limit` default: kitDefaults.asks.limit. */
+/** An ask nobody has answered, and who asked it has not ended. */
+export interface OpenAsk extends AskState {
+  stream: string;
+  /** When it was asked. */
+  at: string;
+}
+
+/** Entries by others can carry anything as `data.ask`. */
+const wellFormed = (ask: unknown): boolean =>
+  typeof ask === "object" &&
+  ask !== null &&
+  Array.isArray((ask as AskData).options) &&
+  (ask as AskData).options.every(
+    (o) => typeof o?.id === "string" && typeof o.label === "string",
+  );
+
+/** The asks that are open: no answer to it, not ended by its asker, not taken back. */
+const OPEN: MarkRule = {
+  name: "asks/open",
+  may: (e) => wellFormed(e.body.data?.ask),
+  has(at, stream) {
+    const { entry } = at;
+    if (entry.retracted || !wellFormed(entry.data?.ask)) return false;
+    const s = stateOf(at, stream.members);
+    return s !== null && !s.ask.done && s.decision.state === "open";
+  },
+};
+
+/**
+ * The asks still open in a stream, or in every stream `member` is in, however
+ * old, oldest first. Read from the record; which entries to read is kept by
+ * the inbox (`Inbox.marked`), so it does not go through the history: only the
+ * first call on a record does, once.
+ */
+export async function openAsks(
+  inbox: Inbox,
+  of: { stream: string } | { member: string },
+): Promise<OpenAsk[]> {
+  return (await inbox.marked(OPEN, of)).flatMap((m) => {
+    const s = stateOf(m, m.stream.members);
+    return s ? [{ ...s, stream: m.stream.id, at: m.entry.at }] : [];
+  });
+}
+
+/** The asks in a stream's recent entries, answered ones too, with what was decided on each (for those that wait, however old: `openAsks`). `limit` default: kitDefaults.asks.limit. */
 export async function asksIn(
   inbox: Inbox,
   stream: string,
