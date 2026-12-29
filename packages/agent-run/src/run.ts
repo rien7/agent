@@ -692,7 +692,12 @@ export function createRun(options: RunOptions): Run {
     return parts.join("\n\n");
   }
 
+  /**
+   * Every turn of ours starts here: a wake, a follow-up, a resend, a
+   * recovery. Nothing is sent once the run is closed.
+   */
   async function begin(t: Turn, items: readonly InboxItem[]) {
+    if (closed) return;
     turn = { ...t, state: "starting" };
     stalled = false;
     pendingEnd = null;
@@ -751,14 +756,22 @@ export function createRun(options: RunOptions): Run {
       (work ? `\n\n${work}` : "");
     sentAt = now();
     try {
-      if (engine.open) await engine.open(conversation);
-      await driver.bind();
+      if (!closed && engine.open) await engine.open(conversation);
+      if (!closed) await driver.bind();
+      // Closed while it was starting: not sent, nothing committed. Its record
+      // stays `starting`, which a restart drops.
+      if (closed) {
+        turn = null;
+        return;
+      }
       await engine.send(conversation, {
         id,
         text,
         ...(said?.images.length ? { images: said.images } : {}),
       });
       await driver.bind();
+      // Closed during the send: `close` aborted before the runtime had it.
+      if (closed) await driver.abort().catch(report);
     } catch (e) {
       if (turn?.id === id)
         await finish({
