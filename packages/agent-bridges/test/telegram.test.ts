@@ -80,6 +80,8 @@ describe("in", () => {
     tg.say("from Ann");
     await until(async () => (await texts()).length > 0, "a message");
     expect(await texts()).toEqual(["from Ann"]);
+    // One bot is polled by one: with two, the first to ask takes the update.
+    for (const x of open.splice(0)) await x.close();
     const anyone = await setup({ id: "open", from: "anyone" });
     tg.say({ text: "from a stranger", chat: { id: 7 } }, 8);
     await until(async () => (await anyone.texts()).length > 0, "a stranger");

@@ -5,7 +5,7 @@
  * one per driver; cases run one after another, never interleaved.
  */
 
-import { afterAll, beforeAll, describe, test } from "bun:test";
+import { afterAll, describe, test } from "bun:test";
 import { PGlite } from "@electric-sql/pglite";
 import { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import {
@@ -20,21 +20,21 @@ import pg from "pg";
 import { createPgStore } from "../src/store/pg-store.ts";
 import { storeContract } from "../src/testkit/index.ts";
 
-const port = 40000 + Math.floor(Math.random() * 20000);
-const url = `postgres://postgres@127.0.0.1:${port}/postgres`;
 // Awaited before any test: starting one takes seconds, which would count
 // against the first test's timeout.
 const db = await PGlite.create();
 const server = new PGLiteSocketServer({
   db,
-  port,
+  // One the system knows to be free: a number picked here may be taken.
+  port: 0,
   host: "127.0.0.1",
   maxConnections: 2,
 });
+await server.start();
+const url = `postgres://postgres@${server.getServerConn()}/postgres`;
 const pool = new pg.Pool({ connectionString: url, max: 1 });
 const bunSql = new SQL({ url, max: 1 });
 
-beforeAll(() => server.start());
 afterAll(async () => {
   await pool.end();
   await bunSql.close();
