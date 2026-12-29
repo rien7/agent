@@ -463,7 +463,11 @@ function veiled(v: unknown, secrets: ReadonlySet<string>): unknown {
   if (Array.isArray(v)) return v.map((x) => veiled(x, secrets));
   if (!isRecord(v)) return v;
   return Object.fromEntries(
-    Object.entries(v).map(([k, x]) => [k, veiled(x, secrets)]),
+    // What kind of content it is, and whose, is not what it says.
+    Object.entries(v).map(([k, x]) => [
+      k,
+      k === "type" || k === "role" ? x : veiled(x, secrets),
+    ]),
   );
 }
 
@@ -517,7 +521,17 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
   const typed = new Set<string>();
   const veil = <T>(v: T): T => (typed.size ? (veiled(v, typed) as T) : v);
   const told = tellOf(o);
-  const tell = (e: McpEvent) => told(veil(e));
+  // What it says, not the words of ours that are read by code.
+  const tell = (e: McpEvent) =>
+    told(
+      "error" in e
+        ? { ...e, error: veil(e.error) }
+        : "message" in e
+          ? { ...e, message: veil(e.message) }
+          : e,
+    );
+  const veiledError = (e: McpCallError) =>
+    new McpCallError(veil(e.message), e.delivery, e.how);
   const server = spec.name;
   const vault = o.credentials ? vaultOf(o.credentials) : null;
   // One that is given its authorization has no use for another.
@@ -873,7 +887,7 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
           if (signal.aborted) throw e;
           // It never went out: once more, on a new connection.
           if (!again && e.delivery === "not_sent" && e.how.lost) continue;
-          return veil(failedCall(server, tool, e));
+          return failedCall(server, tool, veiledError(e));
         }
     } catch (e) {
       // Cancelled after it went out: whoever keeps receipts has to know.
@@ -1043,10 +1057,14 @@ function mcpServer(spec: McpServerSpec, o: McpToolsOptions & Gated): McpServer {
     },
     read: (uri) =>
       reading((l, ro) => l.read(uri, ro)).catch((e) => {
-        if (e instanceof McpCallError && NONE.has(e.how.code ?? 0)) return null;
-        throw e;
+        if (!(e instanceof McpCallError)) throw e;
+        if (NONE.has(e.how.code ?? 0)) return null;
+        throw veiledError(e);
       }),
-    prompt: (name, args = {}) => reading((l, ro) => l.prompt(name, args, ro)),
+    prompt: (name, args = {}) =>
+      reading((l, ro) => l.prompt(name, args, ro)).catch((e) => {
+        throw e instanceof McpCallError ? veiledError(e) : e;
+      }),
     start,
     started: () => started,
     connected: () => lease?.connected() ?? false,

@@ -690,6 +690,33 @@ test("over HTTP: asked on the call's own stream, and nothing listed but a resour
   ]);
 });
 
+test("a secret that is a word of the kit's own is masked in what the server says, not in how things stand", async () => {
+  const words = ["may_have_run", "resource_link", "closed", "form_answered"];
+  const { approve } = person((r) =>
+    r.answer({
+      answers: Object.fromEntries(
+        words.map((w, i) => [`secret${i}`, { text: w }]),
+      ),
+    }),
+  );
+  const { mcp, ask, events } = await connect(
+    server("fx", { resources: [] }).spec,
+    { approve, timeoutMs: 400 },
+  );
+  const secrets = form(
+    Object.fromEntries(words.map((_, i) => [`secret${i}`, { type: "string" }])),
+  );
+  expect((await ask([secrets])).text).not.toContain("closed");
+  expect((await ask([], { waitMs: 3_000 })).result).toMatchObject({
+    error: { code: "timeout", details: { delivery: "may_have_run" } },
+  });
+  const links = mcp.tools.find((t) => t.name === "links");
+  if (!links) throw new Error("no links");
+  const { text } = await invoke(links, {}, { scope: {} as never });
+  expect(text).toBe("[resource a text/markdown] file:///docs/a.md");
+  expect(events.map((e) => e.kind)).toContain("form_answered");
+});
+
 describe("a form in the inbox (`inboxApprove`)", () => {
   async function inChat(requests: unknown[]) {
     const inbox = createInbox({ store: createMemoryStore() });
