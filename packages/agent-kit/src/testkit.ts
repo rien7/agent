@@ -5,7 +5,8 @@
  *
  * Every kit store passes it (`memoryKv`, `sqliteKv`, `pgKv`, or a host's
  * own): JSON values by key, copies out, `undefined` deletes.
- * `credentialsContract` for credential stores; `skillStoreContract` for
+ * `credentialsContract` for credential stores, `trustContract` for trust
+ * stores; `skillStoreContract` for
  * skill stores; `runtimeAdapterContract` for
  * runtime adapters.
  */
@@ -16,6 +17,7 @@ import { createAgent } from "./agent.ts";
 import type { CredentialStore, ServerCredentials } from "./credentials.ts";
 import { SkillConflict, type SkillStore } from "./skills.ts";
 import { prefixKv } from "./stores.ts";
+import type { TrustStore } from "./trust.ts";
 import type { KeyValue, RuntimeAdapter } from "./types.ts";
 
 type Register = (name: string, fn: () => Promise<void>) => void;
@@ -147,6 +149,40 @@ export function credentialsContract(
     await store.delete(url);
     eq(await store.get(url), undefined, "deleted");
     same(await store.get(other), login("b"), "the other stays");
+  });
+}
+
+/**
+ * For trust stores (`memoryTrust`, or a host's own):
+ *
+ *   trustContract((name, fn) => test(name, fn), () => myTrust(db));
+ */
+export function trustContract(
+  test: Register,
+  make: () => TrustStore | Promise<TrustStore>,
+) {
+  const [one, two] = ["1".repeat(64), "2".repeat(64)] as const;
+  const flat = (r: { by: string; at: number } | undefined) => r && [r.by, r.at];
+
+  test("trust: none is undefined; an approval comes back with who and when; put replaces", async () => {
+    const store = await make();
+    eq(await store.get(one), undefined, "none");
+    await store.put(one, { by: "p", at: 1_700_000_000_000 });
+    eq(flat(await store.get(one)), ["p", 1_700_000_000_000], "read back");
+    await store.put(one, { by: "q", at: 1_700_000_000_001 });
+    eq(flat(await store.get(one)), ["q", 1_700_000_000_001], "replaced");
+  });
+
+  test("trust: revoke is of one hash, and holds once it resolves; of none is fine", async () => {
+    const store = await make();
+    await store.revoke(one);
+    await store.put(one, { by: "p", at: 1 });
+    await store.put(two, { by: "p", at: 2 });
+    await store.revoke(one);
+    eq(await store.get(one), undefined, "revoked");
+    eq(flat(await store.get(two)), ["p", 2], "the other stays");
+    await store.put(one, { by: "p", at: 3 });
+    eq(flat(await store.get(one)), ["p", 3], "approved again");
   });
 }
 

@@ -29,9 +29,11 @@ import {
   type PluginActivity,
   type PluginWatch,
   type ReconnectOutcome,
+  type TrustOptions,
   watchPlugins,
 } from "./plugin-status.ts";
 import { hostsName } from "./telemetry.ts";
+import { TrustError, type TrustSubject } from "./trust.ts";
 import type { CancelWork, WorkFacts } from "./types.ts";
 
 /** A tool call in flight. Times are epoch milliseconds. */
@@ -156,6 +158,10 @@ export interface PartsWatch {
   ): Promise<LoginStart>;
   completeLoginIn(state: string, given: string): Promise<void>;
   logoutIn(agent: string, part: PartRef): Promise<void>;
+  /** What a part of such an agent would run, and a person's approval of it. */
+  trustSubjectIn(agent: string, part: PartRef): Promise<TrustSubject>;
+  trustIn(agent: string, part: PartRef, options: TrustOptions): Promise<void>;
+  untrustIn(agent: string, part: PartRef): Promise<void>;
   /** An agent was spawned; what is returned is it, and its closing is noticed. */
   spawned(agent: Agent): Agent;
   /** The installed plugins and their parts. */
@@ -183,21 +189,26 @@ export function watchParts(now: () => number): PartsWatch {
   const workers = new Map<Agent, () => void>();
 
   /** What the first of them that has it says. */
-  const found = async <A>(f: (w: Agent) => Promise<A>): Promise<A> => {
+  const found = async <A>(
+    f: (w: Agent) => Promise<A>,
+    Problem: typeof LoginError | typeof TrustError = LoginError,
+  ): Promise<A> => {
     for (const w of [...workers.keys()])
       try {
         return await f(w);
       } catch (e) {
-        if (!(e instanceof LoginError) || e.reason !== "not_found") throw e;
+        if (!(e instanceof Problem) || e.reason !== "not_found") throw e;
       }
-    throw new LoginError("not_found", "no agent has it");
+    throw new Problem("not_found", "no agent has it");
   };
-  const hostOnly = async (): Promise<never> => {
-    throw new LoginError(
-      "host_only",
-      "a login is a person's, through the host: use the agent that spawned this one",
-    );
-  };
+  const hostOnly =
+    (Problem: typeof LoginError | typeof TrustError) =>
+    async (): Promise<never> => {
+      throw new Problem(
+        "host_only",
+        "this is a person's, through the host: use the agent that spawned this one",
+      );
+    };
 
   const emit = (e: PartsEvent) => {
     for (const l of [...listeners])
@@ -407,6 +418,12 @@ export function watchParts(now: () => number): PartsWatch {
     completeLoginIn: (state, given) =>
       found((w) => w.completeLogin(state, given)),
     logoutIn: (agent, part) => found((w) => w.logout(part, { agent })),
+    trustSubjectIn: (agent, part) =>
+      found((w) => w.trustSubject(part, { agent }), TrustError),
+    trustIn: (agent, part, options) =>
+      found((w) => w.trust(part, options, { agent }), TrustError),
+    untrustIn: (agent, part) =>
+      found((w) => w.untrust(part, { agent }), TrustError),
 
     spawned(agent) {
       const tell = (event: WorkerActivity["event"]) =>
@@ -417,9 +434,12 @@ export function watchParts(now: () => number): PartsWatch {
       return {
         ...agent,
         // What spawned it is a plugin, which its tools may drive.
-        login: hostOnly,
-        completeLogin: hostOnly,
-        logout: hostOnly,
+        login: hostOnly(LoginError),
+        completeLogin: hostOnly(LoginError),
+        logout: hostOnly(LoginError),
+        trustSubject: hostOnly(TrustError),
+        trust: hostOnly(TrustError),
+        untrust: hostOnly(TrustError),
         async close(options) {
           try {
             await agent.close(options);

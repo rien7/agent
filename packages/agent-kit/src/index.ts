@@ -20,4 +20,5 @@ export * from "./receipts.ts";
 export * from "./skills.ts";
 export * from "./skills-context.ts";
 export * from "./stores.ts";
+export * from "./trust.ts";
 export * from "./types.ts";

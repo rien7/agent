@@ -74,6 +74,8 @@ export interface McpLaunch {
   cwd?: string;
   /** A server over HTTP that people may log in to, and where the logins are; no vault: the host gave none. Absent: a 401 is a failure like any other. */
   login?: { vault: Vault | null };
+  /** The hash of what a person approved: this launch is of that alone. Absent: the host asks for no approval. */
+  trusted?: string;
 }
 
 const sorted = (m: Readonly<Record<string, string>> | undefined) =>
@@ -94,9 +96,9 @@ export function launchHash({ spec, cwd }: McpLaunch): string {
   return createHash("sha256").update(JSON.stringify(launch)).digest("hex");
 }
 
-/** Names one connection: the launch, and whose logins it uses. */
+/** Names one connection: the launch, whose logins it uses, and what was approved. */
 const connectionKey = (launch: McpLaunch) =>
-  `${launchHash(launch)} ${launch.login ? (launch.login.vault?.id ?? "none") : "off"}`;
+  `${launchHash(launch)} ${launch.login ? (launch.login.vault?.id ?? "none") : "off"} ${launch.trusted ?? ""}`;
 
 /** Headers whose values are secrets. */
 const SECRET_HEADER = /auth|token|key|secret|cookie/i;
@@ -126,6 +128,8 @@ export class McpCallError extends Error {
       retryAt?: number;
       /** The server wants a login. */
       login?: boolean;
+      /** What it would run is not approved: it was not started. */
+      untrusted?: boolean;
     } = {},
   ) {
     super(message);
@@ -676,7 +680,8 @@ export const ownLink = (
  * Connections several agents share: those whose servers are started the same
  * way (command, arguments, environment and working directory, or URL and
  * headers), and that have the same credential store, have one between them:
- * no login serves whoever has another store, or none. It is closed when the last of them closes,
+ * no login serves whoever has another store, or none. Where approval is
+ * asked for (`trust`), it is of the same approved hash. It is closed when the last of them closes,
  * or while no agent calls it. A host makes one and gives it to `loadPlugin(s)`
  * and `mcpPlugin`; what each agent may do with the tools stays its own.
  */

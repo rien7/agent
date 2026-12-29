@@ -37,7 +37,15 @@
    - **A server's headers and token go to its own origin only.** A redirect elsewhere is not followed, not even from http to https on the same host: give the https URL. The authorization server does not get the configured headers. There is no fallback to the older HTTP+SSE transport.
    - **A pooled connection is of one store** (decision 8): agents with different stores, or none, never share one.
    - **A call that needs more scopes than were granted** is `needs_login` too, while the other tools go on. The next login asks for those on top, unless the host names the `scopes`.
-11. **Marketplaces, installing and updating are the host's.** The kit reads a directory that is there. Where it came from, at which revision, and whether a person trusts it, are not its business yet (see "Not yet").
+11. **What a plugin runs, a person approves.** A stdio server is a command on this machine. A host that loads directories it does not control should give a `trust` store; with it, a server nobody approved is never started. Without it every server is started.
+   - **The subject is exactly what would run** (`TrustSubject`): the program as it is found (`PATH`), arguments, working directory, the names of what is set in its environment and a hash of each value, and the content of every file in the plugin's directory that the command or its arguments name (`server.js`, `--import=…`, a path in a shell's script). A directory they name counts with all that is in it. One hash covers all of it. No environment value is shown or stored; arguments are shown as they would be run, so a secret belongs in `env`.
+   - **It is read again at every start**, not only at load: an edited spec or file needs approving again the next time the server is started or connected to. What is running goes on. The program is started by the path that was looked at.
+   - **What is not approved is skipped and listed**, not queued: the part is `needs_approval` (`untrusted`), it has no tools, also none that were kept from before, and nothing waits for it. If its files changed since it was last started, the call that would start it fails unsent, with `details.reason: "needs_approval"`.
+   - **Only a person approves, through the host**: `agent.trustSubject({ plugin, id })` is what to show, `agent.trust({ plugin, id }, { hash, by })` approves what was shown and fails (`changed`) when that is not what is there any more. `agent.untrust` revokes what runs and what would run now, and stops it. Both hold for everyone with the store. Tools and plugins have no way to it, as with logins (`host_only`).
+   - **A pooled connection is of one approved hash** (decision 8), never of an earlier one, nor shared with a host that asks for no approval.
+   - **What it does not cover**: what the named files load in turn (`import`, `node_modules`), files outside the plugin's directory (the program itself, what is in `${PLUGIN_DATA}`) or named only in the environment, and what a command fetches (`npx`). A plugin that ships one bundled file, or names its directory, is covered whole. A file changed between the look and the start is not noticed until the next one. A store or file that cannot be read is no approval: the server is `failed`.
+   - Servers over HTTP run nothing here; code plugins, and servers handed to the runtime (`mcp`), are the host's own.
+12. **Marketplaces, installing and updating are the host's.** The kit reads a directory that is there. Where it came from and at which revision is not its business; whether a person lets it run is (decision 11).
 
 ## States
 
@@ -50,12 +58,13 @@
 | `failed` | could not be started or read. A server whose tools are known keeps them, and calls fail at once until `retryAt`; one that is not has none |
 | `off` | the host's policy turned it off |
 | `needs_login` | the server wants a login and there is none it takes, or a call needs more than it allows; a person logs in through the host (`loginable`: `agent.login`) |
+| `needs_approval` | no person approved what the server would run, as it is now; it is not started and has no tools (`trustable`: `agent.trust`) |
 | `needs_setup` | something the host has to give is missing (`missing`: the names) |
 | `unsupported` | the plugin has it; the kit does not run it |
 
-Reasons: `manifest_unreadable`, `name_invalid`, `path_outside`, `spec_invalid`, `transport_unsupported`, `missing_env`, `connect_failed`, `name_clash` (another server has a tool of that name; on a part that is not `failed`, only the tools in `message` are left out), `skill_invalid`, `policy`, `unsupported`. Messages are masked of token-shaped strings.
+Reasons: `manifest_unreadable`, `name_invalid`, `path_outside`, `spec_invalid`, `transport_unsupported`, `missing_env`, `connect_failed`, `name_clash` (another server has a tool of that name; on a part that is not `failed`, only the tools in `message` are left out), `skill_invalid`, `untrusted`, `policy`, `unsupported`. Messages are masked of token-shaped strings.
 
-Part ids: `server:<name>`, `skill:<name>` (the plugin's own name for it), `instructions`, `mcp` (the servers file), `skills:<path>`, `manifest` (a folder that is not a plugin), and the component's kind for what is unsupported. A part's `since` is when it last changed. `reconnectable`: the host can have it connected to now (`agent.reconnect`; for a worker's part, with `{ agent }`). `loginable`: a person can log in to it (`agent.login`), whether or not someone has.
+Part ids: `server:<name>`, `skill:<name>` (the plugin's own name for it), `instructions`, `mcp` (the servers file), `skills:<path>`, `manifest` (a folder that is not a plugin), and the component's kind for what is unsupported. A part's `since` is when it last changed. `reconnectable`: the host can have it connected to now (`agent.reconnect`; for a worker's part, with `{ agent }`). `loginable`: a person can log in to it (`agent.login`), whether or not someone has. `trustable`: what it runs needs a person's approval, given or not (`agent.trustSubject`).
 
 ## Policy
 
@@ -85,8 +94,7 @@ loadPlugins(dir, {
 
 In the order they build on each other:
 
-1. **Trust.** What a plugin runs (a stdio command, later anything else) is run once a person approved that exact content; an edit needs approving again; what is not approved is skipped and listed, not queued.
-2. **Skills.** Who may use one (`model`, `user`, both), arguments, paths that make it relevant, and a catalog budget relative to the window. A skill's tool list only narrows what the agent may do.
-3. **Elicitation and resources.** A server's question during a call goes to `approve` (`kind: "question"`), its timeout paused while a person answers; resources as refs the context resolves.
+1. **Skills.** Who may use one (`model`, `user`, both), arguments, paths that make it relevant, and a catalog budget relative to the window. A skill's tool list only narrows what the agent may do.
+2. **Elicitation and resources.** A server's question during a call goes to `approve` (`kind: "question"`), its timeout paused while a person answers; resources as refs the context resolves.
 
-Hooks stay out until there is a way to run them that keeps "constraints in code": as tool and turn policies, under the same trust as any command a plugin runs.
+Hooks stay out until there is a way to run them that keeps "constraints in code": as tool and turn policies, under the same trust as any command a plugin runs (decision 11).

@@ -8,6 +8,8 @@
  * already.
  */
 
+import { TrustError, type TrustSubject } from "./trust.ts";
+
 /**
  * How a part stands.
  * - `starting`: being started (an MCP server connecting).
@@ -17,6 +19,7 @@
  * - `failed`: could not be started or read. What is known of it stays: a server's tools are listed, and calls to them fail at once until `retryAt`.
  * - `off`: the host's policy turned it off.
  * - `needs_login`: the server wants a login (OAuth) and there is none it takes: a person logs in through the host (`Agent.login`). Calls to its tools fail until then.
+ * - `needs_approval`: what the server would run is not approved (`Agent.trustSubject`, `Agent.trust`). It is not started, and the agent has none of its tools.
  * - `needs_setup`: something the host has to give is missing (`missing`).
  * - `unsupported`: the plugin has it; the kit does not run it.
  */
@@ -28,6 +31,7 @@ export type PartState =
   | "failed"
   | "off"
   | "needs_login"
+  | "needs_approval"
   | "needs_setup"
   | "unsupported";
 
@@ -51,6 +55,8 @@ export type PartReason =
   | "name_clash"
   /** A skill folder that could not be read as a skill. */
   | "skill_invalid"
+  /** No person approved what it would run, as it is now (`TrustStore`). */
+  | "untrusted"
   /** The host's policy (`PluginPolicy`). */
   | "policy"
   /** A kind of part the kit does not run (hooks, commands, agents…). */
@@ -82,6 +88,8 @@ export interface PartStatus extends PartFacts {
   reconnectable?: true;
   /** A person can log in to it (`Agent.login`), and out (`Agent.logout`). */
   loginable?: true;
+  /** It runs something that needs a person's approval, given or not (`Agent.trustSubject`). */
+  trustable?: true;
 }
 
 /** A part, as what names it. */
@@ -119,6 +127,21 @@ export interface PartActions {
       ) => Promise<LoginStart & { complete(given: string): Promise<void> }>)
     | undefined;
   logout?: (() => Promise<void>) | undefined;
+  /** What it would run now; approve it; revoke that, and what it runs. Each rejects with a `TrustError`. */
+  trust?:
+    | {
+        subject(): Promise<TrustSubject>;
+        approve(o: TrustOptions): Promise<void>;
+        revoke(): Promise<void>;
+      }
+    | undefined;
+}
+
+/** A person's approval: of the subject they saw, by its hash. */
+export interface TrustOptions {
+  hash: string;
+  /** Who approves. Kept with it (`TrustRecord`). */
+  by: string;
 }
 
 /**
@@ -188,6 +211,9 @@ export interface PluginWatch {
   login(part: PartRef, options?: LoginOptions): Promise<LoginStart>;
   completeLogin(state: string, given: string): Promise<void>;
   logout(part: PartRef): Promise<void>;
+  trustSubject(part: PartRef): Promise<TrustSubject>;
+  trust(part: PartRef, options: TrustOptions): Promise<void>;
+  untrust(part: PartRef): Promise<void>;
   list(): PluginStatus[];
 }
 
@@ -207,6 +233,15 @@ export function watchPlugins(
     { expiresAt: number; complete(given: string): Promise<void> }
   >();
   const refKey = (plugin: string, id: string) => JSON.stringify([plugin, id]);
+  const trustOf = ({ plugin, id }: PartRef) => {
+    const trust = actionsOf.get(refKey(plugin, id))?.trust;
+    if (!trust)
+      throw new TrustError(
+        "not_found",
+        `${plugin} ${id} runs nothing that needs approval`,
+      );
+    return trust;
+  };
   const of = (plugin: string) => {
     let p = plugins.get(plugin);
     if (!p) {
@@ -238,6 +273,7 @@ export function watchPlugins(
         ...facts,
         ...(actions?.reconnect ? { reconnectable: true as const } : {}),
         ...(actions?.login ? { loginable: true as const } : {}),
+        ...(actions?.trust ? { trustable: true as const } : {}),
       };
       if (had && JSON.stringify(was) === JSON.stringify(is)) return;
       const part: PartStatus = { id, ...is, since: now() };
@@ -292,6 +328,9 @@ export function watchPlugins(
         throw new LoginError("not_found", `${plugin} ${id} has no login`);
       await logout();
     },
+    trustSubject: async (part) => trustOf(part).subject(),
+    trust: async (part, options) => trustOf(part).approve(options),
+    untrust: async (part) => trustOf(part).revoke(),
     list: () =>
       [...plugins].map(([plugin, p]) => ({
         plugin,

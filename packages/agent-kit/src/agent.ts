@@ -89,6 +89,7 @@ import {
   type PartRef,
   type PluginStatus,
   type ReconnectOutcome,
+  type TrustOptions,
 } from "./plugin-status.ts";
 import {
   type AgentPeers,
@@ -105,6 +106,7 @@ import {
 import { skillReadTool, skillsCatalogSource } from "./skills-context.ts";
 import { prefixKv } from "./stores.ts";
 import { type SurfaceTool, surfaceOf, watchAgent } from "./telemetry.ts";
+import { TrustError, type TrustSubject } from "./trust.ts";
 import type {
   AgentPlugin,
   ApplyHeld,
@@ -774,6 +776,12 @@ export async function assemble(
     loginIn: live.loginIn,
     completeLoginIn: live.completeLoginIn,
     logoutIn: live.logoutIn,
+    trustSubject: live.plugins.trustSubject,
+    trust: live.plugins.trust,
+    untrust: live.plugins.untrust,
+    trustSubjectIn: live.trustSubjectIn,
+    trustIn: live.trustIn,
+    untrustIn: live.untrustIn,
     on: live.on,
     plugins: () => live.plugins.list(),
     mayWrite: (stream, to) => mayWrite(spec, parts, stream, to),
@@ -992,6 +1000,30 @@ export interface Agent {
   completeLogin(state: string, callback: string): Promise<void>;
   /** Delete a part's stored login, for everyone with that store. It is not revoked at its provider. */
   logout(part: PartRef, options?: { agent?: string }): Promise<void>;
+  /**
+   * What a part `plugins()` lists as `trustable` (a stdio server) would run,
+   * read off the disk now: for the host to show a person. Arguments are as
+   * they would be run, so what the host put into them is there. `agent`: as
+   * for `reconnect`.
+   */
+  trustSubject(
+    part: PartRef,
+    options?: { agent?: string },
+  ): Promise<TrustSubject>;
+  /**
+   * Approve what a part runs, as the person saw it (`hash`, of
+   * `trustSubject`): it is started, or `idle` where its tools are known. For
+   * the host to call, because a person did: no tool can, nor a plugin through
+   * an agent it spawned. Rejects with a `TrustError`; `changed`: it is not
+   * what they saw any more.
+   */
+  trust(
+    part: PartRef,
+    approval: TrustOptions,
+    options?: { agent?: string },
+  ): Promise<void>;
+  /** Revoke the approval of what a part runs, and of what it would run now, for everyone with that store: it is stopped, and its tools are gone. */
+  untrust(part: PartRef, options?: { agent?: string }): Promise<void>;
   /**
    * Cancel work `activity()` lists: an item of `work`, `background` or
    * `tasks`, as it is listed. One of `tasks` is the runtime's: it is asked to
@@ -1270,6 +1302,24 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
       await (agent !== undefined && agent !== o.id
         ? a.logoutIn(agent, part)
         : a.logout(part));
+    },
+    trustSubject: async (part, { agent } = {}) => {
+      if (closed) throw new TrustError("not_found", "the agent is closed");
+      return agent !== undefined && agent !== o.id
+        ? a.trustSubjectIn(agent, part)
+        : a.trustSubject(part);
+    },
+    trust: async (part, approval, { agent } = {}) => {
+      if (closed) throw new TrustError("not_found", "the agent is closed");
+      await (agent !== undefined && agent !== o.id
+        ? a.trustIn(agent, part, approval)
+        : a.trust(part, approval));
+    },
+    untrust: async (part, { agent } = {}) => {
+      if (closed) throw new TrustError("not_found", "the agent is closed");
+      await (agent !== undefined && agent !== o.id
+        ? a.untrustIn(agent, part)
+        : a.untrust(part));
     },
     activity: () => ({
       agent: o.id,
