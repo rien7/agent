@@ -48,7 +48,10 @@ export interface OarDriverOptions {
       reason: "switch" | "restart",
     ): Promise<unknown>;
   };
-  /** The live session by id (`oarHost(...).live`). */
+  /**
+   * The live session by id (`oarHost(...).live`): the same object for as long
+   * as it is live, another once it was resumed, none once its host closed it.
+   */
   live: (session: string) => Session | undefined;
   conversation: string;
   /** How long the runtime has to take up a steer its turn ended without. Default: oarDefaults.driver.steerGraceMs. */
@@ -343,6 +346,8 @@ export function oarDriver(options: OarDriverOptions): Driver {
   let open = false;
   /** Our prompt, until the runtime shows a turn for it: by its request id. */
   let prompted: string | null = null;
+  /** Our prompt was dropped, and its turn told as ended: an end the runtime still says of it is not another's. */
+  let dropped = false;
   /** Steers sent, until it is known whether the model got them, by input id. */
   const steers = new Map<
     string,
@@ -414,11 +419,29 @@ export function oarDriver(options: OarDriverOptions): Driver {
       }
     }
   };
+  /** Whether a dropped input is our prompt, still without a turn. Some runtimes name only its input id, which its request has. */
+  const isPrompt = (
+    session: Session,
+    e: Extract<Event, { kind: "input_dropped" }>,
+  ) =>
+    prompted !== null &&
+    (e.requestId !== undefined
+      ? e.requestId === prompted
+      : session
+          .records()
+          .some(
+            (r) =>
+              r.kind === "request" &&
+              r.id === prompted &&
+              r.body.kind === "prompt" &&
+              r.body.inputId === e.inputId,
+          ));
   const detach = () => {
     current?.off();
     current = null;
     open = false;
     prompted = null;
+    dropped = false;
     loseAll();
     // Its background work went with it.
     for (const taskId of [...running]) {
@@ -434,23 +457,45 @@ export function oarDriver(options: OarDriverOptions): Driver {
   return {
     async bind() {
       const id = await options.engine.session(options.conversation);
-      if (id === current?.id) return;
+      const session = id ? options.live(id) : undefined;
+      // A refresh resumes the session under its id: that is another one to follow.
+      if (id === current?.id && (!session || session === current?.session))
+        return;
       detach();
-      if (!id) return;
-      const session = options.live(id);
-      if (!session) return;
+      if (!id || !session) return;
       const subs = subagentTasks();
       const off = session.events(
         (e) => {
+          // Its host closed it (for a refresh, or a new session in its place):
+          // the runtime did not exit on anyone.
+          if (e.kind === "exited" && !open && options.live(id) !== session) {
+            if (current?.session === session) detach();
+            return;
+          }
           if (e.agentPath.length === 0 && e.sessionId === session.id) {
             const handled =
               e.kind === "input_handled" && open && e.requestId === prompted;
+            const lost =
+              e.kind === "input_dropped" && open && isPrompt(session, e)
+                ? e
+                : null;
+            const late = e.kind === "turn_ended" && dropped;
+            if (late) dropped = false;
             if (e.kind === "turn_started") {
               open = true;
               prompted = e.requestId;
+              dropped = false;
+            } else if (
+              e.kind === "control_rejected" &&
+              e.requestId === prompted
+            ) {
+              // Who sent it was told.
+              open = false;
+              prompted = null;
             } else if (e.kind === "turn_active") {
               // Whatever turn this is, its own end is told.
               prompted = null;
+              dropped = false;
               if (!open) {
                 open = true;
                 emit({ kind: "runtime_turn" });
@@ -463,6 +508,23 @@ export function oarDriver(options: OarDriverOptions): Driver {
               emit({ kind: "turn_ended", outcome: "completed" });
               return;
             }
+            if (lost) {
+              open = false;
+              prompted = null;
+              dropped = true;
+              emit(
+                lost.reason === "turn_interrupted"
+                  ? { kind: "turn_ended", outcome: "aborted" }
+                  : {
+                      kind: "turn_ended",
+                      outcome: "failed",
+                      failure: lost.failure ?? "unknown",
+                      reason: lost.message ?? "the runtime dropped the prompt",
+                    },
+              );
+              return;
+            }
+            if (late) return;
           }
           const d = driverEvent(e, session.id);
           if (d?.kind === "turn_ended" || d?.kind === "exited") open = false;

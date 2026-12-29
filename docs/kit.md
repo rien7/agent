@@ -458,7 +458,7 @@ Adapters are packages of their own, and the kit and the packages under it name n
 - `setTools`: the kit's bound tools, served to its sessions the way that runtime takes tools (an MCP server for oar, in-process tools for pi);
 - where it can, `describe`, `answer` and `answerQuestion` for the runtime's own requests, and the `carries` it really supports.
 
-Every adapter passes `runtimeAdapterContract` (`/testkit`). Its fixture gives the adapter over a model that runs until aborted on "wait" and answers otherwise, and a `callTool` that calls a tool the way the runtime's model would. The contract checks that a message runs a turn to its end, that tools reach the runtime and run through the kit's policies (a denied call and an invalid input are refused), that a stop ends the turn, and that what the adapter does not carry fails assembly.
+Every adapter passes `runtimeAdapterContract` (`/testkit`). Its fixture gives the adapter over a model that runs until aborted on "wait" and answers otherwise, and a `callTool` that calls a tool the way the runtime's model would. The contract checks that a message runs a turn to its end, that tools reach the runtime and run through the kit's policies (a denied call and an invalid input are refused), that a stop ends the turn, that turns still end after the opening changed (the session was refreshed, and is kept, or replaced), and that what the adapter does not carry fails assembly.
 
 - `piAdapter({ session(conversation, meta) => ({ model, streamFn, thinkingLevel?, getApiKey? }), store? })` (`@rien7/agent/pi`). One pi `Agent` is one session.
   - The opening is the system prompt's `opening` section. A refresh appends a system message that replaces that section, so the transcript and the provider's cache of it stay.

@@ -29,6 +29,15 @@ const until = async (
   }
 };
 
+/** A host's `live` over sessions the test plays: one object per id, as a session is. */
+const sessions = <T>(make: (id: string) => T) => {
+  const made = new Map<string, T>();
+  return (id: string) => {
+    if (!made.has(id)) made.set(id, make(id));
+    return made.get(id);
+  };
+};
+
 async function rig(
   turn: Parameters<typeof scriptedRuntime>[0]["turn"],
   sources: Parameters<typeof createContext>[0]["sources"] = [],
@@ -79,6 +88,47 @@ describe("oar driver", () => {
   );
 });
 
+describe("oar driver: a session resumed under the same id", () => {
+  test("is another session to follow: its turns are heard, and it is the one aborted", async () => {
+    const r = await rig(waitOrSay);
+    const ends: string[] = [];
+    r.driver.events((e) => {
+      if (e.kind === "turn_ended") ends.push(e.outcome);
+    });
+    const send = async (text: string) => {
+      await r.engine.open("c");
+      await r.driver.bind();
+      await r.engine.send("c", { id: text, text });
+      await r.driver.bind();
+    };
+    await send("hi");
+    await until(() => ends.length === 1, "first turn");
+    const id = (await r.engine.session("c")) ?? "";
+    const before = r.host.live(id);
+    await r.host.resume?.({
+      conversation: "c",
+      session: id,
+      opening: { kind: "option", mode: "append", text: "SECOND" },
+      owns: {},
+      sink: {
+        record: () => {},
+        compacted: () => {},
+        started: () => {},
+        withdrawn: () => {},
+      },
+    });
+    expect(await r.engine.session("c")).toBe(id);
+    expect(r.host.live(id)).not.toBe(before);
+    await send("again");
+    await until(() => ends.length === 2, "turn after the resume");
+    await send("wait");
+    await r.driver.abort();
+    await until(() => ends.length === 3, "abort");
+    expect(ends).toEqual(["completed", "completed", "aborted"]);
+    await r.stop();
+  });
+});
+
 describe("oar driver: requests of a session that is left", () => {
   test("those nobody answered are withdrawn, when the session changes and when it is closed", async () => {
     const heard: DriverEvent[] = [];
@@ -87,13 +137,13 @@ describe("oar driver: requests of a session that is left", () => {
     const driver = oarDriver({
       conversation: "c",
       engine: { session: async () => id, recycle: async () => undefined },
-      live: (session: string) => ({
+      live: sessions((session) => ({
         id: session,
         events: (l: (e: unknown) => void) => {
           sinks.set(session, l);
           return () => sinks.delete(session);
         },
-      }),
+      })),
     } as unknown as Parameters<typeof oarDriver>[0]);
     driver.events((e) => heard.push(e));
     const say = (kind: string, requestId: string) =>
@@ -133,7 +183,7 @@ describe("oar driver: background tasks", () => {
     const driver = oarDriver({
       conversation: "c",
       engine: { session: async () => id, recycle: async () => undefined },
-      live: (session: string) => ({
+      live: sessions((session) => ({
         id: session,
         events: (l: (e: unknown) => void) => {
           sinks.set(session, l);
@@ -147,7 +197,7 @@ describe("oar driver: background tasks", () => {
               },
             }
           : {}),
-      }),
+      })),
     } as unknown as Parameters<typeof oarDriver>[0]);
     driver.events((e) => heard.push(e));
     const say = (body: Record<string, unknown>) =>
@@ -198,18 +248,22 @@ describe("oar driver: inputs", () => {
       conversation: "c",
       steerGraceMs: 30,
       engine: { session: async () => session, recycle: async () => undefined },
-      live: (id: string) => ({
+      live: sessions((id) => ({
         id,
         events: (l: (e: unknown) => void) => {
           sinks.set(id, l);
           return () => sinks.delete(id);
         },
+        records: () => [
+          { kind: "request", id: "p", body: { kind: "prompt", inputId: "ip" } },
+          { kind: "request", id: "c1", body: { kind: "compact" } },
+        ],
         steer: async (_text: string, o: { inputId: string }) => {
           inputs.push(o.inputId);
           await answer;
           return { kind: "accepted", requestId: `r${inputs.length}` };
         },
-      }),
+      })),
     } as unknown as Parameters<typeof oarDriver>[0]);
     driver.events((e) => heard.push(e));
     await driver.bind();
@@ -331,6 +385,63 @@ describe("oar driver: inputs", () => {
     r.end(["p3"]);
     await grace();
     expect(r.lost()).toEqual([]);
+  });
+
+  test("a prompt the runtime took and then dropped ends the turn, once", async () => {
+    const r = await steering();
+    const ends = () => r.heard.filter((e) => e.kind === "turn_ended");
+    const drop = (body: Record<string, unknown>) =>
+      r.say({ kind: "input_dropped", ...body });
+    // Another input's loss, a steer's too, is not the turn's end.
+    await r.driver.steer("a", undefined, "a");
+    drop({ reason: "runtime_refused", requestId: "r1" });
+    drop({ reason: "runtime_refused", requestId: "other", inputId: "io" });
+    drop({ reason: "turn_interrupted", inputId: "c1" });
+    expect(ends()).toEqual([]);
+
+    drop({
+      reason: "runtime_refused",
+      requestId: "p",
+      inputId: "ip",
+      failure: "auth",
+      message: "not signed in",
+    });
+    expect(ends()).toEqual([
+      {
+        kind: "turn_ended",
+        outcome: "failed",
+        failure: "auth",
+        reason: "not signed in",
+      },
+    ]);
+    // The runtime's own late end of it is not another turn's.
+    r.end();
+    drop({ reason: "runtime_refused", requestId: "p", inputId: "ip" });
+    expect(ends()).toHaveLength(1);
+
+    // Named by its input only; dropped by an abort.
+    r.say({ kind: "turn_started", requestId: "p", input: "go" });
+    drop({ reason: "turn_interrupted", inputId: "ip" });
+    expect(ends().slice(1)).toEqual([
+      { kind: "turn_ended", outcome: "aborted" },
+    ]);
+
+    // A turn that runs is ended by its own end.
+    r.say({ kind: "turn_started", requestId: "p", input: "go" });
+    r.say({ kind: "turn_active" });
+    drop({ reason: "runtime_refused", requestId: "p", inputId: "ip" });
+    expect(ends()).toHaveLength(2);
+    r.end();
+    expect(ends()).toHaveLength(3);
+  });
+
+  test("a prompt the runtime rejected leaves no turn open: a drop said of it later ends nothing", async () => {
+    const r = await steering();
+    r.say({ kind: "control_rejected", requestId: "p", action: "prompt" });
+    r.say({ kind: "input_dropped", reason: "runtime_refused", requestId: "p" });
+    r.say({ kind: "turn_active" });
+    expect(r.heard.map((e) => e.kind)).not.toContain("turn_ended");
+    expect(r.heard.map((e) => e.kind)).toContain("runtime_turn");
   });
 
   test("those a session is left with, or exits with, are lost", async () => {

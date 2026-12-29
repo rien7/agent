@@ -294,11 +294,63 @@ test("oar: with an approve, sessions open with host approvals and questions unle
   await b.close();
 });
 
-describe("oar adapter contract", () => {
+test("oar: a recycle opens one session: closing the old one is not the runtime exiting", async () => {
+  const opened: string[] = [];
+  const scripted = scriptedRuntime({ turn: (t) => t.say("ok") });
+  const runtime: typeof scripted = {
+    ...scripted,
+    session: async (...of) => {
+      const session = await scripted.session(...of);
+      opened.push(session.id);
+      return session;
+    },
+  };
+  const inbox = createInbox({ store: createMemoryStore() });
+  await inbox.saveStream(CHAT);
+  const agent = await createAgent({
+    id: "a",
+    inbox,
+    runtime: oarAdapter({
+      runtime,
+      installation: (await runtime.installation?.()) as never,
+      declaration: { refusedSessionOptions: {} },
+      sessionOptions: () => ({ cwd: process.cwd() }),
+    }),
+    chat: "chat",
+    turnPolicies: [],
+    ...fast,
+  });
+  let ended = 0;
+  agent.run.on((e) => {
+    if (e.kind === "turn_ended") ended++;
+  });
+  await agent.start();
+  const turn = async (n: number) => {
+    await inbox.append(
+      "chat",
+      { author: "p", body: { text: `m${n}` } },
+      { basis: null },
+    );
+    await until(() => ended === n, `turn ${n}`);
+    await until(() => agent.run.current() === null, "idle");
+  };
+  await turn(1);
+  await agent.engine.recycle(agent.conversation, "switch");
+  await turn(2);
+  expect(opened).toHaveLength(2);
+  expect(await agent.engine.session(agent.conversation)).toBe(opened[1] ?? "");
+  await agent.close();
+});
+
+// One that takes a new opening as a session resumes, and one that needs a new session for it.
+describe.each([
+  ["resumes with a new opening", "immediate"],
+  ["opens a session for a new opening", undefined],
+] as const)("oar adapter contract: a runtime that %s", (_, provided) => {
   runtimeAdapterContract(
     (name, fn) => test(name, fn),
     async () => {
-      const runtime = scriptedRuntime({
+      const scripted = scriptedRuntime({
         turn: async (t) => {
           if (t.input.includes("wait"))
             await new Promise<void>((r) =>
@@ -307,6 +359,15 @@ describe("oar adapter contract", () => {
           else t.say("ok");
         },
       });
+      const runtime = provided
+        ? {
+            ...scripted,
+            resumedSessionOptions: {
+              systemPrompt: { provided, omitted: "saved" as const },
+              appendSystemPrompt: { provided, omitted: "saved" as const },
+            },
+          }
+        : scripted;
       let served: HostTool[] = [];
       const adapter = oarAdapter({
         runtime,
