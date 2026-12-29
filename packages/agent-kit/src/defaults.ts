@@ -129,6 +129,8 @@ export const kitDefaults = {
   kv: {
     /** Table name prefix: the table is `<prefix>kv`. */
     prefix: "kit_",
+    /** `PRAGMA busy_timeout` (ms) of a SQLite connection: wait this long for another process's write lock. */
+    busyTimeoutMs: 5000,
   },
   /** The `reminders` plugin (`RemindersOptions`). */
   reminders: {

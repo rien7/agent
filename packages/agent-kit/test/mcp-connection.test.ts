@@ -194,6 +194,7 @@ describe("a server's tool list is kept", () => {
   test("what is kept is no good, or the store fails: it connects", async () => {
     const f = fixture();
     const bad = {
+      ...memoryKv(),
       get: async () => ({ v: 1, tools: [{ name: 7 }] }),
       put: async () => {
         throw new Error("read-only");

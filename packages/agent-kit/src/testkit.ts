@@ -4,10 +4,12 @@
  *   kvContract((name, fn) => test(name, fn), () => sqliteKv({ db }));
  *
  * Every kit store passes it (`memoryKv`, `sqliteKv`, `pgKv`, or a host's
- * own): JSON values by key, copies out, `undefined` deletes.
+ * own): JSON values by key, copies out, `undefined` deletes, `update` loses
+ * no write, `list` finds a prefix as it is written. `make` may be called for
+ * several stores over one table: give `again` for that, and what holds
+ * between callers is checked between two of them too.
  * `credentialsContract` for credential stores, `trustContract` for trust
- * stores; `skillStoreContract` for
- * skill stores; `runtimeAdapterContract` for
+ * stores; `skillStoreContract` for skill stores; `runtimeAdapterContract` for
  * runtime adapters.
  */
 
@@ -31,6 +33,10 @@ function eq(actual: unknown, expected: unknown, what: string): void {
 export function kvContract(
   test: Register,
   make: () => KeyValue | Promise<KeyValue>,
+  options: {
+    /** Another store over the table `kv` is on, as another process would have. */
+    again?: (kv: KeyValue) => KeyValue | Promise<KeyValue>;
+  } = {},
 ) {
   test("a missing key is undefined; JSON values round-trip", async () => {
     const kv = await make();
@@ -69,6 +75,137 @@ export function kvContract(
     eq(await a.get("k"), "A", "a");
     eq(await b.get("k"), "B", "b");
     eq(await kv.get("a/k"), "A", "under the prefix");
+    await a.update("k", (v) => `${v}!`);
+    eq(await kv.get("a/k"), "A!", "updated under the prefix");
+    eq(await a.list(""), [{ key: "k", value: "A!" }], "its own keys only");
+  });
+
+  test("update: from what is there, or nothing; undefined deletes; a throw changes nothing", async () => {
+    const kv = await make();
+    const seen: unknown[] = [];
+    const add = (v: unknown) => {
+      seen.push(v);
+      return { n: ((v as { n: number } | undefined)?.n ?? 0) + 1 };
+    };
+    eq(await kv.update("k", add), { n: 1 }, "made");
+    eq(await kv.update("k", add), { n: 2 }, "changed");
+    eq(seen, [undefined, { n: 1 }], "what it was given");
+    eq(await kv.get("k"), { n: 2 }, "stored");
+    // What it is given is a copy, and what it returns too.
+    const back = (await kv.update("k", (v) => v)) as { n: number };
+    back.n = 9;
+    eq(await kv.get("k"), { n: 2 }, "a copy");
+    let threw = "";
+    await kv
+      .update("k", (v) => {
+        (v as { n: number }).n = 7;
+        throw new Error("no");
+      })
+      .catch((e: Error) => {
+        threw = e.message;
+      });
+    eq(threw, "no", "the error comes out");
+    eq(await kv.get("k"), { n: 2 }, "unchanged");
+    let refused = false;
+    await kv
+      .update("k", async () => 1)
+      .catch(() => {
+        refused = true;
+      });
+    eq(refused, true, "a promise is refused");
+    eq(await kv.get("k"), { n: 2 }, "still unchanged");
+    eq(await kv.update("k", () => undefined), undefined, "deleted");
+    eq(await kv.get("k"), undefined, "gone");
+    eq(await kv.update("k", (v) => v), undefined, "nothing made of nothing");
+    eq(await kv.list("k"), [], "no key left");
+  });
+
+  test("update: every one of many at once counts, beside other keys and deletes", async () => {
+    const kv = await make();
+    const stores = [kv, ...(options.again ? [await options.again(kv)] : [])];
+    const each = 25;
+    const count = (v: unknown) => ((v as number | undefined) ?? 0) + 1;
+    await Promise.all(
+      stores.flatMap((s, at) =>
+        Array.from({ length: each }, (_, i) => [
+          s.update("list", (v) => [
+            ...((v as string[] | undefined) ?? []),
+            `${at}.${i}`,
+          ]),
+          s.update("count", count),
+          s.put(`own/${at}.${i}`, i),
+        ]).flat(),
+      ),
+    );
+    const all = each * stores.length;
+    const list = (await kv.get("list")) as string[];
+    eq(new Set(list).size, all, "all are in");
+    eq(list.length, all, "each once");
+    eq(await kv.get("count"), all, "counted");
+    eq((await kv.list("own/")).length, all, "the others too");
+    // Takers of one thing: one gets it.
+    await kv.put("one", true);
+    let got = 0;
+    await Promise.all(
+      Array.from({ length: 10 }, async (_, i) => {
+        let mine = false;
+        await (stores[i % stores.length] as KeyValue).update("one", (v) => {
+          mine = v !== undefined;
+          return undefined;
+        });
+        if (mine) got++;
+      }),
+    );
+    eq(got, 1, "taken once");
+  });
+
+  test("list: the keys that start with a prefix, as it is written", async () => {
+    const kv = await make();
+    const keys = [
+      "a",
+      "a/",
+      "a/1",
+      "a/2",
+      "a/%",
+      "a/%25",
+      "a/_x",
+      "a/xx",
+      "a/\\",
+      "a/\\y",
+      "a/\u{10FFFF}",
+      "a/\u{10FFFF}z",
+      "a/\uD7FF",
+      "a/\uD7FFq",
+      "a/\uE000",
+      "a/中文",
+      "A/1",
+      "a0",
+      "b/1",
+    ];
+    for (const k of keys) await kv.put(k, { k });
+    for (const prefix of [
+      "",
+      "a",
+      "a/",
+      "a/%",
+      "a/_",
+      "a/\\",
+      "a/\u{10FFFF}",
+      "\u{10FFFF}",
+      "a/\uD7FF",
+      "a/中",
+      "A",
+      "nope",
+      "'; --",
+    ]) {
+      const got = await kv.list(prefix);
+      eq(
+        got.map((x) => x.key).sort(),
+        keys.filter((k) => k.startsWith(prefix)).sort(),
+        `under ${JSON.stringify(prefix)}`,
+      );
+      for (const x of got) eq(x.value, { k: x.key }, "its value");
+    }
   });
 }
 

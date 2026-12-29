@@ -345,10 +345,34 @@ export type ApplyHeld = (
   },
 ) => Promise<void>;
 
-/** A JSON key-value store (a `ContextStore` is one). */
+/**
+ * A JSON key-value store. `kvContract` (`/testkit`) is what one has to keep
+ * to. Every method is needed: what the kit keeps is written by several
+ * callers, and maybe several processes, at once, so a store without `update`
+ * is refused where it is given (`checkKv`), never made do with a `get` and a
+ * `put`, which lose writes.
+ */
 export interface KeyValue {
+  /** A copy of the value; `undefined`: no such key. */
   get(key: string): Promise<unknown>;
+  /** `undefined` deletes the key. */
   put(key: string, value: unknown): Promise<void>;
+  /**
+   * Change one value from what it is: `fn` gets a copy of it (`undefined`:
+   * none) and returns what it becomes (`undefined` deletes). Atomic against
+   * every other write of the key, from other processes on the same store too.
+   * `fn` is synchronous and does nothing else: it may be called again, with
+   * what another writer left. When it throws, nothing changes and the call
+   * rejects with that. Returns what is stored now.
+   */
+  update(key: string, fn: (value: unknown) => unknown): Promise<unknown>;
+  /** Every key that starts with `prefix`, as it is written (no character is special), with its value. In no promised order. */
+  list(prefix: string): Promise<KvEntry[]>;
+}
+
+export interface KvEntry {
+  key: string;
+  value: unknown;
 }
 
 /** Observers: they see, they do not steer. A throwing observer is ignored. */
