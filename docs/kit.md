@@ -92,7 +92,7 @@ The inbox has no approvals (see decision 11 in `inbox.md`). An ask is an ordinar
   - A held call refused this way is refused on retry, and its requester is not woken to call again.
 - **Runtime requests wait in the runtime.** The decision goes to it as it arrives. A request the runtime stops waiting on is closed.
 - **Asked elsewhere.** When the ask is not in the requester's own stream, it records `home`. That stream gets a note while it waits and another when it is over: a message mentioning the requester for a held call, which wakes it; an event otherwise. A request's `waitMarks` adds data to both notes (a crew passes `taskWaiting` / `taskResumed`, and `taskStopped` with `taskEndKey` for "deny and stop").
-- **State.** `store` keeps lasting grants (with their list, and when one was taken back), which ask stands for each held call (an index into the record: if it is lost, the call is asked again), and the calls to run on their answer. Pass a durable one, such as the kit's `kv`. The runtime requests being waited on live in memory, as the runtime's wait does.
+- **State.** `store` keeps lasting grants (with their list, and when one was taken back), which ask stands for each held call (an index into the record: if it is lost, the call is asked again), and the calls to run on their answer. Pass a durable one, such as the kit's `kv`. The runtime requests being waited on live in memory, as the runtime's wait does. What is settled or taken back is deleted from the store, row and all; a `null` an earlier version left in its place reads as absent.
 
 **Run on the answer** (`holdWhen({ …, apply: "on_answer" })`). By default an allowed call has to be made again by the agent. With `apply`, the kit runs it:
 

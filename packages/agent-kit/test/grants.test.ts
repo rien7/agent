@@ -239,6 +239,7 @@ describe("a lasting grant taken back", () => {
     await r.approvals.approve(hold("x"));
     await answer(r.inbox, "always");
     expect(await r.approvals.revoke("a", "tool:save", { by: "q" })).toBe(true);
+    expect([...r.kv.data.keys()]).not.toContain("always|a|tool:save");
     expect(await r.kv.get("revoked|a|tool:save")).toEqual({
       by: "q",
       at: expect.any(Number),
