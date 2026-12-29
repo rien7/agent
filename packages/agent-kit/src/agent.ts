@@ -797,6 +797,7 @@ export async function assemble(
       for (const p of [...parts].reverse())
         await p.close?.().catch(() => undefined);
       await attached.close();
+      await theEngine.flush().catch(() => undefined);
       live.close();
       // What it recorded is stored or sent, within a bound: a slow sink does not hold the close.
       if (kit.telemetry) await flushed(kit.telemetry);
