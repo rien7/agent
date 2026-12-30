@@ -129,6 +129,25 @@ describe("references", () => {
     ]);
   });
 
+  test("a bare id that goes on in other letters is none, not one cut short", () => {
+    const bare = (text: string) => extractRefs(text, {}).map((f) => f.ref.text);
+    for (const id of [
+      "café",
+      "cafe\u0301",
+      "x-план",
+      "a_σχέδιο",
+      "über",
+      "v1.été",
+      "naïve-plan",
+    ])
+      expect(bare(`see memory:note/${id} there`)).toEqual([]);
+    expect(
+      bare("memory:note/abc然后 memory:note/def、 memory:note/ghi. É"),
+    ).toEqual(["memory:note/abc", "memory:note/def", "memory:note/ghi"]);
+    // As a link it is whole.
+    expect(bare("[x](memory:note/café)")).toEqual(["memory:note/café"]);
+  });
+
   test("pages: whole lines, an overlong line is cut, the cursor walks to the end", () => {
     const text = "one\ntwo\nthree";
     expect(pageText(text, 100)).toEqual({ text });

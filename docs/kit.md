@@ -669,14 +669,14 @@ for (const w of agent.activity().work)
 - `attach(file, reader, use)` turns what the agent names in `message_post`'s `files` (a path it wrote, a URL) into an `Attachment`. Returning null refuses it. Without `attach`, `message_post` takes no files.
 - `open(attachment, reader, use)` brings an attachment to a local path. With it, the agent gets `attachment_open` (an entry's files, by `#seq` and `name`), and image attachments reach the runtime as images, unless `run.image` is given.
 
-`use` says what the call is for: `{ inbox, stream, seq?, run? }`. `stream` is the one posted to, or the one the opened entry (`seq`) is in. `run` is the run that asks, absent for the main one, and `inbox` is as that run has it (see "Several runs"). A run other than the main one opens only what is attached in its own streams, and posts only into those. What it may *send* is for `attach` to say, since only the host knows what a path or a URL is. `findAttachment(inbox, reader, is)` (`@rien7/agent/inbox`) gives the newest attachment in those streams that fits:
+`use` says what the call is for: `{ inbox, stream, seq?, run? }`. `stream` is the one posted to, or the one the opened entry (`seq`) is in. `run` is the run that asks, absent for the main one, and `inbox` is as that run has it (see "Several runs"). A run other than the main one opens only what is attached in its own streams, and posts only into those. What it may *send* is for `attach` to say, since only the host knows what a path or a URL is. `findAttachment(inbox, reader, is)` (`@rien7/agent/inbox`) gives the newest attachment that fits, among the last 500 entries of each of those streams (`{ entries }` for another number):
 
 ```ts
 attach: async (file, reader, { inbox, run }) =>
   run === undefined ? local(file) : findAttachment(inbox, reader, (a) => a.uri === file)
 ```
 
-An agent names a file by the path `open` gave it. Where that is not the attachment's `uri`, as with `fileCache`, compare with the path.
+`is` is asked for every attachment looked at, so it only compares and does no IO. Do not call `open` in it, which may fetch each of them. An agent names a file by the path `open` gave it. Where that is not the attachment's `uri`, as with `fileCache`, keep the `uri` of each path `open` gives, and compare with that.
 
 Helpers for a host on one machine:
 - `localFiles({ roots })` is an `attach` that allows existing files under those directories only. It follows symlinks first.

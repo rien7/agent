@@ -208,6 +208,12 @@ Every value a package uses when an option is not given, by package. Each package
 | `limit` | `20` | Most entries in a page. |
 | `maxChars` | `8000` | Most characters of text in a page; a longer entry comes alone, cut. |
 
+### `findAttachment`: `findAttachment`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `entries` | `500` | The newest entries of each stream that are looked at. |
+
 ### `sync`: `Inbox.sync`.
 
 | Key | Default | What |

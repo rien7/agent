@@ -36,6 +36,11 @@ export const inboxDefaults = {
     /** Most characters of text in a page; a longer entry comes alone, cut. */
     maxChars: 8000,
   },
+  /** `findAttachment`. */
+  findAttachment: {
+    /** The newest entries of each stream that are looked at. */
+    entries: 500,
+  },
   /** `Inbox.sync`. */
   sync: {
     /** Most due deliveries taken in one sync. */

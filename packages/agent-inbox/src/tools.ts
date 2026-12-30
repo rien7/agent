@@ -85,27 +85,26 @@ export interface InboxFiles {
  * The newest attachment `is` holds for among those in the reader's streams,
  * as `inbox` has them; null: none. With `FileUse.inbox`, an `attach` can so
  * let a run send on what is in its own streams and nothing else.
+ *
+ * It looks at the newest `entries` of each stream (default:
+ * inboxDefaults.findAttachment.entries). `is` is asked for every attachment
+ * there, so it only compares: no IO, and not `open`, which may fetch.
  */
 export async function findAttachment(
   inbox: Inbox,
   reader: string,
-  is: (attachment: Attachment) => boolean | Promise<boolean>,
+  is: (attachment: Attachment) => boolean,
+  options: { entries?: number } = {},
 ): Promise<Attachment | null> {
+  const limit = options.entries ?? inboxDefaults.findAttachment.entries;
   let found: { at: string; attachment: Attachment } | null = null;
   for (const st of await inbox.streams(reader)) {
-    let before = st.seq + 1;
-    stream: while (before > 1) {
-      const page = await inbox.history(st.id, { before, limit: 200 });
-      for (const e of [...page].reverse()) {
-        // The rest of this stream is older than what was found in another.
-        if (found && e.at <= found.at) break stream;
-        for (const attachment of e.attachments ?? [])
-          if (await is(attachment)) {
-            found = { at: e.at, attachment };
-            break stream;
-          }
-      }
-      before = page[0]?.seq ?? 0;
+    const newest = await inbox.history(st.id, { before: st.seq + 1, limit });
+    for (const e of newest.reverse()) {
+      const attachment = e.attachments?.find(is);
+      if (!attachment) continue;
+      if (!found || e.at > found.at) found = { at: e.at, attachment };
+      break;
     }
   }
   return found?.attachment ?? null;

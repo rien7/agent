@@ -15,7 +15,9 @@
  * In Markdown a reference is written as a link target, `[label](ref)`. Bare
  * full references are recognised too; bare short references are not, because
  * `x:0123456789` is too easy to hit by accident. A bare one has an ASCII id:
- * text that is written without spaces would run on into any other.
+ * text that is written without spaces would run on into any other. Where a
+ * letter of a script that is written with spaces goes on from it (`x/café`),
+ * it is a longer id cut short, so none.
  *
  * Pure: no IO, no runtime imports.
  */
@@ -101,10 +103,12 @@ export interface FoundRef {
 }
 
 const LINK = /\[([^\]\n]*)\]\(([^)\s]+)\)/g;
+/** More of the same word: letters of the scripts written with spaces, and marks. */
+const WORD = "\\w\\p{Script=Latin}\\p{Script=Cyrillic}\\p{Script=Greek}\\p{M}";
 const BARE = new RegExp(
-  // Not followed by more of a path: bare references are never paths.
-  `(?<![\\w/:(-])${NAME}:[a-z][a-z0-9_]*/[A-Za-z0-9][A-Za-z0-9_-]*(?![\\w/-]|\\.\\w)`,
-  "g",
+  // Not followed by more of a word or a path: bare references are never paths.
+  `(?<![\\w/:(-])${NAME}:[a-z][a-z0-9_]*/[A-Za-z0-9][A-Za-z0-9_-]*(?![${WORD}/-]|\\.[${WORD}])`,
+  "gu",
 );
 
 /** Every reference in a piece of Markdown, in order. Links that are not references are skipped. */

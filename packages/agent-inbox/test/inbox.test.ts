@@ -1329,7 +1329,7 @@ describe("what goes with entries (carry)", () => {
   });
 });
 
-test("findAttachment: the newest that fits in the reader's streams, however far back; none in others' or taken back", async () => {
+test("findAttachment: the newest that fits among the newest entries of the reader's streams; none in others' or taken back", async () => {
   let clock = Date.parse("2026-12-25T00:00:00.000Z");
   const inbox = createInbox({
     store: createMemoryStore(),
@@ -1376,4 +1376,28 @@ test("findAttachment: the newest that fits in the reader's streams, however far 
   expect(await named("u2")).toBe("later");
   expect(await named("u3")).toBeNull();
   expect(await named("u4")).toBeNull();
+
+  // Further back than it looks, by default or as told.
+  const within = (entries: number) =>
+    findAttachment(inbox, "a", (a) => a.uri === "u1", { entries });
+  expect(await within(451)).toBeNull();
+  expect((await within(452))?.name).toBe("old");
+  for (let i = 0; i < 50; i++)
+    await inbox.append("one", { author: "b", body: { text: `${i}` } });
+  expect(await named("u1")).toBeNull();
+  expect(await named("u2")).toBe("later");
+  // One look at each stream, whatever is there.
+  const asked: unknown[] = [];
+  const watched = {
+    ...inbox,
+    history: (...args: Parameters<typeof inbox.history>) => {
+      asked.push([args[0], args[1].limit]);
+      return inbox.history(...args);
+    },
+  };
+  expect(await findAttachment(watched, "a", () => false)).toBeNull();
+  expect(asked.sort()).toEqual([
+    ["one", 500],
+    ["two", 500],
+  ]);
 });
