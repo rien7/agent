@@ -702,6 +702,56 @@ describe("activity: workers", () => {
     expect(listening).toBe(0);
   });
 
+  test("watchParts, deprecated, is as it was: calls, work and workers in one", () => {
+    const parts = watchParts(() => 5);
+    const heard: string[] = [];
+    parts.on((e) => {
+      // What is heard of is in the snapshot already.
+      const { calls, work } = parts.activity();
+      heard.push(
+        `${e.kind} ${"state" in e ? e.state : ""} ${calls.length} ${work.length}`,
+      );
+    });
+    const at = "1970-01-01T00:00:00.007Z";
+    parts.recorded({
+      kind: "tool_started",
+      callId: "r",
+      tool: "mcp__kit__save",
+      at,
+    } as never);
+    const call = { id: "c", tool: "save", at: 7 };
+    parts.tool(
+      { kind: "started", ...call, input: {}, detail: "" } as never,
+      "s",
+    );
+    expect(parts.activity().calls).toMatchObject([
+      { id: "r", origin: "runtime" },
+      { id: "c", origin: "kit", parent: "r", stream: "s" },
+    ]);
+    parts.asking("c")("allow");
+    parts.work("p", "w", { kind: "k", title: "t" } as never);
+    parts.tool({ kind: "ended", ...call, outcome: "ok" } as never);
+    parts.turnEnded();
+    expect(heard).toEqual([
+      "tool started 1 0",
+      "tool started 2 0",
+      "tool asked 2 0",
+      "tool answered 2 0",
+      "work started 2 1",
+      "tool ended 1 1",
+      "tool ended 0 1",
+    ]);
+    parts.work("p", "w", null);
+    parts.recorded({
+      kind: "tool_started",
+      callId: "r2",
+      tool: "x",
+      at,
+    } as never);
+    parts.close();
+    expect(parts.activity()).toEqual({ calls: [], work: [], workers: [] });
+  });
+
   test("a worker that cannot start is no worker", async () => {
     const r = await rig({
       plugins: [
