@@ -12,7 +12,8 @@
  *   when the app may. Whom a message @s is in its `mentions` the same way,
  *   and an @ of the app's own bot is `mentionsSelf`. In a group, the bot is
  *   told every message once the app may read them all
- *   (`im:message.group_msg`), else only those that @ it.
+ *   (`im:message.group_msg`), else only those that @ it. A group's name is
+ *   `chatName`, when the app may read it (`im:chat:readonly`).
  * - The bot can write first to anyone the app is available to: a contact is
  *   reached by `{ chat: "<open_id>" }`.
  * - Text goes as Markdown (a post's `md`), and `@name` of someone who wrote
@@ -567,6 +568,32 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
     }
   }
 
+  /** A group's name, by its chat id, for an hour; null: not known (nor asked again within that hour). */
+  const chatNames = new Map<string, { name: string | null; at: number }>();
+  async function chatNameOf(
+    account: LarkAccount,
+    chat: string,
+    signal: AbortSignal,
+  ) {
+    const known = chatNames.get(chat);
+    if (known && Date.now() - known.at < NAME_MS) return known.name;
+    let name: string | null = null;
+    try {
+      const got = await api.call<{ name?: string }>(
+        account,
+        "GET",
+        `/open-apis/im/v1/chats/${encodeURIComponent(chat)}`,
+        undefined,
+        { signal },
+      );
+      name = got.name || null;
+    } catch {
+      // The app may not see groups' names (`im:chat:readonly`): then they have none.
+    }
+    chatNames.set(chat, { name, at: Date.now() });
+    return name;
+  }
+
   /** False: it was given up on the way, and comes again. */
   async function take(
     account: LarkAccount,
@@ -648,6 +675,10 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
     const others = named.filter((id) => id !== bot);
     if (others.length) input.mentions = others.map((id) => `lark:${id}`);
     if (bot !== null && named.includes(bot)) input.mentionsSelf = true;
+    if (msg.chat_type !== "p2p") {
+      const called = await chatNameOf(account, msg.chat_id, signal);
+      if (called) input.chatName = called;
+    }
 
     const read = readOf(msg);
     /** Each file is fetched once, also when it is both kept and written down. */

@@ -30,8 +30,9 @@ export const larkNeeds: Readonly<LarkNeeds> = Object.freeze({
     "im:message:recall",
     // Typing.
     "im:message.reactions:write_only",
-    // Names.
+    // Names, of people and of groups.
     "contact:user.base:readonly",
+    "im:chat:readonly",
     // Voice written down.
     "speech_to_text:speech",
   ],

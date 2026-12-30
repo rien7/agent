@@ -183,6 +183,8 @@ export interface IngestInput {
   mentions?: string[];
   /** It names the bridge's own account (an @ of the bot): it mentions `PortHooks.self`. */
   mentionsSelf?: boolean;
+  /** What the chat is called there (a group's name): a stream it goes to that has no title takes it. */
+  chatName?: string;
   /** The bridge's id of the message this answers. */
   replyTo?: string;
   /** `edit` / `retract`: the bridge's id of the message it changes. */
@@ -1508,8 +1510,19 @@ export function createInbox(options: InboxOptions): Inbox {
         if (id === null) return { status: "ignored", reason: "unrouted" };
         let st = await tx.lock(id);
         if (!st) return { status: "ignored", reason: "unrouted" };
-        if (!st.members.some((m) => m.id === input.author.id)) {
-          const next = { ...st, members: [...st.members, input.author] };
+        const named =
+          st.title === undefined && input.chatName ? input.chatName : undefined;
+        if (
+          named !== undefined ||
+          !st.members.some((m) => m.id === input.author.id)
+        ) {
+          const next = {
+            ...st,
+            ...(named === undefined ? {} : { title: named }),
+            members: st.members.some((m) => m.id === input.author.id)
+              ? st.members
+              : [...st.members, input.author],
+          };
           await tx.saveStream(next);
           st = next;
         }

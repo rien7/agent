@@ -789,6 +789,14 @@ describe("runBridges", () => {
     await running.close();
   });
 
+  test("a stream without a title takes the chat's name; one it has stays", async () => {
+    const { inbox, port } = await setup();
+    await port.ingest({ ...said(1, "1"), chatName: "Team" });
+    await port.ingest({ ...said(2, "1"), chatName: "Renamed" });
+    expect((await inbox.stream("s"))?.title).toBe("Team");
+    expect((await inbox.history("s", { limit: 5 })).length).toBe(2);
+  });
+
   test("whom it names is a member as an author is; naming the bridge's own account mentions whom it speaks for", async () => {
     const inbox = createInbox({ store: createMemoryStore() });
     await inbox.saveStream({ ...S, bindings: [{ bridge: "tg", chat: "7" }] });

@@ -7,8 +7,9 @@
  * - **Who.** A contact lists the identities that are theirs on each bridge,
  *   and is one member, whose id is the contact's name. An identity nobody
  *   lists is a stranger: it stays what the platform calls it.
- * - **Where.** A chat a contact starts gets a stream (`route`). A
- *   stranger's is left to the inbox's own `route`.
+ * - **Where.** A chat a contact starts gets a stream (`route`), named as
+ *   the chat is there when it has a name, else after them; `starts` says
+ *   which do. A stranger's is left to the inbox's own `route`.
  * - **By name.** `contact_send` writes to a contact in their latest
  *   conversation, or starts one; the agent never names a bridge or a chat.
  *   Replies there go with the inbox tools as anywhere.
@@ -22,6 +23,7 @@ import {
   type Inbox,
   InboxError,
   type InboxEvent,
+  type IngestInput,
   type Member,
   oneLine,
   type Route,
@@ -66,6 +68,8 @@ export interface ContactsOptions {
   prefix?: string;
   /** `Stream.kind` of the conversations created here. Default: kitDefaults.contacts.kind. */
   kind?: string;
+  /** Whether what a contact says in a chat that has no stream begins one (`route`); false leaves it to the inbox's own. Default: always. */
+  starts?: (input: IngestInput) => boolean;
 }
 
 export interface Contacts extends AgentPlugin {
@@ -333,7 +337,8 @@ export function contacts(options: ContactsOptions = {}): Contacts {
     const route = ((input) => {
       const c = get(input.author.id);
       if (!c || input.kind === "edit" || input.kind === "retract") return null;
-      return streamOf(c, bindingOf(input.bridge, input));
+      if (options.starts && !options.starts(input)) return null;
+      return streamOf(c, bindingOf(input.bridge, input), input.chatName);
     }) satisfies Route;
 
     /** The stream of a chat with them, made when there is none. */

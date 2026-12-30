@@ -412,12 +412,12 @@ createAgent({
   - `({ stream, to, known }) => boolean`: the host's own.
   - It is a rule for the agent and its plugins, whose tools cannot name chats. A plugin that names them on `ctx.inbox` (`append({ deliver })`) is held to it too. The host's code is trusted and is not: what it appends to its own inbox (`agent.inbox`), and where `createInbox({ deliver })` sends an entry, are its word.
 
-**`contacts({ contacts?, prefix?, kind? })`** (`/contacts`): who someone is and how to reach them.
+**`contacts({ contacts?, prefix?, kind?, starts? })`** (`/contacts`): who someone is and how to reach them.
 
 - **A contact is one member**, whose id is the contact's `name`. `identities` are what they are called on each bridge; whichever they write from, they are that member, with the contact's `kind` and name whatever the platform says. The owner is a contact like any other; `identities: []` is for someone met only in the record. When the inbox already has a member for them, give the contact that id as its name.
 - **A stranger** is an identity no contact lists. It stays what the platform calls it. If that is a contact's name or the agent's own id, the bridge's id goes before it (`<bridge>:<id>`), so nobody passes for a member. Levels of trust are the host's policies, by member.
 - In the chat of a contact that is an agent, a stranger the bridge calls a person is taken for an agent: the other side cannot restart its own budget.
-- **Chats.** A chat given in `reach.target` has its stream from the start. One a contact begins gets a stream (`contact:<bridge>:<chat>`). A chat is a contact's when it was given or opened with them, or when everyone in its stream is a contact; so a chat they began is not written to once a stranger is in it.
+- **Chats.** A chat given in `reach.target` has its stream from the start. One a contact begins gets a stream (`contact:<bridge>:<chat>`), titled with the chat's name there (`chatName`) or else theirs; `starts(input)` false leaves such a message to the inbox's own `route`. A chat is a contact's when it was given or opened with them, or when everyone in its stream is a contact; so a chat they began is not written to once a stranger is in it.
 - **By name.** `contact_list` lists them. `contact_send({ contact, text, new?, title? })` writes in the latest conversation with one, or opens one (`reach.peer`, for a bridge with `open`). An answer is a message in that conversation; from there the inbox tools work as anywhere.
 - More contacts are kept in the agent's storage with `save` and `remove` on the plugin's value; those given in code cannot be changed there. The agent has no tool to change its contacts. `of(stream)` says whose conversation it is.
 - A host that runs its bridges itself passes the value's `identify` and `route` on.

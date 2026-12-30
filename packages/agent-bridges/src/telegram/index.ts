@@ -7,7 +7,8 @@
  *   directions share.
  * - An author is `telegram:<user id>`. Whom a message names by a mention
  *   without a username is in its `mentions` the same way; an @ of the bot,
- *   a command to it, or an answer to what it said is `mentionsSelf`.
+ *   a command to it, or an answer to what it said is `mentionsSelf`. A
+ *   group's title is `chatName`.
  * - A bot cannot write first: there is no `open`. Someone it knows is reached
  *   in the chat they began (`{ chat: "<user id>" }`).
  */
@@ -315,6 +316,7 @@ export function telegramBridge(options: TelegramBridgeOptions): TelegramBridge {
     };
     if (msg.is_topic_message && msg.message_thread_id !== undefined)
       input.thread = String(msg.message_thread_id);
+    if (msg.chat.title) input.chatName = msg.chat.title;
 
     if (!u.message) {
       // A place that moves is "edited" all the time.

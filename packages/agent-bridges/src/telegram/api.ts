@@ -34,7 +34,7 @@ export interface TgMessage {
   is_topic_message?: boolean;
   date?: number;
   from?: TgUser;
-  chat: { id: number; type?: string };
+  chat: { id: number; type?: string; title?: string };
   text?: string;
   caption?: string;
   entities?: TgEntity[];

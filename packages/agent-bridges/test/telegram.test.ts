@@ -53,6 +53,13 @@ describe("the bridge contract", () => {
 });
 
 describe("in", () => {
+  test("a group's title is the stream's", async () => {
+    const { view, inbox } = await setup();
+    tg.say({ text: "hi all", chat: { id: 7, type: "group", title: "Family" } });
+    await until(async () => (await view()).length === 1, "it");
+    expect((await inbox.stream("s"))?.title).toBe("Family");
+  });
+
   test("whom a message names is mentioned; an @ of the bot, a command to it or an answer to it names the bot", async () => {
     const { view, say } = await setup();
     const at = (

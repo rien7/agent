@@ -129,6 +129,22 @@ describe("in", () => {
     expect(lk.state.botAsked).toBe(1);
   });
 
+  test("a group's name is the stream's title, once it has none; a group whose name it may not read is not asked again at once", async () => {
+    const { inbox } = await setup({}, true, { chat: "oc_g" });
+    lk.say("hello", { group: "oc_g" });
+    lk.say("again", { group: "oc_g" });
+    lk.say("over there", { group: "oc_other" });
+    lk.say("and again", { group: "oc_other" });
+    lk.say("alone");
+    await until(
+      async () => (await inbox.history("s", { limit: 5 })).length === 2,
+      "both",
+    );
+    await until(() => lk.state.acks.length === 5, "all taken");
+    expect((await inbox.stream("s"))?.title).toBe("Team");
+    expect(lk.state.chatsAsked).toBe(2);
+  });
+
   test("a group is its chat, a topic its thread; mentions read as names; an answer quotes and points at what it answers", async () => {
     const group = { chat: "oc_g" };
     const bridge = make();
