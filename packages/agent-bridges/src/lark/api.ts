@@ -57,6 +57,13 @@ export interface LarkRecalled {
   chat_id?: string;
 }
 
+/** `im.chat.member.bot.added_v1`: the bot was added to a group, by whom. */
+export interface LarkBotAdded {
+  chat_id?: string;
+  operator_id?: { open_id?: string };
+  name?: string;
+}
+
 /** One message, as `GET /im/v1/messages/:id` gives it. */
 export interface LarkStored {
   message_id?: string;

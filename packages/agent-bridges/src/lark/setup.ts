@@ -40,6 +40,8 @@ export const larkNeeds: Readonly<LarkNeeds> = Object.freeze({
     "im.message.receive_v1",
     "im.message.message_read_v1",
     "im.message.recalled_v1",
+    // Added to a group.
+    "im.chat.member.bot.added_v1",
   ],
   // Buttons.
   callbacks: ["card.action.trigger"],

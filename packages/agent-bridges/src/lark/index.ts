@@ -13,7 +13,9 @@
  *   and an @ of the app's own bot is `mentionsSelf`. In a group, the bot is
  *   told every message once the app may read them all
  *   (`im:message.group_msg`), else only those that @ it. A group's name is
- *   `chatName`, when the app may read it (`im:chat:readonly`).
+ *   `chatName`, when the app may read it (`im:chat:readonly`). The bot
+ *   being added to a group is an event from whoever added it (`added`), with
+ *   `im.chat.member.bot.added_v1` subscribed.
  * - The bot can write first to anyone the app is available to: a contact is
  *   reached by `{ chat: "<open_id>" }`.
  * - Text goes as Markdown (a post's `md`), and `@name` of someone who wrote
@@ -58,6 +60,7 @@ import {
 } from "../messenger/text.ts";
 import {
   type LarkAccount,
+  type LarkBotAdded,
   type LarkCardAction,
   type LarkMessage,
   type LarkRead,
@@ -455,7 +458,10 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
           payload: utf8.encode(JSON.stringify({ code })),
         });
       if (type !== "event") return answer(200);
-      let event: { header?: { event_type?: string }; event?: unknown };
+      let event: {
+        header?: { event_type?: string; event_id?: string };
+        event?: unknown;
+      };
       try {
         event = JSON.parse(fromUtf8.decode(payload));
       } catch (e) {
@@ -597,7 +603,10 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
   /** False: it was given up on the way, and comes again. */
   async function take(
     account: LarkAccount,
-    e: { header?: { event_type?: string }; event?: unknown },
+    e: {
+      header?: { event_type?: string; event_id?: string };
+      event?: unknown;
+    },
     port: BridgePort,
     signal: AbortSignal,
   ): Promise<boolean> {
@@ -650,6 +659,29 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
         externalId: `recall:${r.message_id}`,
         target: r.message_id,
         body: { text: "" },
+      });
+      return true;
+    }
+    if (type === "im.chat.member.bot.added_v1") {
+      const a = e.event as LarkBotAdded;
+      const user = a.operator_id?.open_id;
+      if (!a.chat_id || !user || !accepts(user)) return true;
+      const name = await nameOf(account, user, signal);
+      know(a.chat_id, name ?? undefined, user);
+      const called = a.name || (await chatNameOf(account, a.chat_id, signal));
+      await port.ingest({
+        chat: a.chat_id,
+        author: {
+          id: `lark:${user}`,
+          kind: "person",
+          ...(name ? { name } : {}),
+        },
+        kind: "event",
+        added: true,
+        // Told again, it is one.
+        externalId: `added:${a.chat_id}:${e.header?.event_id ?? user}`,
+        body: { text: text.added() },
+        ...(called ? { chatName: called } : {}),
       });
       return true;
     }
