@@ -53,6 +53,30 @@ describe("the bridge contract", () => {
 });
 
 describe("in", () => {
+  test("the bot added to a group, or a group made with it, is an event from who added it; another joining is nothing", async () => {
+    const { inbox, given } = await setup();
+    const group = { id: 7, type: "group", title: "Family" };
+    tg.say({
+      chat: group,
+      new_chat_members: [{ id: 9, is_bot: false, first_name: "Kim" }],
+    });
+    tg.say({
+      chat: group,
+      new_chat_members: [{ id: 4242, is_bot: true, first_name: "Bot" }],
+    });
+    tg.say({ chat: group, group_chat_created: true });
+    await until(() => given.length === 2, "both");
+    const entries = await inbox.history("s", { limit: 5 });
+    expect(entries.map((e) => [e.kind, e.author.id, e.text])).toEqual([
+      ["event", "telegram:7", "[added you to this chat]"],
+      ["event", "telegram:7", "[added you to this chat]"],
+    ]);
+    expect(given.map((g) => [g.added, g.chatName])).toEqual([
+      [true, "Family"],
+      [true, "Family"],
+    ]);
+  });
+
   test("a group's title is the stream's", async () => {
     const { view, inbox } = await setup();
     tg.say({ text: "hi all", chat: { id: 7, type: "group", title: "Family" } });

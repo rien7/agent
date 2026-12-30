@@ -36,6 +36,8 @@ export interface MessengerText {
    * many after them were left out. Null: what they were could not be read.
    */
   forwarded(messages: ForwardedMessage[] | null, more: number): string;
+  /** The bot was added to a group, by the entry's author (`IngestInput.added`). */
+  added(): string;
 }
 
 /** A time as the reader's clock has it, to the minute. */
@@ -83,6 +85,7 @@ export const messengerText: MessengerText = {
     messages === null
       ? "[forwarded messages, which could not be read]"
       : forwardedLines(messages, more).join("\n"),
+  added: () => "[added you to this chat]",
 };
 
 /** What is quoted, cut to size. */

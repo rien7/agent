@@ -185,6 +185,8 @@ export interface IngestInput {
   mentionsSelf?: boolean;
   /** What the chat is called there (a group's name): a stream it goes to that has no title takes it. */
   chatName?: string;
+  /** The bridge's own account was just added to the chat, by the author: an event (`kind: "event"`), for the host's `route` to start the chat there or not. */
+  added?: true;
   /** The bridge's id of the message this answers. */
   replyTo?: string;
   /** `edit` / `retract`: the bridge's id of the message it changes. */

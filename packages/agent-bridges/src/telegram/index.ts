@@ -8,7 +8,8 @@
  * - An author is `telegram:<user id>`. Whom a message names by a mention
  *   without a username is in its `mentions` the same way; an @ of the bot,
  *   a command to it, or an answer to what it said is `mentionsSelf`. A
- *   group's title is `chatName`.
+ *   group's title is `chatName`. The bot being added to a group is an event
+ *   from whoever added it (`added`).
  * - A bot cannot write first: there is no `open`. Someone it knows is reached
  *   in the chat they began (`{ chat: "<user id>" }`).
  */
@@ -317,6 +318,22 @@ export function telegramBridge(options: TelegramBridgeOptions): TelegramBridge {
     if (msg.is_topic_message && msg.message_thread_id !== undefined)
       input.thread = String(msg.message_thread_id);
     if (msg.chat.title) input.chatName = msg.chat.title;
+
+    if (
+      u.message &&
+      (msg.new_chat_members?.some((m) => String(m.id) === bot) ||
+        msg.group_chat_created ||
+        msg.supergroup_chat_created)
+    ) {
+      await port.ingest({
+        ...input,
+        kind: "event",
+        added: true,
+        externalId: String(msg.message_id),
+        body: { text: text.added() },
+      });
+      return true;
+    }
 
     if (!u.message) {
       // A place that moves is "edited" all the time.

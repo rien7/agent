@@ -54,6 +54,11 @@ export interface TgMessage {
     caption?: string;
   };
   quote?: { text?: string };
+  /** Who joined; the bot itself, when it was added. */
+  new_chat_members?: TgUser[];
+  /** The group was made with the bot in it. */
+  group_chat_created?: true;
+  supergroup_chat_created?: true;
 }
 
 export interface TgUpdate {

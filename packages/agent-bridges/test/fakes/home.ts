@@ -1,5 +1,10 @@
 /** An inbox at home, with a stream that a bridge's chat is bound to. */
-import { createInbox, createMemoryStore, type Inbox } from "@rien7/agent-inbox";
+import {
+  createInbox,
+  createMemoryStore,
+  type Inbox,
+  type IngestInput,
+} from "@rien7/agent-inbox";
 import {
   type Bridge,
   type BridgeKv,
@@ -25,6 +30,8 @@ export async function home(
   /** What the inbox fails to take, for now. */
   refuses: (text: string) => boolean = () => false,
 ) {
+  /** All the bridge gave the inbox, as it gave it. */
+  const given: Omit<IngestInput, "bridge">[] = [];
   const real = createInbox({
     store: createMemoryStore(),
     backoff: [0],
@@ -37,6 +44,7 @@ export async function home(
       return {
         ...port,
         ingest: async (input) => {
+          given.push(input);
           if (refuses(input.body.text)) throw new Error("the disk is full");
           return port.ingest(input);
         },
@@ -117,6 +125,7 @@ export async function home(
     (await inbox.kept()).find((k) => k.entry.seq === seq)?.deliveries[0];
   return {
     inbox,
+    given,
     place,
     secret,
     errors,

@@ -145,6 +145,35 @@ describe("in", () => {
     expect(lk.state.chatsAsked).toBe(2);
   });
 
+  test("the bot added to a group is an event from who added it, once, with the group's name; one by a stranger the bridge does not take is not", async () => {
+    const { inbox, given } = await setup({ from: ["ou_ann"] }, true, {
+      chat: "oc_new",
+    });
+    lk.push("im.chat.member.bot.added_v1", {
+      chat_id: "oc_new",
+      operator_id: { open_id: "ou_eve" },
+      name: "New",
+    });
+    lk.push("im.chat.member.bot.added_v1", {
+      chat_id: "oc_new",
+      operator_id: { open_id: "ou_ann" },
+      external: false,
+      name: "New",
+    });
+    await until(() => lk.state.acks.length === 2, "both taken");
+    const [e, ...more] = await inbox.history("s", { limit: 5 });
+    expect(more).toEqual([]);
+    expect(e).toMatchObject({
+      kind: "event",
+      author: { id: "lark:ou_ann" },
+      text: "[added you to this chat]",
+    });
+    expect(given.map((g) => [g.kind, g.added, g.chatName])).toEqual([
+      ["event", true, "New"],
+    ]);
+    expect((await inbox.stream("s"))?.title).toBe("New");
+  });
+
   test("a group is its chat, a topic its thread; mentions read as names; an answer quotes and points at what it answers", async () => {
     const group = { chat: "oc_g" };
     const bridge = make();
