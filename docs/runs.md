@@ -11,7 +11,7 @@ The reason to have several is that what one conversation knows must not reach an
 - The host gives `runs: { of(stream), spec(run) }`: which run a stream is for, and what that run may have.
 - `assemble` is split in two: what is the agent's (plugins, their servers, timers and stores) is made once; what is a conversation's (engine, session, tools, wake) once per run.
 - Each run sees the inbox through a **view** that the kit makes. The inbox and run packages stay almost as they are.
-- A run says which of the runtime's own tools it has, by default none. Where the runtime cannot be held to it, the run is not opened.
+- A run says which of the runtime's own tools it has, by default none. The kit passes that on where the runtime can be limited; where it cannot, the run opens all the same, and shows that it is not.
 - `TurnScope.run` says whose turn it is; absent, it is the main run's. An agent without `runs` has the same keys, scopes and behaviour as now.
 - Five pull requests for the runs (steps 1 to 5), and two independent ones beside them (6 and 7).
 
@@ -69,7 +69,7 @@ interface RunSpec extends Capabilities {
   plugins: readonly string[];
   /** Of their tools, those it has. Default: all. */
   tools?(tool: { name: string; plugin: string; effect: Effect }): boolean;
-  /** The runtime's own tools it has, in the runtime's names. Default: "none". A runtime that cannot be held to it does not get the run. */
+  /** The runtime's own tools it has, in the runtime's names. Default: "none". Best effort: a runtime that cannot be limited has all of its own. */
   runtimeTools?: "none" | readonly string[];
   /** Where people are asked what this run asks, and whom an "always" belongs to. Absent: whatever would be asked is refused. */
   asks?: { where: string; principal?: string };
@@ -97,27 +97,18 @@ interface RunSpec extends Capabilities {
 
 ## The runtime's own tools
 
-A shell or a file tool of the runtime reads what the process can read: another run's notes, the database. No view and no policy of the kit sees such a call. So a run says which of them it has (`runtimeTools`, default `"none"`), and **a run whose runtime cannot be held to that is not opened**: it is `failed`, with the reason, and nothing is sent to a session. There is no warning to overlook. The main run has no such field and is as now.
-
-It takes two things of an adapter, and `deny` is neither. A list of what is forbidden lets through what a later version of the runtime adds, and a name that is wrong forbids nothing and says nothing.
+A shell or a file tool of the runtime reads what the process can read: another run's notes, the database. No view and no policy of the kit sees such a call. So a run says which of them it has (`runtimeTools`, default `"none"`), and the kit has the runtime leave out the others. **This is best effort:** where a runtime cannot be limited, the run opens with all it has. The main run has no such field and is as now.
 
 ```ts
-interface RuntimeWants { …; tools?: "none" | readonly string[] }        // all it may have, not what it may not
-interface RuntimeAdapter { carries?: { …; tools?: true } }              // it can hold a session to that, and say what the session has
-interface Attached { …; nativeTools?(): Promise<readonly string[] | null> }   // null: it cannot tell (now)
+interface RuntimeWants { …; tools?: "none" | readonly string[] }        // all it is to have, not what it is not to
+interface RuntimeAdapter { carries?: { …; tools?: true } }              // it passes that on
 ```
 
-| When | What is checked | Otherwise |
-| --- | --- | --- |
-| Before anything is started | `carries.tools` | not opened: `runtime_tools_unsupported` |
-| Each time a session is opened or resumed, before the first message | with `"none"`: the session has no tool of the runtime's, and no MCP server that the kit did not give it | the session is closed; `runtime_tools_differ`, with the names if there are any |
-| As each turn begins | the session's own list is within the one asked for | the turn is stopped, the session closed, the same reason |
-| It cannot tell | | the same as a difference |
-
-- **Asked again at every opening.** A session that is replaced or resumed is a new process with new options.
-- **More than was asked for is a difference; less is not.** A name in the list that the runtime does not have is told as an `error` event.
-- **An MCP server from the user's own configuration is a tool of the runtime's** here: it is not on the kit's call path.
-- **It is not a sandbox.** With `["Read"]` the run reads every file the process can. A list that is not empty is safe only with a session that is confined by other means.
+- **It is passed at every opening.** A session that is replaced or resumed is a new process with new options.
+- **What is shown.** A run whose adapter does not say `carries.tools` has `runtimeTools: "unlimited"` in `activity()`, and so in the `run` event that says it is open. A host for which that matters gives such a run another runtime (`RunSpec.runtime`).
+- **Nothing is read back.** The kit does not check what a session has, and closes none for it.
+- **`deny` is not used for it.** A list of what is forbidden lets through what a later version of the runtime adds.
+- **It is not a sandbox.** With `["Read"]` the run reads every file the process can. What has to be kept from it by all means is kept by how the process is confined, which is the host's.
 
 ### What the runtimes can do
 
@@ -128,17 +119,15 @@ Tried on Linux with oar 0.159.1, Claude Code 2.1.296 and codex-cli 0.162.1. The 
 | Allow-list | **Yes.** `launchArgs: ["--tools="]`: none of its own; `["--tools=Read"]`: that one. The kit's served tools stay | **No** |
 | Deny-list (`disallowedTools`) | Works by name. A name it does not know is ignored without an error: with only a wrong one, all its tools were there | MCP tools only; for a built-in the open is refused. **`carries.deny` is true all the same**, since the option itself is not refused |
 | After a resume | Has to be given again. A session begun with `--tools=` and resumed without had every tool | (does not matter) |
-| Says what it has, before a turn | With none, `contextBreakdown()` has no `System tools` category; with any, it has one, without names | No |
-| Says what it has, in a turn | The `init` event lists the tools by name. It was there about 50 ms before the request to the model, and agreed with it (it says `Task` for what the request calls `Agent`) | No: its inventory is `mcp-only` |
-| **A run with `"none"`** | **opened** | **not opened** |
+| **A run with `"none"`** | **has none** | **opens with its own, and shows it** |
 
-**Codex, in more detail.** With every feature turned off that has a switch (`features.shell_tool`, `unified_exec`, `view_image`, `apps`, `plugins`, `browser_use`, `multi_agent`… `=false`, and `web_search="disabled"`), the shell was gone. `apply_patch` was not, nor the tools that read MCP resources. The tools for sub-agents went only with a switch of another name again (`agents.enabled=false`, tried together with three others). They are functions inside one tool, `exec`, so they are in no list of tools, and another model of the same installation had others. A switch that works today is thus no promise, and nothing reports what is left. `sandbox_mode` limits writing, not reading. A host whose agent runs on Codex gives such a run another runtime (`RunSpec.runtime`), or has none.
+**Codex, in more detail.** With every feature turned off that has a switch (`features.shell_tool`, `unified_exec`, `view_image`, `apps`, `plugins`, `browser_use`, `multi_agent`… `=false`, and `web_search="disabled"`), the shell was gone. `apply_patch` was not, nor the tools that read MCP resources. The tools for sub-agents went only with a switch of another name again (`agents.enabled=false`, tried together with three others). They are functions inside one tool, `exec`, so they are in no list of tools, and another model of the same installation had others. A switch that works today is thus no promise, so the kit sets none of them and says that the run is not limited. A host can set them itself (`RunSpec.meta`). `sandbox_mode` limits writing, not reading.
 
-**Other runtimes** do not say `carries.tools` until each was tried in the same way. The pi adapter of this repository has no tools of its own, so it can say it.
+**Other runtimes** do not say `carries.tools` until each was tried, and open without a limit. The pi adapter of this repository has no tools of its own, so it can say it.
 
 **What the oar adapter does for Claude Code** (step 3):
 
-- It adds `--tools=<names>` to `launchArgs` at every open and resume, in the form with `=`: a separate empty argument works too, but is easily lost. A host's own `--tools` beside `runtimeTools` is refused.
+- It adds `--tools=<names>` to `launchArgs` at every open and resume, in the form with `=`: a separate empty argument works too, but is easily lost. A host's own `--tools` in `launchArgs` goes before it.
 - It adds `userConfiguration: "exclude"`, unless the host set it. Without it the session also had the user's instruction files, memory and MCP servers. **This is about text and not about tools:** the prompt of a session without any tool still named the user's memory. Files of the project (`cwd`) are read all the same, so such a run should have a `cwd` of its own, with nothing in it.
 - `approvals` and `userQuestions` set to `"host"` go with it: no tool came back.
 - An unknown flag ends the process at once, so an older Claude Code without `--tools` fails to open and does not open with everything.
@@ -319,7 +308,7 @@ Without `runs`: the same keys, no view, no `data.run`, no `run` in a scope or an
 | --- | --- | --- |
 | 1 | **Take `assemble` apart**: the agent's parts and a conversation's. Receipts, skills asked for, telemetry and activity are made per conversation. No new API | No change in behaviour; every test as it is |
 | 2 | **What the packages below need**: `append({ keep })`; in the run package, `due` and the shared counts | Small, additive |
-| 3 | **Runs**: `runs`, the view, opening and closing, `runtimeTools` with its checks (kit, oar, pi), `TurnScope.run`, `PluginParts.run`, `points(run)`, events, activity, keys. A request that would be asked is refused for now | Usable with tools that ask nothing |
+| 3 | **Runs**: `runs`, the view, opening and closing, `runtimeTools` where the runtime takes it (kit, oar, pi), `TurnScope.run`, `PluginParts.run`, `points(run)`, events, activity, keys. A request that would be asked is refused for now | Usable with tools that ask nothing |
 | 4 | **Approvals by run**: `asks`, `home`, the own stream, `applies` by run, grants by run | |
 | 5 | **The kit's plugins by run**: crew, reminders, memory, agentPeers | Until then those without `runs: true` are the main run's only |
 | 6 | **`narrowSpace`** in the memory package | Independent; can go first |
@@ -327,12 +316,12 @@ Without `runs`: the same keys, no view, no `data.run`, no `run` in a scope or an
 
 Steps 1 and 2 can be released as they are merged. Steps 3 to 5 are one release: with 3 alone a host would have runs whose workers and reminders are not kept apart. `kit.md`, `run.md` and `stores.md` are changed with each step, and this document goes away with the last one.
 
-**What the tests have to show**, beside each part's own: two runs with turns at the same moment, on the scripted runtime; a restart with one turn under way in each; an entry that comes while its run closes; `max` reached; and for a run with a narrow `spec`, a list of everything it can reach (tools, **the runtime's own tools the session was given**, domains, opening, recall, notes, errors), checked against what it was given. The adapter contract gets the same for `carries.tools`: a session has what was asked for, also after a resume, and a runtime that has more is not used. For Claude Code there is a script that asks the installed version, since the scripted runtime cannot show that.
+**What the tests have to show**, beside each part's own: two runs with turns at the same moment, on the scripted runtime; a restart with one turn under way in each; an entry that comes while its run closes; `max` reached; and for a run with a narrow `spec`, a list of everything it can reach (tools, domains, opening, recall, notes), checked against what it was given. For `runtimeTools`: an adapter that takes them gets them at every open and resume, and a run on one that does not opens and shows it.
 
 ## Risks
 
-1. **The runtime's own tools are outside the call path.** So the kit refuses to open a run it cannot hold to its `runtimeTools` (above). What is left: a list that is not empty gives what those tools can reach; and what a session has is what the runtime says it has. A new version of a runtime has to be tried again as above.
-2. **What is shared can carry something across.** One MCP connection is one login and one state (a "current" page, say), so a tool with state should be in one run only. Names leak too: mount points, notes and tasks in an error text. The reach test above is for these.
+1. **The runtime's own tools are outside the call path.** The kit limits them where the runtime lets it (above) and shows where it does not. Where it does not, such a run can read what the process can. That is accepted.
+2. **What is shared can carry something across.** One MCP connection is one login and one state (a "current" page, say), so a tool with state should be in one run only. Names can too, in an error text. That is accepted where a run cannot do more with a name than know it.
 3. **The main run reads what others wrote elsewhere**, and can write everywhere. What it read in this turn is in `scope.read`, the trace and the calls; judging it is the host's rule, as now.
 4. **One process and one session for each open run.** `max` and `idleMs` bound it; what a resume costs in time and tokens differs by runtime and is not measured yet. Step 3 should measure it before the defaults are set.
 5. **Two runs can say different things in one stream.** The main run may write while the other is answering. The other is told, but a post already on its way is not held: both are one member.

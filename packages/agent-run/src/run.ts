@@ -56,6 +56,7 @@ import {
   noteWake,
   park,
   tellScreened,
+  type WakeCounts,
   type WakePolicy,
   type WakeState,
   weigh,
@@ -368,6 +369,12 @@ export interface RunActivity {
     attempt: number;
     at: number;
   } | null;
+  /**
+   * When it decides again by itself (epoch ms): `next`, or the first `until`
+   * of `held`. Not after now: it is deciding, something may have come in.
+   * Absent: nothing is due, or there is a turn. It has no event of its own.
+   */
+  due?: number;
   /** Streams with something unread that wake nobody now, and the rule that holds each, as last decided, by stream. Decided again when one of them is read. Empty during a turn: nothing is decided then. */
   held: Held[];
   /** The runtime's requests nobody answered yet. */
@@ -428,6 +435,12 @@ export interface RunOptions {
   /** The inbox context source: what it showed is committed once a turn starts; the spans it returns (an array of `ReadSpan`, as `inboxSource`'s) are the turn's `read`. */
   source?: { commit(conversation: string): Promise<unknown> };
   wake?: Partial<WakePolicy>;
+  /**
+   * Shared with other runs (`wakeCounts()`): `autoPerHour` and
+   * `agentPerMinute` are then for all of them together. It is `conversation`
+   * there.
+   */
+  counts?: WakeCounts;
   /** Default: an answer reminder, then retries of transient failures. */
   policies?: readonly TurnPolicy[];
   store?: RunStore;
@@ -511,6 +524,7 @@ function addRead(
 }
 
 export interface Run {
+  /** Rejects when its record cannot be read or stored: it is not started then, and can be again. Closed, it does nothing. */
   start(): Promise<void>;
   /** Stop the running turn. */
   stop(): Promise<void>;
@@ -616,10 +630,14 @@ export function createRun(options: RunOptions): Run {
   // Each session's last running total: what is new is the growth past it.
   const totals = new Map<string, Tokens>();
   let started = false;
+  /** Its record is read: before that it does not know what it did, and decides nothing. */
+  let loaded = false;
   let closed = false;
   /** The screen in flight; `close` aborts it. */
   let screening: AbortController | null = null;
   let pumping = false;
+  /** When it decides again; the past while it does. */
+  let due: number | undefined;
   let again = false;
   /** Requests that pause the watchdog in this turn. */
   const approvals = new Set<string>();
@@ -769,7 +787,7 @@ export function createRun(options: RunOptions): Run {
   const runtimeText = options.runtimeText ?? defaultRuntimeText;
 
   function pump() {
-    if (closed || !started) return;
+    if (closed || !loaded) return;
     if (pumping) {
       again = true;
       return;
@@ -782,6 +800,7 @@ export function createRun(options: RunOptions): Run {
           await step();
         } while (again && !closed);
       } catch (e) {
+        due = undefined;
         report(e);
       } finally {
         pumping = false;
@@ -789,13 +808,25 @@ export function createRun(options: RunOptions): Run {
     })();
   }
 
+  const share = (state: WakeState) => options.counts?.used(conversation, state);
   async function step() {
     // A turn's end is settled first: what follows it goes before what came in.
     if (closed || turn || ending || unsettled) return;
+    try {
+      await wakeOrWait();
+    } finally {
+      // What was set aside for a wake that did not come about is free again.
+      share(wake);
+    }
+  }
+
+  async function wakeOrWait() {
     clear("wake");
     const t = now();
+    due = t;
     if (follow) {
       if (follow.at > t) {
+        due = follow.at;
         arm("wake", follow.at - t, pump);
         return;
       }
@@ -808,7 +839,23 @@ export function createRun(options: RunOptions): Run {
     const items = await inbox.list(reader);
     // Stored with the next save; until then a restart finds and drops it again.
     wake = forget(wake, items);
-    const d = weigh(items, wake, t, policy);
+    const d = weigh(
+      items,
+      options.counts?.counted(conversation, wake) ?? wake,
+      t,
+      policy,
+    );
+    // Set aside before anything is awaited: another run may decide meanwhile.
+    if (d.wake) share(noteWake(wake, d.wake, items, t));
+    else if (d.screen?.length && screen)
+      share(noteWake(wake, { focus: [], reason: "auto" }, items, t));
+    else {
+      const at = owed ? owed.since + policy.quietMs : undefined;
+      due =
+        at === undefined || (d.nextAt !== undefined && d.nextAt < at)
+          ? d.nextAt
+          : at;
+    }
     // The turn it wakes is why the rest waits.
     if (!d.wake) holding(d.held);
     if (d.screening?.length) {
@@ -842,6 +889,8 @@ export function createRun(options: RunOptions): Run {
     }
     if (d.wake) {
       await preempt();
+      // Closed meanwhile, it does not begin, and is not one that was.
+      if (closed) return;
       wake = noteWake(wake, d.wake, items, t);
       await begin(
         {
@@ -860,6 +909,7 @@ export function createRun(options: RunOptions): Run {
       const woke = await screenNow(d.screen, items);
       if (woke) {
         await preempt();
+        if (closed) return;
         wake = noteWake(wake, { focus: woke, reason: "auto" }, items, now());
         await begin(
           {
@@ -1889,11 +1939,83 @@ export function createRun(options: RunOptions): Run {
     }
   }
 
+  /** Take up what the record says, and store what came of it. */
+  async function recover() {
+    const rec = await store.get();
+    if (rec) {
+      wake = rec.wake;
+      share(wake);
+    }
+    if (closed) {
+      // It takes nothing up any more. Closed for good, that is stored with the wakes it had.
+      if (rec && forgotten) await save();
+      return;
+    }
+    /** Told once it is stored: a start that fails and is tried again tells it once. */
+    const said: RunEvent[] = [];
+    if (rec) {
+      owed = rec.owed;
+      // Background work dies with the runtime process: what was running is lost.
+      const lost = Object.keys(rec.tasks ?? {});
+      if (lost.length > 0) {
+        owed = {
+          since: owed?.since ?? now(),
+          ended: [
+            ...(owed?.ended ?? []),
+            ...lost.map((taskId) => ({ taskId, status: "lost" as const })),
+          ],
+        };
+        for (const taskId of lost)
+          said.push({ kind: "task", state: "ended", taskId, status: "lost" });
+      }
+      const next = rec.next;
+      // The turn that is `next` too was not sent: it is still to come.
+      const t = rec.turn?.id === next?.turn.id ? null : rec.turn;
+      if (t?.native)
+        said.push({ kind: "recovered", turn: t, action: "dropped" });
+      else if (t) {
+        if (t.state === "starting")
+          said.push({ kind: "recovered", turn: t, action: "dropped" });
+        else if (t.attempt >= recoverAttempts) {
+          said.push({ kind: "recovered", turn: t, action: "gave_up" });
+        } else {
+          follow = {
+            turn: {
+              ...t,
+              attempt: t.attempt + 1,
+              reason: "recover",
+              state: "starting",
+            },
+            at: now(),
+          };
+          said.push({ kind: "recovered", turn: t, action: "resend" });
+        }
+      }
+      if (next && !follow) {
+        follow = next;
+        said.push({ kind: "recovered", turn: next.turn, action: "restored" });
+      }
+      kept = follow;
+      await save();
+      for (const e of said) emit(e);
+    }
+  }
+
   return {
     async start() {
-      if (started) return;
+      if (started || closed) return;
       started = true;
       offs.push(driver.events(onDriver));
+      if (options.counts)
+        offs.push(
+          options.counts.onFreed((by) => {
+            if (
+              by !== conversation &&
+              held.some((h) => h.by === "auto_rate" || h.by === "agent_rate")
+            )
+              pump();
+          }),
+        );
       offs.push(
         inbox.on((ev) => {
           if (closed) return;
@@ -1922,52 +2044,20 @@ export function createRun(options: RunOptions): Run {
           } else if (!turn) pump();
         }),
       );
-      const rec = await store.get();
-      if (rec) {
-        wake = rec.wake;
-        owed = rec.owed;
-        // Background work dies with the runtime process: what was running is lost.
-        const lost = Object.keys(rec.tasks ?? {});
-        if (lost.length > 0) {
-          owed = {
-            since: owed?.since ?? now(),
-            ended: [
-              ...(owed?.ended ?? []),
-              ...lost.map((taskId) => ({ taskId, status: "lost" as const })),
-            ],
-          };
-          for (const taskId of lost)
-            emit({ kind: "task", state: "ended", taskId, status: "lost" });
+      try {
+        await recover();
+      } catch (e) {
+        // Not started, then: it can be again, and reads all of it anew.
+        if (!closed) {
+          for (const off of offs.splice(0)) off();
+          follow = kept = null;
+          owed = undefined;
+          started = false;
         }
-        const next = rec.next;
-        // The turn that is `next` too was not sent: it is still to come.
-        const t = rec.turn?.id === next?.turn.id ? null : rec.turn;
-        if (t?.native) emit({ kind: "recovered", turn: t, action: "dropped" });
-        else if (t) {
-          if (t.state === "starting")
-            emit({ kind: "recovered", turn: t, action: "dropped" });
-          else if (t.attempt >= recoverAttempts) {
-            emit({ kind: "recovered", turn: t, action: "gave_up" });
-          } else {
-            follow = {
-              turn: {
-                ...t,
-                attempt: t.attempt + 1,
-                reason: "recover",
-                state: "starting",
-              },
-              at: now(),
-            };
-            emit({ kind: "recovered", turn: t, action: "resend" });
-          }
-        }
-        if (next && !follow) {
-          follow = next;
-          emit({ kind: "recovered", turn: next.turn, action: "restored" });
-        }
-        kept = follow;
-        await save();
+        throw e;
       }
+      // With what came in meanwhile.
+      loaded = true;
       pump();
     },
 
@@ -2001,6 +2091,12 @@ export function createRun(options: RunOptions): Run {
     current: () => (turn ? { ...turn } : null),
 
     activity() {
+      const at =
+        !started || turn || ending
+          ? undefined
+          : again || unsettled || !loaded
+            ? now()
+            : due;
       if (closed)
         return {
           turn: null,
@@ -2028,6 +2124,7 @@ export function createRun(options: RunOptions): Run {
                 at: owed.since + policy.quietMs,
               }
             : null,
+        ...(at === undefined ? {} : { due: at }),
         held,
         approvals: [...asked].map(([requestId, a]) => ({ requestId, ...a })),
         tasks: Object.entries(tasks).map(([taskId, t]) => ({
