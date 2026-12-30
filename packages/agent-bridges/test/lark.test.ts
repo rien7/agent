@@ -134,6 +134,28 @@ describe("in", () => {
     expect(lk.state.sent[0]).toMatchObject({ chat: "oc_g" });
   });
 
+  test("a topic is one conversation from its first message on, and what is said there goes into it", async () => {
+    // The first message of the next topic is om_1: its stream waits for it.
+    const topic = { chat: "oc_g", thread: "om_1" };
+    const { say, texts } = await setup({}, true, topic);
+    const first = lk.say("a new topic", { group: "oc_g", thread: "omt_1" });
+    expect(first).toBe("om_1");
+    lk.say("more in it", {
+      group: "oc_g",
+      thread: "omt_1",
+      root: first,
+      parent: first,
+    });
+    await until(async () => (await texts()).length === 2, "both");
+    expect(await texts()).toEqual(["a new topic", "more in it"]);
+    await say("answered there");
+    expect(lk.state.sent[0]).toMatchObject({
+      answers: first,
+      inThread: true,
+      text: "answered there",
+    });
+  });
+
   test("files are handed over lazily, by a key that stays; a post reads as text", async () => {
     lk.state.files.set("img_in", PNG);
     lk.state.files.set("file_in", new Uint8Array([1, 2]));

@@ -614,7 +614,8 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
       chat,
       author: { id: `lark:${user}`, kind: "person", ...(name ? { name } : {}) },
     };
-    if (msg.thread_id && msg.root_id) input.thread = msg.root_id;
+    // A topic is known by its first message, which is where an answer goes; that one is its own.
+    if (msg.thread_id) input.thread = msg.root_id || msg.message_id;
     know(chat, name ?? undefined, user);
     for (const m of msg.mentions ?? []) know(chat, m.name, m.id?.open_id);
 
