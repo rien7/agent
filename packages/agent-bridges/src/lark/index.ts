@@ -74,6 +74,7 @@ import {
 
 export { bridgesDefaults } from "../defaults.ts";
 export type { LarkAccount } from "./api.ts";
+export { type LarkNeeds, larkNeeds, larkSetupUrl } from "./setup.ts";
 
 export interface LarkBridgeOptions {
   /** The bridge's id here (`Binding.bridge`). Default: `lark`. */

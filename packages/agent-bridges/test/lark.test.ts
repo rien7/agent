@@ -596,3 +596,42 @@ describe("out", () => {
     ]);
   });
 });
+
+describe("setup", () => {
+  test("one link asks the console for all the bridge needs, in the page's own form", async () => {
+    const { gunzipSync } = await import("node:zlib");
+    const { larkNeeds, larkSetupUrl } = await import("../src/lark/index.ts");
+    const url = new URL(larkSetupUrl(APP));
+    expect(`${url.origin}${url.pathname}`).toBe(
+      "https://open.feishu.cn/page/launcher",
+    );
+    expect(url.searchParams.get("clientID")).toBe(APP.appId);
+    const addons = url.searchParams.get("addons") as string;
+    expect(addons).toMatch(/^[\w-]+$/);
+    expect(
+      JSON.parse(gunzipSync(Buffer.from(addons, "base64url")).toString()),
+    ).toEqual({
+      scopes: { tenant: larkNeeds.scopes, user: [] },
+      events: { items: { tenant: larkNeeds.events, user: [] } },
+      callbacks: { items: ["card.action.trigger"] },
+    });
+    const some = new URL(
+      larkSetupUrl(
+        { ...APP, region: "lark" },
+        { scopes: ["im:message:send_as_bot"] },
+      ),
+    );
+    expect(some.origin).toBe("https://open.larksuite.com");
+    expect(
+      JSON.parse(
+        gunzipSync(
+          Buffer.from(some.searchParams.get("addons") as string, "base64url"),
+        ).toString(),
+      ),
+    ).toEqual({
+      scopes: { tenant: ["im:message:send_as_bot"], user: [] },
+      events: { items: { tenant: [], user: [] } },
+      callbacks: { items: [] },
+    });
+  });
+});
