@@ -87,7 +87,7 @@ The inbox already keeps the conversation as one record and syncs it with outside
 
 11. **Where things live.**
     - The contract, `bridgeContract` (`/testkit`) and `scriptedBridge` (`/testing`) stay in `@rien7/agent/inbox`.
-    - Adapters are published as subpaths `@rien7/agent/bridges/<name>` (`slack`, `discord`, `telegram`, `lark`, `wechat`, `cli`, `mcp`, `http`), of one workspace package. Each platform's SDK is an optional peer; `telegram` and `wechat` need none. What messengers have in common for a host (files, texts, reasons, whether the account works) is `@rien7/agent/bridges/messenger`.
+    - Adapters are published as subpaths `@rien7/agent/bridges/<name>` (`slack`, `discord`, `telegram`, `lark`, `wechat`, `cli`, `mcp`, `http`), of one workspace package. Each platform's SDK is an optional peer; `telegram`, `wechat` and `lark` need none. What messengers have in common for a host (files, texts, reasons, whether the account works) is `@rien7/agent/bridges/messenger`.
     - Running bridges (the connect loop, reconnecting, each bridge's `kv`) is in `@rien7/agent/inbox/bridges` too, with the contract: anything with an inbox can run them, not only a kit agent. See "Boundaries".
     - The bridge protocol (below) is `@rien7/agent/bridges/protocol`: a bridge that speaks it, and a request handler that serves it over an inbox. A relay that stores and forwards for agents that are not always online is an example on top of the handler, not a package.
 

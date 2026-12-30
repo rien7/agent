@@ -26,7 +26,7 @@ Every value a package uses when an option is not given, by package. Each package
 | `activityAgents` | `32` | Most agents of the other side whose activity is kept in one chat; of more it is not taken. |
 | `activityItems` | `100` | Most items of each list in an activity; the rest is cut (of messages, the oldest). |
 
-### `messenger`: What `telegramBridge` and `wechatBridge` have in common.
+### `messenger`: What `telegramBridge`, `wechatBridge` and `larkBridge` have in common.
 
 | Key | Default | What |
 | --- | --- | --- |
@@ -60,6 +60,17 @@ Every value a package uses when an option is not given, by package. Each package
 | `typingMs` | `10_000` | "Typing" goes away this long after `typing` was last called. |
 | `loginGapMs` | `1_000` | Between two questions about a login's QR code that brought nothing. |
 | `botAgent` | `"agent"` | What the client calls itself to iLink (`bot_agent`). |
+
+### `lark`: `larkBridge` (`LarkBridgeOptions`) and `larkBot`.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `feishuUrl` | `"https://open.feishu.cn"` | The open platform of Feishu (`region: "feishu"`). |
+| `larkUrl` | `"https://open.larksuite.com"` | The open platform of Lark (`region: "lark"`). |
+| `maxChars` | `10_000` | Most characters of a message: the platform takes 150 KB, this keeps each one readable. |
+| `imageBytes` | `10_485_760` | A larger image goes as a file (the platform's own limit for images). |
+| `fileBytes` | `31_457_280` | A larger file is not sent (the platform's own limit for files). |
+| `pingMs` | `120_000` | How often the long connection is pinged, until the platform says. |
 
 ## @rien7/agent/context: `contextDefaults`
 
