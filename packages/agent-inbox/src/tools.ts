@@ -185,6 +185,8 @@ export interface InboxText {
   inline(streams: readonly string[]): string;
   /** After a chat's messages as a turn's own text (or steered into one): how they are answered, in a line. Empty: nothing is said. */
   answer(): string;
+  /** Why a screen woke the reader for a stream, as it said, the newest last. Absent from a host's own words: the default's. */
+  woken?(stream: string, why: readonly string[]): string;
   /** Entries a screen let pass without the reader (marked read for it), with the last few of them. */
   screened(
     stream: string,
@@ -214,6 +216,8 @@ export function inboxText(
     moreItems: (n) => `${n} more: ${t.check} lists them all.`,
     moreEarlier: (n, from) =>
       `${n} earlier: ${t.read} with before=${from} pages back.`,
+    woken: (stream, why) =>
+      `${STREAM_PREFIX}${stream} was put to a screen, which woke you for it: ${why.join("; ")}`,
     screened: (stream, s, last) =>
       [
         `${s.count} entries up to #${s.to} in ${STREAM_PREFIX}${stream} were screened as not needing you and marked read; ${t.read} with before=${s.to + 1} pages back through them.`,

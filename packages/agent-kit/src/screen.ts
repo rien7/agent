@@ -14,13 +14,19 @@
  * - `onJudged` sees each outcome (a log, the journal).
  *
  * The question describes the mechanism only; what matters to this agent is
- * the host's `instructions`.
+ * the host's `instructions`, read again at each screening, so what the agent
+ * or its owner changed in them holds from then on.
+ *
+ * A host may ask more (`questions`: which of its concerns, how urgent) and
+ * decide itself (`verdict`): wake and say why, skip, or hold until later (out
+ * of quiet hours, say). `evidence` is what the judge is shown of a stream.
  */
 
 import type { Member } from "@rien7/agent-inbox";
 import {
   type Judge,
   type Judgment,
+  type Question,
   transientJudgeError,
   yes,
 } from "@rien7/agent-judge";
@@ -32,8 +38,22 @@ import type { KeyValue } from "./types.ts";
 
 export interface JudgeScreenOptions {
   judge: Judge;
-  /** What is worth a turn for this agent. */
-  instructions: string;
+  /** What is worth a turn for this agent; a function is read at each screening. */
+  instructions: string | (() => string | Promise<string>);
+  /** Asked after `wake` (named so); a function is read at each screening. Their names are not `wake`. */
+  questions?:
+    | readonly Question[]
+    | (() => readonly Question[] | Promise<readonly Question[]>);
+  /** What the judge is shown of a stream. Default: `screenEvidence`. */
+  evidence?: (item: ScreenItem) => unknown;
+  /**
+   * The verdict of a judgment. Default: wake at `threshold`, else skip.
+   * Throwing counts as a failure of the judge's that is not transient.
+   */
+  verdict?: (
+    judgment: Judgment,
+    item: ScreenItem,
+  ) => ScreenVerdict | Promise<ScreenVerdict>;
   /** The probability of yes that wakes. Default: kitDefaults.judgeScreen.threshold. */
   threshold?: number;
   /** Judge calls allowed an hour. Default: kitDefaults.judgeScreen.perHour. */
@@ -134,6 +154,33 @@ export function judgeScreen(o: JudgeScreenOptions): Screen {
   return async (items, signal) => {
     // Not reached before the run cut the screening off: screened again later.
     const out: ScreenVerdict[] = items.map(() => ({ laterMs: retryMs }));
+    let asked: { instructions: string; questions: readonly Question[] };
+    try {
+      asked = {
+        instructions:
+          typeof o.instructions === "function"
+            ? await o.instructions()
+            : o.instructions,
+        questions:
+          typeof o.questions === "function"
+            ? await o.questions()
+            : (o.questions ?? []),
+      };
+      if (asked.questions.some((q) => q.name === "wake"))
+        throw new Error("a question of the host's is called wake");
+    } catch (error) {
+      // Nothing to ask by: the streams wait, as after a failure of the judge's.
+      return items.map((item) => {
+        const stream = item.item.stream;
+        const n = (failures.get(stream) ?? 0) + 1;
+        const hold = n <= retries;
+        if (hold) failures.set(stream, n);
+        else failures.delete(stream);
+        const verdict: ScreenVerdict = hold ? { laterMs: retryMs } : "skip";
+        tell(stream, { error, verdict });
+        return verdict;
+      });
+    }
     const one = async (i: number) => {
       const item = items[i] as ScreenItem;
       const stream = item.item.stream;
@@ -145,22 +192,26 @@ export function judgeScreen(o: JudgeScreenOptions): Screen {
       try {
         const judgment = await o.judge.judge(
           {
-            instructions: o.instructions,
-            evidence: screenEvidence(item),
+            instructions: asked.instructions,
+            evidence: (o.evidence ?? screenEvidence)(item),
             questions: [
               {
                 kind: "predicate",
                 name: "wake",
                 instructions: o.question ?? QUESTION,
               },
+              ...asked.questions,
             ],
           },
           signal,
         );
         failures.delete(stream);
         const p = yes(judgment, "wake");
-        const verdict: ScreenVerdict =
-          p !== null && p >= threshold ? "wake" : "skip";
+        const verdict: ScreenVerdict = o.verdict
+          ? await o.verdict(judgment, item)
+          : p !== null && p >= threshold
+            ? "wake"
+            : "skip";
         tell(stream, { judgment, verdict });
         out[i] = verdict;
       } catch (error) {

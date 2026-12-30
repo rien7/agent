@@ -115,6 +115,8 @@ export interface WakeState {
   screening?: Record<string, { since: number; notBefore?: number }>;
   /** Streams with screened-out entries not yet told. */
   screened?: Record<string, Screened>;
+  /** Streams a screen woke for and said why (`ScreenVerdict`), not yet told: the newest last. */
+  woken?: Record<string, string[]>;
 }
 
 export const emptyWakeState = (): WakeState => ({ autoWakes: [], streams: {} });
@@ -370,7 +372,7 @@ export function noteScreening(
 export function noteScreen(
   state: WakeState,
   verdicts: readonly (
-    | { stream: string; verdict: "wake" }
+    | { stream: string; verdict: "wake"; why?: string }
     | { stream: string; verdict: "skip"; from: number; to: number }
     | { stream: string; verdict: "later"; notBefore: number }
   )[],
@@ -378,7 +380,15 @@ export function noteScreen(
 ): WakeState {
   const screening = { ...state.screening };
   const screened = { ...state.screened };
+  let woken = state.woken;
   for (const v of verdicts) {
+    if (v.verdict === "wake" && v.why) {
+      const was = woken?.[v.stream] ?? [];
+      woken = {
+        ...woken,
+        [v.stream]: [...was.filter((x) => x !== v.why), v.why].slice(-MAX_WHY),
+      };
+    }
     if (v.verdict === "later") {
       const s = screening[v.stream];
       screening[v.stream] = {
@@ -399,21 +409,26 @@ export function noteScreen(
       };
     }
   }
-  return { ...state, screening, screened };
+  return { ...state, screening, screened, ...(woken ? { woken } : {}) };
 }
 
-/** The state once a turn about `streams` began: their screened entries are told, their screening is over. */
+/** Of the reasons a screen gave for waking a stream, those told at its turn. */
+const MAX_WHY = 5;
+
+/** The state once a turn about `streams` began: their screened entries are told, and why a screen woke for them; their screening is over. */
 export function tellScreened(
   state: WakeState,
   streams: readonly string[],
 ): WakeState {
   const screened = { ...state.screened };
   const screening = { ...state.screening };
+  const woken = { ...state.woken };
   for (const s of streams) {
     delete screened[s];
     delete screening[s];
+    delete woken[s];
   }
-  return { ...state, screened, screening };
+  return { ...state, screened, screening, ...(state.woken ? { woken } : {}) };
 }
 
 /** The state after a wake for `focus` (`items` as decided on). */
@@ -484,6 +499,8 @@ export function forget(
   );
   const streams = only(state.streams, (s) => listed.has(s));
   const screening = only(state.screening, (s) => unread.has(s));
+  // Why it was woken for goes with its turn, or with the stream.
+  const woken = only(state.woken, (s) => listed.has(s));
   let screened = state.screened;
   const told = Object.entries(screened ?? {});
   if (told.length > keepScreened) {
@@ -496,7 +513,8 @@ export function forget(
   if (
     streams === state.streams &&
     screening === state.screening &&
-    screened === state.screened
+    screened === state.screened &&
+    woken === state.woken
   )
     return state;
   return {
@@ -504,6 +522,7 @@ export function forget(
     streams,
     ...(screening ? { screening } : {}),
     ...(screened ? { screened } : {}),
+    ...(woken ? { woken } : {}),
   };
 }
 
