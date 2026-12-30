@@ -18,9 +18,50 @@ export interface Sent {
   chat: string;
   type: string;
   content: Record<string, unknown>;
+  /** What it says: a text's, a post's or a card's words. */
+  text?: string;
+  /** A card's buttons: their label and what they say when pressed. */
+  buttons?: { label: string; action: unknown }[];
   uuid?: string;
   answers?: string;
   inThread?: boolean;
+}
+
+type Element = {
+  tag?: string;
+  text?: unknown;
+  content?: string;
+  behaviors?: { value?: { action?: unknown } }[];
+};
+
+/** What a message says, and a card's buttons, as a person sees them. */
+export function said(type: string, content: Record<string, unknown>) {
+  if (type === "text") return { text: String(content.text ?? "") };
+  if (type === "post") {
+    const post = content.zh_cn as { content?: Element[][] } | undefined;
+    return {
+      text: (post?.content ?? [])
+        .map((line) => line.map((e) => String(e.text ?? "")).join(""))
+        .join("\n"),
+    };
+  }
+  if (type === "interactive") {
+    const elements =
+      (content.body as { elements?: Element[] } | undefined)?.elements ?? [];
+    return {
+      text: elements
+        .filter((e) => e.tag === "markdown")
+        .map((e) => e.content)
+        .join("\n"),
+      buttons: elements
+        .filter((e) => e.tag === "button")
+        .map((e) => ({
+          label: String((e.text as { content?: string } | undefined)?.content),
+          action: e.behaviors?.[0]?.value?.action,
+        })),
+    };
+  }
+  return {};
 }
 
 const utf8 = new TextEncoder();
@@ -39,6 +80,22 @@ export function fakeLark() {
     pingSeconds: 120,
     sent: [] as Sent[],
     edited: [] as { id: string; text: string }[],
+    /** Cards changed: what they say then, and their buttons. */
+    patched: [] as {
+      id: string;
+      text: string;
+      buttons: { label: string; action: unknown }[];
+    }[],
+    /** Reactions there are now, on which message. */
+    reactions: [] as { id: string; message: string; emoji: string }[],
+    /** Reactions taken away. */
+    unreacted: [] as string[],
+    /** Voice written down: how much PCM, and in what format. */
+    heard: [] as { bytes: number; format: string; fileId: string }[],
+    /** What a voice message is written down as. */
+    words: "words said",
+    /** Messages that came, by id: their type and content. */
+    came: new Map<string, { type: string; content: Record<string, unknown> }>(),
     deleted: [] as string[],
     uploads: [] as {
       kind: "image" | "file";
@@ -174,12 +231,14 @@ export function fakeLark() {
       const twice = p.uuid && state.sent.find((s) => s.uuid === p.uuid);
       if (twice) return answer({ message_id: twice.id });
       const content = JSON.parse(p.content) as Record<string, unknown>;
-      if (p.msg_type === "text" && !String(content.text ?? "").trim())
+      const words = said(p.msg_type, content);
+      if (words.text !== undefined && !words.text.trim() && !words.buttons)
         return error(400, 230001, "text is empty");
       const m: Sent = {
         id: `om_${nextMessage++}`,
         type: p.msg_type,
         content,
+        ...words,
         ...(p.uuid ? { uuid: p.uuid } : {}),
         ...more,
       };
@@ -210,17 +269,92 @@ export function fakeLark() {
         ...(p.reply_in_thread ? { inThread: true } : {}),
       });
     }
+    const reactions = path.match(
+      /^\/open-apis\/im\/v1\/messages\/([^/]+)\/reactions(?:\/([^/]+))?$/,
+    );
+    if (reactions) {
+      const message = decodeURIComponent(reactions[1] as string);
+      if (req.method === "POST") {
+        const p = (await req.json()) as {
+          reaction_type?: { emoji_type?: string };
+        };
+        const r = {
+          id: `re_${nextKey++}`,
+          message,
+          emoji: String(p.reaction_type?.emoji_type),
+        };
+        state.reactions.push(r);
+        return answer({ reaction_id: r.id });
+      }
+      if (req.method === "DELETE") {
+        const id = decodeURIComponent(reactions[2] as string);
+        const i = state.reactions.findIndex(
+          (r) => r.id === id && r.message === message,
+        );
+        if (i < 0) return error(400, 231001, "reaction not found");
+        state.reactions.splice(i, 1);
+        state.unreacted.push(id);
+        return answer({});
+      }
+    }
+    if (what === "POST /open-apis/speech_to_text/v1/speech/file_recognize") {
+      const p = (await req.json()) as {
+        speech?: { speech?: string };
+        config?: { file_id?: string; format?: string };
+      };
+      state.heard.push({
+        bytes: Buffer.from(p.speech?.speech ?? "", "base64").length,
+        format: String(p.config?.format),
+        fileId: String(p.config?.file_id),
+      });
+      return answer({ recognition_text: state.words });
+    }
     const one = path.match(/^\/open-apis\/im\/v1\/messages\/([^/]+)$/);
     if (one) {
       const id = decodeURIComponent(one[1] as string);
       const m = state.sent.find((s) => s.id === id);
+      if (req.method === "GET") {
+        const it = m
+          ? { type: m.type, content: m.content }
+          : state.came.get(id);
+        if (!it) return error(400, 230001, "message not found");
+        return answer({
+          items: [
+            {
+              message_id: id,
+              msg_type: it.type,
+              deleted: state.deleted.includes(id),
+              body: { content: JSON.stringify(it.content) },
+            },
+          ],
+        });
+      }
       if (req.method === "PUT") {
-        const p = (await req.json()) as { content: string };
-        if (!m || m.type !== "text")
+        const p = (await req.json()) as { msg_type: string; content: string };
+        if (
+          !m ||
+          (m.type !== "text" && m.type !== "post") ||
+          (p.msg_type !== "text" && p.msg_type !== "post")
+        )
           return error(400, 230001, "this message cannot be edited");
-        const text = String(JSON.parse(p.content).text);
-        m.content = { text };
-        state.edited.push({ id, text });
+        m.type = p.msg_type;
+        m.content = JSON.parse(p.content);
+        Object.assign(m, said(m.type, m.content));
+        state.edited.push({ id, text: m.text ?? "" });
+        return answer({});
+      }
+      if (req.method === "PATCH") {
+        const p = (await req.json()) as { content: string };
+        if (!m || m.type !== "interactive")
+          return error(400, 230001, "only a card can be changed so");
+        m.content = JSON.parse(p.content);
+        const now = said(m.type, m.content);
+        Object.assign(m, now);
+        state.patched.push({
+          id,
+          text: now.text ?? "",
+          buttons: now.buttons ?? [],
+        });
         return answer({});
       }
       if (req.method === "DELETE") {
@@ -339,6 +473,7 @@ export function fakeLark() {
         typeof what === "string"
           ? { type: "text", content: { text: what } }
           : what;
+      state.came.set(id, m);
       push(
         "im.message.receive_v1",
         {
@@ -363,6 +498,23 @@ export function fakeLark() {
         more.parts,
       );
       return id;
+    },
+    /** Someone (`ou_ann` unless said) presses a card's button. */
+    press(message: string, action: unknown, from = "ou_ann") {
+      return push("card.action.trigger", {
+        operator: { open_id: from },
+        action: { tag: "button", value: { action } },
+        context: { open_message_id: message, open_chat_id: "oc_any" },
+      });
+    },
+    /** A message that came is taken back by who wrote it. */
+    recall(message: string) {
+      return push("im.message.recalled_v1", {
+        message_id: message,
+        chat_id: "oc_any",
+        recall_time: "1790000000001",
+        recall_type: "message_owner",
+      });
     },
     close: () => server.stop(true),
   };

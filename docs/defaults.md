@@ -67,10 +67,12 @@ Every value a package uses when an option is not given, by package. Each package
 | --- | --- | --- |
 | `feishuUrl` | `"https://open.feishu.cn"` | The open platform of Feishu (`region: "feishu"`). |
 | `larkUrl` | `"https://open.larksuite.com"` | The open platform of Lark (`region: "lark"`). |
-| `maxChars` | `10_000` | Most characters of a message: the platform takes 150 KB, this keeps each one readable. |
+| `maxChars` | `6_000` | Most characters of a message: a post or a card takes 30 KB, and a character may be 4 bytes. |
 | `imageBytes` | `10_485_760` | A larger image goes as a file (the platform's own limit for images). |
 | `fileBytes` | `31_457_280` | A larger file is not sent (the platform's own limit for files). |
 | `pingMs` | `120_000` | How often the long connection is pinged, until the platform says. |
+| `typingEmoji` | `"Typing"` | The reaction on their last message that shows a reply is being written (the platform's `emoji_type`). |
+| `typingMs` | `5_000` | How long one `typing` shows; it is taken away after three times this unless said again. |
 
 ## @rien7/agent/context: `contextDefaults`
 

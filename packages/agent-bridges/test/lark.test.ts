@@ -112,7 +112,7 @@ describe("in", () => {
     await until(() => lk.state.acks.length === 3, "all answered");
   });
 
-  test("a group is its chat, a topic its thread; mentions read as names; an answer points at what it answers", async () => {
+  test("a group is its chat, a topic its thread; mentions read as names; an answer quotes and points at what it answers", async () => {
     const group = { chat: "oc_g" };
     const bridge = make();
     const h = await home(bridge, group);
@@ -128,7 +128,7 @@ describe("in", () => {
     });
     await until(async () => (await h.view()).length === 2, "the answer");
     expect((await h.view())[1]).toMatchObject({
-      text: "@Bot this one",
+      text: "[in reply to: which one?]\n@Bot this one",
       replyTo: seq,
     });
     expect(lk.state.sent[0]).toMatchObject({ chat: "oc_g" });
@@ -314,7 +314,7 @@ describe("the account", () => {
     lk.state.tokens.push("t-other");
     await bridge.send(CHAT, { text: "b" }, { key: "2" });
     expect(lk.state.tokens).toEqual(["t-1", "t-other", "t-3"]);
-    expect(lk.state.sent.map((m) => m.content.text)).toEqual(["a", "b"]);
+    expect(lk.state.sent.map((m) => m.text)).toEqual(["a", "b"]);
   });
 
   test("errors never show the secret, also when the platform cannot be reached", async () => {
@@ -339,19 +339,49 @@ describe("the account", () => {
 });
 
 describe("out", () => {
-  const sent = () =>
-    lk.state.sent.map((m) => (m.type === "text" ? m.content.text : m.type));
+  const sent = () => lk.state.sent.map((m) => m.text ?? m.type);
 
-  test("plain text to a person by open_id, to a group by chat_id; once for each key", async () => {
+  test("Markdown to a person by open_id, to a group by chat_id; once for each key", async () => {
     const { bridge, say } = await setup({}, false);
     await say("# Yes\n- **one** [docs](https://a.b/c)");
     await bridge.send({ chat: "oc_g" }, { text: "all" }, { key: "k" });
     await bridge.send({ chat: "oc_g" }, { text: "all" }, { key: "k" });
-    expect(sent()).toEqual(["Yes\n• one docs (https://a.b/c)", "all"]);
-    expect(lk.state.sent.map((m) => m.chat)).toEqual(["ou_ann", "oc_g"]);
+    expect(sent()).toEqual(["# Yes\n- **one** [docs](https://a.b/c)", "all"]);
+    expect(lk.state.sent.map((m) => [m.type, m.chat])).toEqual([
+      ["post", "ou_ann"],
+      ["post", "oc_g"],
+    ]);
     // Another process, the same part: the platform knows it by its uuid.
     await make().send({ chat: "oc_g" }, { text: "all" }, { key: "k" });
     expect(lk.state.sent).toHaveLength(2);
+    // Without Markdown: text, as it is shown.
+    await make({ markdown: false }).send(
+      CHAT,
+      { text: "# Yes\n- **one** [docs](https://a.b/c)" },
+      { key: "plain" },
+    );
+    expect(lk.state.sent[2]).toMatchObject({
+      type: "text",
+      text: "Yes\n• one docs (https://a.b/c)",
+    });
+  });
+
+  test("@name of one who wrote in the chat mentions them, not in code; a link to nowhere is its text", async () => {
+    const { bridge, view } = await setup({}, true, { chat: "oc_g" });
+    lk.say("hi", { group: "oc_g" });
+    await until(async () => (await view()).length === 1, "Ann");
+    const words =
+      "@Ann Lee see [the plan](file:///x.md) ![chart](https://a.b/c.png) `@Ann Lee` @Bob";
+    await bridge.send({ chat: "oc_g" }, { text: words }, { key: "1" });
+    await bridge.send(
+      { chat: "oc_g" },
+      { text: "@Ann Lee", actions: [{ id: "ok", label: "OK" }] },
+      { key: "2" },
+    );
+    expect(sent()).toEqual([
+      '<at user_id="ou_ann">Ann Lee</at> see the plan [chart](https://a.b/c.png) `@Ann Lee` @Bob',
+      "<at id=ou_ann></at>",
+    ]);
   });
 
   test("an answer, and what goes to a topic, is a reply there", async () => {
@@ -364,8 +394,8 @@ describe("out", () => {
       { key: "3" },
     );
     expect(lk.state.sent.slice(1)).toMatchObject([
-      { answers: a.externalId, content: { text: "b" } },
-      { answers: a.externalId, inThread: true, content: { text: "c" } },
+      { answers: a.externalId, text: "b" },
+      { answers: a.externalId, inThread: true, text: "c" },
     ]);
   });
 
@@ -454,9 +484,115 @@ describe("out", () => {
     ).toMatchObject({ code: "unavailable", retryable: true });
   });
 
-  test("without `open` it takes no attachments; no typing", () => {
+  test("without `open` it takes no attachments", () => {
     const b = make();
-    expect(b.limits).toEqual({ maxChars: 10_000, attachments: false });
-    expect(b.typing).toBeUndefined();
+    expect(b.limits).toEqual({ maxChars: 6_000, attachments: false });
+    expect(b.typingMs).toBe(5_000);
+  });
+
+  test("a message with buttons is a card; a press is a reply with its label, once; an edit keeps them or takes them away", async () => {
+    const { bridge, view } = await setup();
+    const actions = [
+      { id: "yes", label: "Yes" },
+      { id: "no", label: "No" },
+    ];
+    const { externalId: card } = await bridge.send(
+      CHAT,
+      { text: "May I?", actions },
+      { key: "1" },
+    );
+    expect(lk.state.sent[0]).toMatchObject({
+      type: "interactive",
+      text: "May I?",
+      buttons: [
+        { label: "Yes", action: "yes" },
+        { label: "No", action: "no" },
+      ],
+    });
+    lk.press(card, "no");
+    lk.press(card, "no");
+    lk.press(card, "maybe");
+    lk.press(card, "yes", "ou_stranger");
+    await until(() => lk.state.acks.length === 4, "all answered");
+    expect((await view()).map((e) => [e.author.id, e.text])).toEqual([
+      ["lark:ou_ann", "No"],
+    ]);
+    await bridge.edit?.(CHAT, [card], [{ text: "May I? Asked again" }]);
+    await bridge.edit?.(CHAT, [card], [{ text: "May I? No", actions: [] }]);
+    expect(lk.state.patched).toEqual([
+      {
+        id: card,
+        text: "May I? Asked again",
+        buttons: [
+          { label: "Yes", action: "yes" },
+          { label: "No", action: "no" },
+        ],
+      },
+      { id: card, text: "May I? No", buttons: [] },
+    ]);
+    // Without buttons, a press of an old one is nothing.
+    lk.press(card, "yes");
+    await until(() => lk.state.acks.length === 5, "answered");
+    expect(await view()).toHaveLength(1);
+  });
+
+  test("typing is a reaction on their last message, taken away once something is said", async () => {
+    const { bridge, view } = await setup();
+    await bridge.typing?.(CHAT);
+    expect(lk.state.reactions).toEqual([]);
+    const id = lk.say("hi");
+    await until(async () => (await view()).length === 1, "it");
+    await bridge.typing?.(CHAT);
+    await bridge.typing?.(CHAT);
+    expect(lk.state.reactions).toMatchObject([
+      { message: id, emoji: "Typing" },
+    ]);
+    await bridge.send(CHAT, { text: "hello" }, { key: "1" });
+    await until(() => lk.state.reactions.length === 0, "taken away");
+    expect(lk.state.unreacted).toHaveLength(1);
+    const quiet = make({ typingEmoji: null });
+    await quiet.typing?.(CHAT);
+    expect(lk.state.reactions).toEqual([]);
+  });
+
+  test("what they take back is taken back; what is not theirs to take is not", async () => {
+    const { texts } = await setup();
+    const id = lk.say("oops");
+    lk.say("fine");
+    await until(async () => (await texts()).length === 2, "both");
+    lk.recall(id);
+    lk.recall("om_unknown");
+    await until(async () => (await texts())[0] === "(retracted)", "taken back");
+    expect(await texts()).toEqual(["(retracted)", "fine"]);
+  });
+
+  test("a voice message is written down by the platform once the host made PCM of it; a long one is not", async () => {
+    lk.state.files.set("f_voice", new Uint8Array([1, 2, 3]));
+    lk.state.files.set("f_long", new Uint8Array([4]));
+    const given: number[][] = [];
+    const { texts } = await setup({
+      transcribe: async (a) => {
+        given.push([...a.bytes]);
+        return new Uint8Array(320);
+      },
+    });
+    lk.say({ type: "audio", content: { file_key: "f_voice", duration: 2000 } });
+    lk.say({
+      type: "audio",
+      content: { file_key: "f_long", duration: 61_000 },
+    });
+    await until(async () => (await texts()).length === 2, "both");
+    expect(await texts()).toEqual([
+      "[voice message] words said",
+      "[voice: files of this kind are not taken here]",
+    ]);
+    expect(given).toEqual([[1, 2, 3]]);
+    expect(lk.state.heard).toEqual([
+      {
+        bytes: 320,
+        format: "pcm",
+        fileId: expect.stringMatching(/^[0-9a-f]{16}$/),
+      },
+    ]);
   });
 });

@@ -36,9 +36,10 @@ createAgent({
 | Thread | a forum topic | none | a topic, by the id of its first message |
 | Author | `telegram:<user id>`, with the name shown there | `wechat:<user id>` | `lark:<open_id>`, with the name where the app may read contacts |
 | External id | the message id, one series for both directions | theirs: iLink's `message_id`; ours: made from the part's key | the message id (`om_…`), both directions |
-| Text of a message | 4096 | 2000 (ours; iLink names none) | 10 000 (ours; the platform takes 150 KB) |
-| `edit`, `retract` | yes; Telegram takes back only what is younger than 48 hours | no: iLink cannot | yes, for text; as long as the tenant lets a bot take back |
-| `typing` | yes, 5 s at a time | yes; it ends when something is sent, or 10 s after the last call (`typingMs`) | no: bots cannot |
+| Text of a message | 4096 | 2000 (ours; iLink names none) | 6000 (ours; a post or card takes 30 KB) |
+| `edit`, `retract` | yes; Telegram takes back only what is younger than 48 hours | no: iLink cannot | yes, for text and cards; as long as the tenant lets a bot take back |
+| `typing` | yes, 5 s at a time | yes; it ends when something is sent, or 10 s after the last call (`typingMs`) | a reaction on their last message (`typingEmoji`), taken away when something is sent or 15 s after the last call |
+| Buttons (`actions`) | no | no | yes: a card; a press is a reply with its label |
 | `read`, `open` | no: bots cannot | no | read receipts come in (`message_read_v1`); no `open`, but the bot can write first: `{ chat: "<open_id>" }` |
 | Who can write | `from` | who scanned the code, nobody else | `from`, among whom the app is available to |
 
@@ -53,7 +54,7 @@ What both share is `@rien7/agent/bridges/messenger`.
 - The bot token and the WeChat token are secrets, and the host's to keep. Neither goes into the bridge's `kv` or into an error's text.
 - **WeChat's answers need one more, the token that came with their last message.** It goes to the port's `secrets`, where the host gives a place for them (`createAgent({ secrets })`, `runBridges({ secrets })`), and never to `kv`. Without that place it is in memory only: after a restart the bot can answer once they write again, and until then a send fails `window_closed`. A place that fails is told to `onError`, and costs no message. What an earlier version kept in `kv` moves there at the first connection, or is taken into memory, and is deleted from `kv`.
 - `telegramBot(token)` says whose token it is, for a host that is given one; `larkBot(account)` the same for an app's id and secret.
-- **Lark's app is one's own** (企业自建应用 in Feishu, a custom app in Lark), with: the bot turned on; for events, the long connection chosen and `im.message.receive_v1` added (`im.message.message_read_v1` for read receipts); the scopes to read and send messages as the bot (`im:message`, `im:message:send_as_bot`, `im:resource` for files) and, for names, `contact:user.base:readonly`. The id and secret are the host's to keep, like a token. The app's token is the bridge's, in memory, and asked for anew before it ends or when it is refused.
+- **Lark's app is one's own** (企业自建应用 in Feishu, a custom app in Lark), with: the bot turned on; for events, the long connection chosen and `im.message.receive_v1` added (`im.message.message_read_v1` for read receipts); the scopes to read and send messages as the bot (`im:message.p2p_msg:readonly`, `im:message.group_at_msg:readonly`, `im:message:send_as_bot`, `im:resource` for files, `im:message:update` and `im:message:recall` for edits and taking back, `im:message.reactions:write_only` for typing) and, for names, `contact:user.base:readonly`. For buttons, callbacks too go by the long connection (回调配置), with `card.action.trigger` (卡片回传交互) added; `im.message.recalled_v1` for what they take back; `speech_to_text:speech` to write voice down. The id and secret are the host's to keep, like a token. The app's token is the bridge's, in memory, and asked for anew before it ends or when it is refused.
 - The long connection is `connected` once open; it pings as often as the platform says, and is left when nothing came for two pings. An app the platform will not connect (no long connection chosen, a wrong secret) is `expired`, as a refused token is.
 
 ### Signing in to WeChat
@@ -80,12 +81,15 @@ const account = await login.done   // null when it came to nothing
 - A quoted message is put before the text, up to 200 characters, beside the record's own link (`replyTo`) where the quoted one is known. `text: { quote: () => null }` leaves only the link.
 - Edits in Telegram are edits here. Messages by bots are passed over.
 - **Lark has no place to go on from.** An event is answered once the inbox took it; one that was not, or was answered 500, the platform sends again, also to the next connection. What comes twice is known by its message id. An event in several frames is put together first.
-- A Lark post is its title and paragraphs as text, links as `text (url)`, its pictures attachments; mentions read as `@name`. In a topic every message answers its first one: that is the thread, not `replyTo`.
+- A Lark post is its title and paragraphs as text, links as `text (url)`, its pictures attachments; mentions read as `@name`. In a topic every message answers its first one: that is the thread, not `replyTo`. What an answer quotes is asked of the platform (a card of ours: what it said).
+- A press of a Lark card's button is a reply with its label, from who pressed it, answering the card; pressed twice it is said once. A message they take back (`im.message.recalled_v1`) is a `retract` of it, for a week.
+- **A Lark voice message is written down** when the host gives `transcribe`: the platform writes down only 16 kHz 16-bit mono PCM, up to a minute, and its messages are Opus, so the host decodes (for instance with ffmpeg). Otherwise it is a file like any other.
 - With `from: "anyone"`, files of strangers are offered to `save` before the inbox decides about the message. Look at `InboundFile.from` there.
 
 ## Out
 
-- **Text goes as plain text.** `format` turns what the record has into it; the default, `plainText`, takes Markdown's markers away and writes links as `text (url)`. It must not make text longer, as it was cut to size before.
+- **Text goes as plain text** to Telegram and WeChat. `format` turns what the record has into it; the default, `plainText`, takes Markdown's markers away and writes links as `text (url)`. It must not make text longer, as it was cut to size before.
+- **Lark's goes as Markdown** (a post's `md`; `markdown: false` sends text through `format`). A link to what is not on the web is its text, a picture its link. `@name` of someone who wrote or was named in the chat mentions them, outside code. A part with `actions` is a card with a button for each, the first the main one; an edit keeps the buttons unless it says new ones, and `[]` takes them away.
 - **Attachments** need `files.open`; without it `limits.attachments` is false. JPEG, PNG and WebP up to 10 MB go to Telegram as photos, other files as documents; WeChat gets images and files; Lark images up to 10 MB, files up to 30 MB, each a message of its own after the text. A short text is the caption of the first file in Telegram; otherwise text goes first. A file that cannot be read, or that the platform refuses, leaves a word instead, and the rest still goes.
 - A part with several files is several messages, and one entry: its id is that of the first. Telegram's others are kept in `kv` for 48 hours, so an answer to any of them is one to the entry, and `retract` takes back all.
 - `fetchPublicFile(url)` helps with `open` when the agent named the address: https only, public addresses only, over redirects too, with a limit on size.

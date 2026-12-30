@@ -44,12 +44,36 @@ export interface LarkRead {
   message_id_list?: string[];
 }
 
+/** A button of a card was pressed (`card.action.trigger`). */
+export interface LarkCardAction {
+  operator?: { open_id?: string };
+  action?: { value?: unknown };
+  context?: { open_message_id?: string; open_chat_id?: string };
+}
+
+/** A message was taken back (`im.message.recalled_v1`). */
+export interface LarkRecalled {
+  message_id?: string;
+  chat_id?: string;
+}
+
+/** One message, as `GET /im/v1/messages/:id` gives it. */
+export interface LarkStored {
+  message_id?: string;
+  msg_type?: string;
+  deleted?: boolean;
+  body?: { content?: string };
+  mentions?: { key: string; name?: string; id?: string }[];
+}
+
 /** What a request of the platform says besides its data. */
 interface Reply {
   code?: number;
   msg?: string;
   data?: unknown;
 }
+
+export type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 /** The app's token is no good (any more): asked for anew, once. */
 const TOKEN_REFUSED = new Set([99991661, 99991663, 99991664, 99991665]);
@@ -64,7 +88,7 @@ export interface LarkApi {
   /** A request with the app's token: its `data`, or all it answered where it has none (`/bot/v3/info`). */
   call<T>(
     account: LarkAccount,
-    method: "GET" | "POST" | "PUT" | "DELETE",
+    method: Method,
     path: string,
     body?: Record<string, unknown> | FormData,
     options?: { timeoutMs?: number; signal?: AbortSignal },
@@ -177,7 +201,7 @@ export function larkApi(o: {
 
   async function call<T>(
     a: LarkAccount,
-    method: "GET" | "POST" | "PUT" | "DELETE",
+    method: Method,
     path: string,
     body?: Record<string, unknown> | FormData,
     options: { timeoutMs?: number; signal?: AbortSignal } = {},

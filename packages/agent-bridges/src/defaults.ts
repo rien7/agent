@@ -85,13 +85,17 @@ export const bridgesDefaults = {
     feishuUrl: "https://open.feishu.cn",
     /** The open platform of Lark (`region: "lark"`). */
     larkUrl: "https://open.larksuite.com",
-    /** Most characters of a message: the platform takes 150 KB, this keeps each one readable. */
-    maxChars: 10_000,
+    /** Most characters of a message: a post or a card takes 30 KB, and a character may be 4 bytes. */
+    maxChars: 6_000,
     /** A larger image goes as a file (the platform's own limit for images). */
     imageBytes: 10_485_760,
     /** A larger file is not sent (the platform's own limit for files). */
     fileBytes: 31_457_280,
     /** How often the long connection is pinged, until the platform says. */
     pingMs: 120_000,
+    /** The reaction on their last message that shows a reply is being written (the platform's `emoji_type`). */
+    typingEmoji: "Typing",
+    /** How long one `typing` shows; it is taken away after three times this unless said again. */
+    typingMs: 5_000,
   },
 } as const;
