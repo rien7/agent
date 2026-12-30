@@ -9,13 +9,18 @@ import {
 } from "@rien7/agent-tools";
 import {
   type ApprovalRequest,
+  type ApprovalText,
+  type Approve,
   answerAsk,
   asksIn,
   createAgent,
+  type HeldCall,
   type InboxApproveOptions,
   inboxApprove,
   memoryKv,
+  routeApprove,
   type TurnScope,
+  wrapApprove,
 } from "../src/index.ts";
 import { scriptedAdapter } from "../src/testing.ts";
 
@@ -79,7 +84,14 @@ const { tool: saveTool } = work();
 let calls = 0;
 const hold = (
   text: string,
-  more: { agent?: string; principal?: string; everyTime?: true } = {},
+  more: {
+    agent?: string;
+    principal?: string;
+    everyTime?: true;
+    onlyFor?: { id: string; name?: string };
+    further?: true;
+    apply?: HeldCall;
+  } = {},
 ): ApprovalRequest => ({
   kind: "tool",
   agent: "a",
@@ -453,5 +465,148 @@ describe("lasting grants and an agent's calls", () => {
     expect(await r.approvals.grants()).toEqual([]);
     await two.agent.close();
     r.approvals.close();
+  });
+});
+
+describe("a lasting grant for one thing alone", () => {
+  test("an approve that keeps them apart says so, through a route too", async () => {
+    const r = await rig();
+    const route = (a: Approve) => routeApprove(a, (q) => q);
+    expect(r.approvals.approve.knowsOnlyFor).toBe(true);
+    expect(route(r.approvals.approve).knowsOnlyFor).toBe(true);
+    expect(route(async () => "allow").knowsOnlyFor).toBeUndefined();
+  });
+
+  test("a wrapped approve is what it was, with what is added later; what it does not answer goes on", async () => {
+    const r = await rig();
+    const inner = Object.assign(r.approvals.approve, { later: "kept" });
+    const outer = wrapApprove(inner, async (q) =>
+      q.kind === "tool" && q.tool.name === "free" ? "allow" : inner(q),
+    );
+    expect(outer).not.toBe(inner);
+    expect(outer).toMatchObject({ knowsOnlyFor: true, later: "kept" });
+    expect(outer.applies).toBe(inner.applies as never);
+    expect(await outer(hold("x", one))).toMatchObject(HELD);
+    const free = { ...hold("x"), tool: work("free").tool } as ApprovalRequest;
+    expect(await outer(free)).toBe("allow");
+  });
+
+  const one = { onlyFor: { id: "m/1", name: "north" } };
+  const two = { onlyFor: { id: "m/2" } };
+
+  test("it says what it is for, is listed with it, and answers no other hold", async () => {
+    const r = await rig();
+    expect(await r.approvals.approve(hold("x", one))).toMatchObject(HELD);
+    const { ask } = await answer(r.inbox, "always");
+    expect(ask.options.map((o) => [o.id, o.label])).toEqual([
+      ["allow", "Allow"],
+      ["always", "Always allow for north"],
+      ["deny", "Deny"],
+    ]);
+    expect(await r.approvals.grants()).toMatchObject([
+      { principal: "a", what: "tool:save@m/1", onlyFor: "m/1", by: "p" },
+    ]);
+    // Any other input, whatever it is called by now; also after a restart.
+    const again = r.approver();
+    const renamed = { onlyFor: { id: "m/1", name: "south" } };
+    expect(await again.approve(hold("y", renamed))).toBe("allow");
+    // Not for another, nor the tool everywhere, nor somebody else.
+    expect(await again.approve(hold("y", two))).toMatchObject(HELD);
+    expect((await lastAsk(r.inbox)).ask.options[1]?.label).toBe(
+      "Always allow for m/2",
+    );
+    expect(await again.approve(hold("z"))).toMatchObject(HELD);
+    expect(
+      await again.approve(hold("z", { ...one, principal: "w" })),
+    ).toMatchObject(HELD);
+  });
+
+  test("one for the tool everywhere does not answer a hold that is limited", async () => {
+    const r = await rig();
+    await r.approvals.approve(hold("x"));
+    await answer(r.inbox, "always");
+    expect(await r.approvals.approve(hold("y"))).toBe("allow");
+    expect(await r.approvals.approve(hold("y", one))).toMatchObject(HELD);
+  });
+
+  test("each is taken back by itself, by what it is listed as", async () => {
+    const r = await rig();
+    for (const more of [one, two, {}]) {
+      await r.approvals.approve(hold("x", more));
+      await answer(r.inbox, "always");
+    }
+    const all = await r.approvals.grants();
+    expect(all.map((g) => g.what)).toEqual([
+      "tool:save@m/1",
+      "tool:save@m/2",
+      "tool:save",
+    ]);
+    const { principal, what } = all[0] as (typeof all)[number];
+    expect(await r.approvals.revoke(principal, what, { by: "p" })).toBe(true);
+    expect((await r.approvals.grants()).map((g) => g.what)).toEqual([
+      "tool:save@m/2",
+      "tool:save",
+    ]);
+    expect(await r.approvals.approve(hold("n", one))).toMatchObject(HELD);
+    expect(await r.approvals.approve(hold("n", two))).toBe("allow");
+    expect(await r.approvals.approve(hold("n"))).toBe("allow");
+  });
+
+  test("an answer for one is none for the same call for another", async () => {
+    const r = await rig();
+    await r.approvals.approve(hold("x", one));
+    await answer(r.inbox, "allow");
+    expect(await r.approvals.approve(hold("x", two))).toMatchObject(HELD);
+    expect(await r.approvals.approve(hold("x"))).toMatchObject(HELD);
+    expect(await r.approvals.approve(hold("x", one))).toBe("allow");
+    expect(await r.approvals.grants()).toEqual([]);
+  });
+
+  test("a call run on its answer grants the same; every time is every time", async () => {
+    const r = await rig();
+    const apply: HeldCall = {
+      id: "h1",
+      tool: "save",
+      input: { text: "x" },
+      turn: { agent: "a", conversation: "agent:a", turn: "t", stream: "chat" },
+    };
+    await r.approvals.approve(hold("x", { ...one, apply }));
+    await answer(r.inbox, "always");
+    expect((await r.approvals.grants()).map((g) => g.what)).toEqual([
+      "tool:save@m/1",
+    ]);
+    expect(
+      await r.approvals.approve(hold("y", { ...one, everyTime: true })),
+    ).toMatchObject(HELD);
+    expect((await lastAsk(r.inbox)).ask.options.map((o) => o.id)).not.toContain(
+      "always",
+    );
+  });
+
+  test("its name can be worded, and is never one that says another option", async () => {
+    const labelIn = async (text: Partial<ApprovalText>) => {
+      const r = await rig({ text });
+      await r.approvals.approve(hold("x", one));
+      return (await lastAsk(r.inbox)).ask.options[1]?.label;
+    };
+    const label = (alwaysFor: (name: string) => string) =>
+      labelIn({ alwaysFor });
+    expect(await label((n) => `For good, ${n}`)).toBe("For good, north");
+    expect(await label(() => " deny ")).toBe("Always allow for m/1");
+    expect(await label(() => "")).toBe("Always allow for m/1");
+    // A host with words of its own does not get others among them.
+    const options = { once: "Ja", always: "Immer", deny: "Nein", stop: "Halt" };
+    expect(await labelIn({ options })).toBe("Immer · north");
+    expect(await labelIn({ options, alwaysFor: () => "nein" })).toBe(
+      "Immer · m/1",
+    );
+    expect(await labelIn({ options, alwaysFor: (n) => `Nur ${n}` })).toBe(
+      "Nur north",
+    );
+    const r = await rig({
+      text: { ask: () => ({ options: { always: "Yes, there" } }) },
+    });
+    await r.approvals.approve(hold("x", one));
+    expect((await lastAsk(r.inbox)).ask.options[1]?.label).toBe("Yes, there");
   });
 });

@@ -724,6 +724,76 @@ describe("holds", () => {
     effect: "write",
     run: () => ok("sent"),
   });
+  test("a hold says what a lasting grant is limited to; one that cannot say is asked every time", async () => {
+    const asked: unknown[] = [];
+    const t = defineTool({
+      name: "put",
+      description: "Put.",
+      input: s.object({}),
+      effect: "write",
+      run: () => ok(null),
+    });
+    const go = (scope: { place?: string }, everyTime = false) =>
+      invoke(
+        t,
+        {},
+        {
+          scope,
+          policies: [
+            holdWhen<{ place?: string }>({
+              match: () => true,
+              reason: "each place",
+              everyTime,
+              onlyFor: (x) => x.place,
+            }),
+          ],
+          ask: async ({ onlyFor, everyTime }) => {
+            asked.push({ onlyFor, everyTime });
+            return "allow";
+          },
+        },
+      );
+    await go({ place: "a" });
+    await go({});
+    await go({ place: "" });
+    await go({ place: "a" }, true);
+    const each = { onlyFor: undefined, everyTime: true };
+    expect(asked).toEqual([
+      { onlyFor: "a", everyTime: undefined },
+      each,
+      each,
+      each,
+    ]);
+    // A policy's own hold: all of these name nothing. Without the key it is not limited.
+    asked.length = 0;
+    for (const hold of [
+      { onlyFor: null },
+      { onlyFor: "" },
+      { onlyFor: undefined },
+      {},
+    ])
+      await invoke(
+        t,
+        {},
+        {
+          scope: {},
+          policies: [
+            { id: "own", before: () => ({ hold: { reason: "r", ...hold } }) },
+          ],
+          ask: async ({ onlyFor, everyTime }) => {
+            asked.push({ onlyFor, everyTime });
+            return "allow";
+          },
+        },
+      );
+    expect(asked).toEqual([
+      each,
+      each,
+      each,
+      { onlyFor: undefined, everyTime: undefined },
+    ]);
+  });
+
   test("a deny anywhere wins over a hold before it; the pending text is what the model reads; everyTime reaches the ask", async () => {
     const asked: unknown[] = [];
     const ask = async (r: { everyTime?: true }) => {

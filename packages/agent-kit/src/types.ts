@@ -389,6 +389,14 @@ export type ApprovalRequest = ApprovalRouting &
         details?: unknown;
         /** No lasting grant answers it. */
         everyTime?: true;
+        /**
+         * What a lasting grant is limited to (a policy's `hold.onlyFor`): one
+         * given now is for this tool with this alone, and only such a one
+         * answers it. `name`: what a mount point is called now. To an approve
+         * that does not say it goes by this (`Approve.knowsOnlyFor`), the
+         * request is `everyTime` as well.
+         */
+        onlyFor?: { id: string; name?: string };
         /** To be run on an allowing answer (`Approve.applies`): keep it with the ask. */
         apply?: HeldCall;
         /** Another policy's hold on this very call was asked just before, and allowed. */
@@ -434,9 +442,17 @@ export interface Approve {
    * An agent that started says how its held calls are run once allowed:
    * those answered while it was away at once, others as they are. Returns
    * the unsubscribe. Absent: holds that ask for it are ordinary ones (the
-   * agent calls again). Wrap an approve with `routeApprove`, which keeps it.
+   * agent calls again). Wrap an approve with `wrapApprove`, which keeps it.
    */
   applies?(agent: string, run: ApplyHeld): () => void;
+  /**
+   * It keeps the lasting grants of a request with `onlyFor` apart from the
+   * tool's others. Absent: such requests come with `everyTime`, so that an
+   * "always" for one thing is not taken for the tool everywhere, and the
+   * agent says so once (`ApproveWarning`). `inboxApprove` has it, and
+   * `wrapApprove` keeps it.
+   */
+  readonly knowsOnlyFor?: true;
 }
 
 /** A held call as kept until it is answered. */

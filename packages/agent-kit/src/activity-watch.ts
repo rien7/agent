@@ -10,6 +10,7 @@ import type { CancelOptions, CancelOutcome } from "@rien7/agent-run";
 import type { AskAnswer, ErrorCode, ToolEvent } from "@rien7/agent-tools";
 import type {
   AnyWork,
+  ApproveWarning,
   PartsActivity,
   PartsEvent,
   PluginWork,
@@ -55,6 +56,8 @@ export interface WorkWatch {
   on(listener: (e: PartsEvent) => void): () => void;
   /** Tell the listeners. */
   tell(e: PartsEvent): void;
+  /** Tell them once of each `code`. */
+  warn(code: ApproveWarning["code"], text: string): void;
   work(
     plugin: string,
     id: string,
@@ -289,6 +292,7 @@ export function watchWork(now: () => number): WorkWatch {
   }
 
   const plugins = watchPlugins(now, emit);
+  const warned = new Set<string>();
 
   return {
     activity: () => ({
@@ -302,6 +306,12 @@ export function watchWork(now: () => number): WorkWatch {
     },
 
     tell: emit,
+
+    warn(code, text) {
+      if (warned.has(code)) return;
+      warned.add(code);
+      emit({ kind: "warn", code, text });
+    },
 
     plugins,
 

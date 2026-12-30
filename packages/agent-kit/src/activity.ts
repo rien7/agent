@@ -106,11 +106,26 @@ export interface WorkerActivity {
   event: { kind: "opened" } | { kind: "closed" } | AgentEvent;
 }
 
+/**
+ * Something the host gave does less than it could, and why; no change to what
+ * `activity()` has. Once for each agent and `code`.
+ * - `approve_only_for`: a hold is limited (`onlyFor`), and `approve` does not
+ *   say that it keeps such grants apart (`Approve.knowsOnlyFor`), so it is
+ *   asked every time.
+ */
+export interface ApproveWarning {
+  kind: "warn";
+  code: "approve_only_for";
+  /** For who reads a log. */
+  text: string;
+}
+
 export type PartsEvent =
   | ToolActivity
   | WorkActivity
   | WorkerActivity
-  | PluginActivity;
+  | PluginActivity
+  | ApproveWarning;
 
 /** One of its bridges stands otherwise with its platform; `Agent.links()` has it already. */
 export interface LinkActivity {

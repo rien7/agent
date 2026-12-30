@@ -8,6 +8,7 @@ import {
 import { defineTool, holdWhen, ok, s, type Tool } from "@rien7/agent-tools";
 import {
   type AgentPlugin,
+  type ApprovalRequest,
   answerAsk,
   asksIn,
   createAgent,
@@ -556,18 +557,25 @@ describe("policies and approvals by mount point", () => {
       point("1", ["notes"], { name: "kitchen" }),
       point("2", ["notes"], { name: "garden" }),
     ],
+    onlyThere = false,
+    knows = true,
   ) => {
     const { plugin, data } = notes();
     const inbox = createInbox({ store: createMemoryStore() });
     const approvals = inboxApprove({ inbox });
     const turns: TurnScope[] = [];
+    const asked: Extract<ApprovalRequest, { kind: "tool" }>[] = [];
     const facts: unknown[] = [];
     const approve = Object.assign(
       (async (q) => {
-        if (q.kind === "tool") turns.push(q.turn);
+        if (q.kind === "tool") {
+          turns.push(q.turn);
+          asked.push(q);
+        }
         return approvals.approve(q);
       }) as typeof approvals.approve,
       { applies: approvals.approve.applies },
+      knows ? { knowsOnlyFor: true as const } : {},
     );
     const r = await rig(points, {
       inbox,
@@ -584,6 +592,7 @@ describe("policies and approvals by mount point", () => {
             match: (t) => t.effect === "write",
             reason: "it writes",
             ...(apply ? { apply: "on_answer" as const } : {}),
+            ...(onlyThere ? { onlyFor: (t: TurnScope) => t.mount } : {}),
           }),
         ],
         onEvent: (e) => {
@@ -609,8 +618,37 @@ describe("policies and approvals by mount point", () => {
       await r.agent.close();
       approvals.close();
     };
-    return { ...r, data, turns, facts, answer, close };
+    return { ...r, data, turns, asked, facts, answer, close };
   };
+
+  test("an approve that does not say it looks at `onlyFor` is asked every time", async () => {
+    for (const knows of [true, false]) {
+      const r = await ask(false, undefined, true, knows);
+      const warned: string[] = [];
+      r.agent.on((e) => {
+        if (e.kind === "warn") warned.push(`${e.code}: ${e.text}`);
+      });
+      await r.call("note_add", { mount: "garden", text: "x" });
+      expect(r.asked[0]?.onlyFor).toEqual({ id: "2", name: "garden" });
+      expect(r.asked[0]?.everyTime).toBe(knows ? undefined : true);
+      expect((await r.answer("allow")).options.map((o) => o.id)).toEqual(
+        knows ? ["allow", "always", "deny", "stop"] : ["allow", "deny", "stop"],
+      );
+      // Why, and once.
+      await r.call("note_add", { mount: "garden", text: "y" });
+      expect(r.asked).toHaveLength(2);
+      expect(warned).toEqual(
+        knows
+          ? []
+          : [
+              expect.stringMatching(
+                /^approve_only_for: .*note_add.*knowsOnlyFor/,
+              ),
+            ],
+      );
+      await r.close();
+    }
+  });
 
   test("a policy and the ask see which one a call is for; an answer is for that call alone", async () => {
     const r = await ask(false);
@@ -633,6 +671,38 @@ describe("policies and approvals by mount point", () => {
     ).toMatchObject({ error: { code: "held" } });
     r.points[1] = point("2", ["notes"], { name: "garden" });
     expect(await r.call("note_add", input)).toMatchObject({ ok: true });
+    await r.close();
+  });
+
+  test("a lasting grant can be for one mount point, under any name it gets", async () => {
+    const r = await ask(
+      false,
+      [
+        point("2", ["notes"], { name: "garden" }),
+        point("3", ["notes"], { name: "attic" }),
+      ],
+      true,
+    );
+    const held = { error: { code: "held" } };
+    expect(
+      await r.call("note_add", { mount: "garden", text: "x" }),
+    ).toMatchObject(held);
+    expect((await r.answer("always")).options).toContainEqual({
+      id: "always",
+      label: "Always allow for garden",
+      lasting: true,
+    });
+    await r.end();
+    await until(() => r.agent.run.current()?.state === "active", "woken");
+    // The two change names: it goes by the id.
+    r.points[0] = point("2", ["notes"], { name: "attic" });
+    r.points[1] = point("3", ["notes"], { name: "garden" });
+    expect(
+      await r.call("note_add", { mount: "attic", text: "y" }),
+    ).toMatchObject({ ok: true });
+    expect(
+      await r.call("note_add", { mount: "garden", text: "y" }),
+    ).toMatchObject(held);
     await r.close();
   });
 
