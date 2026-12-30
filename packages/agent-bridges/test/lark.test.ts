@@ -635,3 +635,164 @@ describe("setup", () => {
     });
   });
 });
+
+describe("forwards", () => {
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const T = 1_789_000_000_000;
+  /** What the record is told of a forward, as data. */
+  const asData = {
+    text: {
+      forwarded: (messages: unknown, more: number) =>
+        JSON.stringify({ messages, more }),
+    },
+  };
+
+  test("messages forwarded as one are what each said, by whom and when, with their files; a forward in it too", async () => {
+    lk.state.files.set("img_fw", PNG);
+    const { view } = await setup({
+      ...asData,
+      files: {
+        save: async (f) => ({
+          name: f.name ?? f.kind,
+          uri: `mem:${f.key}`,
+          size: (await f.bytes()).length,
+        }),
+      },
+    });
+    lk.forward([
+      { id: "om_a", text: "the plan is ready", name: "Bob", at: T },
+      {
+        id: "om_e",
+        type: "sticker",
+        content: { file_key: "s" },
+        name: "Bob",
+        at: T + 180_000,
+      },
+      {
+        id: "om_b",
+        type: "image",
+        content: { image_key: "img_fw" },
+        name: "Bob",
+        at: T + 60_000,
+      },
+      {
+        id: "om_c",
+        type: "merge_forward",
+        content: { content: "Merged and Forwarded Message" },
+        name: "Cy",
+        at: T + 120_000,
+      },
+      {
+        id: "om_d",
+        text: "from before",
+        name: "Dee",
+        upper: "om_c",
+        at: T - 60_000,
+      },
+    ]);
+    await until(async () => (await view()).length === 1, "it");
+    const v = (await view())[0];
+    expect(JSON.parse(v?.text as string)).toEqual({
+      more: 0,
+      messages: [
+        { name: "Bob", at: iso(T), text: "the plan is ready", kept: [] },
+        { name: "Bob", at: iso(T + 60_000), text: "", kept: ["image"] },
+        {
+          name: "Cy",
+          at: iso(T + 120_000),
+          text: "",
+          kept: [],
+          forwarded: [
+            { name: "Dee", at: iso(T - 60_000), text: "from before", kept: [] },
+          ],
+        },
+        { name: "Bob", at: iso(T + 180_000), text: "[sticker]", kept: [] },
+      ],
+    });
+    expect(v?.attachments).toEqual([
+      {
+        name: "image",
+        uri: expect.stringMatching(/^mem:lark:cli_/),
+        size: PNG.length,
+      },
+    ]);
+  });
+
+  test("a file in a forward that is not kept is a word in its message; past the most, the rest are counted; one that cannot be read says so", async () => {
+    const { view } = await setup(asData);
+    const many = Array.from({ length: 102 }, (_, i) => ({
+      id: `om_m${i}`,
+      text: `n${i}`,
+      at: T + i,
+    }));
+    lk.forward([
+      {
+        id: "om_f",
+        type: "file",
+        content: { file_key: "f", file_name: "a.pdf" },
+        at: T - 1,
+      },
+      ...many,
+    ]);
+    await until(async () => (await view()).length === 1, "it");
+    const told = JSON.parse((await view())[0]?.text as string);
+    expect(told.messages).toHaveLength(100);
+    expect(told.more).toBe(3);
+    expect(told.messages[0]).toEqual({
+      name: null,
+      at: iso(T - 1),
+      text: '[file "a.pdf": files of this kind are not taken here]',
+      kept: [],
+    });
+    lk.state.fail.push({
+      what: /^GET \/open-apis\/im\/v1\/messages\/om_\d+$/,
+      status: 400,
+      code: 230027,
+      msg: "Lack of necessary permissions",
+    });
+    lk.forward([{ id: "om_z", text: "hidden" }]);
+    lk.forward([{ id: "om_y", text: "seen" }]);
+    await until(async () => (await view()).length === 3, "both");
+    expect(
+      (await view()).slice(1).map((e) => JSON.parse(e.text)),
+    ).toMatchObject([
+      { messages: null, more: 0 },
+      { messages: [{ text: "seen" }] },
+    ]);
+  });
+
+  test("as written for a person: who and when, what each said under them", () => {
+    const { messengerText } = require("../src/messenger/text.ts");
+    expect(
+      messengerText.forwarded(
+        [
+          { name: "Bob", at: null, text: "hi\nthere", kept: ["image"] },
+          {
+            name: null,
+            at: null,
+            text: "",
+            kept: [],
+            forwarded: [{ name: "Dee", at: null, text: "old", kept: [] }],
+          },
+        ],
+        2,
+      ),
+    ).toBe(
+      [
+        "[forwarded messages]",
+        "Bob:",
+        "  hi",
+        "  there",
+        "  [image]",
+        "someone:",
+        "  [forwarded messages]",
+        "  Dee:",
+        "    old",
+        "[2 more not shown]",
+      ].join("\n"),
+    );
+    expect(messengerText.forwarded(null, 0)).toBe(
+      "[forwarded messages, which could not be read]",
+    );
+  });
+});

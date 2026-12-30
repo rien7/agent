@@ -73,6 +73,7 @@ Every value a package uses when an option is not given, by package. Each package
 | `pingMs` | `120_000` | How often the long connection is pinged, until the platform says. |
 | `typingEmoji` | `"Typing"` | The reaction on their last message that shows a reply is being written (the platform's `emoji_type`). |
 | `typingMs` | `5_000` | How long one `typing` shows; it is taken away after three times this unless said again. |
+| `forwardMax` | `100` | Most messages of a forward that are written into the record; the rest are counted. |
 
 ## @rien7/agent/context: `contextDefaults`
 

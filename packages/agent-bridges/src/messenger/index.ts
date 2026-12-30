@@ -18,4 +18,9 @@ export {
   TooLarge,
 } from "./files.ts";
 export type { Fetch, SessionState } from "./session.ts";
-export { type MessengerText, messengerText, plainText } from "./text.ts";
+export {
+  type ForwardedMessage,
+  type MessengerText,
+  messengerText,
+  plainText,
+} from "./text.ts";

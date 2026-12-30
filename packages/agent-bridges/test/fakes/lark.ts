@@ -96,6 +96,10 @@ export function fakeLark() {
     words: "words said",
     /** Messages that came, by id: their type and content. */
     came: new Map<string, { type: string; content: Record<string, unknown> }>(),
+    /** What a forward that came holds, by its id: as the platform gives it. */
+    forwards: new Map<string, unknown[]>(),
+    /** How many forwards were asked for. */
+    forwardsRead: 0,
     deleted: [] as string[],
     uploads: [] as {
       kind: "image" | "file";
@@ -313,6 +317,19 @@ export function fakeLark() {
     if (one) {
       const id = decodeURIComponent(one[1] as string);
       const m = state.sent.find((s) => s.id === id);
+      if (req.method === "GET" && state.forwards.has(id)) {
+        state.forwardsRead++;
+        return answer({
+          items: [
+            {
+              message_id: id,
+              msg_type: "merge_forward",
+              body: { content: "Merged and Forwarded Message" },
+            },
+            ...(state.forwards.get(id) ?? []),
+          ],
+        });
+      }
       if (req.method === "GET") {
         const it = m
           ? { type: m.type, content: m.content }
@@ -498,6 +515,48 @@ export function fakeLark() {
         more.parts,
       );
       return id;
+    },
+    /**
+     * Someone forwards messages as one; each by its id, and in a forward of
+     * its own when `upper` says which. The forward's id.
+     */
+    forward(
+      items: {
+        id: string;
+        type?: string;
+        content?: Record<string, unknown>;
+        text?: string;
+        name?: string;
+        at?: number;
+        upper?: string;
+      }[],
+      more: { group?: string } = {},
+    ) {
+      const id = `om_${nextMessage}`;
+      state.forwards.set(
+        id,
+        items.map((m, i) => ({
+          message_id: m.id,
+          msg_type: m.type ?? "text",
+          body: {
+            content: JSON.stringify(m.content ?? { text: m.text ?? "" }),
+          },
+          create_time: String(m.at ?? 1_789_000_000_000 + i * 60_000),
+          sender: {
+            id: "ou_x",
+            sender_type: "user",
+            ...(m.name ? { name: m.name } : {}),
+          },
+          upper_message_id: m.upper ?? id,
+        })),
+      );
+      return this.say(
+        {
+          type: "merge_forward",
+          content: { content: "Merged and Forwarded Message" },
+        },
+        more,
+      );
     },
     /** Someone (`ou_ann` unless said) presses a card's button. */
     press(message: string, action: unknown, from = "ou_ann") {

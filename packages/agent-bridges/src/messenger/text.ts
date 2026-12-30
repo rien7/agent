@@ -1,6 +1,20 @@
 import { bridgesDefaults } from "../defaults.ts";
 import type { FileKind } from "./files.ts";
 
+/** One message of several forwarded as one (Lark's 合并转发), as the record is told it. */
+export interface ForwardedMessage {
+  /** Who wrote it, where the platform says. */
+  name: string | null;
+  /** When it was written (ISO), where the platform says. */
+  at: string | null;
+  /** Its text, with what stands for what is not text (`notTaken`, `sticker`…). */
+  text: string;
+  /** Of its files, those that are the entry's attachments. */
+  kept: FileKind[];
+  /** A forward in it: what that holds. */
+  forwarded?: ForwardedMessage[];
+}
+
 /** What stands in a message for what is not text. All replaceable: the host knows its reader's language. */
 export interface MessengerText {
   /** Before a message that quotes another. Null: only the record's own link (`replyTo`) says so, where there is one. */
@@ -17,6 +31,35 @@ export interface MessengerText {
   sticker(emoji: string | null): string;
   /** A message of a kind that is not taken (a place, a poll…). */
   other(): string;
+  /**
+   * Messages forwarded as one, in the order they were written; `more`: how
+   * many after them were left out. Null: what they were could not be read.
+   */
+  forwarded(messages: ForwardedMessage[] | null, more: number): string;
+}
+
+/** A time as the reader's clock has it, to the minute. */
+const minute = (iso: string) => {
+  const d = new Date(iso);
+  const two = (n: number) => String(n).padStart(2, "0");
+  return Number.isNaN(d.getTime())
+    ? iso
+    : `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
+};
+
+function forwardedLines(messages: ForwardedMessage[], more: number): string[] {
+  const out = ["[forwarded messages]"];
+  for (const m of messages) {
+    out.push(`${m.name ?? "someone"}${m.at ? ` (${minute(m.at)})` : ""}:`);
+    const body = [
+      ...(m.text ? m.text.split("\n") : []),
+      ...m.kept.map((k) => `[${k}]`),
+      ...(m.forwarded ? forwardedLines(m.forwarded, 0) : []),
+    ];
+    for (const line of body) out.push(`  ${line}`);
+  }
+  if (more > 0) out.push(`[${more} more not shown]`);
+  return out;
 }
 
 export const messengerText: MessengerText = {
@@ -36,6 +79,10 @@ export const messengerText: MessengerText = {
       : `[voice message] ${words}`,
   sticker: (emoji) => (emoji ? `[sticker ${emoji}]` : "[sticker]"),
   other: () => "[a message of a kind that is not taken here]",
+  forwarded: (messages, more) =>
+    messages === null
+      ? "[forwarded messages, which could not be read]"
+      : forwardedLines(messages, more).join("\n"),
 };
 
 /** What is quoted, cut to size. */
