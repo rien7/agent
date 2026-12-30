@@ -64,6 +64,12 @@ export interface LarkStored {
   deleted?: boolean;
   body?: { content?: string };
   mentions?: { key: string; name?: string; id?: string }[];
+  /** In a forward: the message it is in. */
+  upper_message_id?: string;
+  /** Milliseconds, as a string. */
+  create_time?: string;
+  /** `name` where asked for (`with_sender_name`). */
+  sender?: { id?: string; sender_type?: string; name?: string };
 }
 
 /** What a request of the platform says besides its data. */

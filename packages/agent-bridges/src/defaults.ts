@@ -97,5 +97,7 @@ export const bridgesDefaults = {
     typingEmoji: "Typing",
     /** How long one `typing` shows; it is taken away after three times this unless said again. */
     typingMs: 5_000,
+    /** Most messages of a forward that are written into the record; the rest are counted. */
+    forwardMax: 100,
   },
 } as const;

@@ -46,6 +46,7 @@ import {
   told,
 } from "../messenger/session.ts";
 import {
+  type ForwardedMessage,
   type MessengerText,
   messengerText,
   plainText,
@@ -630,16 +631,41 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
       fetched.set(key, got);
       return got;
     };
-    const found = read.files.map(
-      ({ kind, key, name, type }, i): InboundFile => ({
-        key: `lark:${account.appId}:${msg.message_id}:${i}`,
-        kind,
-        name,
-        from: input.author.id,
-        chat,
-        bytes: async () => (await fetch_(key, type)).bytes,
-      }),
-    );
+    let files_ = 0;
+    // Its files, and those of what it forwards: those come through it.
+    const fileOf = ({
+      kind,
+      key,
+      name,
+      type,
+    }: Read["files"][number]): InboundFile => ({
+      key: `lark:${account.appId}:${msg.message_id}:${files_++}`,
+      kind,
+      name,
+      from: input.author.id,
+      chat,
+      bytes: async () => (await fetch_(key, type)).bytes,
+    });
+    const found = read.files.map(fileOf);
+    const forward = read.forward
+      ? await forwardOf(account, msg.message_id, signal)
+      : null;
+    if (signal.aborted) return false;
+    let more = 0;
+    const held =
+      forward &&
+      heldIn(
+        forward,
+        msg.message_id,
+        (n) => {
+          more += n;
+        },
+        (r) => {
+          const files = r.files.map(fileOf);
+          found.push(...files);
+          return files;
+        },
+      );
     const { attachments, notes } = await takeFiles(found, {
       save: files?.save,
       text,
@@ -649,6 +675,31 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
     });
     // Given up in the middle of a file: that is no reason to go without it.
     if (signal.aborted) return false;
+    /** What each forwarded message says, its files' words taken from those of the message. */
+    const told = (subs: Held[]): ForwardedMessage[] =>
+      subs.map(({ m, read: r, files: fs, under }) => {
+        const missing = fs.filter((f) => notes.has(f));
+        const said = [
+          r.text,
+          ...missing.map((f) => notes.get(f)),
+          r.sticker ? text.sticker(null) : "",
+          r.other ? text.other() : "",
+        ]
+          .filter(Boolean)
+          .join("\n");
+        for (const f of fs) notes.delete(f);
+        const at = Number(m.create_time);
+        return {
+          name: m.sender?.name || null,
+          at: at > 0 ? new Date(at).toISOString() : null,
+          text: said,
+          kept: fs.filter((f) => !missing.includes(f)).map((f) => f.kind),
+          ...(r.forward ? { forwarded: told(under) } : {}),
+        };
+      });
+    const forwarded = read.forward
+      ? text.forwarded(held ? told(held) : null, more)
+      : "";
     const voice = read.voice && (await words(account, read.voice, fetch_));
     // Written down, it needs no word that it was not kept.
     if (voice) for (const f of found) if (f.kind === "voice") notes.delete(f);
@@ -662,6 +713,7 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
     const body = [
       quote,
       read.text,
+      forwarded,
       ...notes.values(),
       voice ? text.voice(voice) : "",
       read.sticker ? text.sticker(null) : "",
@@ -732,6 +784,28 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
       return said.trim() ? text.quote(quoted(said.trim())) : null;
     } catch {
       // The app may not read it: then only the link says what it answers.
+      return null;
+    }
+  }
+
+  /** What a forward holds, as the platform gives it: each message with the one it is in. Null: it could not be read. */
+  async function forwardOf(
+    account: LarkAccount,
+    message: string,
+    signal: AbortSignal,
+  ): Promise<LarkStored[] | null> {
+    try {
+      const got = await api.call<{ items?: LarkStored[] }>(
+        account,
+        "GET",
+        `/open-apis/im/v1/messages/${encodeURIComponent(message)}?user_id_type=open_id&with_sender_name=true`,
+        undefined,
+        { signal },
+      );
+      return (got.items ?? []).filter((m) => m.message_id !== message);
+    } catch (e) {
+      // In a group the app may need to read all its messages for this.
+      if (!signal.aborted) onError(e);
       return null;
     }
   }
@@ -1173,6 +1247,8 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
 
 interface Read {
   text: string;
+  /** Messages forwarded as one: what they are is asked for. */
+  forward: boolean;
   /** A voice message: its file, and how long it is. */
   voice?: { key: string; ms: number };
   files: {
@@ -1198,7 +1274,13 @@ type PostElement = {
 
 /** What a message says, and the files it has. */
 function readOf(msg: LarkMessage): Read {
-  const out: Read = { text: "", files: [], sticker: false, other: false };
+  const out: Read = {
+    text: "",
+    forward: false,
+    files: [],
+    sticker: false,
+    other: false,
+  };
   let c: Record<string, unknown>;
   try {
     c = JSON.parse(msg.content) ?? {};
@@ -1304,8 +1386,81 @@ function readOf(msg: LarkMessage): Read {
     case "sticker":
       out.sticker = true;
       break;
+    case "merge_forward":
+      out.forward = true;
+      break;
     default:
       out.other = true;
   }
   return out;
+}
+
+interface Held {
+  m: LarkStored;
+  read: Read;
+  files: InboundFile[];
+  under: Held[];
+}
+
+/**
+ * A forward's messages as a tree, each in the order written, from the flat
+ * list the platform gives; at most `forwardMax` of them, the rest counted.
+ * `filesOf` makes each message's files the record's, in that order.
+ */
+function heldIn(
+  items: LarkStored[],
+  root: string,
+  left: (n: number) => void,
+  filesOf: (read: Read) => InboundFile[],
+): Held[] {
+  const under = new Map<string, LarkStored[]>();
+  for (const m of items) {
+    const up = m.upper_message_id || root;
+    under.set(up, [...(under.get(up) ?? []), m]);
+  }
+  const seen = new Set<string>([root]);
+  /** How many there are under one, all the way down. */
+  const size = (id: string): number =>
+    (under.get(id) ?? []).reduce(
+      (n, m) =>
+        n +
+        1 +
+        (m.message_id && !seen.has(m.message_id) ? size(m.message_id) : 0),
+      0,
+    );
+  let count = 0;
+  const tree = (id: string): Held[] => {
+    const out: Held[] = [];
+    const kids = [...(under.get(id) ?? [])].sort(
+      (a, b) => Number(a.create_time ?? 0) - Number(b.create_time ?? 0),
+    );
+    for (const m of kids) {
+      const mine = m.message_id;
+      if (mine && seen.has(mine)) continue;
+      if (mine) seen.add(mine);
+      if (count >= bridgesDefaults.lark.forwardMax) {
+        left(1 + (mine ? size(mine) : 0));
+        continue;
+      }
+      count++;
+      const read = readOf({
+        message_id: mine ?? "",
+        chat_id: "",
+        message_type: m.msg_type ?? "",
+        content: m.body?.content ?? "{}",
+        mentions: (m.mentions ?? []).map((x) => ({
+          key: x.key,
+          ...(x.name ? { name: x.name } : {}),
+        })),
+      });
+      out.push({
+        m,
+        read,
+        files: filesOf(read),
+        under: read.forward && mine ? tree(mine) : [],
+      });
+    }
+    return out;
+  };
+  return tree(root);
 }
