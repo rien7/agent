@@ -62,7 +62,8 @@ import type {
   ToolEvent,
   ToolPolicy,
 } from "@rien7/agent-tools";
-import type { PartsActivity, PartsEvent, PartsWatch } from "./activity.ts";
+import type { PartsActivity, PartsEvent } from "./activity.ts";
+import type { WorkWatch } from "./activity-watch.ts";
 import type { Agent, AgentOptions, KitOptions } from "./agent.ts";
 import type {
   PartActions,
@@ -822,32 +823,32 @@ export interface Assembled {
   /** What goes on beside the run now: tool calls, plugins' work, spawned agents. */
   activity(): PartsActivity;
   /** Cancel a plugin's work. */
-  cancel: PartsWatch["cancel"];
+  cancel: WorkWatch["cancel"];
   /** Cancel work of an agent it spawned. */
-  cancelIn: PartsWatch["cancelIn"];
+  cancelIn: WorkWatch["cancelIn"];
   /** Have a plugin's part connected to now. */
-  reconnect: PartsWatch["plugins"]["reconnect"];
+  reconnect: WorkWatch["plugins"]["reconnect"];
   /** The same for a part of an agent it spawned. */
-  reconnectIn: PartsWatch["reconnectIn"];
+  reconnectIn: WorkWatch["reconnectIn"];
   /** Begin a person's login to a plugin's part, end it, and undo it. */
-  login: PartsWatch["plugins"]["login"];
-  completeLogin: PartsWatch["plugins"]["completeLogin"];
-  logout: PartsWatch["plugins"]["logout"];
+  login: WorkWatch["plugins"]["login"];
+  completeLogin: WorkWatch["plugins"]["completeLogin"];
+  logout: WorkWatch["plugins"]["logout"];
   /** The same for a part of an agent it spawned. */
-  loginIn: PartsWatch["loginIn"];
-  completeLoginIn: PartsWatch["completeLoginIn"];
-  logoutIn: PartsWatch["logoutIn"];
+  loginIn: WorkWatch["loginIn"];
+  completeLoginIn: WorkWatch["completeLoginIn"];
+  logoutIn: WorkWatch["logoutIn"];
   /** A request of the host's to a plugin's part's server, and to one of an agent it spawned. */
-  fetch: PartsWatch["plugins"]["fetch"];
-  fetchIn: PartsWatch["fetchIn"];
+  fetch: WorkWatch["plugins"]["fetch"];
+  fetchIn: WorkWatch["fetchIn"];
   /** What a plugin's part would run, and a person's approval of it. */
-  trustSubject: PartsWatch["plugins"]["trustSubject"];
-  trust: PartsWatch["plugins"]["trust"];
-  untrust: PartsWatch["plugins"]["untrust"];
+  trustSubject: WorkWatch["plugins"]["trustSubject"];
+  trust: WorkWatch["plugins"]["trust"];
+  untrust: WorkWatch["plugins"]["untrust"];
   /** The same for a part of an agent it spawned. */
-  trustSubjectIn: PartsWatch["trustSubjectIn"];
-  trustIn: PartsWatch["trustIn"];
-  untrustIn: PartsWatch["untrustIn"];
+  trustSubjectIn: WorkWatch["trustSubjectIn"];
+  trustIn: WorkWatch["trustIn"];
+  untrustIn: WorkWatch["untrustIn"];
   /** Every change to that, and to the plugins' parts. */
   on(listener: (event: PartsEvent) => void): () => void;
   /** The installed plugins and how their parts stand. */
