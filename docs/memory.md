@@ -53,7 +53,7 @@ What `createFsStore` keeps beside the files:
 - **A crash** leaves each file whole: its content is synced before it takes its name, and the directory after (best effort: not every system can). A line of history that cannot be read (a torn write of an earlier version, a damaged disk) is skipped and told once to `onProblem({ key, path, line, reason })`, and the document's other revisions stay readable. It stays in the file, unless `history` has limits: the next write that trims the file leaves it out.
 - **External edits** are attributed by `external({ key, content })` (the turn at work, an import's author and time), else to `externalAuthor`. It is asked when the store finds the change, so a host lists the store before a turn is over. The lines the change put there get that attribution as well, and lines that were there keep theirs, so what a person writes in a file by hand is kept from agents like the rest. Which also means: a host whose agent edits these files with its own file tools has to say so in `external`, and one that opens a directory of notes nobody has said anything about yet makes them all the `externalAuthor`'s (`owner` by default). A throw costs the attribution, not the revision.
 
-`openMemory({ store })` returns a `MemorySpace`: `apply` (guard → lineage → commit), `blame`, `catalog`, `findings`, and upkeep (`plan`, `stage` → `finish`, `fail`, `recover`, checkpoint kept in `state`). `memoryTools(space)` / `stageTools(stage)` are the tool view; `createFileView(space, dir)` (`/fs`) is the file view, where the store wins a conflict and the discarded local text is returned to the host.
+`openMemory({ store })` returns a `MemorySpace`: `apply` (guard → lineage → commit), `blame`, `catalog`, `findings`, and upkeep (`plan`, `stage` → `finish`, `fail`, `recover`, checkpoint kept in `state`). `memoryTools(space)` / `stageTools(stage)` are the tool view; `createFileView(space, dir)` (`/fs`) is the file view, where the store wins a conflict and the discarded local text is returned to the host (`conflicts`; `refused` for a note that may not be written).
 
 **Writers at once.** A write is based on the versions its caller read (`bases`; default: those there are when `apply` is called, also if others are then still being written). A note that has moved on since is a `conflict`, checked before the guard, and nothing of the write lands; different notes do not conflict. Line metadata is one set for the whole space, so no two writes may work it out from the same start:
 
@@ -83,6 +83,27 @@ An agent has one space of its own. It may be given others beside it (`memorySpac
   - What the session was given is kept (`store`) with the session it is about (`ContextScope.session`): it holds after a restart, and a new session has been given nothing.
 - **The agent's own space needs none of this**: its entry note and catalog are stable context, so another session's change to them is in the delta. Another of its notes, read and then changed elsewhere, is not told.
 - `MemorySpace.watch` (and `watch` of both sources) says when a change landed through that object, for a host that acts between turns. The engine does not need it: it asks the sources at each message. Nothing is steered into a turn that is running.
+
+## A part of a space
+
+```ts
+narrowSpace(space, { read: (key) => boolean, write: (key) => boolean, entry?: string }): MemorySpace
+```
+
+One space can be given to several conversations, with another part of it for each. What `narrowSpace` returns is a `MemorySpace`, so the tools, sources, the file view and `memorySpaces` take it as any other.
+
+- **What cannot be read is not there.** Not in the list, the entry note and catalog, a search, a finding, a changed note told to a session, or what a watcher hears. A refused write has the same words whether there is such a note or not. A search still finds as many as were asked for.
+- **`write` is within `read`.** A note that cannot be read cannot be written, or a conflict would tell of it. Both are asked at every call.
+- **`entry`** is the note that takes the entry note's place in the opening. The space's own is not there then.
+- **A write is the space's own**, with its versions, metadata and watchers. Another part that has the note is told of it as of anybody's change.
+- **The guard is asked about the part.** A part with one note could otherwise empty it, as that is little of the whole. `maxFiles` is for the whole space, and says only that there is no room.
+- **Who wrote a line** is, for the part, who put it in one of the part's notes. Metadata is kept once per line for the whole space, so it also has which write put a line in which note (`LineMeta.put`), and the part is told of its own notes alone. It is not told what a line was made from, nor when upkeep confirmed it: both can come from notes outside. A line taken out of a note and put back is by who put it back. A line stored before `put` was kept is `unattributed` in a part.
+- **A person's lines** are kept from an agent's changes where the person wrote them in the part. That the same line is a person's in a note outside does not refuse a write here, since the refusal would tell of it.
+  - A person's line stored before it was kept where they wrote it (no `notes`) is theirs in each of the part's notes that nobody is known to have put it in since. The notes outside are not looked at, so nothing there can be told from it.
+- **Not for a part:** `clear`, upkeep (`plan`, `stage`, the checkpoint), metadata given with a write, writing through `store`, and `store.changes`, whose cursor moves with every write, also with those outside. A part has `part: true`. The kit's `memory({ space })` does no upkeep on one, and throws when `upkeep` is asked for: run it on the whole space.
+- **As files**, a note that may not be written (`space.writable(key)`) is read-only. A tool can replace such a file all the same: `capture` then puts it back, says so in `refused` with the text that was lost, and sends the other changes.
+- **With an index, each part needs a `source` of its own** (`memoryTools(view, { index, source })`), since a sync removes what its space does not have.
+- It keeps notes from what goes through it. A runtime's own file tools do not, where the notes are files.
 
 ## Search index
 

@@ -445,7 +445,15 @@ export function createFsStore(options: FsStoreOptions): MemoryStore {
           m.origin === one
             ? holds.get(id)?.find((f) => m.notes?.includes(f.key) ?? true)
             : undefined;
-        next.set(id, by ? { ...m, origin: by.attribution } : m);
+        const origin = by?.attribution ?? m.origin;
+        // And each note it was put in is of the change to that note.
+        const put = m.put?.map((p) => {
+          if ((p.by ?? m.origin) !== one) return p;
+          const of =
+            holds.get(id)?.find((f) => f.key === p.note)?.attribution ?? origin;
+          return of === origin ? { note: p.note } : { note: p.note, by: of };
+        });
+        next.set(id, { ...m, origin, ...(put ? { put } : {}) });
       }
       all = lineMetaToKeep(next, [
         ...tombstones,

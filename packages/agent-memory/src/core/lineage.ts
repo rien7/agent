@@ -57,6 +57,13 @@ export interface LineMeta {
    * it is (the guard). A copy an agent made elsewhere is not among them.
    */
   notes?: string[];
+  /**
+   * The notes it was put in, each with the write that put it there; without
+   * `by` that is `origin`. A note goes when the line is no longer in it: put
+   * back, it is by who put it back. A note the line is in and that is not
+   * here has it from before this was kept.
+   */
+  put?: { note: string; by?: Attribution }[];
   /** Set on a tombstone: the line left the notes at this time. */
   retiredAt?: string;
 }
@@ -126,6 +133,18 @@ export function lineage(
     };
   };
 
+  /** A line that stays what it was, with the notes this write put it in. */
+  const alsoIn = (m: LineMeta, id: string, occ: readonly Occurrence[]) => {
+    const now = pathsOf(occ);
+    const was = pathsOf(beforeOcc.get(id) ?? []);
+    const had = (m.put ?? []).filter(
+      (p) => was.includes(p.note) && now.includes(p.note),
+    );
+    const more = putIn(id, occ).map((note) => ({ note, by: attribution }));
+    if (more.length === 0 && had.length === (m.put ?? []).length) return m;
+    return { ...m, put: [...had, ...more] };
+  };
+
   const removed: { id: string; path: string; norm: string }[] = [];
   for (const [id, occ] of beforeOcc) {
     if (afterOcc.has(id)) continue;
@@ -139,14 +158,14 @@ export function lineage(
     const kept = prev.get(id);
     const put = person ? putIn(id, occ) : [];
     if (kept && person && ownersLine(kept)) {
-      meta.set(id, inNotes(kept, id, occ));
+      meta.set(id, alsoIn(inNotes(kept, id, occ), id, occ));
       continue;
     }
     if (
       kept &&
       (person ? put.length === 0 : beforeOcc.has(id) || !ownersLine(kept))
     ) {
-      meta.set(id, kept);
+      meta.set(id, alsoIn(kept, id, occ));
       continue;
     }
     const first = occ[0] as (typeof occ)[number];
@@ -163,6 +182,17 @@ export function lineage(
       origin: attribution,
       author: attribution.author,
       anchors,
+      put: [
+        // Where it stands already, it was put by whoever did.
+        ...(kept?.put ?? [])
+          .filter((p) => beforeOcc.get(id)?.some((o) => o.path === p.note))
+          .filter((p) => occ.some((o) => o.path === p.note))
+          .map((p) => ({
+            note: p.note,
+            by: p.by ?? kept?.origin ?? attribution,
+          })),
+        ...putIn(id, occ).map((note) => ({ note })),
+      ],
     };
     if (derived.length > 0) line.derivedFrom = derived;
     if (person) line.notes = kept ? put : pathsOf(occ);
