@@ -9,11 +9,16 @@
  * returned as a conflict for the host to show the agent. A guard hold changes
  * nothing on either side, so the next capture tries again.
  *
+ * A note the space does not let be written (`MemorySpace.writable`) is a
+ * read-only file. A tool may replace it all the same: then the change is
+ * undone and told as `refused`, and the rest of the turn's changes go through.
+ *
  * Node / Bun only (node:fs).
  */
 
 import { randomUUID } from "node:crypto";
 import {
+  chmod,
   mkdir,
   readdir,
   readFile,
@@ -36,10 +41,23 @@ export interface Conflict {
   kept: number;
 }
 
-export type CaptureResult =
-  | { ok: true; written: string[]; conflicts: Conflict[]; strays: string[] }
-  | { ok: false; reason: "guard"; violations: Violation[]; strays: string[] }
-  | { ok: false; reason: "rejected"; detail: string; strays: string[] };
+/** A change to a note that may not be written; the file is as the store has it again. */
+export interface Refused {
+  key: string;
+  /** Local text that was discarded; null when the local side had deleted the file. */
+  lost: string | null;
+}
+
+export type CaptureResult = {
+  /** Files that are not notes. */
+  strays: string[];
+  /** Undone already, whatever became of the rest. */
+  refused: Refused[];
+} & (
+  | { ok: true; written: string[]; conflicts: Conflict[] }
+  | { ok: false; reason: "guard"; violations: Violation[] }
+  | { ok: false; reason: "rejected"; detail: string }
+);
 
 export interface FileView {
   readonly dir: string;
@@ -57,6 +75,8 @@ export interface FileView {
 interface Base {
   content: string;
   version: number;
+  /** The file was made read-only. */
+  locked: boolean;
 }
 
 async function scan(dir: string, at = dir): Promise<string[]> {
@@ -81,9 +101,15 @@ export function createFileView(space: MemorySpace, dir: string): FileView {
   let base = new Map<string, Base>();
 
   const pathOf = (key: string) => join(dir, ...key.split("/"));
+  const locked = (key: string) => space.writable?.(key) === false;
+  const setLocked = async (key: string, on: boolean) => {
+    if (validKey(key)) await chmod(pathOf(key), on ? 0o444 : 0o644);
+  };
   const put = async (key: string, content: string | null) => {
     if (!validKey(key)) return;
     const path = pathOf(key);
+    // Not every system replaces or removes a file that is read-only.
+    if (base.get(key)?.locked) await chmod(path, 0o644).catch(() => undefined);
     if (content === null) {
       await rm(path, { force: true });
       return;
@@ -92,6 +118,7 @@ export function createFileView(space: MemorySpace, dir: string): FileView {
     // A name of its own: one made from the file's could be too long.
     const tmp = join(dirname(path), `.${randomUUID()}.tmp`);
     await writeFile(tmp, content, "utf8");
+    if (locked(key)) await chmod(tmp, 0o444);
     await rename(tmp, path);
   };
 
@@ -119,12 +146,17 @@ export function createFileView(space: MemorySpace, dir: string): FileView {
       const { files } = await local();
       for (const key of files.keys())
         if (!snapshot.has(key)) await put(key, null);
-      base = new Map();
+      const next = new Map<string, Base>();
       for (const [key, content] of snapshot) {
         if (!inLayout(key, layout)) continue;
         await put(key, content);
-        base.set(key, { content, version: docs.get(key)?.version ?? 0 });
+        next.set(key, {
+          content,
+          version: docs.get(key)?.version ?? 0,
+          locked: locked(key),
+        });
       }
+      base = next;
     },
 
     async capture(attribution, options = {}) {
@@ -134,6 +166,19 @@ export function createFileView(space: MemorySpace, dir: string): FileView {
         if (base.get(key)?.content !== content) changes.set(key, content);
       for (const key of base.keys())
         if (!files.has(key)) changes.set(key, null);
+
+      // One of these would have the whole write rejected, now and every time after.
+      const refused: Refused[] = [];
+      for (const [key, lost] of [...changes].sort(([a], [b]) =>
+        a < b ? -1 : 1,
+      )) {
+        if (!locked(key)) continue;
+        changes.delete(key);
+        refused.push({ key, lost });
+        const b = base.get(key);
+        await put(key, b?.content ?? null);
+        if (b) base.set(key, { ...b, locked: true });
+      }
 
       const conflicts: Conflict[] = [];
       const written: string[] = [];
@@ -149,7 +194,12 @@ export function createFileView(space: MemorySpace, dir: string): FileView {
           for (const doc of r.docs) {
             const content = changes.get(doc.key);
             if (content === null || content === undefined) base.delete(doc.key);
-            else base.set(doc.key, { content, version: doc.version });
+            else
+              base.set(doc.key, {
+                content,
+                version: doc.version,
+                locked: base.get(doc.key)?.locked ?? false,
+              });
             written.push(doc.key);
           }
           break;
@@ -160,9 +210,16 @@ export function createFileView(space: MemorySpace, dir: string): FileView {
             reason: "guard",
             violations: r.violations,
             strays,
+            refused,
           };
         if (r.reason === "rejected")
-          return { ok: false, reason: "rejected", detail: r.detail, strays };
+          return {
+            ok: false,
+            reason: "rejected",
+            detail: r.detail,
+            strays,
+            refused,
+          };
         // The store moved under this key: keep the store's version, report what was lost.
         const doc = await space.store.read(r.key);
         const remote = doc && !doc.deleted ? doc.content : null;
@@ -173,11 +230,16 @@ export function createFileView(space: MemorySpace, dir: string): FileView {
         });
         await put(r.key, remote);
         if (remote === null) base.delete(r.key);
-        else base.set(r.key, { content: remote, version: doc?.version ?? 0 });
+        else
+          base.set(r.key, {
+            content: remote,
+            version: doc?.version ?? 0,
+            locked: locked(r.key),
+          });
         changes.delete(r.key);
       }
       await view.refresh();
-      return { ok: true, written: written.sort(), conflicts, strays };
+      return { ok: true, written: written.sort(), conflicts, strays, refused };
     },
 
     async refresh() {
@@ -193,11 +255,18 @@ export function createFileView(space: MemorySpace, dir: string): FileView {
         const mine = files.get(key);
         const untouched = b ? mine === b.content : mine === undefined;
         if (!untouched) continue;
-        if (b && b.version === version) continue;
+        if (b && b.version === version) {
+          // What may be written can change with the note as it was.
+          if (b.locked !== locked(key)) {
+            await setLocked(key, !b.locked);
+            base.set(key, { ...b, locked: !b.locked });
+          }
+          continue;
+        }
         if (!b && remote === undefined) continue;
         await put(key, remote ?? null);
         if (remote === undefined) base.delete(key);
-        else base.set(key, { content: remote, version });
+        else base.set(key, { content: remote, version, locked: locked(key) });
         updated.push(key);
       }
       return { updated: updated.sort() };

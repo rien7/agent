@@ -4,7 +4,11 @@ import {
   createMemoryStore as createInboxStore,
   type Stream,
 } from "@rien7/agent-inbox";
-import { createMemoryStore, openMemory } from "@rien7/agent-memory";
+import {
+  createMemoryStore,
+  narrowSpace,
+  openMemory,
+} from "@rien7/agent-memory";
 import { type AgentPlugin, createAgent } from "../src/index.ts";
 import { journal } from "../src/plugins/journal.ts";
 import { memory, memoryStreamOf } from "../src/plugins/memory.ts";
@@ -119,6 +123,29 @@ describe("memory upkeep", () => {
       1,
     );
     await r.agent.close();
+  });
+
+  test("a part of a space has no upkeep: the agent starts, and asking for it is refused", async () => {
+    const whole = openMemory({ store: createMemoryStore() });
+    await whole.write("scratch.md", "loose\n", {
+      kind: "turn",
+      id: "t0",
+      author: "agent",
+      at: new Date().toISOString(),
+    });
+    const space = narrowSpace(whole, { read: () => true, write: () => true });
+    const plugin = memory({ space });
+    const r = await rig([plugin]);
+    await r.say("hi");
+    await until(() => r.turns() === 1, "turn");
+    await r.end();
+    await sleep(40);
+    expect(await r.inbox.stream(memoryStreamOf("a"))).toBeNull();
+    expect(await plugin.upkeep()).toBeNull();
+    await r.agent.close();
+    await expect(rig([memory({ space, upkeep: {} })])).rejects.toThrow(
+      "upkeep is for the whole space",
+    );
   });
 
   test("a job: the host's executor edits a staged copy; it commits, and the evidence is used up", async () => {

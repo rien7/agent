@@ -1,9 +1,20 @@
 import { Database } from "bun:sqlite";
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
+import {
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ContextScope } from "@rien7/agent-context/core";
 import { createMemoryIndex } from "@rien7/agent-index";
 import { invoke } from "@rien7/agent-tools";
 import { type Attribution, lineId } from "../src/core/index.ts";
+import { createFileView } from "../src/fs.ts";
 import {
   createMemoryStore,
   createSqliteStore,
@@ -330,7 +341,8 @@ describe("a part of a space", () => {
     // To the part it is a new line, as any.
     expect(r).toMatchObject({ ok: true, added: [id("Said in both.")] });
     const m = (await view.meta()).get(id("Said in both."));
-    expect(m).toMatchObject({ author: "system", origin: { kind: "system" } });
+    // It was the part's own write that put it there.
+    expect(m).toMatchObject({ author: "agent", origin: { id: "t" } });
     expect(JSON.stringify(m)).not.toContain("elsewhere");
     const back = await view.write(
       OPEN,
@@ -343,6 +355,111 @@ describe("a part of a space", () => {
       author: "owner",
       origin: { id: "elsewhere" },
     });
+  });
+
+  test("a person's line in a note outside does not tell of it when a person writes it in the part", async () => {
+    const { view, put } = await rig();
+    await put("notes/shut2.md", "Said in both.", {
+      ...by("elsewhere", "owner"),
+      at: "2026-01-02T00:00:00.000Z",
+      evidence: ["ref:shut"],
+    } as Attribution);
+    await view.write(OPEN, "# Open\nSaid in both.", by("here", "owner"));
+    const m = (await view.meta()).get(id("Said in both."));
+    expect(m).toMatchObject({
+      author: "owner",
+      origin: { id: "here" },
+      notes: [OPEN],
+    });
+    const told = JSON.stringify([m, await view.blame(OPEN)]);
+    expect(told).not.toMatch(/elsewhere|2026-01-02|ref:shut|shut2/);
+    // Theirs in the part as well.
+    expect(await view.write(OPEN, "# Open", by("t"))).toMatchObject({
+      violations: [{ kind: "owner_lines" }],
+    });
+  });
+
+  test("a line of the part's own stays its own when the copy outside goes", async () => {
+    for (const author of ["agent", "owner"] as const) {
+      const { view, put, space } = await rig();
+      await put("notes/shut2.md", "Said in both.", by("elsewhere", author));
+      await view.write(OPEN, "# Open\nSaid in both.", by("t"));
+      const now = async () => (await view.meta()).get(id("Said in both."));
+      const before = await now();
+      expect(before).toMatchObject({ author: "agent", origin: { id: "t" } });
+      await space.write("notes/shut2.md", null, by("o", "owner"));
+      expect(await now()).toEqual(before as never);
+    }
+  });
+
+  test("a line that was only outside, and is gone, does not bring its writer back", async () => {
+    const { view, put, space } = await rig();
+    await put("notes/shut2.md", "Said before.", by("elsewhere"));
+    await space.write("notes/shut2.md", null, by("o", "owner"));
+    await view.write(OPEN, "# Open\nSaid before.", by("t"));
+    expect((await view.meta()).get(id("Said before."))).toMatchObject({
+      author: "agent",
+      origin: { id: "t" },
+    });
+  });
+
+  test("what a line was made from, and what upkeep found of it, is not told", async () => {
+    const { space, view, put } = await rig();
+    const anchor = { at: "2026-01-02T00:00:00.000Z", timeZone: "UTC" };
+    await put(
+      "notes/shut2.md",
+      "- the plan is to begin with the first of the four parts",
+      { ...by("elsewhere"), anchors: [anchor] },
+    );
+    // Moved in and reworded at once: derived from the line outside.
+    const text = "- the plan is to begin with the second of the four parts";
+    await space.apply(
+      new Map([
+        ["notes/shut2.md", null],
+        [OPEN, `# Open\n${text}`],
+      ]),
+      by("m"),
+    );
+    const whole = (await space.meta()).get(id(text));
+    expect(whole?.anchors).toEqual([anchor]);
+    expect(whole?.derivedFrom).toHaveLength(1);
+    const confirmed = {
+      ...(whole as NonNullable<typeof whole>),
+      confirmedAt: "2026-01-03T00:00:00.000Z",
+      verdict: "supported" as const,
+    };
+    await space.store.meta?.save([confirmed as never]);
+    const m = (await view.meta()).get(id(text));
+    expect(m).toEqual({
+      lineId: id(text),
+      origin: by("m"),
+      author: "agent",
+      anchors: [],
+    });
+  });
+
+  test("a refusal does not tell that a person wrote the line in a note outside", async () => {
+    const { space, view, put } = await rig();
+    await put("notes/shut2.md", "Said in both.", by("elsewhere", "owner"));
+    await view.write(OPEN, "# Open\nSaid in both.", by("t"));
+    // As it was stored before it was kept in which notes a person wrote a line.
+    const old = await space.store.meta?.load();
+    await space.store.meta?.save(
+      (old ?? []).map(({ notes: _, put: __, ...m }) => m),
+    );
+    expect((await view.meta()).get(id("Said in both."))).toMatchObject({
+      author: "system",
+      origin: { id: "unattributed" },
+    });
+    expect(await view.write(OPEN, "# Open", by("t"))).toMatchObject({
+      ok: true,
+    });
+  });
+
+  test("its store has no cursor that moves with the writes outside", async () => {
+    const { space, view } = await rig();
+    expect(space.store.changes).toBeDefined();
+    expect(view.store.changes).toBeUndefined();
   });
 
   test("what one part writes is told to a session on another", async () => {
@@ -391,6 +508,16 @@ describe("a part of a space", () => {
     expect((await inner.write(SHUT, "x", by("t"))).ok).toBe(false);
     expect((await inner.write(LOOK, "x", by("t"))).ok).toBe(false);
     expect((await inner.write("notes/open/c.md", "c", by("t"))).ok).toBe(true);
+    expect([OPEN, LOOK, SHUT].map((k) => inner.writable?.(k))).toEqual([
+      true,
+      false,
+      false,
+    ]);
+    expect([space.part, view.part, inner.part]).toEqual([
+      undefined,
+      true,
+      true,
+    ]);
     expect((await space.load()).snapshot.get("notes/open/c.md")).toBe("c");
   });
 
@@ -421,5 +548,101 @@ describe("a part of a space", () => {
     expect(() =>
       narrowSpace({ ...space }, { read: () => true, write: () => true }),
     ).toThrow("not a space of openMemory");
+  });
+});
+
+describe("the files of a part", () => {
+  const dirs: string[] = [];
+  afterAll(async () => {
+    for (const d of dirs) await rm(d, { recursive: true, force: true });
+  });
+  const files = async (space: MemorySpace) => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-memory-part-"));
+    dirs.push(dir);
+    const view = createFileView(space, dir);
+    await view.materialize();
+    return {
+      view,
+      text: (key: string) => readFile(join(dir, key), "utf8"),
+      mode: async (key: string) => (await stat(join(dir, key))).mode & 0o777,
+      /** As a tool does that writes beside and renames: read-only does not stop it. */
+      replace: async (key: string, text: string) => {
+        await writeFile(join(dir, "x.tmp"), text);
+        await rename(join(dir, "x.tmp"), join(dir, key));
+      },
+      drop: (key: string) => rm(join(dir, key), { force: true }),
+    };
+  };
+
+  test("a note that may only be read is a read-only file; a change to it is undone and told, and the rest goes through", async () => {
+    const { space, view } = await rig();
+    const f = await files(view);
+    expect((await f.mode(LOOK)) & 0o222).toBe(0);
+    expect((await f.mode(OPEN)) & 0o200).toBe(0o200);
+
+    await f.replace(LOOK, "# Look\nChanged here.");
+    await f.replace(OPEN, "# Open\nA plain line.\nMore.");
+    await f.replace("notes/new.md", "Not to be made here.");
+    expect(await f.view.capture(by("t"))).toEqual({
+      ok: true,
+      written: [OPEN],
+      conflicts: [],
+      strays: [],
+      refused: [
+        { key: LOOK, lost: "# Look\nChanged here." },
+        { key: "notes/new.md", lost: "Not to be made here." },
+      ],
+    });
+    expect((await space.load()).snapshot.get(OPEN)).toContain("More.");
+    expect(await f.text(LOOK)).toBe("# Look\nOnly to be read.");
+    expect((await f.mode(LOOK)) & 0o222).toBe(0);
+    await expect(f.text("notes/new.md")).rejects.toThrow();
+    // Told once.
+    expect(await f.view.capture(by("t"))).toMatchObject({ refused: [] });
+
+    await f.drop(LOOK);
+    expect(await f.view.capture(by("t"))).toMatchObject({
+      ok: true,
+      refused: [{ key: LOOK, lost: null }],
+    });
+    expect(await f.text(LOOK)).toBe("# Look\nOnly to be read.");
+  });
+
+  test("it is told as well when the guard holds the rest", async () => {
+    const { view, put } = await rig();
+    await put(OPEN, lines("open"));
+    const f = await files(view);
+    await f.replace(LOOK, "Changed here.");
+    await f.replace(OPEN, "");
+    expect(await f.view.capture(by("t"))).toMatchObject({
+      ok: false,
+      reason: "guard",
+      refused: [{ key: LOOK, lost: "Changed here." }],
+    });
+    expect(await f.text(LOOK)).toBe("# Look\nOnly to be read.");
+    expect(await f.text(OPEN)).toBe("");
+  });
+
+  test("a file follows what may be written, and what others write in a note that may not", async () => {
+    const { space, put } = await rig();
+    let on = false;
+    const f = await files(
+      narrowSpace(space, { read: (k) => k === LOOK, write: () => on }),
+    );
+    await put(LOOK, "# Look\nChanged outside.");
+    expect(await f.view.refresh()).toEqual({ updated: [LOOK] });
+    expect(await f.text(LOOK)).toBe("# Look\nChanged outside.");
+    expect((await f.mode(LOOK)) & 0o222).toBe(0);
+    on = true;
+    expect(await f.view.refresh()).toEqual({ updated: [] });
+    expect((await f.mode(LOOK)) & 0o200).toBe(0o200);
+    await f.replace(LOOK, "# Look\nChanged here.");
+    expect(await f.view.capture(by("t"))).toMatchObject({
+      written: [LOOK],
+      refused: [],
+    });
+    on = false;
+    await f.view.refresh();
+    expect((await f.mode(LOOK)) & 0o222).toBe(0);
   });
 });

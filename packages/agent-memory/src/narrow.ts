@@ -16,8 +16,8 @@
 import { estimateTokens } from "@rien7/agent-context/core";
 import { catalog } from "./core/catalog.ts";
 import { assess } from "./core/health.ts";
-import type { LineMeta } from "./core/lineage.ts";
 import { splitLines } from "./core/lines.ts";
+import { metaOfPart } from "./core/part.ts";
 import type { Loaded, MemorySpace } from "./space.ts";
 import type { DocInfo, MemoryStore } from "./store/types.ts";
 import { inner, type Within } from "./within.ts";
@@ -49,7 +49,9 @@ export function narrowSpace(
     layout: { ...space.policy.layout, entry },
   };
   const seen: Within = (key) =>
-    (key === entry || key !== own) && options.read(key);
+    (key === entry || key !== own) && under.seen(key) && options.read(key);
+  const writable = (key: string) =>
+    seen(key) && options.write(key) && (space.writable?.(key) ?? true);
 
   const part = <A>(all: ReadonlyMap<string, A>) =>
     new Map([...all].filter(([key]) => seen(key)));
@@ -58,32 +60,15 @@ export function narrowSpace(
     return { snapshot: part(snapshot), docs: part(docs) };
   };
 
-  /** Who wrote each line of the part, as far as that says nothing of the rest. */
   const metaIn = async () => {
-    const [{ snapshot, docs }, all] = await Promise.all([
-      space.load(),
-      space.meta(),
-    ]);
-    const mine = part(snapshot);
-    // Metadata is one for a line, wherever it stands: of one that is in a note
-    // outside too, it can be that note's.
-    const outside = idsOf([...snapshot].filter(([key]) => !mine.has(key)));
-    const live = new Map<string, LineMeta>();
-    for (const [key, text] of mine)
-      for (const { id } of splitLines(text)) {
-        const m = id === null || live.has(id) ? undefined : all.get(id);
-        if (!m) continue;
-        const { derivedFrom: _, notes: wroteIn, ...rest } = m;
-        const notes = wroteIn?.filter((k) => mine.has(k));
-        const here = notes?.length ? { notes } : {};
-        live.set(
-          m.lineId,
-          outside.has(m.lineId) && !notes?.length
-            ? unattributed(m.lineId, docs.get(key)?.updatedAt ?? m.origin.at)
-            : { ...rest, ...here },
-        );
-      }
-    return { snapshot: mine, docs: part(docs), live };
+    const all = await under.whole();
+    const live = metaOfPart(
+      all.meta,
+      all.snapshot,
+      seen,
+      (key) => all.docs.get(key)?.updatedAt ?? "",
+    );
+    return { snapshot: part(all.snapshot), docs: part(all.docs), live };
   };
 
   const statsOf = (docs: ReadonlyMap<string, DocInfo>) =>
@@ -94,7 +79,7 @@ export function narrowSpace(
   const apply: Under = async (changes, attribution, given, within) => {
     // The same words whether there is such a note or not.
     for (const key of changes.keys())
-      if (!seen(key) || !options.write(key))
+      if (!writable(key))
         return {
           ok: false,
           reason: "rejected",
@@ -114,13 +99,15 @@ export function narrowSpace(
     );
   };
 
-  const whole = async (): Promise<never> => {
+  const notHere = async (): Promise<never> => {
     throw new Error("upkeep is for the whole space, not for a part of it");
   };
 
   const view: MemorySpace = {
     store: storeOf(space.store, seen),
     policy,
+    part: true,
+    writable,
     load,
     meta: async () => (await metaIn()).live,
     apply: (changes, attribution, given = {}) =>
@@ -159,36 +146,22 @@ export function narrowSpace(
     async entryTokens() {
       return estimateTokens((await load()).snapshot.get(entry) ?? "");
     },
-    checkpoint: whole,
-    recover: whole,
-    plan: whole,
-    stage: whole,
-    fail: whole,
+    checkpoint: notHere,
+    recover: notHere,
+    plan: notHere,
+    stage: notHere,
+    fail: notHere,
   };
-  inner.set(view, { apply, clock });
+  inner.set(view, { apply, clock, whole: under.whole, seen });
   return view;
 }
 
 type Under = NonNullable<ReturnType<typeof inner.get>>["apply"];
 
-const idsOf = (notes: Iterable<[string, string]>) => {
-  const out = new Set<string>();
-  for (const [, text] of notes)
-    for (const { id } of splitLines(text)) if (id !== null) out.add(id);
-  return out;
-};
-
-/** As a line nobody's write is known of. */
-const unattributed = (lineId: string, at: string): LineMeta => ({
-  lineId,
-  origin: { kind: "system", id: "unattributed", author: "system", at },
-  author: "system",
-  anchors: [],
-});
-
 /** The part of a store there is to read. Writes are for the space, which asks the guard. */
 function storeOf(store: MemoryStore, seen: Within): MemoryStore {
-  const { history, changes, search } = store;
+  // No `changes`: its cursor moves with every write, also with those outside.
+  const { history, search } = store;
   return {
     id: store.id,
     list: async (signal) =>
@@ -203,14 +176,6 @@ function storeOf(store: MemoryStore, seen: Within): MemoryStore {
       ? {
           history: async (key, opts, signal) =>
             seen(key) ? history.call(store, key, opts, signal) : [],
-        }
-      : {}),
-    ...(changes
-      ? {
-          changes: async (cursor, signal) => {
-            const r = await changes.call(store, cursor, signal);
-            return { ...r, changes: r.changes.filter((d) => seen(d.key)) };
-          },
         }
       : {}),
     ...(search

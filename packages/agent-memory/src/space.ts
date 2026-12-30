@@ -54,6 +54,7 @@ import {
   splitLines,
 } from "./core/lines.ts";
 import { links } from "./core/links.ts";
+import { metaOfPart } from "./core/part.ts";
 import {
   advance,
   begin,
@@ -130,6 +131,10 @@ export interface SpaceChange {
 export interface MemorySpace {
   readonly store: MemoryStore;
   readonly policy: MemoryPolicy;
+  /** It is a part of a space (`narrowSpace`): upkeep and `clear` are not for it. */
+  readonly part?: true;
+  /** Whether a note may be written here, now. Absent: every one may. */
+  writable?(key: string): boolean;
   /** Current documents: live content plus every document's info. */
   load(signal?: AbortSignal): Promise<Loaded>;
   /** Live line metadata (tombstones excluded). */
@@ -365,7 +370,8 @@ export function openMemory(deps: {
       ...seen,
       mode: options.mode ?? memoryDefaults.apply.mode,
       by: attribution.kind,
-      meta: prev,
+      // As the part has it: that a line is a person's in a note outside is not its to be told.
+      meta: within ? metaOfPart(prev, before, within, () => "") : prev,
       policy: policy.guard,
     });
     if (!g.ok) {
@@ -673,6 +679,11 @@ export function openMemory(deps: {
     apply: (changes, attribution, options, within) =>
       change(changes, attribution, { ...options, within }),
     clock,
+    seen: () => true,
+    async whole() {
+      const all = await load();
+      return { ...all, meta: (await metaFor(all.snapshot)).live };
+    },
   });
   return space;
 }

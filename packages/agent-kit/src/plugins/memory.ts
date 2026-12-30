@@ -19,6 +19,9 @@
  * notes the session read is told with its next message. Their entry notes
  * are not in the opening. Upkeep looks after the agent's own space; what is
  * wrong with another is `space.findings()`, for the host to act on.
+ *
+ * A part of a space (`narrowSpace`) as `space` has no upkeep: that is for
+ * the whole space, by whoever holds it.
  */
 
 import type { Member, StreamState } from "@rien7/agent-inbox";
@@ -94,7 +97,10 @@ export interface MemoryPluginOptions {
   /** Search the notes through this index. */
   index?: SearchIndex;
   prefix?: string;
-  /** Hints and jobs; false: none. */
+  /**
+   * Hints and jobs; false: none. There is none with a part of a space
+   * (`narrowSpace`), and asking for it throws.
+   */
   upkeep?: false | MemoryUpkeepOptions;
   /** What every session is told about the notes; false: nothing. */
   instructions?: false | string;
@@ -206,7 +212,12 @@ export function memory(options: MemoryPluginOptions = {}): MemoryPlugin {
               : { list: options.listSpaces }),
           })
         : null;
-      const up = options.upkeep === false ? null : (options.upkeep ?? {});
+      if (s.part && options.upkeep)
+        throw new Error(
+          "memory: upkeep is for the whole space, and `space` is a part of one",
+        );
+      const up =
+        options.upkeep === false || s.part ? null : (options.upkeep ?? {});
       const keeper = up ? upkeeper(ctx, s, up) : null;
       runJob = keeper?.job ?? null;
       return {
