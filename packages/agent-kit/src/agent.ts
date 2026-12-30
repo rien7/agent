@@ -804,7 +804,11 @@ export async function assemble(
               : {}),
             reason: r.reason,
             ...(r.details === undefined ? {} : { details: r.details }),
-            ...(r.everyTime ? { everyTime: true as const } : {}),
+            // One that may not look at the limit would allow it everywhere.
+            ...(r.everyTime ||
+            (r.onlyFor !== undefined && !approve.knowsOnlyFor)
+              ? { everyTime: true as const }
+              : {}),
             ...(r.onlyFor === undefined
               ? {}
               : {

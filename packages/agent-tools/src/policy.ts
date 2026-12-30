@@ -38,10 +38,10 @@ export type Verdict =
         /**
          * A lasting grant is for this tool with this alone: an id of what the
          * policy knows the call to be for (from its scope, say). One for
-         * another, or for the tool everywhere, does not answer it. Null (the
-         * call is for none): ask every time.
+         * another, or for the tool everywhere, does not answer it. Null or ""
+         * (the call is for none): ask every time. Undefined is as absent.
          */
-        onlyFor?: string | null;
+        onlyFor?: string | null | undefined;
         apply?: ApplyHold;
       };
     };

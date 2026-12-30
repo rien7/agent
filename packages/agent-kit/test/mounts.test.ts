@@ -8,6 +8,7 @@ import {
 import { defineTool, holdWhen, ok, s, type Tool } from "@rien7/agent-tools";
 import {
   type AgentPlugin,
+  type ApprovalRequest,
   answerAsk,
   asksIn,
   createAgent,
@@ -557,18 +558,24 @@ describe("policies and approvals by mount point", () => {
       point("2", ["notes"], { name: "garden" }),
     ],
     onlyThere = false,
+    knows = true,
   ) => {
     const { plugin, data } = notes();
     const inbox = createInbox({ store: createMemoryStore() });
     const approvals = inboxApprove({ inbox });
     const turns: TurnScope[] = [];
+    const asked: Extract<ApprovalRequest, { kind: "tool" }>[] = [];
     const facts: unknown[] = [];
     const approve = Object.assign(
       (async (q) => {
-        if (q.kind === "tool") turns.push(q.turn);
+        if (q.kind === "tool") {
+          turns.push(q.turn);
+          asked.push(q);
+        }
         return approvals.approve(q);
       }) as typeof approvals.approve,
       { applies: approvals.approve.applies },
+      knows ? { knowsOnlyFor: true as const } : {},
     );
     const r = await rig(points, {
       inbox,
@@ -611,8 +618,21 @@ describe("policies and approvals by mount point", () => {
       await r.agent.close();
       approvals.close();
     };
-    return { ...r, data, turns, facts, answer, close };
+    return { ...r, data, turns, asked, facts, answer, close };
   };
+
+  test("an approve that does not say it looks at `onlyFor` is asked every time", async () => {
+    for (const knows of [true, false]) {
+      const r = await ask(false, undefined, true, knows);
+      await r.call("note_add", { mount: "garden", text: "x" });
+      expect(r.asked[0]?.onlyFor).toEqual({ id: "2", name: "garden" });
+      expect(r.asked[0]?.everyTime).toBe(knows ? undefined : true);
+      expect((await r.answer("allow")).options.map((o) => o.id)).toEqual(
+        knows ? ["allow", "always", "deny", "stop"] : ["allow", "deny", "stop"],
+      );
+      await r.close();
+    }
+  });
 
   test("a policy and the ask see which one a call is for; an answer is for that call alone", async () => {
     const r = await ask(false);

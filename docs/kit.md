@@ -122,12 +122,12 @@ The inbox has no approvals (see decision 11 in `inbox.md`). An ask is an ordinar
   - An "always" answered before it no longer counts, on whichever call. That call is asked about again. One kept to be run on the answer (`apply`) that has not begun is not run: its ask is closed and the agent told, as when it expires.
   - An "Allow" of a single call was not the grant, and stands.
 - **`everyTime`** holds (`holdWhen({ everyTime: true })`): no "always" option, and no lasting grant answers them.
-- **`onlyFor`** holds: "always" is for the tool with that alone (`holdWhen({ onlyFor: (turn) => turn.mount })`: at this mount point). The option says so (`text.alwaysFor(name)`: "Always allow for …", with the mount point's name at the time).
+- **`onlyFor`** holds: "always" is for the tool with that alone (`holdWhen({ onlyFor: (turn) => turn.mount })`: at this mount point). The option says so (`text.alwaysFor(name)`: "Always allow for …", with the mount point's name at the time). A host with `text.options` of its own and no `alwaysFor` has its `always` and the name: "<always> · <name>".
   - The grant is listed as `what: "tool:<name>@<id>"` with `onlyFor: <id>`, goes by the id under any name, and is taken back like any other.
   - A grant for the tool everywhere does not answer such a hold, nor the other way round. So a policy that gets an `onlyFor` later asks again where the tool was allowed for good.
   - An answer to one call is not one to the same call for something else.
   - A call that is for nothing (no mount point) is asked about every time.
-  - An `approve` of the host's own that keeps grants has to look at `request.onlyFor` (`{ id, name? }`).
+  - An `approve` of the host's own that keeps grants has to look at `request.onlyFor` (`{ id, name? }`), and says that it does with `knowsOnlyFor: true` on the function. Without it such a request comes with `everyTime` as well, so its "always" is not taken for the tool everywhere: people are asked each time. `inboxApprove` has it, and `routeApprove` keeps it. A plain closure around either loses it, and the option with it.
 - **Several holds on one call.** Policies' holds are asked in order. A person's answer covers the call, so further holds on it are not asked again; a lasting grant covers only the holds it answers.
 - **Deny and stop** (option `stop`, on tool and runtime asks). It refuses the request and stops the requester's work, so it does not try another way.
   - When the ask is elsewhere and the request has a stop mark (`waitMarks.stopped`, which a crew passes as `taskStopped()`), an event with that mark (and `by`: who answered) goes into the requester's own stream. That entry is the stop, so it holds across restarts. With `waitMarks.stopKey` (a crew passes `taskEndKey`), read when the approval is asked and kept with it, that entry has this key: when what it was asked for has ended by then, nothing is stopped and the refusal is told as any other.

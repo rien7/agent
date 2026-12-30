@@ -764,6 +764,28 @@ describe("holds", () => {
       each,
       each,
     ]);
+    // A policy's own hold: null and "" name nothing, undefined says nothing.
+    asked.length = 0;
+    for (const onlyFor of [null, "", undefined])
+      await invoke(
+        t,
+        {},
+        {
+          scope: {},
+          policies: [
+            { id: "own", before: () => ({ hold: { reason: "r", onlyFor } }) },
+          ],
+          ask: async ({ onlyFor, everyTime }) => {
+            asked.push({ onlyFor, everyTime });
+            return "allow";
+          },
+        },
+      );
+    expect(asked).toEqual([
+      each,
+      each,
+      { onlyFor: undefined, everyTime: undefined },
+    ]);
   });
 
   test("a deny anywhere wins over a hold before it; the pending text is what the model reads; everyTime reaches the ask", async () => {

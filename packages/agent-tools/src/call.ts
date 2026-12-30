@@ -318,9 +318,9 @@ export async function invoke<S>(
   }
 }
 
-/** What a lasting grant may do for a hold. One that is limited, and does not say to what, has none. */
+/** What a lasting grant may do for a hold. One that is limited, and says that it is to nothing, has none. */
 const lasting = (hold: Hold): { everyTime?: true; onlyFor?: string } =>
-  hold.everyTime || ("onlyFor" in hold && !hold.onlyFor)
+  hold.everyTime || hold.onlyFor === null || hold.onlyFor === ""
     ? { everyTime: true }
     : hold.onlyFor
       ? { onlyFor: hold.onlyFor }

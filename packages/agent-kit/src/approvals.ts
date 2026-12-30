@@ -150,7 +150,11 @@ export interface ApprovalText {
   /** In the requester's stream: what it asked for was refused and its work there stopped. */
   stopped(title: string): string;
   options: ApprovalOptionText;
-  /** `options.always` where a lasting grant is limited (`request.onlyFor`), by the name of what it is limited to, else its id. */
+  /**
+   * `options.always` where a lasting grant is limited (`request.onlyFor`), by
+   * the name of what it is limited to, else its id. Default: with `options`
+   * of the host's own, its `always` and that name.
+   */
   alwaysFor(name: string): string;
 }
 
@@ -318,16 +322,18 @@ interface HeldAsk {
 
 /**
  * An approve that changes each request before `approve` sees it (where it is
- * asked, for whom), and stays able to run held calls on their answer.
+ * asked, for whom), and stays able to run held calls on their answer and to
+ * keep limited grants apart.
  */
 export function routeApprove(
   approve: Approve,
   route: (r: ApprovalRequest) => ApprovalRequest,
 ): Approve {
-  const { applies } = approve;
+  const { applies, knowsOnlyFor } = approve;
   return Object.assign(
     (r: ApprovalRequest) => approve(route(r)),
     applies ? { applies } : {},
+    knowsOnlyFor ? { knowsOnlyFor } : {},
   );
 }
 
@@ -390,6 +396,10 @@ const asHeld = (v: unknown): HeldAsk | null =>
 export function inboxApprove(options: InboxApproveOptions): InboxApprover {
   const { inbox } = options;
   const text: ApprovalText = { ...defaultApprovalText, ...options.text };
+  /** `alwaysFor` where the host has none that can be used: in its own words, if it has those. */
+  const alwaysFor = options.text?.options
+    ? (name: string) => `${text.options.always} · ${name}`
+    : defaultApprovalText.alwaysFor;
   const member: Member = options.member ?? {
     ...kitDefaults.approvals.member,
   };
@@ -682,9 +692,11 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     const general = { ...text.options };
     const limit = r.kind === "tool" ? r.onlyFor : undefined;
     if (limit) {
-      general.always = text.alwaysFor(limit.name ?? limit.id).trim();
+      general.always = (options.text?.alwaysFor ?? alwaysFor)(
+        limit.name ?? limit.id,
+      ).trim();
       if (!general.always || ambiguous(choices(general, true, true)))
-        general.always = defaultApprovalText.alwaysFor(limit.id);
+        general.always = alwaysFor(limit.id);
     }
     const names = { ...general };
     for (const k of ["once", "always", "deny", "stop"] as const) {
@@ -1429,19 +1441,24 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     })
     .catch(() => undefined);
 
-  const approve: Approve = async (r) =>
-    r.kind === "tool"
-      ? tool(r)
-      : r.kind === "runtime"
-        ? runtime(r)
-        : question(r);
-  approve.applies = (agent, run) => {
-    appliers.set(agent, run);
-    sweepSoon(agent);
-    return () => {
-      if (appliers.get(agent) === run) appliers.delete(agent);
-    };
-  };
+  const approve: Approve = Object.assign(
+    async (r: ApprovalRequest) =>
+      r.kind === "tool"
+        ? tool(r)
+        : r.kind === "runtime"
+          ? runtime(r)
+          : question(r),
+    {
+      knowsOnlyFor: true as const,
+      applies: (agent: string, run: ApplyHeld) => {
+        appliers.set(agent, run);
+        sweepSoon(agent);
+        return () => {
+          if (appliers.get(agent) === run) appliers.delete(agent);
+        };
+      },
+    },
+  );
   return {
     ready,
     approve,

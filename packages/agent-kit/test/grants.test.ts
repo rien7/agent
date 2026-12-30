@@ -9,6 +9,8 @@ import {
 } from "@rien7/agent-tools";
 import {
   type ApprovalRequest,
+  type ApprovalText,
+  type Approve,
   answerAsk,
   asksIn,
   createAgent,
@@ -16,6 +18,7 @@ import {
   type InboxApproveOptions,
   inboxApprove,
   memoryKv,
+  routeApprove,
   type TurnScope,
 } from "../src/index.ts";
 import { scriptedAdapter } from "../src/testing.ts";
@@ -465,6 +468,14 @@ describe("lasting grants and an agent's calls", () => {
 });
 
 describe("a lasting grant for one thing alone", () => {
+  test("an approve that keeps them apart says so, through a route too", async () => {
+    const r = await rig();
+    const route = (a: Approve) => routeApprove(a, (q) => q);
+    expect(r.approvals.approve.knowsOnlyFor).toBe(true);
+    expect(route(r.approvals.approve).knowsOnlyFor).toBe(true);
+    expect(route(async () => "allow").knowsOnlyFor).toBeUndefined();
+  });
+
   const one = { onlyFor: { id: "m/1", name: "north" } };
   const two = { onlyFor: { id: "m/2" } };
 
@@ -558,14 +569,25 @@ describe("a lasting grant for one thing alone", () => {
   });
 
   test("its name can be worded, and is never one that says another option", async () => {
-    const label = async (alwaysFor: (name: string) => string) => {
-      const r = await rig({ text: { alwaysFor } });
+    const labelIn = async (text: Partial<ApprovalText>) => {
+      const r = await rig({ text });
       await r.approvals.approve(hold("x", one));
       return (await lastAsk(r.inbox)).ask.options[1]?.label;
     };
+    const label = (alwaysFor: (name: string) => string) =>
+      labelIn({ alwaysFor });
     expect(await label((n) => `For good, ${n}`)).toBe("For good, north");
     expect(await label(() => " deny ")).toBe("Always allow for m/1");
     expect(await label(() => "")).toBe("Always allow for m/1");
+    // A host with words of its own does not get others among them.
+    const options = { once: "Ja", always: "Immer", deny: "Nein", stop: "Halt" };
+    expect(await labelIn({ options })).toBe("Immer · north");
+    expect(await labelIn({ options, alwaysFor: () => "nein" })).toBe(
+      "Immer · m/1",
+    );
+    expect(await labelIn({ options, alwaysFor: (n) => `Nur ${n}` })).toBe(
+      "Nur north",
+    );
     const r = await rig({
       text: { ask: () => ({ options: { always: "Yes, there" } }) },
     });
