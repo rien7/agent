@@ -19,12 +19,6 @@ import type {
   RunWork,
 } from "@rien7/agent-run";
 import type { ErrorCode } from "@rien7/agent-tools";
-import {
-  type CallsWatch,
-  type WorkWatch,
-  watchCalls,
-  watchWork,
-} from "./activity-watch.ts";
 import type { PluginActivity } from "./plugin-status.ts";
 import type { WorkFacts } from "./types.ts";
 
@@ -120,28 +114,3 @@ export interface LinkActivity {
 
 /** All an agent's listener hears: its run's events, and what goes on beside it. */
 export type AgentEvent = RunEvent | PartsEvent | LinkActivity;
-
-/**
- * What `watchParts` gives: an agent's calls, work and workers in one.
- * @deprecated The kit's own means, and no longer how it does it. Not exported from 0.14.0 on.
- */
-export interface PartsWatch
-  extends Omit<WorkWatch, "activity" | "tell">,
-    Omit<CallsWatch, "activity" | "has"> {
-  activity(): PartsActivity;
-}
-
-/** @deprecated As `PartsWatch`. What an agent does is `Agent.activity()`. */
-export function watchParts(now: () => number): PartsWatch {
-  const { tell, ...work } = watchWork(now);
-  const calls = watchCalls(now, tell);
-  return {
-    ...work,
-    ...calls,
-    activity: () => ({ calls: calls.activity(), ...work.activity() }),
-    close() {
-      calls.close();
-      work.close();
-    },
-  };
-}
