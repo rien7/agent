@@ -19,6 +19,7 @@ import {
   entryLine,
   hashKey,
   type Identify,
+  type Inbox,
   InboxError,
   type InboxEvent,
   type Member,
@@ -37,7 +38,12 @@ import { kitDefaults } from "../defaults.ts";
 import { keySegment, nameBefore } from "../keys.ts";
 import { kvRows } from "../rows.ts";
 import { isObject, isString, listOf } from "../shape.ts";
-import type { AgentPlugin, PluginContext, TurnScope } from "../types.ts";
+import type {
+  AgentPlugin,
+  PluginContext,
+  PluginRun,
+  TurnScope,
+} from "../types.ts";
 
 /** Someone the agent knows, its owner included. */
 export interface Contact {
@@ -160,6 +166,7 @@ export function contacts(options: ContactsOptions = {}): Contacts {
   };
   return {
     name: "contacts",
+    runs: true,
     list: () => installed().list(),
     save: (c) => installed().save(c),
     remove: (name) => installed().remove(name),
@@ -352,11 +359,11 @@ export function contacts(options: ContactsOptions = {}): Contacts {
     }
 
     /** Their conversations, the latest first. */
-    async function talksWith(name: string) {
+    async function talksWith(name: string, there = inbox) {
       const all = [];
       for (const [id, who] of talks) {
         if (who !== name) continue;
-        const st = await inbox.stream(id);
+        const st = await there.stream(id);
         if (st) all.push(st);
       }
       return all.sort((a, b) => (b.lastAt ?? "").localeCompare(a.lastAt ?? ""));
@@ -409,7 +416,8 @@ export function contacts(options: ContactsOptions = {}): Contacts {
       list: `${prefix}contact_list`,
       send: `${prefix}contact_send`,
     };
-    const tools = [
+    /** `view`: the inbox as the run has it whose tools they are. */
+    const toolsFor = (view: Inbox) => [
       defineTool({
         name: names.list,
         description: `List who you know: name, kind, description, and the conversations with them. Write to one with ${names.send}.`,
@@ -420,7 +428,7 @@ export function contacts(options: ContactsOptions = {}): Contacts {
           const out = [];
           const lines = [];
           for (const c of list()) {
-            const streams = (await talksWith(c.name)).map((st) =>
+            const streams = (await talksWith(c.name, view)).map((st) =>
               ref.stream(st.id),
             );
             out.push({
@@ -458,15 +466,19 @@ export function contacts(options: ContactsOptions = {}): Contacts {
               retry: "fix_input",
               details: { contacts: list().map((x) => x.name) },
             });
+          // One of another run's, when it has none: to write there is refused, and no second one is begun.
           const there = input.new
             ? undefined
-            : (await talksWith(who.name))[0]?.id;
+            : (
+                (await talksWith(who.name, view))[0] ??
+                (await talksWith(who.name))[0]
+              )?.id;
           const stream =
             there ??
             (await open(who, input.title ? oneLine(input.title) : undefined));
           if (typeof stream !== "string") return stream;
           try {
-            const r = await inbox.append(stream, {
+            const r = await view.append(stream, {
               author: c.scope.agent,
               body: { text: input.text.trim() },
               key: hashKey(
@@ -540,7 +552,9 @@ export function contacts(options: ContactsOptions = {}): Contacts {
         }
       },
       parts: {
-        tools: [{ tools, scope: (t: TurnScope) => t }],
+        run: (r: PluginRun) => ({
+          tools: [{ tools: toolsFor(r.inbox), scope: (t: TurnScope) => t }],
+        }),
         identify,
         route,
         knows,

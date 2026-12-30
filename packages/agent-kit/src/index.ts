@@ -4,7 +4,19 @@
  * `/reminders`, `/journal`, `/asks`, `/screen`. Skills on disk: `/skills-fs`.
  */
 export * from "./activity.ts";
-export * from "./agent.ts";
+export {
+  type Agent,
+  type AgentOptions,
+  type AgentRun,
+  assemble,
+  capabilitiesOf,
+  createAgent,
+  domainsText,
+  inboxScope,
+  type KitCalls,
+  type KitOptions,
+  mergeCapabilities,
+} from "./agent.ts";
 export * from "./approvals.ts";
 export * from "./asks.ts";
 export * from "./async.ts";

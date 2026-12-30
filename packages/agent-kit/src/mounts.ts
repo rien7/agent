@@ -161,7 +161,12 @@ export interface MountState {
   name(id: string): string;
 }
 
-export function mountState(m: Mounts, installed: Iterable<string>): MountState {
+export function mountState(
+  m: Mounts,
+  installed: Iterable<string>,
+  /** Whose: a run of the agent; null: the main one. */
+  run: string | null = null,
+): MountState {
   const param = m.param ?? kitDefaults.mounts.param;
   if (!/^[A-Za-z][A-Za-z0-9_]{0,40}$/.test(param))
     throw new Error(`mounts: no parameter can be named ${param}`);
@@ -176,7 +181,7 @@ export function mountState(m: Mounts, installed: Iterable<string>): MountState {
     param,
     about: m.about ?? kitDefaults.mounts.about(param),
     read() {
-      const now = m.points().map((p) => ({ ...p, plugins: [...p.plugins] }));
+      const now = m.points(run).map((p) => ({ ...p, plugins: [...p.plugins] }));
       for (const [what, of] of [
         ["have the id", (p: MountPoint) => p.id],
         ["are named", mountName],
@@ -203,6 +208,40 @@ export function mountState(m: Mounts, installed: Iterable<string>): MountState {
     name: (id) => {
       const p = points.find((x) => x.id === id);
       return p ? mountName(p) : id;
+    },
+  };
+}
+
+/** The mount points of several runs as one list, for the plugins, which are at all of them: what is one of any is one, and is open where one run has it open. */
+export function mountsTogether(all: () => readonly MountState[]): MountState {
+  const first = () => all()[0] as MountState;
+  return {
+    get param() {
+      return first().param;
+    },
+    get about() {
+      return first().about;
+    },
+    read: () =>
+      all()
+        .map((s) => s.read())
+        .some(Boolean),
+    by: (plugin) => first().by(plugin),
+    of(plugin) {
+      const out = new Map<string, MountPoint>();
+      for (const s of all())
+        for (const p of s.of(plugin)) {
+          const had = out.get(p.id);
+          if (!had || (p.open && !had.open)) out.set(p.id, p);
+        }
+      return [...out.values()];
+    },
+    name(id) {
+      for (const s of all()) {
+        const n = s.name(id);
+        if (n !== id) return n;
+      }
+      return id;
     },
   };
 }

@@ -5,7 +5,9 @@
  * them (scope, policies, approval, events).
  *
  * Plugins' MCP servers go into `mcpServers`, their denied tools into
- * `disallowedTools`. With `skills: { root }`, the agent's skills are
+ * `disallowedTools`. The tools of the runtime's own a conversation is to have
+ * (`RuntimeWants.tools`) go into its arguments, for a runtime that takes them
+ * (`LIMIT_TOOLS`); another has all of its own. With `skills: { root }`, the agent's skills are
  * written under `<cwd>/<root>` (where the runtime finds skills itself)
  * before each session opens and each turn starts, when they changed;
  * conversations sharing a cwd share that folder. With an `approve`, sessions open with `approvals` and
@@ -44,7 +46,7 @@ import {
   type WriteSkillsResult,
   writeSkills,
 } from "@rien7/agent-kit/skills-fs";
-import { oarHost } from "./context.ts";
+import { limitTools, oarHost } from "./context.ts";
 import { oarDefaults } from "./defaults.ts";
 import { oarDriver } from "./driver.ts";
 import { hostTool } from "./tools.ts";
@@ -133,6 +135,9 @@ export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
         ...(deny.length ? { disallowedTools: [...new Set(deny)] } : {}),
         ...(approvals ? { approvals: "host" as const } : {}),
         ...(questions ? { userQuestions: "host" as const } : {}),
+        ...(w?.tools === undefined
+          ? {}
+          : limitTools(o.runtime, o.declaration, w.tools, base)),
       };
     },
   });
@@ -175,6 +180,9 @@ export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
       ...(refused.mcpServers ? {} : { mcp: true as const }),
       ...(refused.disallowedTools ? {} : { deny: true as const }),
       ...(o.skills ? { skills: true as const } : {}),
+      ...(limitTools(o.runtime, o.declaration, "none")
+        ? { tools: true as const }
+        : {}),
     },
     attach(conversation, meta, wants): Attached {
       metas.set(conversation, meta);

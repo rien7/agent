@@ -6,7 +6,7 @@
  *
  * pi's agent loop has no tools of its own, no MCP client, no skills and no
  * permission requests, so the adapter carries none of them except `deny`
- * (there is nothing of its own to disable): a plugin that hands it MCP
+ * and `tools` (there is nothing of its own to disable): a plugin that hands it MCP
  * servers fails assembly (serve them through the kit, `mcpPlugin`), and the
  * kit lists skills in the opening and gives `skill_read`.
  *
@@ -90,7 +90,7 @@ export function piAdapter(o: PiAdapterOptions): PiAdapter {
   });
   return {
     host,
-    carries: { deny: true },
+    carries: { deny: true, tools: true },
     attach(conversation, meta): Attached {
       metas.set(conversation, meta);
       let engine: ContextEngine | null = null;

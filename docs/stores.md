@@ -47,8 +47,12 @@ One row per key. Names in a key are escaped (`%`, `/`, `|`). `<agent>` is the ag
 | Keys | Written by | Deleted, it means | Bounds |
 | --- | --- | --- | --- |
 | `run/<agent>` | the run, at each step of a turn | an interrupted turn is not sent again; a follow-up that was due and the news of lost background work are gone. What is unread still wakes it | one record |
+| `runs/<agent>/<run>` | another run of the agent (`kit.md`, "Several runs"), as `run/<agent>` | the same, for that run. Without `store` it is `<run>` in what `kv` gives for `<agent>/runs` | one record per run |
 | `ctx/<conversation>/context/…` | the context engine | a new session, without summary or hand-over from the last | the newest messages' records; grows with conversations, not with turns |
 | `kv/<agent>/receipts/turn` | the kit, at each write of a turn | a turn that is sent again may do its writes twice | the turn's |
+| `kv/<agent>/runs/<run>/receipts/turn` | the kit, at each write of a turn of that run | as `receipts/turn` | the turn's |
+| `kv/<agent>/runs/<run>/told/…` | the kit: how far that run was told of what the agent wrote in its streams from another | it is told some of it again | one per stream |
+| `kv/<agent>/runs/<run>/<plugin>/…` | a plugin, what it keeps for that run (`memory()`: `memory/spaces`, what was told of which notes) | by the plugin; for `memory()`, changes of notes it read are not told | the plugin's |
 | `kv/<agent>/reminders/reminders/<id>` | `reminders()` | the reminder never fires | the agent's own |
 | `kv/<agent>/<plugin>/jobs/<tool>/running` | an async tool | the agent is never told that the job was interrupted | what is running |
 | `kv/<agent>/contacts/book/<name>` | `contacts()`, for those added while it runs | they are strangers again. Those the host configured are not here | one per contact |
@@ -59,7 +63,9 @@ One row per key. Names in a key are escaped (`%`, `/`, `|`). `<agent>` is the ag
 | `kv/<agent>/<plugin>/mcp/<hash>` | the MCP connections | the next start connects at once, instead of when a tool is first called | one per server |
 | `kv/<agent>/bridge/<id>/…` | that bridge | see below | |
 
-`contextStore`, `runStore` and `kv` put a part elsewhere. The conversation is `agent:<id>` unless named, and `task:<id>` for a worker.
+`contextStore`, `runStore` and `kv` put a part elsewhere. The conversation is `agent:<id>` unless named, `<the main one's>/run/<run>` for another run, and `task:<id>` for a worker.
+
+**Forgetting a run.** `agent.forgetRun(id)` closes it and deletes its record, its context, its receipts, what it was told, what the plugins that are installed keep for it, and its own stream (`run:<agent>/<run>` in the inbox). What it had asked people is closed, and its held calls are dropped from the approvals' store. Not deleted: a context in a `contextStore` of the host's own, its other streams, its notes, the reminders and tasks it began, lasting grants to it (`revoke`), and what the runtime keeps of its sessions. A run is not forgotten by itself, also when `spec` no longer knows it. A `conversation` of the host's own is found by asking `spec`, so forget it before `spec` answers null.
 
 **A bridge's place.** What is read twice is taken in once, so a lost place costs reading, not duplicates.
 - Telegram: `place` (the update offset, good for a day; Telegram itself keeps what was not confirmed for as long), `together` (which messages were sent as one).
@@ -96,6 +102,7 @@ One row per key. Names in a key are escaped (`%`, `/`, `|`). `<agent>` is the ag
 | A turn that was due (a resend after an error, a follow-up) | due as before |
 | Writes that turn had done | not done again: its receipts answer for them |
 | A tool call without a result | not known. pi is told "outcome unknown"; the model decides |
+| Another run of the agent | opened again when it had a turn under way or due, or has something unread; its turn goes on as above. Else it stays closed |
 | The runtime's background tasks | `lost`, and the agent is told |
 | An async tool's job | not resumed; `interrupted` is written where its result would have gone |
 | The crew's unfinished tasks | taken up again, a few at once; a worker resumes its own session if it can |

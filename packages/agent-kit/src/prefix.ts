@@ -14,7 +14,13 @@ import {
   type ToolPolicy,
 } from "@rien7/agent-tools";
 import { kitDefaults } from "./defaults.ts";
-import type { AgentPlugin, ToolEntry, ToolSet, TurnScope } from "./types.ts";
+import type {
+  AgentPlugin,
+  PluginParts,
+  ToolEntry,
+  ToolSet,
+  TurnScope,
+} from "./types.ts";
 
 export function withPrefix<P extends AgentPlugin>(
   plugin: P,
@@ -76,11 +82,25 @@ export function withPrefix<P extends AgentPlugin>(
             p.after?.(...as(call, tool), scope, result),
         };
       };
+      const prefixed = <T extends Pick<PluginParts, "tools" | "toolPolicies">>(
+        of: T,
+      ): T => ({
+        ...of,
+        ...(of.tools ? { tools: of.tools.map(entry) } : {}),
+        ...(of.toolPolicies
+          ? { toolPolicies: of.toolPolicies.map(policy) }
+          : {}),
+      });
+      const { run } = parts;
       return {
-        ...parts,
-        ...(parts.tools ? { tools: parts.tools.map(entry) } : {}),
-        ...(parts.toolPolicies
-          ? { toolPolicies: parts.toolPolicies.map(policy) }
+        ...prefixed(parts),
+        ...(run
+          ? {
+              async run(r) {
+                const own = await run(r);
+                return own && prefixed(own);
+              },
+            }
           : {}),
       };
     },

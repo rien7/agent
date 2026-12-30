@@ -11,6 +11,9 @@
  * Used by mount point (`Mounts`), one may be filed under a mount point: it
  * is kept with it, the list shows it, and what is written when it is due
  * says it.
+ *
+ * Of several runs of the agent (`AgentOptions.runs`) each lists and cancels
+ * those it set, and the main one all.
  */
 
 import type { Member } from "@rien7/agent-inbox";
@@ -30,6 +33,8 @@ export interface Reminder {
   text: string;
   /** The mount point it is filed under (`MountPoint.id`). */
   mount?: string;
+  /** The agent's run that set it, where that is not the main one. */
+  run?: string;
 }
 
 export interface ReminderStore {
@@ -51,6 +56,7 @@ const isReminder = (v: unknown): v is Reminder =>
   isObject(v) &&
   [v.id, v.stream, v.at, v.text].every(isString) &&
   (v.mount === undefined || isString(v.mount)) &&
+  (v.run === undefined || isString(v.run)) &&
   !Number.isNaN(Date.parse(v.at as string));
 
 /**
@@ -65,7 +71,7 @@ export function kvReminderStore(kv: KeyValue, key: string): ReminderStore {
 export interface RemindersOptions {
   /** Default: `kvReminderStore(ctx.kv(), kitDefaults.reminders.storeKey)`. */
   store?: ReminderStore;
-  /** Every reminder goes here; default: the stream the turn is about. */
+  /** Every reminder of the main run goes here; default, and for its other runs always: the stream the turn is about. */
   stream?: string;
   /** Who writes them. Default: kitDefaults.reminders.clock. */
   clock?: Member;
@@ -83,6 +89,7 @@ export function reminders(options: RemindersOptions = {}): AgentPlugin {
     options.id ?? (() => `r${Date.now().toString(36)}${(++n).toString(36)}`);
   return {
     name: "reminders",
+    runs: true,
     setup(ctx) {
       const store =
         options.store ??
@@ -131,6 +138,8 @@ export function reminders(options: RemindersOptions = {}): AgentPlugin {
       }
 
       const scope = (t: TurnScope) => t;
+      const has = (r: Reminder, t: TurnScope) =>
+        t.run === undefined || r.run === t.run;
       return {
         owns: { schedule: true },
         tools: [
@@ -152,7 +161,10 @@ export function reminders(options: RemindersOptions = {}): AgentPlugin {
                     return fail("invalid_input", "not a time: use ISO 8601", {
                       issues: [{ path: "at", message: "not a time" }],
                     });
-                  const stream = options.stream ?? c.scope.stream;
+                  const { run } = c.scope;
+                  const stream =
+                    (run === undefined ? options.stream : undefined) ??
+                    c.scope.stream;
                   if (!stream)
                     return fail("invalid_input", "no stream for the reminder");
                   const r: Reminder = {
@@ -163,6 +175,7 @@ export function reminders(options: RemindersOptions = {}): AgentPlugin {
                     ...(c.scope.mount === undefined
                       ? {}
                       : { mount: c.scope.mount }),
+                    ...(run === undefined ? {} : { run }),
                   };
                   await store.put(r);
                   arm(r);
@@ -178,7 +191,11 @@ export function reminders(options: RemindersOptions = {}): AgentPlugin {
                 run: async (_input, c: { scope: TurnScope }) => {
                   const { mount } = c.scope;
                   const all = (await store.all())
-                    .filter((r) => mount === undefined || r.mount === mount)
+                    .filter(
+                      (r) =>
+                        has(r, c.scope) &&
+                        (mount === undefined || r.mount === mount),
+                    )
                     .sort((a, b) => a.at.localeCompare(b.at));
                   return ok(
                     all,
@@ -206,7 +223,14 @@ export function reminders(options: RemindersOptions = {}): AgentPlugin {
                 effect: "write",
                 idempotent: true,
                 leeway: "narrows",
-                run: async (input) => {
+                run: async (input, c: { scope: TurnScope }) => {
+                  if (c.scope.run !== undefined) {
+                    const r = (await store.all()).find(
+                      (x) => x.id === input.id,
+                    );
+                    if (r && !has(r, c.scope))
+                      return fail("not_found", `no reminder ${input.id}`);
+                  }
                   const t = timers.get(input.id);
                   if (t) clearTimeout(t);
                   timers.delete(input.id);

@@ -7,6 +7,7 @@
 import {
   type ContextEngine,
   type ContextStore,
+  contextDefaults,
   createContext,
   memoryContextStore,
   type Ownership,
@@ -18,12 +19,10 @@ import {
   traceSource,
 } from "@rien7/agent-context/sources";
 import {
-  type Attachment,
   type Binding,
   type Inbox,
   InboxError,
   type InboxFiles,
-  type InboxItem,
   type InboxText,
   type InboxToolsOptions,
   inboxArchive,
@@ -43,21 +42,15 @@ import {
 } from "@rien7/agent-inbox/bridges";
 import { createMemoryIndex, type SearchIndex } from "@rien7/agent-index";
 import {
-  answerReminder,
   type CancelOutcome,
-  createRun,
-  defaultClassify,
   kvRunStore,
   type Run,
   type RunEvent,
-  type RunImage,
   type RunOptions,
   type RunStore,
-  resendOverflow,
-  retryTransient,
   type TurnPolicy,
-  type WakeClass,
   type WakePolicy,
+  wakeCounts,
 } from "@rien7/agent-run";
 import type { Telemetry } from "@rien7/agent-telemetry";
 import {
@@ -66,6 +59,7 @@ import {
   type CallOutcome,
   type Catalog,
   type CatalogOptions,
+  type Effect,
   fail,
   holdWidening,
   invoke,
@@ -90,8 +84,9 @@ import {
   watchCalls,
   watchWork,
 } from "./activity-watch.ts";
-import { routeApprove } from "./approvals.ts";
+import { routeApprove, wrapApprove } from "./approvals.ts";
 import { kitDefaults } from "./defaults.ts";
+import { driveRun, lateRun } from "./drive.ts";
 import { keySegment } from "./keys.ts";
 import {
   hasField,
@@ -101,7 +96,9 @@ import {
   mountPolicy,
   mountState,
   mountsOf,
+  mountsTogether,
 } from "./mounts.ts";
+import { gone, type OtherRuns, otherRuns, ownTurns } from "./other-runs.ts";
 import {
   LoginError,
   type LoginOptions,
@@ -119,6 +116,7 @@ import {
   isAgentPeers,
 } from "./plugins/agent-peers.ts";
 import { createReceipts, hasReceipts, type Receipts } from "./receipts.ts";
+import { type RunOf, runOfOwn, runView } from "./run-view.ts";
 import type { SecretStore } from "./secrets.ts";
 import { onList, skillUse } from "./skill-use.ts";
 import {
@@ -152,7 +150,7 @@ import type {
   Mounts,
   PluginContext,
   PluginParts,
-  QuestionAnswer,
+  Runs,
   RuntimeAdapter,
   RuntimeDecision,
   RuntimeWants,
@@ -163,7 +161,6 @@ import type {
   TurnScope,
   WritesTo,
 } from "./types.ts";
-import { showTyping } from "./typing.ts";
 
 /** The call path of every kit tool. */
 export interface KitCalls {
@@ -231,7 +228,7 @@ export interface KitOptions {
 const memoryKv = new WeakMap<KitOptions, Map<string, KeyValue>>();
 
 /** Storage of its own for each list of names. The last may be a path of the plugin's own making. */
-function kvOf(kit: KitOptions, namespace: string): KeyValue {
+export function kvOf(kit: KitOptions, namespace: string): KeyValue {
   if (kit.kv) return checkKv(kit.kv(namespace));
   if (kit.store) return prefixKv(kit.store, `kv/${namespace}/`);
   const m = memoryKv.get(kit) ?? new Map<string, KeyValue>();
@@ -241,8 +238,18 @@ function kvOf(kit: KitOptions, namespace: string): KeyValue {
   return kv;
 }
 
+/** Delete what is under these namespaces, and all below them. */
+export async function eraseKv(kit: KitOptions, namespaces: readonly string[]) {
+  for (const n of namespaces) {
+    const kv = kvOf(kit, n);
+    for (const { key } of await kv.list("")) await kv.put(key, undefined);
+    for (const name of memoryKv.get(kit)?.keys() ?? [])
+      if (name.startsWith(`${n}/`)) memoryKv.get(kit)?.delete(name);
+  }
+}
+
 /** Where the kit keeps a conversation's context; null: nowhere shared (each engine's own memory). */
-function contextStoreOf(
+export function contextStoreOf(
   kit: KitOptions,
   conversation: string,
 ): ContextStore | null {
@@ -451,14 +458,49 @@ const kitOf = (k: KitOptions): KitOptions => ({
 });
 
 /** A part, and who gave it: `host`, or the plugin's name. */
-interface Given {
+export interface Given {
   by: string;
   about?: string | undefined;
   part: PluginParts;
+  /** It can be used in several conversations at once (`AgentPlugin.runs`). */
+  runs?: boolean;
+  /** One run's alone: nothing of it is left out. */
+  own?: true;
+}
+
+/** What one conversation has of its agent. */
+export interface Share {
+  /** Null: the main run's, which has all. */
+  run: string | null;
+  inbox: Inbox;
+  given: readonly Given[];
+  mounts: MountState | null;
+  /** Whether it has a tool of a plugin's or of the agent's own. Absent: it has all. */
+  allows?(tool: { name: string; plugin: string; effect: Effect }): boolean;
+  /** Why a tool it was given is not its any more. */
+  taken?(tool: {
+    name: string;
+    plugin: string;
+    effect: Effect;
+    own: boolean;
+  }): boolean;
+  /** Policies after all others. */
+  policies?: readonly ToolPolicy<TurnScope>[];
+  approve?: Approve | undefined;
+  /** What it is to have of the runtime's own tools. */
+  runtimeTools?: RuntimeWants["tools"];
+  sources?: readonly ContextSource[];
+}
+
+/** What the parts of an agent need to know of its runs, which come later. */
+interface Hub {
+  turns(): TurnScope[];
+  runs?: Runs;
+  report(error: string): void;
 }
 
 /** A conversation as the agent's parts need it: to find its trace and its calls, and to have it take new tools. */
-interface Opened {
+export interface Opened {
   id: string;
   calls: CallsWatch;
   /** Null until it has one. */
@@ -473,14 +515,19 @@ interface Opened {
  * What is once for an agent, however many conversations it has: the plugins'
  * parts, with their work and the agents they spawned, and its mount points.
  */
-interface AgentParts {
+export interface AgentParts {
   given: readonly Given[];
   live: WorkWatch;
-  mounts: MountState | null;
+  /** The mount points of a run (its own reading of them), until `dropMounts`. */
+  mountsFor(run: string | null): MountState | null;
+  dropMounts(run: string): void;
   /** Counts the changes to the mount points. */
   mountsAt(): number;
-  /** Read them. Throws when they cannot be. */
-  readMounts(): void;
+  /** Read a run's. Throws when they cannot be. */
+  readMounts(run: string | null): void;
+  runOf: RunOf;
+  /** Ask again for the streams no run was found for. */
+  forgetLost(): void;
   /** Have the plugins follow the last change, once. */
   followMounts(): void;
   mountsChanged(): Promise<void>;
@@ -502,9 +549,9 @@ interface AgentParts {
 }
 
 /** What of a spec is about its conversation. */
-type ConversationSpec = Omit<
+export type ConversationSpec = Omit<
   AssembleSpec,
-  "plugins" | "own" | "mounts" | "background" | "bridges" | "writesTo" | "poke"
+  "plugins" | "own" | "mounts" | "bridges" | "writesTo"
 >;
 
 /** Set the plugins up. `watch`: of the agent's own conversation, whose telemetry the plugins' facts are in. */
@@ -512,6 +559,7 @@ async function openParts(
   kit: KitOptions,
   spec: AssembleSpec,
   watch: AgentWatch,
+  hub: Hub,
 ): Promise<AgentParts> {
   const parts: PluginParts[] = spec.own ? [spec.own] : [];
   const inbox = asAgent(kit.inbox, spec, parts);
@@ -526,12 +574,50 @@ async function openParts(
     for (const r of p.requires ?? [])
       if (!installed.has(r))
         throw new Error(`plugin ${p.name} requires plugin ${r}`);
-  const mounts = spec.mounts ? mountState(spec.mounts, installed) : null;
-  // Until they can be read there are none, and the turns and calls that read them say why.
-  quiet(() => mounts?.read());
+  const states = new Map<string | null, MountState>();
+  const mountsFor = (run: string | null) => {
+    if (!spec.mounts) return null;
+    const had = states.get(run);
+    if (had) return had;
+    const state = mountState(spec.mounts, installed, run);
+    states.set(run, state);
+    // Until they can be read there are none, and the turns and calls that read them say why.
+    quiet(() => {
+      if (state.read() && run !== null) mountsAt++;
+    });
+    return state;
+  };
   let mountsAt = 0;
   /** The change the plugins followed last. */
   let followed = 0;
+  mountsFor(null);
+  /** Those of every open run, for the plugins. */
+  const mounts = spec.mounts
+    ? mountsTogether(() => [...states.values()])
+    : null;
+  /** Streams said to be for no run. */
+  const lost = new Set<string>();
+  const runOf: RunOf = (st) => {
+    if (!hub.runs) return null;
+    const own = runOfOwn(spec.agent, st);
+    if (own !== null) return own;
+    for (const p of parts) {
+      const r = p.runOf?.(st);
+      if (r !== undefined) return r;
+    }
+    let why = "it gave none";
+    try {
+      const r = hub.runs.of(st) as string | null | undefined;
+      if (r !== undefined) return r;
+    } catch (e) {
+      why = e instanceof Error ? e.message : String(e);
+    }
+    if (!lost.has(st.id)) {
+      lost.add(st.id);
+      hub.report(`runs.of: no run for stream ${st.id}: ${why}`);
+    }
+    return undefined;
+  };
   const conversations = new Set<Opened>();
   /** Plugins with something to do when the mount points change. */
   const following = new Set<() => void | Promise<void>>();
@@ -557,7 +643,9 @@ async function openParts(
       }
       return r;
     });
-  const given: Given[] = spec.own ? [{ by: "host", part: spec.own }] : [];
+  const given: Given[] = spec.own
+    ? [{ by: "host", part: spec.own, runs: true }]
+    : [];
   for (const p of plugins) {
     live.plugins.installed(p.name, p.about);
     const ctx: PluginContext = {
@@ -568,6 +656,8 @@ async function openParts(
       runtime: spec.runtime ?? kit.runtime,
       now,
       turn: spec.turn,
+      turns: hub.turns,
+      runOf,
       kv: (name) =>
         kvOf(
           kit,
@@ -611,7 +701,12 @@ async function openParts(
     try {
       const part = await p.setup(ctx);
       parts.push(part);
-      given.push({ by: p.name, about: p.about?.description, part });
+      given.push({
+        by: p.name,
+        about: p.about?.description,
+        part,
+        runs: p.runs === true,
+      });
     } catch (e) {
       throw new Error(
         `plugin ${p.name}: ${e instanceof Error ? e.message : e}`,
@@ -632,10 +727,15 @@ async function openParts(
   return {
     given,
     live,
-    mounts,
+    mountsFor,
+    dropMounts(run) {
+      if (states.delete(run)) mountsAt++;
+    },
+    runOf,
+    forgetLost: () => lost.clear(),
     mountsAt: () => mountsAt,
-    readMounts() {
-      if (mounts?.read()) mountsAt++;
+    readMounts(run) {
+      if (states.get(run)?.read()) mountsAt++;
     },
     followMounts() {
       if (followed === mountsAt) return;
@@ -705,18 +805,88 @@ async function openParts(
   };
 }
 
+/** All of an agent's parts, for its main run. */
+const wholeOf = (
+  kit: KitOptions,
+  agent: AgentParts,
+  inbox: Inbox = agent.inbox,
+): Share => ({
+  run: null,
+  inbox,
+  given: agent.given,
+  mounts: agent.mountsFor(null),
+  approve: kit.approve,
+});
+
 /** One conversation on an agent's parts: its context, its session, its tools and the path of their calls. */
-async function openConversation(
+export async function openConversation(
   kit: KitOptions,
   spec: ConversationSpec,
   agent: AgentParts,
   watch: AgentWatch,
+  share: Share,
 ) {
-  const { given, live, mounts, inbox } = agent;
+  const undo: (() => unknown)[] = [];
+  try {
+    return await buildConversation(kit, spec, agent, watch, share, undo);
+  } catch (e) {
+    for (const f of undo.reverse())
+      await Promise.resolve()
+        .then(f)
+        .catch(() => undefined);
+    throw e;
+  }
+}
+
+async function buildConversation(
+  kit: KitOptions,
+  spec: ConversationSpec,
+  agent: AgentParts,
+  watch: AgentWatch,
+  share: Share,
+  /** What is to be done when it cannot be built. */
+  undo: (() => unknown)[],
+) {
+  const { live } = agent;
+  const { mounts, inbox, run: runId } = share;
   const now = kit.now ?? (() => new Date());
-  const parts = given.map((g) => g.part);
   const closing = new AbortController();
-  const calls = watchCalls(() => now().getTime(), live.tell);
+  undo.push(() => closing.abort());
+  const background =
+    spec.background ??
+    ((_name: string, task: (signal: AbortSignal) => Promise<void>) => {
+      void task(closing.signal).catch(() => undefined);
+    });
+  const kvAt = `${keySegment(spec.agent)}/${runId === null ? "" : `runs/${keySegment(runId)}/`}`;
+  const given: Given[] = [];
+  /** What is this conversation's alone of the plugins'. */
+  const ownParts: PluginParts[] = [];
+  for (const g of share.given) {
+    given.push(g);
+    if (!g.part.run) continue;
+    const part = await g.part.run({
+      id: runId,
+      conversation: spec.conversation,
+      inbox,
+      turn: spec.turn,
+      kv: (name) =>
+        kvOf(kit, `${kvAt}${keySegment(g.by)}${name ? `/${name}` : ""}`),
+      poke: () => spec.poke?.(),
+      background: (name, task) => background(`${g.by}:${name}`, task),
+      signal: closing.signal,
+    });
+    if (!part) continue;
+    ownParts.push(part);
+    undo.push(() => part.close?.());
+    given.push({ ...g, part });
+  }
+  const parts = given.map((g) => g.part);
+  const calls = watchCalls(
+    () => now().getTime(),
+    runId === null
+      ? live.tell
+      : (event) => live.tell({ kind: "run", run: runId, event }),
+  );
   const opened: Opened = {
     id: spec.conversation,
     calls,
@@ -725,6 +895,10 @@ async function openConversation(
     mounted: () => undefined,
   };
   agent.conversations.add(opened);
+  undo.push(() => {
+    agent.conversations.delete(opened);
+    calls.close();
+  });
 
   // What the runtime itself must do.
   const runtime = spec.runtime ?? kit.runtime;
@@ -740,11 +914,17 @@ async function openConversation(
   // Two skills with one name fail here, not in a turn.
   if (skills) await skills.list();
   const nativeSkills = skills !== null && runtime.carries?.skills === true;
+  // What the agent forbids its runtime holds for every run on it.
+  const denied =
+    runtime === kit.runtime
+      ? [...agent.given.map((g) => g.part), ...parts]
+      : parts;
   const wants: RuntimeWants = {
     mcp: parts.flatMap((p) => p.mcp ?? []),
-    deny: [...new Set(parts.flatMap((p) => p.deny ?? []))],
-    ...(kit.approve ? { host: { approvals: true, questions: true } } : {}),
+    deny: [...new Set(denied.flatMap((p) => p.deny ?? []))],
+    ...(share.approve ? { host: { approvals: true, questions: true } } : {}),
     ...(nativeSkills && skills ? { skills } : {}),
+    ...(share.runtimeTools === undefined ? {} : { tools: share.runtimeTools }),
   };
   if (wants.mcp.length && !runtime.carries?.mcp)
     throw new Error(
@@ -784,6 +964,7 @@ async function openConversation(
   });
 
   const attached = await runtime.attach(spec.conversation, spec.meta, wants);
+  undo.push(() => attached.close());
   const resolvers: Resolver[] = parts.flatMap((p) => p.resolvers ?? []);
   const recall = spec.recall ?? kitDefaults.agent.recall;
   const archive = inboxArchive(inbox, {
@@ -800,7 +981,7 @@ async function openConversation(
   // Writes done in a turn are not done again when it is resumed.
   const receipts = !(spec.receipts ?? kitDefaults.agent.receipts)
     ? undefined
-    : createReceipts(kvOf(kit, `${keySegment(spec.agent)}/receipts`), {
+    : createReceipts(kvOf(kit, `${kvAt}receipts`), {
         agent: spec.agent,
         now,
         ...(mounts ? { mountName: mounts.name } : {}),
@@ -831,6 +1012,7 @@ async function openConversation(
           ),
         ]),
     ...parts.flatMap((p) => p.sources ?? []),
+    ...(share.sources ?? []),
     ...(receipts ? [receipts.source(spec.turn)] : []),
   ];
   if (spec.trace ?? kitDefaults.agent.trace)
@@ -850,7 +1032,18 @@ async function openConversation(
     owns,
     ...(resolvers.length ? { resolvers } : {}),
     ...(recall
-      ? { recall: { index: kit.index?.() ?? createMemoryIndex(), archive } }
+      ? {
+          recall: {
+            index: kit.index?.() ?? createMemoryIndex(),
+            archive,
+            // An index of the host's may be one for all.
+            ...(runId === null
+              ? {}
+              : {
+                  source: `${contextDefaults.recall.source}/${keySegment(runId)}`,
+                }),
+          },
+        }
       : {}),
     ...(watch.on ? { observe: (e) => watch.context(e) } : {}),
     onRecord: (e) => calls.recorded(e),
@@ -860,9 +1053,12 @@ async function openConversation(
   // Every tool set, each with its scope from the turn, and who gave it.
   const sets: ToolSet[] = [];
   const setFrom = new Map<ToolSet, string>();
-  const addSet = (set: ToolSet, from: string) => {
+  /** The kit's, and what is this run's alone. */
+  const ownSets = new Set<ToolSet>();
+  const addSet = (set: ToolSet, from: string, own = true) => {
     sets.push(set);
     setFrom.set(set, from);
+    if (own) ownSets.add(set);
   };
   if (spec.inboxTools !== false) {
     const prefix = spec.inboxTools?.prefix;
@@ -878,15 +1074,16 @@ async function openConversation(
                   use.carry(entries, spec.turn()?.turn ?? null),
               }
             : {}),
-          answered: spec.answered ?? settleAnswered(inbox),
+          answered: spec.answered ?? settleAnswered(leaving(inbox)),
         }),
         scope: inboxScope,
       },
       "inbox",
     );
   }
-  for (const { by, part } of given)
-    for (const set of (part.tools ?? []).map(setOf)) addSet(set, by);
+  for (const { by, part, own } of given)
+    for (const set of (part.tools ?? []).map(setOf))
+      addSet(set, by, own === true);
   if (skills && !nativeSkills)
     addSet(
       {
@@ -934,18 +1131,45 @@ async function openConversation(
       };
     },
   };
+  /** What the run was opened with and may not have any more. */
+  const stillIts: ToolPolicy<TurnScope> = {
+    id: "run-tools",
+    before(call) {
+      const t = builtOf.get(call.tool);
+      const by = t && setFrom.get(t.set);
+      return t &&
+        by !== undefined &&
+        !["inbox", "skills", "context"].includes(by) &&
+        share.taken?.({
+          name: call.tool,
+          plugin: by,
+          effect: t.tool.effect,
+          own: ownSets.has(t.set),
+        })
+        ? { deny: "this tool is not available any more" }
+        : { allow: true };
+    },
+  };
   const policies: ToolPolicy<TurnScope>[] = [
+    ...(share.taken ? [stillIts] : []),
     ...(mounts ? [mountPolicy(mounts.param, (tool) => forOne.has(tool))] : []),
     holdWidening(kit.calls?.widening),
     ...(use ? [asSkillsAllow] : []),
     ...(kit.calls?.policies ?? []),
     ...(spec.toolPolicies ?? []),
-    ...parts.flatMap((p) => p.toolPolicies ?? []),
+    // The agent's hold for every run, whatever of its plugins that one has.
+    ...agent.given.flatMap((g) => g.part.toolPolicies ?? []),
+    ...ownParts.flatMap((p) => p.toolPolicies ?? []),
+    ...(share.policies ?? []),
   ];
-  const toolObservers = parts.flatMap((p) =>
+  /** Who sees what this run does: a plugin that knows of one only, does of the main one. */
+  const watching = agent.given.flatMap((g) =>
+    runId === null || g.runs ? [g.part] : [],
+  );
+  const toolObservers = watching.flatMap((p) =>
     p.observe?.tool ? [p.observe.tool] : [],
   );
-  const approve = kit.approve;
+  const { approve } = share;
   /** Tools it carries by name: a call held in another tool's own is not one to run by itself. */
   const carried = new WeakSet<Tool<TurnScope>>();
   let builtOf = new Map<
@@ -1173,6 +1397,16 @@ async function openConversation(
       for (const own of typeof set.tools === "function"
         ? set.tools()
         : set.tools) {
+        if (
+          share.allows &&
+          !ownSets.has(set) &&
+          !share.allows({
+            name: own.name,
+            plugin: giver,
+            effect: own.effect,
+          })
+        )
+          continue;
         if (all.has(own.name))
           throw new Error(`two tools are named ${own.name}`);
         if (at && mounts && hasField(own, mounts.param)) {
@@ -1276,7 +1510,7 @@ async function openConversation(
    */
   const sync = () => {
     if (!mounts) return;
-    agent.readMounts();
+    agent.readMounts(runId);
     if (mountedAt === agent.mountsAt()) return;
     opened.mounted();
     agent.followMounts();
@@ -1295,16 +1529,17 @@ async function openConversation(
     });
   };
   build();
+  mountedAt = agent.mountsAt();
   await attached.setTools(bound);
   opened.refresh = async () => {
     build();
     await attached.setTools(bound);
   };
 
-  const runObservers = parts.flatMap((p) =>
+  const runObservers = watching.flatMap((p) =>
     p.observe?.run ? [p.observe.run] : [],
   );
-  const screens = parts.flatMap((p) => (p.screen ? [p.screen] : []));
+  const screens = watching.flatMap((p) => (p.screen ? [p.screen] : []));
   if (screens.length > 1) throw new Error("two plugins give a screen");
   const answer = attached.answer?.bind(attached);
   const describe = attached.describe?.bind(attached);
@@ -1313,6 +1548,8 @@ async function openConversation(
   const unmodel = watch.on
     ? driver.events((e) => quiet(() => watch.driver(e)))
     : () => undefined;
+  // What it brings may be needed at once: a server for a mount point only it has open.
+  if (runId !== null) agent.followMounts();
   return {
     engine: theEngine,
     driver,
@@ -1349,7 +1586,7 @@ async function openConversation(
       // Its calls end after everyone heard that the turn does.
       if (e.kind === "turn_ending") queueMicrotask(() => calls.turnEnded());
       quiet(() => watch.run(e));
-      for (const o of runObservers) quiet(() => o(e));
+      for (const o of runObservers) quiet(() => o(e, runId));
     },
     bindRun: (r: Run) => watch.bind(r),
     /** Its calls that go on by themselves are told to end. */
@@ -1358,6 +1595,8 @@ async function openConversation(
       unmodel();
     },
     async close() {
+      for (const p of [...ownParts].reverse())
+        await p.close?.().catch(() => undefined);
       await attached.close();
       await theEngine.flush().catch(() => undefined);
       agent.conversations.delete(opened);
@@ -1368,26 +1607,47 @@ async function openConversation(
 }
 
 /** Build one participant's parts on the kit's runtime: an agent's, and one conversation on them. */
-export async function assemble(
+export const assemble = async (
   kit: KitOptions,
   spec: AssembleSpec,
-): Promise<Assembled> {
+): Promise<Assembled> => (await assembleAgent(kit, spec)).assembled;
+
+/** The same, with what other conversations on these parts need. `hub`: absent, there are none. */
+async function assembleAgent(
+  kit: KitOptions,
+  spec: AssembleSpec,
+  hub?: Hub,
+  /** The main run's part of them. */
+  shareOf: (agent: AgentParts) => Partial<Share> = () => ({}),
+) {
   if (kit.store) checkKv(kit.store);
   await refuseOldKeys(kit, spec);
   const watch = watchAgent(kit.telemetry, {
     agent: spec.agent,
     conversation: spec.conversation,
   });
-  const agent = await openParts(kit, spec, watch);
+  const agent = await openParts(
+    kit,
+    spec,
+    watch,
+    hub ?? {
+      turns: () => {
+        const t = spec.turn();
+        return t ? [t] : [];
+      },
+      report: () => undefined,
+    },
+  );
   const { live } = agent;
   const { calls, applyHeld, stop, close, ...own } = await openConversation(
     kit,
     spec,
     agent,
     watch,
+    { ...wholeOf(kit, agent), ...shareOf(agent) },
   );
   agent.listen();
-  return {
+  const assembled: Assembled = {
     ...own,
     mountsChanged: agent.mountsChanged,
     hooks: agent.hooks,
@@ -1429,7 +1689,19 @@ export async function assemble(
       if (kit.telemetry) await flushed(kit.telemetry);
     },
   };
+  return { assembled, agent, applyHeld };
 }
+
+/** What a post answers in another run's stream is that run's to be done with. */
+const leaving = (inbox: Inbox): Pick<Inbox, "done"> => ({
+  async done(...of) {
+    try {
+      await inbox.done(...of);
+    } catch (e) {
+      if (!(e instanceof InboxError && e.code === "denied")) throw e;
+    }
+  },
+});
 
 /** Each bridge's part of the host's secret storage. */
 const secretsOf = (all: SecretStore, agent: string) => (bridge: string) => {
@@ -1449,15 +1721,6 @@ const flushed = (t: Telemetry): Promise<void> => {
     }),
   ]).finally(() => clearTimeout(timer));
 };
-
-/** An image attachment through the host's `open`. */
-const imageOf =
-  (reader: string, open: NonNullable<InboxFiles["open"]>) =>
-  async (a: Attachment): Promise<RunImage | null> => {
-    if (!a.mediaType?.startsWith("image/")) return null;
-    const path = await open(a, reader).catch(() => null);
-    return path ? { path, mediaType: a.mediaType } : null;
-  };
 
 const isLive = (e: SkillEntry) => "list" in e && e.live === true;
 
@@ -1485,9 +1748,11 @@ function instructionsSource(
       const out = [];
       for (const [i, s] of said.entries()) {
         const text = typeof s.text === "string" ? s.text : await s.text();
+        // One giver may say two things: to all runs, and to this one.
+        const before = said.slice(0, i).filter((x) => x.by === s.by).length;
         if (text.trim())
           out.push({
-            id: `instructions.${s.by}`,
+            id: `instructions.${s.by}${before ? `.${before + 1}` : ""}`,
             source: "instructions",
             delivery: "stable" as const,
             priority: 1000 - i,
@@ -1564,7 +1829,14 @@ export interface AgentOptions extends KitOptions, Capabilities {
   meta?: AttachMeta;
   /** Tool policies for this agent only, after the kit's (`calls.policies`). */
   toolPolicies?: readonly ToolPolicy<TurnScope>[];
-  /** Anything else for the run. */
+  /**
+   * Runs beside the main one, each with a context, a session and a wake of its
+   * own for the streams that are its (`Runs`). They share the inbox and the
+   * plugins; one has only what it is given by name. The main run may read and
+   * write everywhere. Absent: one run, for every stream.
+   */
+  runs?: Runs;
+  /** Anything else for the run (of every run, but for `onApproval`: the main one's). */
   run?: Partial<
     Omit<
       RunOptions,
@@ -1582,8 +1854,20 @@ export interface AgentOptions extends KitOptions, Capabilities {
   >;
 }
 
+/** One of an agent's runs, while it is open. */
+export interface AgentRun {
+  /** Null: the main one. */
+  id: string | null;
+  conversation: string;
+  run: Run;
+  engine: ContextEngine;
+  tools(): readonly BoundTool[];
+  domains(): DomainInfo[];
+}
+
 export interface Agent {
   id: string;
+  /** Of its main run, as `run`, `engine`, `tools()` and `domains()` are. */
   conversation: string;
   inbox: Inbox;
   run: Run;
@@ -1601,8 +1885,25 @@ export interface Agent {
    * needed for what opens and closes: that is read at every turn and call.
    */
   mountsChanged(): Promise<void>;
-  /** Call any of its tools as the current turn (tests, or another binding): the same path as the runtime's. */
-  call(name: string, input: unknown): Promise<CallOutcome>;
+  /** Its runs that are open, the main one first. */
+  runs(): AgentRun[];
+  /** Open one of its other runs (`AgentOptions.runs`), if it is not. With `max` open it waits for one of them to be idle. Rejects when it cannot be opened. It closes when idle, as one that was opened by itself. */
+  openRun(id: string): Promise<AgentRun>;
+  /** Close a run and delete what is kept of it: its record, its context, what the kit and its plugins keep for it, its own stream. Its other streams are the host's. */
+  forgetRun(id: string): Promise<void>;
+  /**
+   * `runs.of` or `runs.spec` would answer otherwise now: take it. A run whose
+   * spec is not the same is opened anew once its turn is over; a tool taken
+   * from it is refused at once. Functions in a spec are the same only when they
+   * are the same object.
+   */
+  runsChanged(): Promise<void>;
+  /** Call any of its tools as the current turn (tests, or another binding): the same path as the runtime's. `run`: as that run's, which is opened for it. */
+  call(
+    name: string,
+    input: unknown,
+    options?: { run?: string },
+  ): Promise<CallOutcome>;
   /** Answer a runtime permission request `approve` left pending (when the runtime can). */
   answer(requestId: string, decision: RuntimeDecision): Promise<void>;
   /** Send what is due through its bridges, and tell them what it read (`inbox.sync`, with itself as `reader`): the host's to call, after a turn or as often as it likes. */
@@ -1707,9 +2008,8 @@ export interface Agent {
   on(listener: (e: AgentEvent) => void): () => void;
 }
 
-/** An agent: a participant with its own run. */
+/** An agent: a participant with its own run, and more of them where the host gives some (`runs`). */
 export async function createAgent(options: AgentOptions): Promise<Agent> {
-  let run: Run | null = null;
   const bridges = options.bridges ?? [];
   if (new Set(bridges.map((b) => b.id)).size < bridges.length)
     throw new Error("two bridges have one id");
@@ -1721,122 +2021,126 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
     peers = agentPeers();
     plugins.push(peers);
   }
+  const conversation =
+    options.conversation ?? kitDefaults.agent.conversation(options.id);
+  const main = lateRun({ agent: options.id, conversation, run: null });
+  /** The other runs; null: it can have none. */
+  let others: OtherRuns | null = null;
   const given = options.approve;
-  // "Deny and stop" stops this agent's turn, unless whoever routes the request stops something else.
   const o: AgentOptions = given
     ? {
         ...options,
-        approve: routeApprove(given, (r) =>
-          r.stop
-            ? r
-            : {
-                ...r,
-                stop: async () => {
-                  await run?.stop();
-                },
-              },
-        ),
+        approve: wrapApprove(given, async (r) => {
+          // A call of another run's, or of a worker of its.
+          const run = r.run ?? r.turn?.run;
+          if (run !== undefined)
+            return others ? others.approve(run, r) : ("deny" as const);
+          // "Deny and stop" stops this agent's turn, unless whoever routes the request stops something else.
+          return given(r.stop ? r : { ...r, stop: main.stop });
+        }),
       }
     : options;
-  const conversation = o.conversation ?? kitDefaults.agent.conversation(o.id);
-  const turn = (): TurnScope | null => {
-    const s = run?.scope();
-    return s
-      ? {
-          agent: o.id,
-          conversation,
-          turn: s.turn,
-          ...(s.stream === undefined ? {} : { stream: s.stream }),
-          ...(s.read ? { read: s.read } : {}),
-        }
-      : null;
-  };
-  const waiting: [string, (signal: AbortSignal) => Promise<void>][] = [];
-  const a = await assemble(o, {
-    agent: o.id,
-    conversation,
-    plugins,
-    own: capabilitiesOf(o),
-    ...(o.mounts ? { mounts: o.mounts } : {}),
-    turn,
-    background: (name, task) => {
-      if (run) run.background(name, task);
-      else waiting.push([name, task]);
-    },
-    ...(o.toolPolicies ? { toolPolicies: o.toolPolicies } : {}),
-    ...(o.meta ? { meta: o.meta } : {}),
-    focus: () => run?.focus() ?? [],
-    ...(o.chat ? { chat: o.chat } : {}),
-    ...(o.inboxTools === undefined ? {} : { inboxTools: o.inboxTools }),
-    ...(o.inboxText ? { inboxText: o.inboxText } : {}),
-    poke: () => run?.poke(),
-    ...(o.bridges ? { bridges: o.bridges } : {}),
-    ...(o.writesTo ? { writesTo: o.writesTo } : {}),
-    ...(o.answered ? { answered: o.answered } : {}),
-    ...(o.files ? { files: o.files } : {}),
-    ...(o.recall === undefined ? {} : { recall: o.recall }),
-    ...(o.trace === undefined ? {} : { trace: o.trace }),
-    ...(o.context ? { context: o.context } : {}),
-    ...(o.receipts === undefined ? {} : { receipts: o.receipts }),
-  });
+  if (o.runs && (o.runStore || o.contextStore) && !o.store && !o.kv)
+    throw new Error(
+      "`runStore` and `contextStore` have no place for the records of an agent's other runs (`runs`), which would be lost with the process: give `store`, or `kv`",
+    );
   const words = wordsOf(o);
-  const base = o.wake?.classify;
-  const classify = (item: InboxItem): WakeClass =>
-    a.classify(item) ?? (base ?? defaultClassify)(item);
-  const theRun = createRun({
-    ...o.run,
-    reader: o.id,
-    conversation,
-    inbox: o.inbox,
-    engine: a.engine,
-    driver: a.driver,
-    source: a.source,
-    words,
-    ...(o.chat ? { chat: o.chat } : {}),
-    ...(a.screen && !o.run?.screen ? { screen: a.screen } : {}),
-    ...(a.carry && !o.run?.carry
-      ? {
-          // Steered in, they are the turn's once the runtime took them: its `read` says so.
-          carry: async (entries, t) =>
-            (await a.carry?.(entries, t.state === "starting" ? t.id : null)) ??
-            [],
-        }
-      : {}),
-    ...(o.files?.open && !o.run?.image
-      ? { image: imageOf(o.id, o.files.open) }
-      : {}),
-    ...(o.runStore
-      ? { store: o.runStore }
-      : o.store
-        ? // The id is the whole rest of the key, so nothing can run into it.
-          { store: kvRunStore(o.store, `run/${o.id}`) }
-        : {}),
-    wake: {
-      ...(a.agentPerMinute === undefined
-        ? {}
-        : { agentPerMinute: a.agentPerMinute }),
-      ...o.wake,
-      classify,
+  let agent: AgentParts | null = null;
+  const report = (error: string) => agent?.live.tell({ kind: "error", error });
+  const viewed: { inbox?: Inbox } = {};
+  const {
+    assembled: a,
+    agent: parts,
+    applyHeld,
+  } = await assembleAgent(
+    o,
+    {
+      agent: o.id,
+      conversation,
+      plugins,
+      own: capabilitiesOf(o),
+      ...(o.mounts ? { mounts: o.mounts } : {}),
+      turn: main.turn,
+      background: main.background,
+      ...(o.toolPolicies ? { toolPolicies: o.toolPolicies } : {}),
+      ...(o.meta ? { meta: o.meta } : {}),
+      focus: main.focus,
+      ...(o.chat ? { chat: o.chat } : {}),
+      ...(o.inboxTools === undefined ? {} : { inboxTools: o.inboxTools }),
+      ...(o.inboxText ? { inboxText: o.inboxText } : {}),
+      poke() {
+        main.poke();
+        others?.poke();
+      },
+      ...(o.bridges ? { bridges: o.bridges } : {}),
+      ...(o.writesTo ? { writesTo: o.writesTo } : {}),
+      ...(o.answered ? { answered: o.answered } : {}),
+      ...(o.files ? { files: o.files } : {}),
+      ...(o.recall === undefined ? {} : { recall: o.recall }),
+      ...(o.trace === undefined ? {} : { trace: o.trace }),
+      ...(o.context ? { context: o.context } : {}),
+      ...(o.receipts === undefined ? {} : { receipts: o.receipts }),
     },
-    ...(o.approve || o.run?.onApproval
-      ? {
-          onApproval: (r, t) => {
-            o.run?.onApproval?.(r, t);
-            if (o.approve) void askRuntime(r);
-          },
-        }
-      : {}),
-    policies: [
-      ...a.turnPolicies,
-      ...(o.turnPolicies ?? [
-        answerReminder({ text: words }),
-        retryTransient(),
-        resendOverflow(),
-      ]),
-    ],
-    ...(o.now ? { now: () => (o.now as () => Date)().getTime() } : {}),
+    {
+      turns: () =>
+        [main.turn(), ...(others?.turns() ?? [])].filter((t) => t !== null),
+      ...(o.runs ? { runs: o.runs } : {}),
+      report,
+    },
+    (p) => {
+      agent = p;
+      if (!o.runs) return {};
+      viewed.inbox = runView(p.inbox, {
+        agent: o.id,
+        run: null,
+        of: p.runOf,
+        turn: () => main.turn()?.turn,
+      });
+      return { inbox: viewed.inbox };
+    },
+  );
+  const counts = o.runs ? (o.run?.counts ?? wakeCounts()) : undefined;
+  const mainStore =
+    o.runStore ??
+    // The id is the whole rest of the key, so nothing can run into it.
+    (o.store ? kvRunStore(o.store, `run/${o.id}`) : undefined);
+  const driven = driveRun({
+    options: o,
+    conversation,
+    late: main,
+    inbox: viewed.inbox ?? o.inbox,
+    parts: a,
+    agent: a,
+    words,
+    chat: o.chat,
+    approve: o.approve,
+    onApproval: o.run?.onApproval,
+    ...(counts ? { counts } : {}),
+    store:
+      mainStore && o.runs
+        ? ownTurns(mainStore, {
+            inbox: o.inbox,
+            agent: o.id,
+            run: null,
+            of: parts.runOf,
+          })
+        : mainStore,
   });
-  run = theRun;
+  const theRun = driven.run;
+  if (o.runs && counts)
+    others = otherRuns({
+      options: o,
+      runs: o.runs,
+      conversation,
+      given,
+      agent: parts,
+      parts: a,
+      words,
+      counts,
+      report: (e) => report(e instanceof Error ? e.message : String(e)),
+      open: (spec, share, watch) =>
+        openConversation(o, spec, parts, watch, share),
+    });
   let bridging: RunningBridges | null = null;
   const listeners = new Set<(e: AgentEvent) => void>();
   const onLink = (link: BridgeLink) => {
@@ -1844,81 +2148,15 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
     for (const l of [...listeners]) l({ kind: "bridge", link });
   };
   let closed = false;
-  a.bindRun(theRun);
-  for (const [name, task] of waiting.splice(0)) theRun.background(name, task);
-  const unobserve = theRun.on((e) => a.observeRun(e));
-  const untype = showTyping({
+  const runOfMain: AgentRun = {
+    id: null,
+    conversation,
     run: theRun,
-    inbox: o.inbox,
-    bridges,
-    mayWrite: a.mayWrite,
-  });
-  const answer = async (requestId: string, decision: RuntimeDecision) => {
-    if (!a.answer) throw new Error("the runtime cannot answer its requests");
-    await a.answer(requestId, decision);
+    engine: a.engine,
+    tools: a.tools,
+    domains: a.domains,
   };
-  // The runtime's own requests: open until answered, withdrawn or the turn ends.
-  const open = new Map<string, AbortController>();
-  const settle = (id: string) => {
-    open.get(id)?.abort();
-    open.delete(id);
-  };
-  const offDriver = a.driver.events((e) => {
-    if (e.kind === "approval_answered") settle(e.requestId);
-    else if (e.kind === "turn_ended" || e.kind === "exited")
-      for (const id of [...open.keys()]) settle(id);
-  });
-  async function askRuntime(r: { requestId: string; type: string }) {
-    const approve = o.approve as Approve;
-    const id = r.requestId;
-    const ctrl = new AbortController();
-    open.set(id, ctrl);
-    const once = <A>(f: (x: A) => Promise<void>) => {
-      let done = false;
-      return async (x: A) => {
-        if (done || ctrl.signal.aborted) return;
-        done = true;
-        await f(x);
-      };
-    };
-    try {
-      const ask = a.describe
-        ? await a.describe(id)
-        : { kind: "approval" as const };
-      if (ask === null) return settle(id);
-      if (ask.kind === "question") {
-        const reply = a.answerQuestion;
-        if (!reply) return;
-        const respond = once((x: QuestionAnswer) => reply(id, x));
-        const d = await approve({
-          kind: "question",
-          agent: o.id,
-          turn: turn(),
-          requestId: id,
-          type: r.type,
-          questions: ask.questions,
-          signal: ctrl.signal,
-          answer: respond,
-        });
-        if (d === "deny") await respond({ declined: true });
-        return;
-      }
-      const respond = once((d: RuntimeDecision) => answer(id, d));
-      const d = await approve({
-        kind: "runtime",
-        agent: o.id,
-        turn: turn(),
-        requestId: id,
-        type: r.type,
-        ask,
-        signal: ctrl.signal,
-        answer: respond,
-      });
-      if (d === "allow" || d === "deny") await respond(d);
-    } catch {
-      // Unanswered: the runtime's own timeout or the watchdog ends it.
-    }
-  }
+  const noRuns = () => new Error("this agent has no other runs (`runs`)");
   return {
     id: o.id,
     conversation,
@@ -1929,35 +2167,59 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
     tools: a.tools,
     domains: a.domains,
     mountsChanged: a.mountsChanged,
-    call: a.call,
+    runs: () => [runOfMain, ...(others?.open() ?? [])],
+    async openRun(id) {
+      if (!others) throw noRuns();
+      return others.openRun(id);
+    },
+    async forgetRun(id) {
+      if (!others) throw noRuns();
+      await others.forget(id);
+    },
+    async runsChanged() {
+      parts.forgetLost();
+      main.poke();
+      await others?.changed();
+    },
+    async call(name, input, { run } = {}) {
+      if (run === undefined) return a.call(name, input);
+      if (!others) throw noRuns();
+      return others.call(run, name, input);
+    },
     async start() {
-      await a.start();
+      await parts.start(async (held, how) => {
+        if (held.turn.run === undefined) return applyHeld(held, how);
+        if (others) return others.apply(held.turn.run, held, how);
+        await gone(held, how);
+      });
+      await others?.recount();
       await theRun.start();
       // Last: what comes in finds the plugins' hooks, and a run to wake.
-      if (!closed)
-        bridging ??= runBridges({
-          ...o.bridging,
-          onLink,
-          inbox: o.inbox,
-          bridges,
-          kv: (id) => {
-            const kv = kvOf(o, `${keySegment(o.id)}/bridge/${keySegment(id)}`);
-            return { get: (k) => kv.get(k), set: (k, v) => kv.put(k, v) };
-          },
-          ...(o.secrets ? { secrets: secretsOf(o.secrets, o.id) } : {}),
-          ...a.hooks,
-        });
+      if (closed) return;
+      others?.start();
+      bridging ??= runBridges({
+        ...o.bridging,
+        onLink,
+        inbox: o.inbox,
+        bridges,
+        kv: (id) => {
+          const kv = kvOf(o, `${keySegment(o.id)}/bridge/${keySegment(id)}`);
+          return { get: (k) => kv.get(k), set: (k, v) => kv.put(k, v) };
+        },
+        ...(o.secrets ? { secrets: secretsOf(o.secrets, o.id) } : {}),
+        ...a.hooks,
+      });
     },
     sync: (options) => o.inbox.sync(bridges, { ...options, reader: o.id }),
-    answer,
+    async answer(requestId, decision) {
+      const run = driven.asks(requestId) ? undefined : others?.asked(requestId);
+      await (run ?? driven).answer(requestId, decision);
+    },
     async close(options) {
       closed = true;
-      untype();
       await bridging?.close();
-      unobserve();
-      offDriver();
-      for (const id of [...open.keys()]) settle(id);
-      await theRun.close(options);
+      await others?.close(options);
+      await driven.close(options);
       await a.close();
     },
     links: () => (closed ? [] : (bridging?.links() ?? [])),
@@ -2023,6 +2285,7 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
       conversation,
       ...theRun.activity(),
       ...a.activity(),
+      ...(others ? { runs: closed ? [] : others.states() } : {}),
     }),
     cancel: async (work, { agent, ...how } = {}) =>
       closed
@@ -2031,7 +2294,7 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
           ? a.cancelIn(agent, work, how)
           : "plugin" in work
             ? a.cancel(work, how)
-            : theRun.cancel(work, how),
+            : (others?.cancel(work, how, theRun) ?? theRun.cancel(work, how)),
     on: (listener) => {
       const tell = (e: AgentEvent) => quiet(() => listener(e));
       listeners.add(tell);

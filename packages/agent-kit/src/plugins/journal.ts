@@ -30,12 +30,16 @@ export function journal(o: JournalPluginOptions = {}): JournalPlugin {
   };
   return {
     name: "journal",
+    runs: true,
     setup(ctx) {
       if (j) throw new Error("journal: one agent per plugin value");
       const made = createJournal(ctx.kv(), { ...o, now: ctx.now });
       j = made;
       return {
-        observe: { run: (e) => made.run(e), tool: (e, t) => made.tool(e, t) },
+        observe: {
+          run: (e, run) => made.run(e, run),
+          tool: (e, t) => made.tool(e, t),
+        },
         close: () => made.close(),
       };
     },

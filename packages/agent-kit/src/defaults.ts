@@ -14,6 +14,22 @@ export const kitDefaults = {
     refused:
       "this chat is not one you may write to: it reaches someone who is not a contact",
   },
+  /** An agent's other runs (`Runs`). */
+  runs: {
+    /** How long a run with nothing to do stays open. */
+    idleMs: 15 * 60_000,
+    /** Most open at once, the main one not counted. */
+    max: 4,
+    /** After one could not be opened, it is tried again after this long; each failure in a row doubles it, up to `retryMaxMs`. */
+    retryMs: 5_000,
+    retryMaxMs: 10 * 60_000,
+    /** A run whose spec changed closes once its turn and its calls are over. Work beside them (idle work, the runtime's own) it ends first too, but for this long at most once something waits for the run. */
+    workMs: 60_000,
+    /** How often to look for what another process wrote for a run that is closed (`run.tickMs`, where the host gives it). */
+    lookMs: 10 * 60_000,
+    /** Of what the agent wrote in a run's streams from another run: most entries it is told at once. */
+    elsewhere: 10,
+  },
   /** The kit's telemetry (`KitOptions.telemetry`). */
   telemetry: {
     /** Recent turns remembered per agent, so a resend joins its trace and a follow-up links to its turn. */

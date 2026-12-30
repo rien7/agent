@@ -4,11 +4,12 @@
 
 ## What is fixed
 
-An agent is **a member of inbox streams with one run**. It is woken by entries, it speaks by posting (zero, one or many messages), and its own output text is its thinking. That much is the premise; everything else is a choice:
+An agent is **a member of inbox streams with a run**. It is woken by entries, it speaks by posting (zero, one or many messages), and its own output text is its thinking. That much is the premise; everything else is a choice:
 
 | Choice | Where it is made |
 | --- | --- |
 | The product's shape (one chat, a team group, many customers, a crew) | Which streams the host creates and who is in them; `chat` puts one stream's messages straight into the turn's text |
+| One conversation or several that are kept apart | `runs` (see "Several runs"); without it, one |
 | Which runtime | A `RuntimeAdapter`: `oarAdapter` (`@rien7/agent/oar`), `scriptedAdapter` (`/testing`), or your own |
 | Where state lives | The inbox, plus one `store` for the rest (see "Persistence"); `contextStore`, `kv` and `runStore` override parts of it |
 | What the agent can do and knows | Capabilities: given directly (`tools`, `mcp`, `sources`…) or by plugins |
@@ -18,12 +19,12 @@ An agent is **a member of inbox streams with one run**. It is woken by entries, 
 
 The kit owns the call path; `@rien7/agent/tools` owns the call (see "The boundary with the kit" in `tools.md`). Every kit tool, whoever calls it, goes through `invoke` with:
 
-1. the scope: `TurnScope { agent, conversation, turn, stream?, read?, mount? }` from the run (`read`: the entries the turn was given, per stream; `mount`: what this call is for, see "Mount points"), then the set's own scope derived from it (null between turns or when a set refuses: `denied`);
+1. the scope: `TurnScope { agent, conversation, turn, run?, stream?, read?, mount? }` from the run (`run`: whose turn it is, when it is not the main run's, see "Several runs"; `read`: the entries the turn was given, per stream; `mount`: what this call is for, see "Mount points"), then the set's own scope derived from it (null between turns or when a set refuses: `denied`);
 2. tool policies, in order: the kit's own hold on calls that widen what the agent may do (see "Widening needs a person"), the host's (`calls.policies`), the participant's (`toolPolicies`, a profile's for workers), the plugins' (`toolPolicies`). All of them see `TurnScope`;
 3. a hold goes to `approve({ kind: "tool", … })`; without `approve` it fails `held`;
 4. events to `calls.onEvent(event, turn)` and plugins' `observe.tool`.
 
-A `BoundTool` is `{ tool, call(input, { signal?, callId? }) }` with all of that bound. Adapters only carry it (oar: `hostTool`), and `agent.call(name, input)` takes the same path, so there is no way around the policies.
+A `BoundTool` is `{ tool, call(input, { signal?, callId? }) }` with all of that bound. Adapters only carry it (oar: `hostTool`), and `agent.call(name, input, { run? })` takes the same path, so there is no way around the policies.
 
 | Need | Interface |
 | --- | --- |
@@ -128,7 +129,7 @@ The inbox has no approvals (see decision 11 in `inbox.md`). An ask is an ordinar
   - An answer to one call is not one to the same call for something else.
   - A call that is for nothing (no mount point) is asked about every time.
   - An `approve` of the host's own that keeps grants has to look at `request.onlyFor` (`{ id, name? }`), and says that it does with `knowsOnlyFor: true` on the function. Without it such a request comes with `everyTime` as well, so its "always" is not taken for the tool everywhere: people are asked each time, and `agent.on` says so once (`{ kind: "warn", code: "approve_only_for", text }`). `inboxApprove` has it.
-  - Wrap an approve with `wrapApprove(approve, (request) => …)`, which answers some requests itself and asks `approve` for the rest, or with `routeApprove`, which changes them on their way. Both keep all that `approve` says of itself (`applies`, `knowsOnlyFor`, and what is added later). A plain closure loses it, and one that copies `applies` alone loses the rest.
+  - Wrap an approve with `wrapApprove(approve, (request) => …)`, which answers some requests itself and asks `approve` for the rest, or with `routeApprove`, which changes them on their way. Both keep all that `approve` says of itself (`applies`, `knowsOnlyFor`, `withdraw`, and what is added later). A plain closure loses it, and one that copies `applies` alone loses the rest.
   - A policy that wraps another's hold leaves `onlyFor` out where that hold has none: `onlyFor: undefined` is "limited, to nothing", and is asked every time.
 - **Several holds on one call.** Policies' holds are asked in order. A person's answer covers the call, so further holds on it are not asked again; a lasting grant covers only the holds it answers.
 - **Deny and stop** (option `stop`, on tool and runtime asks). It refuses the request and stops the requester's work, so it does not try another way.
@@ -137,7 +138,7 @@ The inbox has no approvals (see decision 11 in `inbox.md`). An ask is an ordinar
   - A held call refused this way is refused on retry, and its requester is not woken to call again.
 - **A form an MCP server asks for** (`form` on the question) is one ask for each field, and one more for each answer that does not fit. A person can leave a field that is not required empty, or decline. A form with a secret field is declined: a reply stays in the record.
 - **Runtime requests wait in the runtime.** The decision goes to it as it arrives. A request the runtime stops waiting on is closed.
-- **Asked elsewhere.** When the ask is not in the requester's own stream, it records `home`. That stream gets a note while it waits and another when it is over: a message mentioning the requester for a held call, which wakes it; an event otherwise. A request's `waitMarks` adds data to both notes (a crew passes `taskWaiting` / `taskResumed`, and `taskStopped` with `taskEndKey` for "deny and stop").
+- **Asked elsewhere.** When the ask is not in the requester's own stream (`request.home`, else its turn's), it records `home`. That stream gets a note while it waits and another when it is over: a message mentioning the requester for a held call, which wakes it; an event otherwise. A request's `waitMarks` adds data to both notes (a crew passes `taskWaiting` / `taskResumed`, and `taskStopped` with `taskEndKey` for "deny and stop").
 - **State.** `store` keeps lasting grants (one key each, and when one was taken back), which ask stands for each held call (an index into the record: if it is lost, the call is asked again), and the calls to run on their answer. Pass a durable one, such as the kit's `kv`. The runtime requests being waited on live in memory, as the runtime's wait does. What is settled or taken back is deleted from the store, row and all; a `null` an earlier version left in its place reads as absent. A held call is told from another by a SHA-256 of its input, so an answer counts for that input only.
 
 **Run on the answer** (`holdWhen({ …, apply: "on_answer" })`). By default an allowed call has to be made again by the agent. With `apply`, the kit runs it:
@@ -202,7 +203,8 @@ interface AgentPlugin { name: string; about?: PluginAbout; requires?: string[]; 
 
 | Member | What it is |
 | --- | --- |
-| `agent`, `conversation`, `plugin`, `inbox`, `runtime`, `now()`, `turn()` | where it is installed |
+| `agent`, `conversation`, `plugin`, `inbox`, `runtime`, `now()`, `turn()` | where it is installed; `conversation` and `turn()` are the main run's |
+| `turns()`, `runOf(stream)` | the turns of all its runs; whose a stream is ("Several runs") |
 | `kv(name?)` | its own storage, under `kv/<agent>/<plugin>[/<name>]/` in the kit's `store` (a `KeyValue`, see "Persistence") |
 | `background(name, task)` | idle-time work: the run gives way to a turn (`task(signal)` is aborted) |
 | `toolsChanged()` | read the tool sets again |
@@ -228,7 +230,8 @@ interface AgentPlugin { name: string; about?: PluginAbout; requires?: string[]; 
 | `knows(stream, chat)` | whether an outside chat reaches only people it knows (`writesTo`) |
 | `agentPerMinute` | most turns a minute driven by other agents |
 | `screen` | decides what `classify` marked `screen` (the run's `screen`); one per agent |
-| `observe` | `{ inbox?, run?, tool? }`: they see, they do not steer; a throwing observer is ignored |
+| `observe` | `{ inbox?, run?, tool? }`: they see, they do not steer; a throwing observer is ignored. `run(event, run)`: `run` is null for the main one's |
+| `run`, `runOf` | what it gives each run; whose a stream it made is ("Several runs") |
 | `start` / `close` | lifecycle |
 
 `requires` names plugins that must be installed with it; a plugin offers an API through its own object (`crew().crew()`, `memory().space()`), not a registry.
@@ -241,14 +244,15 @@ Ours, each its own entry point (`@rien7/agent/kit/<name>`), so a host pulls in o
   - **Hints** (on by default): when the agent goes idle and its notes have health findings, they are written into its own `memory:<agent>` stream by the `memory` system member, mentioning the agent, which wakes it. A hint is not repeated for a day unless a finding is new or the entry note grew. When it went out last is kept in the plugin's kv.
   - **Jobs** (`upkeep.job`): the host's `execute(stage, signal)` edits a staged copy, for example an LLM session with `stageTools(stage)`. The memory verifies it and commits all or nothing. Jobs run as idle work once a local day after `dailyAt` (minutes after midnight in `timeZone`; at most `maxFailures` failed runs a day), and when `memory().upkeep()` is called. Evidence is what the agent's streams said since the last job; `evidence(cursors)` replaces it. A job cut short by a restart is recorded as failed at start.
   - **More spaces** (`spaces`, a list or a function that gives it): the tools take one by name, the context lists them (`listSpaces: false`: not), and a session is told what others changed in notes it read there (`memory.md`, "More spaces"). `memory().read(space, key)` is for a tool of the host's own that gives such a note. Upkeep looks after the agent's own space alone; `space.findings()` says what another needs.
+  - **Other runs** (`forRun(run)`) have the notes it gives them, `{ space?, spaces? }`, and none without it. `memory().read(space, key, { run })` is as that run has them ("Several runs").
 - `contacts({ contacts? })` is who the agent knows, on which bridges, and how to reach them by name; `agentPeers({ … })` keeps its conversations with other agents in bounds (see "Bridges, contacts and other agents").
 - `crew({ … })` adds the lead tools and the open-tasks block, and wakes the lead for reports. Each worker is an agent (`ctx.spawn`) in chat mode on its task, with only `task_report` plus its plugins, so it has what any agent has: `approve` for its runtime's requests, observers, background work, the kit's kv and tool policies. Workers do not start workers: `crew` among the worker or profile plugins fails assembly. `crew()` returns the `Crew` for a UI (tasks, `timeline`, `stop`, and `send` with `by` for what a person tells a worker; see "Watching a task" and "Someone else tells a worker something" in `run.md`). `activity(task, { actions? })` is what the worker did, from its trace: `{ plan, actions, notes, running, live }`, the runtime's own tools included; live while it runs, then as kept in the kit's store (none with contexts in memory). Live tool calls come through `agent.on` as the worker's (see "Activity"), and through `calls.onEvent`, with the worker's id as `turn.agent`. Plugins read a conversation's stored trace with `ctx.trace(conversation)` (`readTrace` in `@rien7/agent/context`). Options:
 
   | Option | What it changes |
   | --- | --- |
-  | `profiles: { name: { description, runtime?, meta?, plugins?, tools?, mcp?, …, recall?, toolPolicies? } }` | Kinds of worker. The lead picks one with `task_start({ profile })`; their descriptions are listed in the tool's description. A profile can run on its own runtime, pass `meta` to it (`session: { model }` for oar) and bind its workers with policies (`onlyEffects` for a read-only kind). The chosen profile is kept in the task's record. |
+  | `profiles: { name: { description, runtime?, meta?, plugins?, tools?, mcp?, …, recall?, toolPolicies? } }` | Kinds of worker. The lead picks one with `task_start({ profile })`; their descriptions are listed in the tool's description. A profile can run on its own runtime, pass `meta` to it (`session: { model }` for oar) and bind its workers with policies (`onlyEffects` for a read-only kind). The chosen profile is kept in the task's record. As `{ description, of: (task) => … }` the rest is decided for each task, by the run that started it (`task.run`), say. |
   | `choose(input)` | the profile when the lead names none |
-  | `worker: { plugins?, tools?, mcp?, …, recall?, toolPolicies?, approvals?, member? }` | what every worker gets; its member in the task |
+  | `worker: { plugins?, tools?, mcp?, …, recall?, toolPolicies?, approvals?, member? }` | what every worker gets; its member in the task. Or a function of the task |
   | `approvals: "owner" \| "deny"` (worker or profile) | `owner` (default): the worker's holds and runtime requests go to the kit's `approve`, with the task's origin as `where`, `<lead>/crew/<profile>` as `principal` and the task as `context`. People decide in the stream the task came from. The worker waits (its task is `waiting`, by `taskWaiting` / `taskResumed` in its stream), and the lead sees the ask there without being woken by it. `deny`: refused without asking. There is no "lead" mode: an agent's approval is no approval. |
   | `questions: "origin" \| "lead"` | `origin` (default): what a worker asks is asked of the people in the stream its task came from, in its own words, and their answer goes to it in theirs; the task is `waiting` meanwhile. The lead is not woken, and may answer first with `task_send`, naming the question (`answers`). Where nobody can be asked, the question wakes the lead. `lead`: always that. The lead's instructions and skill say which. See "A worker's question" in `run.md` |
   | `max` | workers at once (default 3); the rest queue |
@@ -268,6 +272,117 @@ Always on, and configurable:
 - inbox tools (`inboxTools: false | { prefix }`);
 - recall over the agent's streams plus every plugin's resolvers (`recall: false`);
 - the runtime trace (`trace: false`).
+
+## Several runs
+
+An agent has one run, its **main run**. With `runs` it has others beside it: each has a context conversation, a session, a wake and an inbox list of its own, for the streams that are its. They share the inbox, the plugins, the approvals and the workers. They open when something comes for them and close when idle.
+
+The reason to have several is that what one conversation knows does not reach another. So **a run other than the main one has what it was given by name, and nothing else**. What the host forgot to say is missing, not open.
+
+```ts
+createAgent({
+  id, inbox, runtime, plugins, …,          // the agent's, and the main run's
+  runs: {
+    of: (stream) => runIdOf(stream),       // null: the main run
+    spec: (run) => ({                      // null: there is no such run
+      plugins: ["notes", "search"],        // by name; "host": the agent's own capabilities
+      allowTool: (t) => t.effect === "read",
+      runtimeTools: ["Read"],              // default "none"
+      asks: { where: stream },             // absent: what would be asked is refused
+    }),
+    idleMs, max,                           // kitDefaults.runs
+  },
+});
+```
+
+| `RunSpec` | |
+| --- | --- |
+| `plugins` | the agent's plugins it has. One installed later is not in it by itself. One that does not say `runs: true` cannot be named: the run is not opened |
+| `allowTool({ name, plugin, effect })` | of those plugins' tools, the ones it has (default all). The kit's own (inbox, recall, skills) and the run's `tools` are not asked about |
+| `instructions`, `tools`, `sources`, `skills`… | `Capabilities` of this run alone |
+| `runtimeTools` | the runtime's own tools it has, in the runtime's names. Best effort, see below |
+| `asks: { where, principal? }` | where people are asked what it asks, and whom an "always" belongs to (default `<agent>/run/<id>`) |
+| `toolPolicies` | after the agent's |
+| `runtime`, `meta`, `context` | default: the agent's |
+| `chat` | one of its streams, that it is texted in |
+| `conversation` | its context conversation (default `<the main one's>/run/<id>`) |
+
+- **`of` is asked for every stream**, and is to give the same answer until `agent.runsChanged()`. One that throws or gives `undefined` leaves the stream to no run: nobody is woken by it, and an `error` event says so. It does not fall to the main run, which sees everything and would answer there. A `spec` that throws is tried again later; one that is null, when something new comes.
+- **Streams of the kit's own** are not asked about: a task's is for the run that started it, a run's own stream for that run, the notes' hints for the main run. A plugin says so for its streams with `PluginParts.runOf`.
+- **Mount points** are asked for with the run: `mounts.points(run)`, null for the main one. A run that may not have one is given a list without it.
+- **There is one level.** A worker has no runs, and a run opens none.
+
+**The inbox, as a run has it.** The agent is one member with one position in each stream, so each run is given a view. Tools, recall and plugins get the view, so none of them has to check.
+
+| | The main run | Any other |
+| --- | --- | --- |
+| Woken by, told of, listed, marks done | its own streams | its own |
+| Reads (recall and references too) | all the agent's | its own; another is `not_found` |
+| Writes, by whatever tool | all | its own; another is `denied` |
+
+- What the main run does in another's stream moves nothing there: what is unread for that run stays so.
+- What a run other than the main one writes has `data.run`. What the agent said in a run's stream from another run is told to that run with its next turn there, or in the one that runs, since its session does not have it. It is left out where the inbox gives it in the same turn: amid what is unread, or with the last of what was read there, which a run gets at its first turn in a stream with something read, once each time it opens.
+- The main run is not told of what happens in the others. It can read it.
+
+**Opening and closing.** A run opens when something comes for it, when a call of it was allowed, when a task of it reports, at a start that finds a turn of it to finish, or by `agent.openRun(id)`. It is idle with no turn, nothing due, no background work and no call; its workers do not keep it open. After `idleMs` its session and process end. What it was is kept, and the next time the session is resumed.
+
+- With `max` open, the one that was idle the longest is closed for a new one. When none is idle the new one waits (`waiting`), and what came for it stays unread. The main run is not counted and never waits.
+- One that cannot be opened is `failed`, and tried again later each time. The others go on.
+- `agent.runsChanged()` takes what `of` and `spec` say now. A tool taken from a run is refused at once. The run begins no turn from then on, and what it has under way ends as it would: its turn, its calls, a held call that is being run, idle work and the runtime's background work. Then it closes and opens anew, with what was due and what came in meanwhile. Work beside turns is waited for at most `kitDefaults.runs.workMs` once something waits for the run, or when there is no such run any more; the runtime's is then lost, and the agent told so. `openRun` and `call` wait for the run that opens anew, and reject at once when there is none. Functions in a spec are the same only when they are the same object: a `spec` that makes new ones each time has every open run opened anew by each `runsChanged()`.
+- `agent.forgetRun(id)` closes one and deletes what is kept of it (`stores.md`). Its streams and notes are the host's to delete. What it had asked people is closed, and an answer runs nothing (`Approve.withdraw`; with an approve that has none, the ask stays open, and says so once it is answered).
+- **Where its record is:** in `store`, else in the storage `kv` gives for `<agent>/runs`. `runStore` is the main run's alone, so an agent with `runs` and a `runStore` or `contextStore` but neither of those does not start: a turn under way would be lost with the process.
+- The ceilings of `wake` (`agentPerMinute`, `autoPerHour`) count over all runs.
+
+**What it costs.** Each open run is a session, and with most runtimes a process. Measured on one Linux machine with a stand-in for the model that answers at once, from the send to the first request the runtime made, and 3 to 5 times each:
+
+| | First open | Resume | Session that was open | Memory while open |
+| --- | --- | --- | --- | --- |
+| Claude Code 2.1.296 | 0.5–0.6 s | 0.5–0.6 s | about 25 ms | about 215 MB |
+| codex-cli 0.162.1 | 0.3–0.5 s | 0.3 s | about 60 ms | about 216 MB |
+
+Tokens are not in it. A resume sends the conversation again, and what the provider still has cached of it goes by the provider.
+
+**A close can take 10 s in a host that runs on Bun.** There (Bun 1.4.3, oar 0.159.1) the runtime's process was still alive when oar's grace period ended, and was then killed; on Node the same close of Claude Code took 0.1 s. Why is not established. It matters where a run waits for room, or something comes for a run that is closing: both wait for it. `OAR_KILL_GRACE_MS` in the host's environment sets the period; with 1000 a close took 1 s, and the sessions resumed with their history.
+
+**The runtime's own tools** are outside the call path: a shell or a file tool reads what the process can read, and no view or policy sees it. `runtimeTools` has the runtime leave out all but those named, at every open and resume, where its adapter can (`carries.tools`).
+
+- **Best effort.** Where it cannot, the run opens with all of them, and shows it: `runtimeTools: "unlimited"` in `activity().runs` and in its `open` event. A host for which that matters gives such a run another `runtime`.
+- `@rien7/agent/oar` can for Claude Code (`--tools=…` in `launchArgs`; one of the host's own goes first). It then leaves out the user's own configuration too (`userConfiguration: "exclude"`, unless set): their instruction files, memory and MCP servers. Files of the project are still read, so give such a run a `cwd` of its own. For other runtimes it cannot. Codex has no list of what is allowed, and with all its switches off some tools were left. pi has no tools of its own.
+- **It is not a sandbox.** With `["Read"]` a run reads every file the process can.
+
+**Approvals.** What a run asks goes to `asks.where`; without `asks` it is refused, as the people in its own streams are those who should not decide it. This holds for held calls, the runtime's requests and questions, forms, and its workers' approvals.
+
+- An "always" is kept for `asks.principal`, so one given for the main run does not hold for another, nor the other way round.
+- An allowed call with `apply` runs in the run that made it, which is opened for it, with what that run may have by then. A run there is no more has it not run, and the ask says so.
+- The answer wakes the run that asked, and not the one whose stream it was asked in. What it is told goes into its **own stream**, `run:<agent>/<id>`: the agent and system members, no outside chat. The text names the stream the call was about.
+- "Deny and stop" stops that run's turn.
+
+**Plugins.** `setup` runs once, as ever. A plugin whose tools go by the scope they are given only needs `runs: true`. One that keeps something for a conversation (what a session was told, a list of what is open) makes it in `run`:
+
+```ts
+interface AgentPlugin { …; runs?: true }
+interface PluginParts { …; run?(run: PluginRun): RunParts | null | Promise<RunParts | null>; runOf?(stream: Stream): string | null | undefined }
+interface PluginRun { id: string | null; conversation; inbox; turn(); kv(name?); poke(); background; signal }
+type RunParts = Capabilities & { turnPolicies?, toolPolicies?, close? };
+```
+
+- `run` is called for the main run too (`id: null`), also in an agent without `runs`. What it gives is beside the plugin's other parts; null: nothing.
+- **The mark is needed because the mistake is silent.** A source that keeps state in `setup` works with one conversation and leaks with two.
+- `ctx.turn()`, `ctx.conversation` and `ctx.poke()` are the main run's. `ctx.turns()` gives the turns of all, and `ctx.runOf(stream)` whose a stream is. `ctx.inbox` is the whole inbox: what acts for a turn takes the one of `run`. A policy that reads the trace passes `scope.conversation` to `ctx.trace`.
+- `observe.run(event, run)` is given the run; for `observe.tool` it is in the scope.
+
+| The kit's own | In another run |
+| --- | --- |
+| `crew` | lists and steers the tasks it started, the main run all (`run.md`, "Tasks of a run"). `worker`, and a profile's `of`, may be functions of the task, so a worker gets what fits the run that sent it |
+| `reminders` | lists and cancels its own, the main run all. A due one goes where it was set, which wakes the right run |
+| `memory` | has what `forRun(run)` gives: `{ space?, spaces? }`, or null for no notes (the default). A part of a space is `narrowSpace` (`memory.md`). Upkeep is the main run's, on what was said in its streams |
+| `contacts` | sends only into its own streams. `contact_list` shows every contact: leave it out with `allowTool` |
+| `agentPeers`, `asks`, `journal`, `screen` | go by the stream and the turn |
+| MCP servers | one connection for all, so one login and one state. A server with a state ("the current page") belongs in one run only |
+
+**Turning it on for an agent that has a history.** A run begins with what is unread in its streams, and its first session gets their recent entries. The main run's session still holds what was said there before: a host that minds has it start a new one. An interrupted turn for a stream that is another run's now is not sent again; what it was given is unread again and wakes that run. Turned off, all streams are the main run's, and what is kept of the others stays until deleted.
+
+**Not covered:** the runs are one member, so the main run can write into a stream while another run answers there, and a post on its way is not held for it. Two processes that both open one run answer twice, as two that start one agent do.
 
 ## Bridges, contacts and other agents
 
@@ -407,6 +522,7 @@ What must outlive the process is the inbox (its own SQLite or Postgres store) an
 | --- | --- | --- |
 | `run/<agent>` | the turn in flight, the one due next, the wake counts, background work that ran or is owed a turn | a message already marked read never answered |
 | `ctx/<conversation>/` | the context: sessions, compaction, blocks sent once, turn records | the summaries and hand-over gone; the context rebuilt from scratch |
+| `runs/<agent>/<run>`, `kv/<agent>/runs/<run>/…` | the same of its other runs | the same, for that run |
 | `kv/<agent>/<plugin>/…` | plugins' storage: reminders, jobs, contacts and their budgets | reminders never fire; an agent waits for a job forever |
 | `kv/<agent>/receipts/turn` | what the turn wrote | a turn sent again does its writes twice |
 | `kv/<agent>/bridge/<id>/…` | a bridge's own place in its outside platform | it reads back further than needed (each message is still taken once), or misses what came while down |
@@ -496,11 +612,12 @@ Facts only: what is the case, and since when (epoch milliseconds). Nothing is sc
 | `tasks`, `background` | the runtime's background work; the idle work running; each with `cancellable` or `stopping` | `task`, `background` |
 | `calls` | tool calls in flight: `id`, `tool`, `title?`, `origin` (`kit`, or `runtime` for the runtime's own), `stream?` (its scope's, for the kit's), `startedAt`, `parent?`, and `askedAt` while `approve` is being asked about it | `tool`: `started`, `asked`, `answered`, `ended` with its `outcome` |
 | `work` | what plugins have under way beside turns: an async tool's job, a crew's task with its `status` and the `agent` that does it; `cancellable`, or `stopping` once it was cancelled | `work`: `started`, `changed`, `ended` |
+| `runs` | its other runs that are open, or wait to be, each with its `state` (`opening`, `open`, `closing`, `waiting`, `failed` with `error` and `retryAt?`) and its own `activity`; absent without `runs`. All that is not in here is the main run's, but for `work` and `workers`, which are the agent's | `run`: `{ run, event }`, where `event` is `opening`, `open`, `closing`, `closed`, `waiting`, `failed`, or any event of that run's |
 | `workers` | the agents it spawned and did not close, each as its own `activity()` | `worker`: `{ agent, event }`, where `event` is `opened`, `closed`, or any event of that agent's |
 
 The part of the run is `Run.activity()` (`run.md`, "What it is doing now"). A peer of the bridge protocol gets what concerns its chats, as far as the host shows it (`serveBridge({ activity })` and `follow(agent)`, `bridge-protocol.md`, "What is going on").
 
-- **`agent.on` is the one stream.** It was the run's events (`RunEvent`), and it still is: they are the turn, the holds, the requests. What goes on beside the run is added to it (`AgentEvent`) instead of on a bus of its own. A worker's events come inside `worker`, so a `turn_started` that is not is the agent's own. A throwing listener is ignored.
+- **`agent.on` is the one stream.** It was the run's events (`RunEvent`), and it still is: they are the turn, the holds, the requests. What goes on beside the run is added to it (`AgentEvent`) instead of on a bus of its own. A worker's events come inside `worker`, and another run's inside `run`, so a `turn_started` that is in neither is the main run's. A throwing listener is ignored.
 - **`warn`** is no change to the snapshot. It says once for each agent that something the host gave does less than it could, and why (`code`; `text` for a log). There is one so far, `approve_only_for` ("Approvals through the inbox", `onlyFor`).
 - **What is promised of the order.** A turn's state, `calls`, `work`, `approvals` and `workers` change in the same step as their event is said, a worker's too: the events alone give the same picture as the snapshot, at every event. A worker's `opened` comes before any other event of its own, and `closed` after them. `next` can be there a moment before `turn_ended` says it. Between two agents, or a worker's turn and the crew's `work`, no order is promised: a task can be `running` before its worker's turn has started, or after.
 - **A call the runtime makes to a kit tool** is seen from both sides. By one id it is one call (`started` is said again when the kit takes it over). Under a name and an id of the runtime's own (an MCP host tool), the kit's call has the runtime's as `parent`, but only when a single open call can be it; between two alike, nothing says which.
@@ -562,7 +679,7 @@ const agent = await createAgent({
   id, inbox, runtime, conversation?, plugins?, chat?,
   instructions?, skills?, tools?, mcp?, deny?, sources?, resolvers?,  // capabilities, before the plugins'
   inboxTools?, inboxText?, answered?, files?, recall?, trace?, context?, store?, contextStore?, index?, kv?, runStore?,
-  calls?: { policies?, widening?, onEvent?, catalog? }, toolPolicies?, approve?, telemetry?, mounts?,
+  calls?: { policies?, widening?, onEvent?, catalog? }, toolPolicies?, approve?, telemetry?, mounts?, runs?,
   meta?, wake?, turnPolicies?, run?, now?,
 })
 agent.start() / close() / call(name, input) / tools() / answer(id, decision) / run / engine
@@ -581,6 +698,10 @@ agent.trustSubject({ plugin, id })   // what a `trustable` part would run now: {
 agent.trust({ plugin, id }, { hash, by })   // a person's approval of what they saw
 agent.untrust({ plugin, id })     // revoke it, and stop what runs
 agent.cancel(item, { by?, reason?, agent? })   // stop work it lists: "cancelled" | "already_over" | "not_cancellable" | "not_found"
+agent.runs()                      // those that are open, the main one first: { id, conversation, run, engine, tools(), domains() }
+agent.openRun(id)                 // open one now; rejects when it cannot be
+agent.runsChanged()               // `runs.of` or a spec would answer otherwise: take it now
+agent.forgetRun(id)               // close it, and delete what is kept of it
 
 assemble(kit, spec)   // the parts without a run: { engine, driver, source, tools(), classify, turnPolicies, call, answer?, activity, cancel, cancelIn, on, skills, mountsChanged, carry?, mayWrite, observeRun, bindRun, start, close }
 ```
@@ -591,7 +712,7 @@ assemble(kit, spec)   // the parts without a run: { engine, driver, source, tool
 
 `turnPolicies` come after the plugins' (always first); the default is an answer reminder and transient retries.
 
-A `RuntimeAdapter` is `attach(conversation, meta?, wants?)` returning `{ host, driver(engine), setTools(tools), answer?, close() }`, and `carries?: { mcp?, deny?, skills? }`. `meta` is a worker's task and profile plus what the profile adds; `wants` is the plugins' `mcp` and `deny`. An agent's `runtime` and `meta` are its own, so a spawned worker can run elsewhere.
+A `RuntimeAdapter` is `attach(conversation, meta?, wants?)` returning `{ host, driver(engine), setTools(tools), answer?, close() }`, and `carries?: { mcp?, deny?, skills?, tools? }`. `meta` is a worker's task and profile plus what the profile adds; `wants` is the plugins' `mcp` and `deny`, and the `tools` of its own a run is to have (`runtimeTools`; absent: all). An agent's `runtime` and `meta` are its own, so a spawned worker can run elsewhere.
 
 Adapters are packages of their own, and the kit and the packages under it name no runtime. Two adapters exist: `@rien7/agent/oar` (oar, and through it the runtimes oar runs) and `@rien7/agent/pi` (pi's agent loop, in this process). A root test (`test/runtimes.test.ts`) keeps any other package from naming a runtime's SDK. An adapter gives:
 
@@ -608,11 +729,11 @@ Every adapter passes `runtimeAdapterContract` (`/testkit`). Its fixture gives th
   - A process that dies within a tool call leaves the call without its result. As the session resumes, `repairTranscript` gives it one marked as an error, which says that the outcome is unknown and to check first. The tool is not run again. A result without its call is dropped. `onError` is told what was repaired.
   - pi has no compaction, so the engine recycles instead: at an idle point, once the context reaches `compactShare` of the window (reason `window`).
   - A request the provider refuses as too large fails the turn as `input_too_large` and counts as a full window, so the session is recycled as that turn ends. The turn goes on once in a new session when it had done something (`run.md`, `resendOverflow`).
-  - It carries only `deny`, since pi has no tools of its own to disable. MCP servers go through the kit (`mcpPlugin`), and skills are listed in the opening with `skill_read`.
+  - It carries only `deny` and `tools`, since pi has no tools of its own to disable. MCP servers go through the kit (`mcpPlugin`), and skills are listed in the opening with `skill_read`.
   - `meta.session` is laid over the session options, for example a profile's model. `adapter.host` gives the live pi sessions.
 
 - `oarAdapter` (`@rien7/agent/oar`) passes `meta` to `sessionOptions(conversation, meta)` and lays `meta.session` over the result (a shallow merge). It shares one `oarHost`, serves each conversation's tools over MCP (`serve: serveMcpTools`), adds the plugins' servers to `mcpServers` and their denials to `disallowedTools`, writes skills under `skills.root` when given (see "Instructions and skills"), answers approvals through `Session.answerApproval`, and closes the session and server on `close`.
-  - It `carries` `mcp` and `deny` unless the runtime refuses `mcpServers` or `disallowedTools`, so such a plugin fails at assembly rather than at the first open.
+  - It `carries` `mcp` and `deny` unless the runtime refuses `mcpServers` or `disallowedTools`, so such a plugin fails at assembly rather than at the first open. It `carries` `tools` for the runtimes in `LIMIT_TOOLS` (Claude Code), with the options of `limitTools`.
   - A set of tools that shows the runtime nothing new (the same names, descriptions, schemas and annotations) is not sent again; a served call always runs the newest binding.
   - A resume that fails because the runtime keeps the session but will not open it now (archived, or held by another controller: oar's `SessionUnavailableError`), or because it could not list sessions to check the cwd, fails the call and keeps the session, so the native conversation is not lost; the next call tries again (`resumeGone`; `gone` replaces it). Any other failure replaces the session.
   - An open refused for the opening's option, which the runtime had not declared, is tried once with the other one (`systemPrompt` for `appendSystemPrompt`, or back), and later opens use it; when both are refused the open fails with the runtime's error.

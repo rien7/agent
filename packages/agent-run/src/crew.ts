@@ -37,6 +37,10 @@
  *   (`taskEndKey`), so of two at the same moment the inbox takes the first,
  *   and the other finds it there.
  * - After a restart, `start` picks up every unfinished task from the record.
+ * - A lead with several runs (`Task.run`): a task is of the one that started
+ *   it, which alone is told of it, and lists and steers its own. The main
+ *   run lists and steers them all. What a worker asks goes to the run that
+ *   started it and never to people: whom it may ask is that run's to know.
  */
 
 import type {
@@ -60,6 +64,7 @@ import {
   oneLine,
   type ReadSpan,
   ref,
+  type Stream,
   type StreamState,
   type ViewEntry,
   writer,
@@ -119,6 +124,8 @@ export interface Task {
   origin?: string;
   /** What it was filed under when it was started (`create`): an id of the host's. */
   mount?: string;
+  /** The lead's run that started it, where that is not its main one. */
+  run?: string;
   /** Its worker's questions that people were asked and nobody answered yet. */
   asked?: { id: string; text: string }[];
   /** What others than the lead said to its worker since the lead last wrote there, oldest first. */
@@ -271,6 +278,8 @@ export interface LeadScope extends InboxScope {
   read?: readonly ReadSpan[];
   /** What the call is for, by the host's id: a task it starts is filed under it, and a list is of those that are. */
   mount?: string;
+  /** The lead's run whose turn it is; absent: its main one. Another has its own tasks only. */
+  run?: string;
 }
 
 export interface CrewToolNames {
@@ -430,6 +439,12 @@ export interface SendOptions {
    * is always written, as nothing in the record says what they have seen.
    */
   basis?: number;
+  /**
+   * The lead's run that says it; absent: its main one. What another of its
+   * runs than the task's says is always written, as anyone else's is, and
+   * moves nothing of what that one has read.
+   */
+  run?: string;
 }
 
 export type CrewEvent =
@@ -454,6 +469,8 @@ export interface Crew {
     quote?: Quote;
     /** What it is filed under (`Task.mount`). */
     mount?: string;
+    /** The lead's run that starts it (`Task.run`); absent: its main one. */
+    run?: string;
   }): Promise<Task>;
   /**
    * A message to the worker, from the lead or from `by`; to a finished task,
@@ -471,11 +488,13 @@ export interface Crew {
    * lead, the crew writes it, and the lead is told as it is of a failure.
    * Without `by` it names nobody: the host did it. False: the task was over
    * already, or ended before this was written; nothing was written then.
+   * `run`: which of the lead's runs, with `by` the lead (absent: its main
+   * one); the run whose task it is, is told of another's stop.
    */
   stop(
     task: string,
     reason?: string,
-    options?: { by?: string },
+    options?: { by?: string; run?: string },
   ): Promise<boolean>;
   /** What happened in a task, oldest first: for a UI (metadata and text, no tool calls). */
   timeline(
@@ -494,10 +513,12 @@ export interface Crew {
   leadTools(): Tool<LeadScope>[];
   /** `task_report`, scope = a worker's run. */
   workerTools(): Tool<InboxScope>[];
-  /** The lead's open tasks, one line each (turn, live). */
-  leadSource(): ContextSource;
+  /** The open tasks of the lead's main run, or of `run`, one line each (turn, live). */
+  leadSource(run?: string): ContextSource;
   /** For a worker: its task and how to report (stable). */
   workerSource(): ContextSource;
+  /** The lead's run a task's stream is for; null: its main one; undefined: not a task of this crew. Known from `start` on. */
+  runOf(stream: Stream): string | null | undefined;
   on(listener: (e: CrewEvent) => void): () => void;
 }
 
@@ -885,6 +906,12 @@ export function createCrew(options: CrewOptions): Crew {
     { worker: WorkerHandle | undefined; over: Promise<void> }
   >();
   let closed = false;
+  /** The run of each task another than the main one started. */
+  const runs = new Map<string, string>();
+  const isTask = (st: Stream) =>
+    st.kind === TASK_KIND && st.members.some((m) => m.id === lead);
+  /** What an entry of the lead's says of the run that wrote it. */
+  const byRun = (run: string | undefined) => (run === undefined ? {} : { run });
 
   const emit = (e: CrewEvent) => {
     for (const l of listeners) l(e);
@@ -929,8 +956,7 @@ export function createCrew(options: CrewOptions): Crew {
   }
 
   async function load(st: StreamState): Promise<Task | null> {
-    if (st.kind !== TASK_KIND || !st.members.some((m) => m.id === lead))
-      return null;
+    if (!isTask(st)) return null;
     const worker =
       st.members.find((m) => m.id !== lead && m.kind !== "system")?.id ?? "";
     const entries = await inbox.history(st.id, {
@@ -959,6 +985,11 @@ export function createCrew(options: CrewOptions): Crew {
     if (typeof origin === "string") task.origin = origin;
     const mount = first?.data?.mount;
     if (typeof mount === "string") task.mount = mount;
+    const run = first?.data?.run;
+    if (typeof run === "string") {
+      task.run = run;
+      runs.set(st.id, run);
+    }
     const asked = [...questions.values()].filter((q) => !q.end);
     if (asked.length) task.asked = asked.map(({ id, text }) => ({ id, text }));
     const told: Told[] = [];
@@ -1462,6 +1493,14 @@ export function createCrew(options: CrewOptions): Crew {
     extra: Record<string, unknown>,
   ) => end(id, upTo, CREW.id, text, { task: "failed", ...extra });
 
+  /** Whether a task is there for the run whose turn it is. */
+  const hasTask = (t: Task, scope: LeadScope) =>
+    scope.run === undefined || t.run === scope.run;
+  const taskFor = async (task: string, scope: LeadScope) => {
+    const t = await get(taskId(task));
+    return t && hasTask(t, scope) ? t : null;
+  };
+
   const leadOnly = (scope: InboxScope) =>
     scope.reader === lead
       ? null
@@ -1485,7 +1524,8 @@ export function createCrew(options: CrewOptions): Crew {
       ? target.slice("inbox:stream/".length)
       : target;
 
-  const line = (t: Task, now: string) => {
+  /** `whole`: in a list of every run's, which says whose. */
+  const line = (t: Task, now: string, whole = false) => {
     const age = duration(Date.parse(now) - Date.parse(t.startedAt));
     const asked = t.asked ?? [];
     const told = t.told ?? [];
@@ -1503,7 +1543,8 @@ export function createCrew(options: CrewOptions): Crew {
       t.mount === undefined
         ? ""
         : ` (${oneLine(options.mountName?.(t.mount) ?? t.mount)})`;
-    return `${t.ref} [${t.status}, ${age}]${mount} ${oneLine(t.title)}${parts.map((p) => ` · ${p}`).join("")}`;
+    const run = whole && t.run !== undefined ? ` {${oneLine(t.run)}}` : "";
+    return `${t.ref} [${t.status}, ${age}]${mount}${run} ${oneLine(t.title)}${parts.map((p) => ` · ${p}`).join("")}`;
   };
 
   const crew: Crew = {
@@ -1567,7 +1608,7 @@ export function createCrew(options: CrewOptions): Crew {
       }
     },
 
-    async create({ title, brief, profile: asked, origin, quote, mount }) {
+    async create({ title, brief, profile: asked, origin, quote, mount, run }) {
       const profile = asked ?? options.choose?.({ title, brief });
       if (
         profile !== undefined &&
@@ -1578,6 +1619,7 @@ export function createCrew(options: CrewOptions): Crew {
       const q = await quoting(quote);
       const id = `task-${newId()}`;
       const worker = workerOf(id);
+      if (run !== undefined) runs.set(id, run);
       await inbox.saveStream({
         id,
         kind: TASK_KIND,
@@ -1595,6 +1637,7 @@ export function createCrew(options: CrewOptions): Crew {
             ...(profile === undefined &&
             origin === undefined &&
             mount === undefined &&
+            run === undefined &&
             !q
               ? {}
               : {
@@ -1602,6 +1645,7 @@ export function createCrew(options: CrewOptions): Crew {
                     ...(profile === undefined ? {} : { profile }),
                     ...(origin === undefined ? {} : { origin }),
                     ...(mount === undefined ? {} : { mount }),
+                    ...byRun(run),
                     ...(q ? { quoted: q.data } : {}),
                   },
                 }),
@@ -1622,12 +1666,15 @@ export function createCrew(options: CrewOptions): Crew {
         quote,
         basis,
         answers = [],
+        run,
       }: SendOptions = "stream" in o ? { quote: o } : o;
       const id = taskId(task);
       const t = await get(id);
       const other = by === undefined || by === lead ? undefined : by;
       if (!t && other !== undefined)
         throw new InboxError("not_found", `no task ${id}`);
+      /** The run whose task it is says it, so what it has read there counts, and moves. */
+      const own = other === undefined && run === t?.run;
       const reopen = t !== null && FINISHED.has(t.status);
       const q = await quoting(quote);
       if (basis !== undefined) {
@@ -1659,7 +1706,7 @@ export function createCrew(options: CrewOptions): Crew {
         }
         if (!a.end) open.push(a);
         // One the lead was asked after all is answered by any message of its.
-        else if (a.end.why !== "relayed") return ended(id, a.end.seq, !other);
+        else if (a.end.why !== "relayed") return ended(id, a.end.seq, own);
       }
       const from =
         t && other !== undefined ? await teller(t, other) : undefined;
@@ -1677,6 +1724,7 @@ export function createCrew(options: CrewOptions): Crew {
                 ...(from.name === undefined ? {} : { name: from.name }),
               }
             : {}),
+          ...(from ? {} : byRun(run)),
           ...(from || open.length ? { said } : {}),
           ...(open.length ? { answers: open.map((a) => a.id) } : {}),
           ...(q ? { quoted: q.data } : {}),
@@ -1694,7 +1742,7 @@ export function createCrew(options: CrewOptions): Crew {
             ...(from && t ? { mentions: [t.worker] } : {}),
             ...(open[0] ? { key: answerKey(open[0].id) } : {}),
           },
-          from ? { basis: null } : basis === undefined ? {} : { basis },
+          !own ? { basis: null } : basis === undefined ? {} : { basis },
         );
       };
       let r: AppendResult;
@@ -1703,7 +1751,7 @@ export function createCrew(options: CrewOptions): Crew {
       } catch (e) {
         // Answered in between.
         if (e instanceof InboxError && e.code === "conflict" && e.entry)
-          return ended(id, e.entry.seq, !other);
+          return ended(id, e.entry.seq, own);
         throw e;
       }
       if (r.status !== "added") return r;
@@ -1743,7 +1791,7 @@ export function createCrew(options: CrewOptions): Crew {
       const id = taskId(task);
       const at = await look(id);
       if (!at) throw new InboxError("not_found", `no task ${id}`);
-      const own = o.by === lead;
+      const own = o.by === lead && o.run === at.task.run;
       const by = own ? undefined : o.by;
       const did =
         !FINISHED.has(at.task.status) &&
@@ -1753,7 +1801,7 @@ export function createCrew(options: CrewOptions): Crew {
           // What is the lead's own is not news to it.
           own ? lead : CREW.id,
           `stopped${by ? ` by ${by}` : ""}${reason ? `: ${reason}` : ""}`,
-          taskStopped(by),
+          { ...taskStopped(by), ...(own ? byRun(o.run) : {}) },
         ).then((r) => r.how === "added"));
       if (did) await halt(id);
       // Someone else's stop: over once its worker is.
@@ -1906,6 +1954,7 @@ export function createCrew(options: CrewOptions): Crew {
             ...rest,
             ...(scope.stream === undefined ? {} : { origin: scope.stream }),
             ...(scope.mount === undefined ? {} : { mount: scope.mount }),
+            ...byRun(scope.run),
             ...(quote ? { quote } : {}),
           });
         } catch (e) {
@@ -1978,7 +2027,7 @@ export function createCrew(options: CrewOptions): Crew {
           run: async (input, ctx: { scope: LeadScope }) => {
             const denied = leadOnly(ctx.scope);
             if (denied) return denied;
-            const t = await crew.get(input.task);
+            const t = await taskFor(input.task, ctx.scope);
             if (!t) return fail("not_found", `no task ${input.task}`);
             const reopened = FINISHED.has(t.status);
             const { quote, failed } = await quoteFor(
@@ -1992,6 +2041,7 @@ export function createCrew(options: CrewOptions): Crew {
               r = await crew.send(t.id, input.text, {
                 ...(quote ? { quote } : {}),
                 ...(input.answers ? { answers: input.answers } : {}),
+                ...byRun(ctx.scope.run),
               });
             } catch (e) {
               if (e instanceof QuestionError)
@@ -2020,12 +2070,13 @@ export function createCrew(options: CrewOptions): Crew {
           }),
           effect: "write",
           idempotent: true,
-          run: async (input, ctx) => {
+          run: async (input, ctx: { scope: LeadScope }) => {
             const denied = leadOnly(ctx.scope);
             if (denied) return denied;
-            const t = await crew.get(input.task);
+            const t = await taskFor(input.task, ctx.scope);
             if (!t) return fail("not_found", `no task ${input.task}`);
-            if (await crew.stop(t.id, input.reason, { by: lead }))
+            const by = { by: lead, ...byRun(ctx.scope.run) };
+            if (await crew.stop(t.id, input.reason, by))
               return ok({ task: t.ref }, "Stopped.");
             const now = await crew.get(t.id);
             return ok(
@@ -2041,18 +2092,20 @@ export function createCrew(options: CrewOptions): Crew {
           input: s.object({ all: s.boolean().optional() }),
           effect: "read",
           idempotent: true,
-          run: async (input, ctx) => {
+          run: async (input, ctx: { scope: LeadScope }) => {
             const denied = leadOnly(ctx.scope);
             if (denied) return denied;
-            const { mount } = ctx.scope as LeadScope;
+            const { mount } = ctx.scope;
             const tasks = (await crew.list({ all: input.all ?? false })).filter(
-              (t) => mount === undefined || t.mount === mount,
+              (t) =>
+                hasTask(t, ctx.scope) &&
+                (mount === undefined || t.mount === mount),
             );
             const now = new Date().toISOString();
             return ok(
               tasks,
               tasks.length
-                ? tasks.map((t) => line(t, now)).join("\n")
+                ? tasks.map((t) => line(t, now, true)).join("\n")
                 : "No tasks.",
             );
           },
@@ -2148,7 +2201,10 @@ export function createCrew(options: CrewOptions): Crew {
               return ok({ seq: r.entry.seq }, "Reported.");
             }
             const origin =
-              input.status === "question" && following && t.origin !== undefined
+              input.status === "question" &&
+              following &&
+              t.origin !== undefined &&
+              t.run === undefined
                 ? await inbox.stream(t.origin)
                 : null;
             const people = origin?.members.some((m) => m.kind === "person");
@@ -2193,12 +2249,12 @@ export function createCrew(options: CrewOptions): Crew {
       ];
     },
 
-    leadSource() {
+    leadSource(run) {
       return {
         id: "crew",
         async blocks(scope: ContextScope): Promise<Block[]> {
           if (scope.opening) return [];
-          const tasks = await crew.list();
+          const tasks = (await crew.list()).filter((t) => t.run === run);
           if (tasks.length === 0) return [];
           return [
             {
@@ -2240,6 +2296,8 @@ export function createCrew(options: CrewOptions): Crew {
         },
       };
     },
+
+    runOf: (st) => (isTask(st) ? (runs.get(st.id) ?? null) : undefined),
 
     on(listener) {
       listeners.add(listener);

@@ -57,6 +57,7 @@ import type {
   AskAnswer,
   CallInfo,
   CallOutcome,
+  Effect,
   Tool,
   ToolDomainInfo,
   ToolEvent,
@@ -96,6 +97,8 @@ export interface TurnScope {
    * call, and between calls.
    */
   mount?: string;
+  /** The agent's run whose turn it is (`AgentOptions.runs`). Absent: the main one. */
+  run?: string;
 }
 
 /** A place of the host's that plugins are used at. */
@@ -117,8 +120,8 @@ export interface MountPoint {
  * with none the tool cannot be used. How a set takes part is its `mounts`.
  */
 export interface Mounts {
-  /** As they are now: read at every turn and every call. */
-  points(): readonly MountPoint[];
+  /** As they are now: read at every turn and every call. `run`: whose (`AgentOptions.runs`); null: the main one's. */
+  points(run: string | null): readonly MountPoint[];
   /**
    * The plugins used by mount point (`host`: the host's own tools). One that
    * no point has cannot be used; one that is not here is used as without
@@ -137,7 +140,7 @@ export interface PluginMounts {
   param: string;
   /** `Mounts.about`, or its default. */
   about: string;
-  /** Those it is at, open or not, as last read. */
+  /** Those it is at, open or not, as last read: with several runs open, those of any of them, open where one has it open. */
   points(): readonly MountPoint[];
   /** What the model calls one; its id where there is no such one now. */
   name(id: string): string;
@@ -255,6 +258,13 @@ export interface RuntimeWants {
   host?: { approvals: true; questions: true };
   /** The agent's skills, for an adapter that `carries.skills` (else the kit lists them in the opening). */
   skills?: SkillSource;
+  /**
+   * All the tools of its own the runtime is to have, in its vocabulary, at
+   * every opening and resume (`RunSpec.runtimeTools`). Absent: as the runtime
+   * has them. An adapter that `carries.tools` sees to it; another has all of
+   * its own.
+   */
+  tools?: "none" | readonly string[];
 }
 
 /** A runtime's answer to one of its own permission requests. */
@@ -292,8 +302,8 @@ export interface RuntimeAdapter {
     meta?: AttachMeta,
     wants?: RuntimeWants,
   ): Attached | Promise<Attached>;
-  /** What it can do with `wants`; a plugin wanting what is absent fails assembly instead of running without it. */
-  carries?: { mcp?: true; deny?: true; skills?: true };
+  /** What it can do with `wants`; a plugin wanting what is absent fails assembly instead of running without it. Without `tools`, a run that limits the runtime's own opens all the same, and shows that it is not limited. */
+  carries?: { mcp?: true; deny?: true; skills?: true; tools?: true };
 }
 
 /** A question a runtime asks the person (its own question tool). */
@@ -348,6 +358,12 @@ export interface ApprovalRouting {
   where?: string;
   /** Whom a lasting grant belongs to; default the agent. */
   principal?: string;
+  /** The requester's own stream, where it is told what became of it. Default: the turn's. */
+  home?: string;
+  /** Whom the ask and what is told of it are for (they mention it): with several runs, `<agent>/run/<id>`, so that only that one is woken. Default: the agent. */
+  as?: string;
+  /** The run of the agent it is for (`AgentOptions.runs`), where that is not its turn's: a crew says whose the task is. */
+  run?: string;
   /** Shown with the request (which task it is for). */
   context?: string;
   /** Data for the requester's own stream while it waits on an ask elsewhere, and when that is over (a crew's `taskWaiting` / `taskResumed`). */
@@ -453,6 +469,12 @@ export interface Approve {
    * `wrapApprove` keeps it.
    */
   readonly knowsOnlyFor?: true;
+  /**
+   * The conversation whose own stream this is (`ApprovalRouting.home`) is
+   * forgotten: end what was asked for it. What is still open is closed, and
+   * no answer to it lets a call through or runs one. `inboxApprove` has it.
+   */
+  withdraw?(home: string): Promise<void>;
 }
 
 /** A held call as kept until it is answered. */
@@ -479,6 +501,8 @@ export type ApplyHeld = (
     ask: string;
     store: KeyValue;
     tell(outcome: CallOutcome): Promise<void>;
+    /** The run it was made in is not there any more (`AgentOptions.runs`): it is not run, and the ask says so. The end of the held call as well. */
+    gone?(): Promise<void>;
   },
 ) => Promise<void>;
 
@@ -515,8 +539,8 @@ export interface KvEntry {
 /** Observers: they see, they do not steer. A throwing observer is ignored. */
 export interface Observers {
   inbox?(event: InboxEvent): void;
-  /** The agent's run (none for a crew's workers: the crew runs them). */
-  run?(event: RunEvent): void;
+  /** The agent's run (none for a crew's workers: the crew runs them). `run`: which, of an agent with several (`AgentOptions.runs`); null: the main one. Of the others only a plugin that says `runs` hears. */
+  run?(event: RunEvent, run: string | null): void;
   tool?(event: ToolEvent, turn: TurnScope | null): void;
 }
 
@@ -557,6 +581,8 @@ export interface WorkFacts {
   agent?: string;
   /** The mount point it is filed under (`MountPoint.id`). */
   mount?: string;
+  /** The agent's run it is for (`AgentOptions.runs`); absent: the main one. */
+  run?: string;
   /** Epoch milliseconds. Default: when it was first told of. */
   startedAt?: number;
 }
@@ -578,13 +604,17 @@ export interface PluginContext {
   inbox: Inbox;
   runtime: RuntimeAdapter;
   now(): Date;
-  /** The turn running now, null between turns. */
+  /** The turn running now, null between turns: the main run's. */
   turn(): TurnScope | null;
+  /** All turns running now: with several runs (`AgentOptions.runs`), one of each at most. */
+  turns(): TurnScope[];
+  /** The run a stream is for (`AgentOptions.runs`); null: the main one, as for every stream of an agent without others; undefined: none. */
+  runOf(stream: Stream): string | null | undefined;
   /** Storage of its own, from the host's (`kv` option): the agent's and plugin's names namespace it. */
   kv(name?: string): KeyValue;
   /** The agent's bridges (`createAgent({ bridges })`); the kit runs their inbound side. */
   bridges: readonly Bridge[];
-  /** Decide again now whether to wake: something `classify` reads changed. */
+  /** Decide again now whether to wake: something `classify` reads changed. Of every open run. */
   poke(): void;
   /**
    * A conversation's trace (what its agent did); null: none. This agent's own
@@ -719,12 +749,93 @@ export interface PluginParts extends Capabilities, PortHooks {
   /** Decides what `classify` marks `screen` (the run's `screen`); one per agent. */
   screen?: Screen;
   observe?: Observers;
+  /**
+   * What it gives one conversation of the agent, beside its other parts, which
+   * every one that has the plugin gets: called as each is opened, for the
+   * main run too (and for the only one of an agent without `runs`). For what
+   * is kept for each: what a session was told, a list of what is its own.
+   * Null: nothing.
+   */
+  run?(run: PluginRun): RunParts | null | Promise<RunParts | null>;
+  /** Of a stream it made for the agent: the run it is for; null: the main one. Undefined: not one of its. Asked before the host's `runs.of`. */
+  runOf?(stream: Stream): string | null | undefined;
   start?(): Promise<void>;
   close?(): Promise<void>;
 }
 
+/** One conversation of the agent, for a plugin (`PluginParts.run`). */
+export interface PluginRun {
+  /** Null: the main run. */
+  id: string | null;
+  conversation: string;
+  /** The inbox as this run has it: its own streams; for the main run all, though what it does in another's moves nothing there. */
+  inbox: Inbox;
+  /** The turn it has now. */
+  turn(): TurnScope | null;
+  /** The plugin's storage for this run: for the main one the same as `ctx.kv`. */
+  kv(name?: string): KeyValue;
+  poke(): void;
+  background: PluginContext["background"];
+  /** Aborts when the run closes. */
+  signal: AbortSignal;
+}
+
+/** What a plugin gives one conversation. */
+export type RunParts = Capabilities &
+  Pick<PluginParts, "turnPolicies" | "toolPolicies" | "close">;
+
+/**
+ * The runs an agent has beside its main one (`AgentOptions.runs`): each with
+ * a context, a session and a wake of its own, for the streams that are its.
+ * They are opened when something comes for them, and closed when idle.
+ */
+export interface Runs {
+  /**
+   * The run a stream is for; null: the main one. Synchronous, and the same
+   * answer for the same stream until `agent.runsChanged()`. One that throws or
+   * gives undefined leaves the stream to no run: nobody is woken by it, and an
+   * `error` event says so.
+   */
+  of(stream: Stream): string | null;
+  /** What a run may have, asked each time it is opened; null: there is no such run. */
+  spec(run: string): RunSpec | null | Promise<RunSpec | null>;
+  /** How long a run with nothing to do stays open. Default: kitDefaults.runs.idleMs. */
+  idleMs?: number;
+  /** Most open at once, the main one not counted. Default: kitDefaults.runs.max. */
+  max?: number;
+}
+
+/** A run other than the main one. What is not given, it does not have. Its own capabilities are its alone. */
+export interface RunSpec extends Capabilities {
+  /** The agent's plugins it has, by name; `host`: the agent's own capabilities. One that does not say `runs` cannot be named. */
+  plugins: readonly string[];
+  /** Of their tools, those it has. Default: all. The kit's own (inbox, skills, recall) and this run's `tools` are not asked about. */
+  allowTool?(tool: { name: string; plugin: string; effect: Effect }): boolean;
+  /** The runtime's own tools it has, in the runtime's names. Default: `none`. Best effort: a runtime that cannot be limited has all of its own (`activity().runs`: `runtimeTools`). */
+  runtimeTools?: "none" | readonly string[];
+  /**
+   * The stream where people are asked what this run asks, and whom an
+   * "always" belongs to (default `<agent>/run/<id>`). Absent: whatever would
+   * be asked is refused.
+   */
+  asks?: { where: string; principal?: string };
+  /** Policies for this run, after the agent's. */
+  toolPolicies?: readonly ToolPolicy<TurnScope>[];
+  runtime?: RuntimeAdapter;
+  /** Passed to the runtime when it is attached. Default: the agent's. */
+  meta?: AttachMeta;
+  /** Its context engine's limits, policy and rendering. Default: the agent's. */
+  context?: ContextTuning;
+  /** One of its streams, that it is texted in (chat mode). */
+  chat?: string;
+  /** Its context conversation. Default: `<the main one's>/run/<id>`. */
+  conversation?: string;
+}
+
 export interface AgentPlugin {
   name: string;
+  /** It can be used in several conversations at once: what it keeps for one is made in `PluginParts.run`, and its tools go by the scope they are given. Without it, a run that names the plugin is not opened. */
+  runs?: true;
   /** What it says about itself, listed with its parts (`Agent.plugins`). */
   about?: PluginAbout;
   /** Plugins that must be installed with it (by name); checked at assembly. */

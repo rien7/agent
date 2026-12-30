@@ -55,6 +55,8 @@ export type JournalStep =
 
 export interface TurnJournal {
   turn: string;
+  /** The agent's run it was of (`AgentOptions.runs`). Absent: the main one. */
+  run?: string;
   reason: string;
   focus: string[];
   /** Sends of it so far (a resend counts up). */
@@ -95,6 +97,8 @@ export interface TurnJournal {
 /** One screening between turns: what each stream was let through as. */
 export interface ScreenRecord {
   at: string;
+  /** As in `TurnJournal`. */
+  run?: string;
   results: Extract<RunEvent, { kind: "screened" }>["results"];
 }
 
@@ -104,7 +108,8 @@ export interface Journal {
   /** Screenings, newest first (the last `keep` of them). */
   screens(o?: { limit?: number }): Promise<ScreenRecord[]>;
   get(turn: string): Promise<TurnJournal | null>;
-  run(event: RunEvent): void;
+  /** `run`: of which of the agent's runs; null, the default: the main one. */
+  run(event: RunEvent, run?: string | null): void;
   tool(event: ToolEvent, turn: TurnScope | null): void;
   /** What happened so far is stored. */
   flush(): Promise<void>;
@@ -222,8 +227,9 @@ export function createJournal(kv: KeyValue, o: JournalOptions = {}): Journal {
       const all = maskDeep(listOf(await kv.get("screens"), isScreen));
       return all.reverse().slice(0, q.limit ?? keep);
     },
-    run(e) {
+    run(e, run = null) {
       const at = now();
+      const of = run === null ? {} : { run };
       switch (e.kind) {
         case "turn_started": {
           const t = e.turn;
@@ -236,6 +242,7 @@ export function createJournal(kv: KeyValue, o: JournalOptions = {}): Journal {
               }
             : {
                 turn: t.id,
+                ...of,
                 reason: t.reason,
                 focus: [...t.focus],
                 attempt: t.attempt,
@@ -298,7 +305,7 @@ export function createJournal(kv: KeyValue, o: JournalOptions = {}): Journal {
               .update("screens", (v) =>
                 [
                   ...listOf(v, isScreen),
-                  { at, results: maskDeep(e.results) },
+                  { at, ...of, results: maskDeep(e.results) },
                 ].slice(-keep),
               )
               .then(() => undefined),
@@ -306,7 +313,9 @@ export function createJournal(kv: KeyValue, o: JournalOptions = {}): Journal {
           return;
         case "task": {
           // Background work: noted in the turn running now (between turns, the owed turn says it).
-          const cur = [...live.values()].find((j) => !j.endedAt);
+          const cur = [...live.values()].find(
+            (j) => !j.endedAt && j.run === of.run,
+          );
           return step(cur?.turn, {
             at,
             kind: "task",

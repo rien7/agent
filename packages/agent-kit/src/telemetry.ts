@@ -196,7 +196,7 @@ const offPlugin: PluginTelemetry = {
 
 export function watchAgent(
   telemetry: Telemetry | undefined,
-  o: { agent: string; conversation: string },
+  o: { agent: string; conversation: string; run?: string },
 ): AgentWatch {
   if (!telemetry) return off;
   const t: Telemetry = telemetry;
@@ -690,6 +690,7 @@ export function watchAgent(
         : {}),
       attrs: {
         conversation,
+        ...(o.run === undefined ? {} : { run: o.run }),
         turn: tn.id,
         reason: tn.reason,
         attempt: tn.attempt,

@@ -138,6 +138,8 @@ export interface InboxText {
     s: { from: number; to: number; count: number },
     last: readonly ViewEntry[],
   ): string;
+  /** What the reader wrote in a stream from another conversation of its own, which this one does not have: one line per entry. */
+  elsewhere(stream: string, lines: readonly string[]): string;
 }
 
 export function inboxText(
@@ -164,6 +166,8 @@ export function inboxText(
         `${s.count} entries up to #${s.to} in ${STREAM_PREFIX}${stream} were screened as not needing you and marked read; ${t.read} with before=${s.to + 1} pages back through them.`,
         ...(last.length ? ["The last of them:", ...last.map(entryLine)] : []),
       ].join("\n"),
+    elsewhere: (stream, lines) =>
+      `You wrote this in ${STREAM_PREFIX}${stream} from another conversation of yours; the people there have read it as yours:\n${lines.join("\n")}`,
     inline: (streams) =>
       `Messages in ${refs(streams)} come to you as your turn's own text. Your own output text reaches nobody there: they read only what you send with ${t.post}, one call per message. When no reply is needed, mark the stream done with ${t.done}.`,
     answer: () => `(Reply with ${t.post}: your output text reaches nobody.)`,

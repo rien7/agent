@@ -372,7 +372,7 @@ export interface RunActivity {
   /**
    * When it decides again by itself (epoch ms): `next`, or the first `until`
    * of `held`. Not after now: it is deciding, something may have come in.
-   * Absent: nothing is due, or there is a turn. It has no event of its own.
+   * Absent: nothing is due, there is a turn, or it is paused. It has no event of its own.
    */
   due?: number;
   /** Streams with something unread that wake nobody now, and the rule that holds each, as last decided, by stream. Decided again when one of them is read. Empty during a turn: nothing is decided then. */
@@ -546,6 +546,13 @@ export interface Run {
   cancel(work: RunWork, options?: CancelOptions): CancelOutcome;
   /** Decide again now (the host saw something the inbox did not report). */
   poke(): void;
+  /**
+   * True: begin no turn until it is said false. What runs goes on, and is
+   * told of nothing new; what is due and what comes in waits, and a run
+   * closed meanwhile has it at its next start. A turn the runtime begins by
+   * itself is one all the same.
+   */
+  pause(paused: boolean): void;
   on(listener: (event: RunEvent) => void): () => void;
 }
 
@@ -633,6 +640,7 @@ export function createRun(options: RunOptions): Run {
   /** Its record is read: before that it does not know what it did, and decides nothing. */
   let loaded = false;
   let closed = false;
+  let paused = false;
   /** The screen in flight; `close` aborts it. */
   let screening: AbortController | null = null;
   let pumping = false;
@@ -811,7 +819,7 @@ export function createRun(options: RunOptions): Run {
   const share = (state: WakeState) => options.counts?.used(conversation, state);
   async function step() {
     // A turn's end is settled first: what follows it goes before what came in.
-    if (closed || turn || ending || unsettled) return;
+    if (closed || paused || turn || ending || unsettled) return;
     try {
       await wakeOrWait();
     } finally {
@@ -831,12 +839,14 @@ export function createRun(options: RunOptions): Run {
         return;
       }
       const f = follow;
-      follow = null;
       await preempt();
+      if (paused) return;
+      if (follow === f) follow = null;
       await begin(f.turn, []);
       return;
     }
     const items = await inbox.list(reader);
+    if (paused) return;
     // Stored with the next save; until then a restart finds and drops it again.
     wake = forget(wake, items);
     const d = weigh(
@@ -871,6 +881,7 @@ export function createRun(options: RunOptions): Run {
       const at = owed.since + policy.quietMs;
       if (at <= t) {
         await preempt();
+        if (paused) return;
         await begin(
           {
             id: newId(),
@@ -890,7 +901,7 @@ export function createRun(options: RunOptions): Run {
     if (d.wake) {
       await preempt();
       // Closed meanwhile, it does not begin, and is not one that was.
-      if (closed) return;
+      if (closed || paused) return;
       wake = noteWake(wake, d.wake, items, t);
       await begin(
         {
@@ -909,7 +920,7 @@ export function createRun(options: RunOptions): Run {
       const woke = await screenNow(d.screen, items);
       if (woke) {
         await preempt();
-        if (closed) return;
+        if (closed || paused) return;
         wake = noteWake(wake, { focus: woke, reason: "auto" }, items, now());
         await begin(
           {
@@ -949,7 +960,7 @@ export function createRun(options: RunOptions): Run {
       const entries = await inbox.history(s, { after: item.seen, limit: 50 });
       batch.push({ item, entries });
     }
-    if (batch.length === 0 || closed) return null;
+    if (batch.length === 0 || closed || paused) return null;
     const ctrl = new AbortController();
     screening = ctrl;
     let timer: Timer | undefined;
@@ -987,7 +998,7 @@ export function createRun(options: RunOptions): Run {
       if (screening === ctrl) screening = null;
     }
     // Closed meanwhile: the verdicts are dropped, the items stay unseen.
-    if (closed) return null;
+    if (closed || paused) return null;
     const at = now();
     const notes: Parameters<typeof noteScreen>[1][number][] = [];
     const results: Extract<RunEvent, { kind: "screened" }>["results"] = [];
@@ -1533,7 +1544,7 @@ export function createRun(options: RunOptions): Run {
   /** One at a time in a turn: what is being steered in is not marked read yet, and would be steered in again. */
   async function notify() {
     const t = turn;
-    if (!t || t.state !== "active" || telling === t) return;
+    if (!t || paused || t.state !== "active" || telling === t) return;
     telling = t;
     let failed = true;
     try {
@@ -1736,7 +1747,7 @@ export function createRun(options: RunOptions): Run {
   }
 
   function startBackground() {
-    if (bg || turn || closed) return;
+    if (bg || turn || closed || paused) return;
     const next = queue.shift();
     if (!next) return;
     const ctrl = new AbortController();
@@ -2092,7 +2103,7 @@ export function createRun(options: RunOptions): Run {
 
     activity() {
       const at =
-        !started || turn || ending
+        !started || turn || ending || paused
           ? undefined
           : again || unsettled || !loaded
             ? now()
@@ -2188,6 +2199,18 @@ export function createRun(options: RunOptions): Run {
     },
 
     poke: pump,
+
+    pause(on) {
+      if (paused === on) return;
+      paused = on;
+      if (on) {
+        clear("wake");
+        screening?.abort();
+        return;
+      }
+      if (turn && notices.size > 0) tellSoon();
+      pump();
+    },
 
     on(listener) {
       listeners.add(listener);
