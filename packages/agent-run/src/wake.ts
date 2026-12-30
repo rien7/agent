@@ -116,7 +116,10 @@ export interface WakeCounts {
   used(run: string, wakes: Pick<WakeState, "autoWakes" | "agentWakes">): void;
   /** `state` as that run has it, with the wakes of all others among its own: for `decide`, not to be kept. */
   counted(run: string, state: WakeState): WakeState;
-  /** Hear that a run has used fewer than was known: one that waits for that may go. Returns the unsubscribe. */
+  /**
+   * Hear that a run no longer has a wake that was known of it, given back or
+   * too old to count: one that waits for that may go. Returns the unsubscribe.
+   */
   onFreed(listener: (run: string) => void): () => void;
 }
 
@@ -128,11 +131,7 @@ export function wakeCounts(): WakeCounts {
       const had = all.get(run);
       if (autoWakes.length + agentWakes.length === 0) all.delete(run);
       else all.set(run, { auto: [...autoWakes], agent: [...agentWakes] });
-      if (
-        had &&
-        (autoWakes.length < had.auto.length ||
-          agentWakes.length < had.agent.length)
-      )
+      if (had && (isGone(had.auto, autoWakes) || isGone(had.agent, agentWakes)))
         for (const l of [...listeners]) l(run);
     },
     onFreed(listener) {
@@ -155,6 +154,16 @@ export function wakeCounts(): WakeCounts {
     },
   };
 }
+
+/** Whether one of `before` is not in `after`. How many there are does not say: one goes as another comes. */
+const isGone = (before: readonly number[], after: readonly number[]) => {
+  const left = [...after];
+  return before.some((t) => {
+    const i = left.indexOf(t);
+    if (i >= 0) left.splice(i, 1);
+    return i < 0;
+  });
+};
 
 export interface WakeDecision {
   wake?: {

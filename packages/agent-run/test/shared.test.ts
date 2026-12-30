@@ -9,6 +9,7 @@ import {
   emptyWakeState,
   memoryRunStore,
   type RunOptions,
+  type RunStore,
   retryTransient,
   type ScreenItem,
   type WakeCounts,
@@ -55,6 +56,28 @@ describe("wakes counted together", () => {
       autoWakes: [T0 + 2],
       agentWakes: [T0 - 1, T0],
     });
+  });
+
+  test("one that goes as another comes is told as well", () => {
+    const c = wakeCounts();
+    const freed: string[] = [];
+    c.onFreed((run) => freed.push(run));
+    // One of an hour ago, with one set aside; then that is given back.
+    c.used("x", { autoWakes: [T0] });
+    c.used("x", { autoWakes: [T0 + 3_600_001] });
+    expect(freed).toEqual(["x"]);
+    c.used("x", { autoWakes: [T0] });
+    expect(freed).toEqual(["x", "x"]);
+    c.used("x", { autoWakes: [T0, T0] });
+    expect(freed).toHaveLength(2);
+    c.used("x", { autoWakes: [T0] });
+    expect(freed).toHaveLength(3);
+    // The same for those of agents; what is said again is no news.
+    c.used("x", { autoWakes: [T0], agentWakes: [T0] });
+    c.used("x", { autoWakes: [T0], agentWakes: [T0] });
+    expect(freed).toHaveLength(3);
+    c.used("x", { autoWakes: [T0], agentWakes: [T0 + 1] });
+    expect(freed).toHaveLength(4);
   });
 
   async function runs(
@@ -148,6 +171,106 @@ describe("wakes counted together", () => {
     await until(() => o.holds().length === 1, "held by the one away");
     await o.close();
   });
+
+  test("an entry that comes while the record is read waits for it: what the host said of the run stands", async () => {
+    const wake = { ...emptyWakeState(), autoWakes: [Date.now() - 1000] };
+    const inner = memoryRunStore();
+    await inner.put({ turn: null, wake });
+    let read: () => void = () => undefined;
+    const gate = new Promise<void>((r) => {
+      read = r;
+    });
+    const store: RunStore = {
+      get: async () => {
+        await gate;
+        return inner.get();
+      },
+      put: (rec) => inner.put(rec),
+    };
+    const counts = wakeCounts();
+    counts.used("x", wake);
+    const freed: string[] = [];
+    counts.onFreed((run) => freed.push(run));
+    const r = await runs(counts, () => ({ store }), ["x"]);
+    const started = r.all[0]?.run.start();
+    await r.say("x");
+    await new Promise((ok) => setTimeout(ok, 20));
+    expect(r.awake()).toEqual([]);
+    expect(counts.counted("y", emptyWakeState()).autoWakes).toEqual(
+      wake.autoWakes,
+    );
+    // It is not known yet what follows.
+    expect(r.all[0]?.run.activity().due).toBeDefined();
+    read();
+    await started;
+    await until(() => r.holds().length === 1, "decided with its record");
+    expect(r.holds()).toEqual([["x", "auto_rate"]]);
+    expect(freed).toEqual([]);
+    await r.close();
+  });
+
+  test("a start whose record cannot be read can be tried again", async () => {
+    const inner = memoryRunStore();
+    let fails = true;
+    const store: RunStore = {
+      get: async () => {
+        if (fails) throw new Error("gone");
+        return inner.get();
+      },
+      put: (rec) => inner.put(rec),
+    };
+    const r = await runs(wakeCounts(), () => ({ store }), ["x"]);
+    const run = r.all[0]?.run;
+    await expect(run?.start()).rejects.toThrow("gone");
+    await r.say("x");
+    expect(run?.activity().due).toBeUndefined();
+    fails = false;
+    await run?.start();
+    await until(() => r.awake().length === 1, "awake");
+    await r.close();
+  });
+
+  for (const screened of [false, true])
+    test(`a run closed before its ${screened ? "screened " : ""}wake began has not used one`, async () => {
+      const counts = wakeCounts();
+      const r = await runs(
+        counts,
+        () =>
+          screened
+            ? {
+                wake: { classify: () => "screen", screenWindowMs: 1 },
+                screen: async (items: readonly ScreenItem[]) =>
+                  items.map(() => "wake" as const),
+              }
+            : {},
+        ["x"],
+      );
+      const run = r.all[0]?.run as ReturnType<typeof createRun>;
+      const told: string[] = [];
+      run.on((e) => {
+        if (e.kind === "background") told.push(e.state);
+      });
+      await run.start();
+      let end: () => void = () => undefined;
+      run.background(
+        "work",
+        () =>
+          new Promise((ok) => {
+            end = ok;
+          }),
+      );
+      await until(() => told.includes("started"), "idle work");
+      await r.say("x");
+      await until(() => told.includes("preempted"), "about to wake");
+      const used = () => counts.counted("y", emptyWakeState()).autoWakes;
+      expect(used()).toHaveLength(1);
+      await run.close();
+      end();
+      await until(() => used().length === 0, "given back");
+      await new Promise((ok) => setTimeout(ok, 10));
+      expect(used()).toEqual([]);
+      expect(run.current()).toBeNull();
+    });
 
   test("a screen that wakes nobody gives back what was set aside for it", async () => {
     let decide: (v: "skip") => void = () => undefined;

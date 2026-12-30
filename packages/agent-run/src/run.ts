@@ -629,6 +629,8 @@ export function createRun(options: RunOptions): Run {
   // Each session's last running total: what is new is the growth past it.
   const totals = new Map<string, Tokens>();
   let started = false;
+  /** Its record is read: before that it does not know what it did, and decides nothing. */
+  let loaded = false;
   let closed = false;
   /** The screen in flight; `close` aborts it. */
   let screening: AbortController | null = null;
@@ -784,7 +786,7 @@ export function createRun(options: RunOptions): Run {
   const runtimeText = options.runtimeText ?? defaultRuntimeText;
 
   function pump() {
-    if (closed || !started) return;
+    if (closed || !loaded) return;
     if (pumping) {
       again = true;
       return;
@@ -886,6 +888,8 @@ export function createRun(options: RunOptions): Run {
     }
     if (d.wake) {
       await preempt();
+      // Closed meanwhile, it does not begin, and is not one that was.
+      if (closed) return;
       wake = noteWake(wake, d.wake, items, t);
       await begin(
         {
@@ -904,6 +908,7 @@ export function createRun(options: RunOptions): Run {
       const woke = await screenNow(d.screen, items);
       if (woke) {
         await preempt();
+        if (closed) return;
         wake = noteWake(wake, { focus: woke, reason: "auto" }, items, now());
         await begin(
           {
@@ -1976,7 +1981,15 @@ export function createRun(options: RunOptions): Run {
           } else if (!turn) pump();
         }),
       );
-      const rec = await store.get();
+      let rec: RunRecord | null;
+      try {
+        rec = await store.get();
+      } catch (e) {
+        // Not started, then: it can be again.
+        for (const off of offs.splice(0)) off();
+        started = false;
+        throw e;
+      }
       if (rec) {
         wake = rec.wake;
         share(wake);
@@ -2023,6 +2036,8 @@ export function createRun(options: RunOptions): Run {
         kept = follow;
         await save();
       }
+      // With what came in meanwhile.
+      loaded = true;
       pump();
     },
 
@@ -2059,7 +2074,7 @@ export function createRun(options: RunOptions): Run {
       const at =
         !started || turn || ending
           ? undefined
-          : again || unsettled
+          : again || unsettled || !loaded
             ? now()
             : due;
       if (closed)
