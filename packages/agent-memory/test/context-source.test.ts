@@ -59,6 +59,32 @@ describe("memory source", () => {
     });
   });
 
+  test("a note with a name in any script resolves, and a link to it is one of a note's", async () => {
+    const space = await filled();
+    await space.write("notes/c-妈妈.md", "# 妈妈\n- 喜欢花", turn);
+    await space.write(
+      "notes/家.md",
+      "# 家\n[她](memory:note/notes/c-妈妈.md)",
+      turn,
+    );
+    const resolver = memoryResolver(space);
+    const card = async (text: string) => {
+      const ref = parseRef(text, {});
+      if (!ref || ref.form !== "full") throw new Error("not a ref");
+      return resolver.resolve(ref, {
+        scope: { conversation: "c" },
+        budget: 1000,
+      });
+    };
+    expect(await card("memory:note/notes/c-妈妈.md")).toMatchObject({
+      ref: "memory:note/notes/c-妈妈.md",
+      title: "妈妈",
+    });
+    expect(await card("memory:note/notes/家.md")).toMatchObject({
+      refs: ["memory:note/notes/c-妈妈.md"],
+    });
+  });
+
   test("excerpts take what the catalog budget leaves, by key; every title stays", async () => {
     const space = openMemory({
       store: createMemoryStore(),

@@ -1,6 +1,7 @@
 /** An agent with several runs, for the tests of what each of them has. */
 
 import {
+  type Attachment,
   createInbox,
   createMemoryStore,
   type Inbox,
@@ -42,8 +43,17 @@ export const stream = (id: string): Stream => ({
 });
 export const runOf = (st: Stream) =>
   st.id.includes("/") ? (st.id.split("/")[0] as string) : null;
-export const say = (inbox: Inbox, id: string, text: string) =>
-  inbox.append(id, { author: "p", body: { text } }, { basis: null });
+export const say = (
+  inbox: Inbox,
+  id: string,
+  text: string,
+  attachments?: Attachment[],
+) =>
+  inbox.append(
+    id,
+    { author: "p", body: { text, ...(attachments ? { attachments } : {}) } },
+    { basis: null },
+  );
 export const texts = async (inbox: Inbox, id: string) =>
   (await inbox.history(id, { limit: 50 })).map((e) => e.text);
 

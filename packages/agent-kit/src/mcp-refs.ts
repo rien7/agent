@@ -5,7 +5,8 @@
  * A reference's grammar (`core/refs` in `@rien7/agent/context`) has no `%`
  * and no `:` in an id, so a URI is written with `_` before the two hex
  * digits of a byte: `file:///docs/a.md` is `file_3A_2F_2F/docs/a.md`. One
- * URI is written in one way, and read back exactly.
+ * URI is written in one way, and read back exactly. A character outside
+ * ASCII that was not escaped is read as itself.
  *
  * Pure: no IO.
  */
@@ -39,7 +40,9 @@ function read(id: string): string | null {
   const enc = new TextEncoder();
   for (let i = 0; i < id.length; i++) {
     if (id[i] !== "_") {
-      out.push(...enc.encode(id[i] as string));
+      const c = String.fromCodePoint(id.codePointAt(i) as number);
+      out.push(...enc.encode(c));
+      i += c.length - 1;
       continue;
     }
     const h = id.slice(i + 1, i + 3);

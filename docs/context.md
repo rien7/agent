@@ -159,7 +159,7 @@ With `openingBlocks: "first_message"`, `opening` blocks do not go into the runti
 
 ## References and recall
 
-A reference is `domain:noun/id`. In a link target the id may be a path (`[旅行](memory:note/notes/trips.md)`: segments joined by `/`, `.` inside a segment, no `.`/`..` segments, no trailing dot); bare references in text are never paths, so a sentence's full stop is not taken in.
+A reference is `domain:noun/id`. An id has letters, digits, `_`, `-` and any character outside ASCII but spaces and controls (`domain:noun/été`). In a link target the id may be a path (`[旅行](memory:note/notes/trips.md)`: segments joined by `/`, `.` inside a segment, no `.`/`..` segments, no trailing dot); bare references in text are ASCII and never paths, so a sentence's full stop is not taken in. A bare one that goes on in letters like `é` or `я` is not read as a shorter one: it is none, and needs a link.
 
 `Resolver { id, kinds, resolve(ref, { scope, budget, cursor }), find? }` owns ref kinds and turns a full reference into a `Card` (text paged within a budget with `pageText`, `more` cursor, `title`, `at`, `attrs`, the `refs` it mentions). With `find` it resolves short references (`alias:` + the id's last 10 hex digits) within a scope; several matches are reported as `ambiguous` with the candidates, never guessed. Unknown records are `null`. Every resolver passes `resolverContract`.
 

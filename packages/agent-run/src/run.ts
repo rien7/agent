@@ -464,6 +464,8 @@ export interface RunOptions {
   /** An attachment as an image for the runtime; null: not one. Default: an image media type whose uri is an absolute path. */
   image?: (
     attachment: Attachment,
+    /** The entry it is attached to. */
+    at: { stream: string; seq: number },
   ) => RunImage | null | Promise<RunImage | null>;
   /**
    * For items `wake.classify` calls `screen`: whether they are worth a
@@ -1501,7 +1503,7 @@ export function createRun(options: RunOptions): Run {
     const images: RunImage[] = [];
     for (const e of entries)
       for (const a of e.attachments ?? []) {
-        const img = await toImage(a);
+        const img = await toImage(a, { stream: chat, seq: e.seq });
         if (img) images.push(img);
       }
     const more = (await options.carry?.(entries, { ...t })) ?? [];

@@ -1,11 +1,22 @@
 import { describe, expect, test } from "bun:test";
-import { createInbox, createMemoryStore } from "@rien7/agent-inbox";
+import {
+  createInbox,
+  createMemoryStore,
+  type FileUse,
+  findAttachment,
+} from "@rien7/agent-inbox";
 import {
   createMemoryStore as createNoteStore,
   narrowSpace,
   openMemory,
 } from "@rien7/agent-memory";
-import { defineTool, holdWhen, ok, s } from "@rien7/agent-tools";
+import {
+  defineTool,
+  holdWhen,
+  ok,
+  s,
+  type ToolPolicy,
+} from "@rien7/agent-tools";
 import {
   type AgentPlugin,
   answerAsk,
@@ -604,6 +615,61 @@ describe("the other plugins by run", () => {
     await w.agent.close();
   });
 
+  test("a plugin's policies are over every run, also one that does not have it; those of its `run` over that run", async () => {
+    const refuse = (reason: string): ToolPolicy<TurnScope> => ({
+      id: "refuse",
+      before: () => ({ deny: reason }),
+    });
+    const own = defineTool({
+      name: "own",
+      description: "Its own.",
+      input: s.object({}),
+      effect: "read",
+      run: () => ok({}, "done"),
+    });
+    const w = await world({
+      tools: [own],
+      plugins: [
+        {
+          name: "strict",
+          runs: true,
+          setup: () => ({ toolPolicies: [refuse("by the agent's")] }),
+        },
+      ],
+      spec: () => ({ plugins: [], tools: [own] }),
+    });
+    await w.agent.start();
+    for (const run of ["x", null]) {
+      await turnOf(w, run);
+      expect((await w.at(run).call("own", {})).text).toContain(
+        "by the agent's",
+      );
+    }
+    await w.agent.close();
+
+    const v = await world({
+      tools: [own],
+      plugins: [
+        {
+          name: "strict",
+          runs: true,
+          setup: () => ({
+            run: () => ({ toolPolicies: [refuse("by the run's")] }),
+          }),
+        },
+      ],
+      spec: (run) => ({
+        plugins: run === "x" ? ["strict"] : [],
+        tools: [own],
+      }),
+    });
+    await v.agent.start();
+    for (const run of ["x", "y"]) await turnOf(v, run);
+    expect((await v.at("x").call("own", {})).text).toContain("by the run's");
+    expect((await v.at("y").call("own", {})).text).toBe("done");
+    await v.agent.close();
+  });
+
   test("the journal says whose each turn was", async () => {
     const book = journal();
     const w = await world({ plugins: [book] });
@@ -617,6 +683,103 @@ describe("the other plugins by run", () => {
     const turns = await book.list();
     expect(turns.map((t) => t.run).sort()).toEqual(["x", undefined]);
     expect(turns.every((t) => t.steps.length > 0)).toBe(true);
+    await w.agent.close();
+  });
+});
+
+describe("files by run", () => {
+  const image = { name: "a.png", uri: "of-x", mediaType: "image/png" };
+  async function rig() {
+    const asked: [string, string, Omit<FileUse, "inbox">][] = [];
+    const note = (what: string, uri: string, { inbox: _, ...use }: FileUse) =>
+      asked.push([what, uri, use]);
+    const w = await world({
+      files: {
+        attach: async (file, reader, use) => {
+          note("attach", file, use);
+          return use.run === undefined
+            ? { name: file, uri: file }
+            : findAttachment(use.inbox, reader, (a) => a.uri === file);
+        },
+        open: async (a, _reader, use) => {
+          note("open", a.uri, use);
+          return `/files/${a.uri}`;
+        },
+      },
+      chat: "main",
+      spec: (run) => ({ plugins: [], chat: `${run}/1` }),
+    });
+    await w.agent.start();
+    return { ...w, asked };
+  }
+
+  test("a run sends what is attached in its own streams, and only there", async () => {
+    const w = await rig();
+    await say(w.inbox, "main", "for main", [{ name: "m", uri: "of-main" }]);
+    await say(w.inbox, "y/1", "for y", [{ name: "y", uri: "of-y" }]);
+    await say(w.inbox, "x/1", "for x", [image]);
+    await until(() => w.running("x") && w.running(null), "both");
+    const send = async (run: string | null, file: string, target?: string) =>
+      (
+        await w.at(run).call("message_post", {
+          files: [file],
+          ...(target ? { target: `inbox:stream/${target}` } : {}),
+        })
+      ).result;
+    for (const file of ["of-main", "of-y", "of-none"])
+      expect(await send("x", file)).toMatchObject({
+        ok: false,
+        error: { code: "invalid_input" },
+      });
+    expect(await send("x", "of-x")).toMatchObject({ ok: true });
+    for (const target of ["y/1", "main"]) {
+      expect(await send("x", "of-x", target)).toMatchObject({ ok: false });
+      expect(await texts(w.inbox, target)).toHaveLength(1);
+    }
+    const [sent] = (await w.inbox.history("x/1", { after: 1, limit: 1 })) ?? [];
+    expect(sent?.attachments).toEqual([image]);
+    // The main run is the host's to judge as before, and says no run.
+    expect(await send(null, "anything")).toMatchObject({ ok: true });
+    const attached = w.asked.filter(([what]) => what === "attach");
+    expect(attached[0]).toEqual([
+      "attach",
+      "of-main",
+      { stream: "x/1", run: "x" },
+    ]);
+    expect(attached.at(-1)).toEqual(["attach", "anything", { stream: "main" }]);
+    await w.agent.close();
+  });
+
+  test("a run opens what is in its own streams; `open` is told whose entry, for images too", async () => {
+    const w = await rig();
+    await say(w.inbox, "main", "for main", [{ ...image, uri: "of-main" }]);
+    await until(() => w.running(null), "main");
+    await say(w.inbox, "x/1", "for x", [image]);
+    await until(() => w.running("x"), "x");
+    expect(w.asked).toEqual([
+      ["open", "of-main", { stream: "main", seq: 1 }],
+      ["open", "of-x", { stream: "x/1", seq: 1, run: "x" }],
+    ]);
+    expect(w.at("x").host.sends[0]?.images?.[0]?.path).toBe("/files/of-x");
+    w.asked.length = 0;
+    const open = async (run: string | null, target: string) =>
+      (
+        await w.at(run).call("attachment_open", {
+          seq: 1,
+          target: `inbox:stream/${target}`,
+        })
+      ).result;
+    expect(await open("x", "main")).toMatchObject({
+      ok: false,
+      error: { code: "not_found" },
+    });
+    expect(w.asked).toEqual([]);
+    expect(await open("x", "x/1")).toMatchObject({ ok: true });
+    expect(await open(null, "x/1")).toMatchObject({ ok: true });
+    expect(w.asked).toEqual([
+      ["open", "of-x", { stream: "x/1", seq: 1, run: "x" }],
+      ["open", "of-x", { stream: "x/1", seq: 1 }],
+    ]);
     await w.agent.close();
   });
 });

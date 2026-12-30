@@ -7,6 +7,7 @@
 
 import type {
   Attachment,
+  FileUse,
   Inbox,
   InboxFiles,
   InboxItem,
@@ -82,10 +83,17 @@ export function lateRun(o: {
 
 /** An image attachment through the host's `open`. */
 const imageOf =
-  (reader: string, open: NonNullable<InboxFiles["open"]>) =>
-  async (a: Attachment): Promise<RunImage | null> => {
+  (
+    reader: string,
+    open: NonNullable<InboxFiles["open"]>,
+    of: Pick<FileUse, "inbox" | "run">,
+  ) =>
+  async (
+    a: Attachment,
+    at: { stream: string; seq: number },
+  ): Promise<RunImage | null> => {
     if (!a.mediaType?.startsWith("image/")) return null;
-    const path = await open(a, reader).catch(() => null);
+    const path = await open(a, reader, { ...of, ...at }).catch(() => null);
     return path ? { path, mediaType: a.mediaType } : null;
   };
 
@@ -107,6 +115,8 @@ export function driveRun(d: {
   options: AgentOptions;
   conversation: string;
   late: LateRun;
+  /** Absent: the main one. */
+  run?: string;
   /** As this run has it. */
   inbox: Inbox;
   /** The conversation's own. */
@@ -157,7 +167,12 @@ export function driveRun(d: {
         }
       : {}),
     ...(o.files?.open && !o.run?.image
-      ? { image: imageOf(o.id, o.files.open) }
+      ? {
+          image: imageOf(o.id, o.files.open, {
+            inbox: d.inbox,
+            ...(d.run === undefined ? {} : { run: d.run }),
+          }),
+        }
       : {}),
     ...(d.store ? { store: d.store } : {}),
     wake: {
