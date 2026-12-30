@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterAll, describe, expect, test } from "bun:test";
 import {
+  mkdir,
   mkdtemp,
   readFile,
   rename,
@@ -9,12 +10,12 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { ContextScope } from "@rien7/agent-context/core";
 import { createMemoryIndex } from "@rien7/agent-index";
 import { invoke } from "@rien7/agent-tools";
 import { type Attribution, lineId } from "../src/core/index.ts";
-import { createFileView } from "../src/fs.ts";
+import { createFileView, createFsStore } from "../src/fs.ts";
 import {
   createMemoryStore,
   createSqliteStore,
@@ -52,6 +53,7 @@ const backends: [string, () => MemoryStore][] = [
   ],
 ];
 
+const T0 = Date.parse("2026-12-26T00:00:00Z");
 const OPEN = "notes/open/a.md";
 const LOOK = "notes/look.md";
 const SHUT = "notes/shut.md";
@@ -439,21 +441,71 @@ describe("a part of a space", () => {
   });
 
   test("a refusal does not tell that a person wrote the line in a note outside", async () => {
-    const { space, view, put } = await rig();
+    const { view, put } = await rig();
     await put("notes/shut2.md", "Said in both.", by("elsewhere", "owner"));
     await view.write(OPEN, "# Open\nSaid in both.", by("t"));
-    // As it was stored before it was kept in which notes a person wrote a line.
-    const old = await space.store.meta?.load();
-    await space.store.meta?.save(
-      (old ?? []).map(({ notes: _, put: __, ...m }) => m),
-    );
-    expect((await view.meta()).get(id("Said in both."))).toMatchObject({
-      author: "system",
-      origin: { id: "unattributed" },
-    });
     expect(await view.write(OPEN, "# Open", by("t"))).toMatchObject({
       ok: true,
     });
+  });
+
+  /** Metadata as it was stored before it said in which notes a line was put, or a person wrote it. */
+  const asBefore = async (space: MemorySpace) => {
+    const old = (await space.store.meta?.load()) ?? [];
+    await space.store.meta?.save(old.map(({ notes: _, put: __, ...m }) => m));
+  };
+
+  test("a person's line from before is theirs in the part, whatever there is outside", async () => {
+    const told: unknown[] = [];
+    for (const outside of [false, true]) {
+      const { space, view, put } = await rig(
+        createMemoryStore({ clock: () => new Date(T0) }),
+      );
+      await put(OPEN, "# Open\nTheirs.", by("elsewhere", "owner"));
+      if (outside) await put("notes/shut2.md", "Theirs.", by("s"));
+      await asBefore(space);
+      const now = async () => [
+        (await view.meta()).get(id("Theirs.")),
+        await view.write(OPEN, "# Open", by("t")),
+      ];
+      const first = await now();
+      expect(first).toMatchObject([
+        { author: "owner", origin: { id: "unattributed" }, notes: [OPEN] },
+        { ok: false, violations: [{ kind: "owner_lines" }] },
+      ]);
+      // A copy, outside or in the part, changes neither.
+      await put("notes/shut3.md", "Theirs.", by("s"));
+      expect(await now()).toEqual(first);
+      await view.write("notes/open/copy.md", "Theirs.", by("t"));
+      expect(await now()).toEqual(first);
+      // Nor is it moved away from where they wrote it.
+      const moved = new Map<string, string | null>([
+        [OPEN, "# Open"],
+        ["notes/open/new.md", "Theirs."],
+      ]);
+      expect(await view.apply(moved, by("t"))).toMatchObject({ ok: false });
+      told.push(first);
+    }
+    expect(told[0]).toEqual(told[1]);
+  });
+
+  test("a line put back in a note is by who put it back", async () => {
+    const { space, view, put } = await rig();
+    await put("notes/shut2.md", "It moves.", by("s"));
+    await put(OPEN, "# Open\nIt moves.", by("first"));
+    const who = async () => (await view.meta()).get(id("It moves."))?.origin.id;
+    expect(await who()).toBe("first");
+    await put(OPEN, "# Open");
+    expect(await who()).toBeUndefined();
+    await put(OPEN, "# Open\nIt moves.", by("second"));
+    expect(await who()).toBe("second");
+    // Also one that was in no note between.
+    await put("notes/shut2.md", "x");
+    await put(OPEN, "# Open");
+    await put(OPEN, "# Open\nIt moves.", by("third"));
+    expect(await who()).toBe("third");
+    // The space has it from who wrote it first.
+    expect((await space.meta()).get(id("It moves."))?.origin.id).toBe("s");
   });
 
   test("its store has no cursor that moves with the writes outside", async () => {
@@ -551,6 +603,56 @@ describe("a part of a space", () => {
   });
 });
 
+describe("notes changed by hand, as a part has them", () => {
+  test("each line is of the change to the part's own note", async () => {
+    const d = await mkdtemp(join(tmpdir(), "agent-memory-part-"));
+    try {
+      let at = T0;
+      const store = createFsStore({
+        root: join(d, "notes"),
+        stateDir: join(d, "state"),
+        clock: () => {
+          at += 1000;
+          return new Date(at);
+        },
+      });
+      const space = openMemory({ store });
+      const view = narrowSpace(space, {
+        read: (k) => k.startsWith("open/"),
+        write: () => true,
+      });
+      const edit = async (key: string, text: string) => {
+        await mkdir(dirname(join(d, "notes", key)), { recursive: true });
+        await writeFile(join(d, "notes", key), text);
+      };
+      const told = async () =>
+        JSON.stringify([await view.blame("open/b.md"), await view.meta()]);
+      // New in several files at once, on either side of it.
+      await edit("a.md", "- new in all");
+      await edit("open/b.md", "- new in all");
+      await edit("z.md", "- new in all");
+      expect(await told()).toContain('"id":"external:open/b.md"');
+      expect(await told()).not.toMatch(/external:(a|z)\.md/);
+      // One there was, put in several.
+      await edit("y.md", "- there before");
+      await space.load();
+      await edit("a.md", "- new in all\n- there before");
+      await edit("open/b.md", "- new in all\n- there before");
+      const blame = await view.blame("open/b.md");
+      expect(blame.map((b) => b.meta?.origin.id)).toEqual([
+        "external:open/b.md",
+        "external:open/b.md",
+      ]);
+      expect(await told()).not.toMatch(/external:[ayz]\.md/);
+      expect(blame[1]?.meta?.origin.at).toBe(
+        (await space.load()).docs.get("open/b.md")?.updatedAt as string,
+      );
+    } finally {
+      await rm(d, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("the files of a part", () => {
   const dirs: string[] = [];
   afterAll(async () => {
@@ -644,5 +746,21 @@ describe("the files of a part", () => {
     on = false;
     await f.view.refresh();
     expect((await f.mode(LOOK)) & 0o222).toBe(0);
+  });
+
+  test("files a view before this one made read-only are replaced and removed where the system does neither to such a file", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agent-memory-part-"));
+    dirs.push(dir);
+    // In a process of its own: it puts such a system in place of this one.
+    const p = Bun.spawn(
+      [process.execPath, join(import.meta.dir, "read-only-files.ts"), dir],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const [out, err] = await Promise.all([
+      new Response(p.stdout).text(),
+      new Response(p.stderr).text(),
+    ]);
+    expect({ code: await p.exited, err }).toEqual({ code: 0, err: "" });
+    expect(JSON.parse(out)).toEqual({ files: { "notes/a.md": "two" } });
   });
 });

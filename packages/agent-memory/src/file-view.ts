@@ -108,8 +108,9 @@ export function createFileView(space: MemorySpace, dir: string): FileView {
   const put = async (key: string, content: string | null) => {
     if (!validKey(key)) return;
     const path = pathOf(key);
-    // Not every system replaces or removes a file that is read-only.
-    if (base.get(key)?.locked) await chmod(path, 0o644).catch(() => undefined);
+    // Not every system replaces or removes a file that is read-only, and one
+    // may be so from a view before this one.
+    await chmod(path, 0o644).catch(() => undefined);
     if (content === null) {
       await rm(path, { force: true });
       return;

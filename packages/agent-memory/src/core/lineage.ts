@@ -59,8 +59,9 @@ export interface LineMeta {
   notes?: string[];
   /**
    * The notes it was put in, each with the write that put it there; without
-   * `by` that is `origin`. One a later write put it in goes when the line is
-   * no longer there. Absent: from before this was kept.
+   * `by` that is `origin`. A note goes when the line is no longer in it: put
+   * back, it is by who put it back. A note the line is in and that is not
+   * here has it from before this was kept.
    */
   put?: { note: string; by?: Attribution }[];
   /** Set on a tombstone: the line left the notes at this time. */
@@ -135,10 +136,11 @@ export function lineage(
   /** A line that stays what it was, with the notes this write put it in. */
   const alsoIn = (m: LineMeta, id: string, occ: readonly Occurrence[]) => {
     const now = pathsOf(occ);
-    const had = (m.put ?? []).filter((p) => !p.by || now.includes(p.note));
-    const more = putIn(id, occ)
-      .filter((note) => !had.some((p) => p.note === note))
-      .map((note) => ({ note, by: attribution }));
+    const was = pathsOf(beforeOcc.get(id) ?? []);
+    const had = (m.put ?? []).filter(
+      (p) => was.includes(p.note) && now.includes(p.note),
+    );
+    const more = putIn(id, occ).map((note) => ({ note, by: attribution }));
     if (more.length === 0 && had.length === (m.put ?? []).length) return m;
     return { ...m, put: [...had, ...more] };
   };

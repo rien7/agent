@@ -27,44 +27,46 @@ export function metaOfPart(
   /** When a note was last written: the time of a line nobody is known to have put there. */
   writtenAt: (key: string) => string,
 ): Map<string, LineMeta> {
-  const outside = new Set<string>();
+  /** The part's notes each line is in. */
+  const stands = new Map<string, string[]>();
   for (const [key, text] of snapshot)
-    if (!seen(key))
-      for (const { id } of splitLines(text)) if (id !== null) outside.add(id);
+    if (seen(key))
+      for (const { id } of splitLines(text))
+        if (id !== null) stands.set(id, [...(stands.get(id) ?? []), key]);
 
   const out = new Map<string, LineMeta>();
-  for (const [key, text] of snapshot) {
-    if (!seen(key)) continue;
-    for (const { id } of splitLines(text)) {
-      const m = id === null || out.has(id) ? undefined : all.get(id);
-      if (!m) continue;
-      const put = m.put?.find((p) => seen(p.note));
-      const by = put && (put.by ?? m.origin);
-      const wrote = m.notes?.filter(seen);
-      // A person's in the part. From before it was kept where they wrote it:
-      // unless it stands outside too, and may be theirs there.
-      const theirs = wrote
-        ? wrote.length > 0
-        : ownersLine(m) && !m.put && !outside.has(m.lineId);
-      const nobody = (author: "owner" | "system"): Attribution => ({
-        kind: author,
-        id: "unattributed",
-        author,
-        at: writtenAt(key),
-      });
-      const origin = theirs
-        ? by && byPerson(by)
-          ? by
-          : nobody("owner")
-        : (by ?? nobody("system"));
-      out.set(m.lineId, {
-        lineId: m.lineId,
-        origin,
-        author: origin.author,
-        anchors: [...(origin.anchors ?? [])],
-        ...(wrote && byPerson(origin) ? { notes: wrote } : {}),
-      });
-    }
+  for (const [id, keys] of stands) {
+    const m = all.get(id);
+    if (!m) continue;
+    const put = m.put?.find((p) => keys.includes(p.note));
+    const by = put && (put.by ?? m.origin);
+    // Where a person wrote it. From before that was kept: in all notes nobody
+    // is known to have put it in since. The notes outside are not asked, or a
+    // refusal would tell of them.
+    const wrote = m.notes
+      ? m.notes.filter(seen)
+      : ownersLine(m)
+        ? keys.filter((key) => !m.put?.some((p) => p.note === key))
+        : undefined;
+    const theirs = wrote !== undefined && wrote.length > 0;
+    const nobody = (author: "owner" | "system"): Attribution => ({
+      kind: author,
+      id: "unattributed",
+      author,
+      at: writtenAt(keys[0] as string),
+    });
+    const origin = theirs
+      ? by && byPerson(by)
+        ? by
+        : nobody("owner")
+      : (by ?? nobody("system"));
+    out.set(id, {
+      lineId: id,
+      origin,
+      author: origin.author,
+      anchors: [...(origin.anchors ?? [])],
+      ...(wrote && byPerson(origin) ? { notes: wrote } : {}),
+    });
   }
   return out;
 }
