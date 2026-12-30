@@ -146,6 +146,51 @@ export const SCHEDULE_TOOLS: Readonly<Record<string, readonly string[]>> = {
 };
 
 /**
+ * How a runtime is told all the tools of its own it is to have, by runtime
+ * id: arguments of its process, given at every open and resume (it does not
+ * keep them with the session). Only runtimes this was tried with: another is
+ * not limited. The tools of MCP servers are not concerned.
+ */
+export const LIMIT_TOOLS: Readonly<
+  Record<string, { flag: string; args(tools: readonly string[]): string[] }>
+> = {
+  // With `=`, as an empty argument of its own is easily lost.
+  claude: { flag: "--tools", args: (tools) => [`--tools=${tools.join(",")}`] },
+};
+
+/**
+ * Session options that leave a runtime these tools of its own, beside what
+ * `base` has; null: it cannot be limited. A flag of the host's own in
+ * `launchArgs` stays as it is. The user's own configuration (instructions,
+ * memory, MCP servers) is left out as well, unless `base` says otherwise.
+ */
+export function limitTools(
+  runtime: Pick<Runtime, "id">,
+  declaration: SessionCapabilityDeclaration,
+  tools: "none" | readonly string[],
+  base: Pick<SessionOptions, "launchArgs" | "userConfiguration"> = {},
+): Pick<SessionOptions, "launchArgs" | "userConfiguration"> | null {
+  const limit = LIMIT_TOOLS[runtime.id];
+  const refused = declaration.refusedSessionOptions ?? {};
+  if (!limit || refused.launchArgs !== undefined) return null;
+  const args = base.launchArgs ?? [];
+  const has = args.some(
+    (a) => a === limit.flag || a.startsWith(`${limit.flag}=`),
+  );
+  return {
+    ...(has
+      ? {}
+      : {
+          launchArgs: [...args, ...limit.args(tools === "none" ? [] : tools)],
+        }),
+    ...(base.userConfiguration === undefined &&
+    refused.userConfiguration === undefined
+      ? { userConfiguration: "exclude" as const }
+      : {}),
+  };
+}
+
+/**
  * Environment that turns off a runtime's background memory where oar's
  * `nativeMemoryDefault` is refused, by runtime id.
  */

@@ -1,0 +1,833 @@
+import { describe, expect, test } from "bun:test";
+import {
+  createInbox,
+  createMemoryStore,
+  type Inbox,
+  type Stream,
+} from "@rien7/agent-inbox";
+import { defineTool, ok, s } from "@rien7/agent-tools";
+import {
+  type AgentEvent,
+  type AgentOptions,
+  type AgentPlugin,
+  createAgent,
+  memoryKv,
+  type PluginRun,
+  type RunLife,
+  type RunSpec,
+  type TurnScope,
+} from "../src/index.ts";
+import { type ScriptedAdapter, scriptedAdapter } from "../src/testing.ts";
+
+const until = async (
+  cond: () => boolean | Promise<boolean>,
+  what: string,
+  ms = 2_000,
+) => {
+  const end = Date.now() + ms;
+  while (!(await cond())) {
+    if (Date.now() > end) throw new Error(`timed out: ${what}`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+};
+const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+const fast = {
+  wake: { quietMs: 5, maxWaitMs: 20 },
+  run: { noticeMs: 5, tickMs: 0 },
+};
+const P = { id: "p", kind: "person" as const };
+/** A stream of a run (`x/1` is x's), or without a slash the main one's. */
+const stream = (id: string): Stream => ({
+  id,
+  kind: "chat",
+  members: [P, { id: "a", kind: "agent" }],
+  bindings: [],
+});
+const runOf = (st: Stream) =>
+  st.id.includes("/") ? (st.id.split("/")[0] as string) : null;
+const say = (inbox: Inbox, id: string, text: string) =>
+  inbox.append(id, { author: "p", body: { text } }, { basis: null });
+const texts = async (inbox: Inbox, id: string) =>
+  (await inbox.history(id, { limit: 50 })).map((e) => e.text);
+
+async function world(
+  options: Partial<AgentOptions> & {
+    spec?: (run: string) => RunSpec | null | Promise<RunSpec | null>;
+    streams?: string[];
+    idleMs?: number;
+    max?: number;
+  } = {},
+) {
+  const { spec, streams, idleMs, max, ...rest } = options;
+  const inbox = rest.inbox ?? createInbox({ store: createMemoryStore() });
+  for (const id of streams ?? ["main", "x/1", "y/1"])
+    if (!(await inbox.stream(id))) await inbox.saveStream(stream(id));
+  const runtime = (rest.runtime as ScriptedAdapter) ?? scriptedAdapter();
+  // As a process has it: it holds what it opened, and resumes what another did.
+  const told = runtime.onAttach;
+  runtime.onAttach = (c, x) => {
+    x.host.holds = (s) =>
+      [...x.host.opens, ...x.host.resumes].some((o) => o.session === s);
+    told?.(c, x);
+  };
+  const agent = await createAgent({
+    id: "a",
+    inbox,
+    runtime,
+    ...fast,
+    runs: {
+      of: runOf,
+      spec: spec ?? (() => ({ plugins: [] })),
+      ...(idleMs === undefined ? {} : { idleMs }),
+      ...(max === undefined ? {} : { max }),
+    },
+    ...rest,
+  });
+  const events: AgentEvent[] = [];
+  agent.on((e) => events.push(e));
+  /** What was told of runs as such: `x:open`. */
+  const life = () =>
+    events.flatMap((e) =>
+      e.kind === "run" &&
+      ["opening", "open", "closing", "closed", "waiting", "failed"].includes(
+        e.event.kind,
+      )
+        ? [`${e.run}:${(e.event as RunLife).kind}`]
+        : [],
+    );
+  const at = (run: string | null) => {
+    const c = runtime.conversations.get(
+      run === null ? "agent:a" : `agent:a/run/${run}`,
+    );
+    if (!c) throw new Error(`no conversation of ${run}`);
+    return c;
+  };
+  const running = (run: string | null) =>
+    agent
+      .runs()
+      .find((r) => r.id === run)
+      ?.run.current()?.state === "active";
+  const end = async (run: string | null) => {
+    const turn = () =>
+      agent
+        .runs()
+        .find((r) => r.id === run)
+        ?.run.activity().turn?.id;
+    const was = turn();
+    at(run).driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => turn() !== was, `the end of ${run}'s turn`);
+  };
+  return { inbox, runtime, agent, events, life, at, running, end };
+}
+
+const namesOf = (c: { tools: readonly { tool: { name: string } }[] }) =>
+  c.tools.map((t) => t.tool.name).sort();
+
+describe("runs", () => {
+  test("each stream wakes the run it is for; two have turns at once, apart", async () => {
+    const w = await world();
+    await w.agent.start();
+    expect(w.agent.runs().map((r) => r.id)).toEqual([null]);
+    await say(w.inbox, "x/1", "for x");
+    await say(w.inbox, "main", "for main");
+    await until(() => w.running("x") && w.running(null), "both");
+    expect(w.at("x").sent()[0]).toContain("for x");
+    expect(w.at("x").sent()[0]).not.toContain("for main");
+    expect(w.at(null).sent()[0]).not.toContain("for x");
+    await w.at("x").call("message_post", { text: "x says" });
+    await w.at(null).call("message_post", { text: "main says" });
+    expect(await texts(w.inbox, "x/1")).toEqual(["for x", "x says"]);
+    expect(await texts(w.inbox, "main")).toEqual(["for main", "main says"]);
+    await w.end("x");
+    await w.end(null);
+    const ends = w.events.flatMap((e) =>
+      e.kind === "turn_ended"
+        ? [["main", e.end.posts.length, e.next]]
+        : e.kind === "run" && e.event.kind === "turn_ended"
+          ? [[e.run, e.event.end.posts.length, e.event.next]]
+          : [],
+    );
+    // Each its own posts, and no reminder to answer.
+    expect(ends).toEqual([
+      ["x", 1, null],
+      ["main", 1, null],
+    ]);
+    // What a run wrote says so; what the main one wrote does not.
+    const [, byX] = await w.inbox.history("x/1", { limit: 5 });
+    const [, byMain] = await w.inbox.history("main", { limit: 5 });
+    expect(byX?.data).toEqual({ run: "x" });
+    expect(byMain?.data).toBeUndefined();
+    const state = w.agent.activity();
+    expect(state.runs?.map((r) => [r.run, r.state, r.runtimeTools])).toEqual([
+      ["x", "open", undefined],
+    ]);
+    await w.agent.close();
+    expect(w.at("x").closed).toBe(true);
+    expect(w.agent.activity().runs).toEqual([]);
+  });
+
+  test("a run has what it was given by name, and nothing else", async () => {
+    const tool = (name: string, effect: "read" | "write" = "read") =>
+      defineTool({
+        name,
+        description: name,
+        input: s.object({}),
+        effect,
+        run: () => ok({}, `ran ${name}`),
+      });
+    const plug = (
+      name: string,
+      parts: Awaited<ReturnType<AgentPlugin["setup"]>>,
+      runs = true,
+    ): AgentPlugin => ({
+      name,
+      ...(runs ? { runs: true as const } : {}),
+      setup: () => parts,
+    });
+    const page = (id: string) => ({
+      id,
+      blocks: async () => [
+        {
+          id: `${id}.all`,
+          source: id,
+          delivery: "stable" as const,
+          text: `the page of ${id}`,
+        },
+      ],
+    });
+    const w = await world({
+      instructions: "words of the agent",
+      tools: [tool("agent_tool")],
+      plugins: [
+        plug("notes", {
+          instructions: "words of notes",
+          sources: [page("notes")],
+          tools: [
+            tool("note_read"),
+            tool("note_write", "write"),
+            {
+              tools: [tool("note_find")],
+              scope: (t: TurnScope) => t,
+              exposure: "discover",
+            },
+          ],
+        }),
+        plug("secret", {
+          instructions: "words of secret",
+          sources: [page("secret")],
+          tools: [
+            tool("secret_read"),
+            {
+              tools: [tool("secret_find")],
+              scope: (t: TurnScope) => t,
+              exposure: "discover",
+            },
+          ],
+        }),
+        plug("single", {}, false),
+      ],
+      spec: (run) =>
+        run === "x"
+          ? {
+              plugins: ["notes"],
+              allowTool: (t) => t.effect === "read",
+              instructions: "words for x",
+              tools: [tool("own_write", "write")],
+              runtimeTools: ["Look"],
+            }
+          : { plugins: ["single"] },
+    });
+    await w.agent.start();
+    await say(w.inbox, "main", "a word only main has");
+    await until(() => w.running(null), "main");
+    const x = await w.agent.openRun("x");
+    expect(
+      x
+        .tools()
+        .map((t) => t.tool.name)
+        .sort(),
+    ).toEqual(
+      [
+        "context_read",
+        "context_resolve",
+        "context_search",
+        "domain_open",
+        "inbox_check",
+        "inbox_done",
+        "inbox_read",
+        "message_post",
+        "note_read",
+        "own_write",
+        "tool_call",
+        "tool_describe",
+        "tools_search",
+      ].sort(),
+    );
+    expect(x.domains().map((d) => [d.name, d.tools])).toEqual([["notes", 1]]);
+    await say(w.inbox, "x/1", "hello");
+    await until(() => w.running("x"), "x");
+    const opened = JSON.stringify([w.at("x").host.opens, w.at("x").sent()]);
+    for (const has of ["words of notes", "words for x", "the page of notes"])
+      expect(opened).toContain(has);
+    for (const not of [
+      "words of the agent",
+      "secret",
+      "agent_tool",
+      "only main",
+    ])
+      expect(opened).not.toContain(not);
+    // Another's stream is not there to read, search or write.
+    const call = async (name: string, input: unknown) =>
+      (await w.at("x").call(name, input)).result;
+    const code = async (name: string, input: unknown) => {
+      const r = await call(name, input);
+      return r.ok ? "ok" : r.error.code;
+    };
+    expect(await code("inbox_read", { target: "inbox:stream/main" })).toBe(
+      "not_found",
+    );
+    expect(await code("inbox_read", { target: "inbox:stream/y/1" })).toBe(
+      "not_found",
+    );
+    expect(
+      await code("message_post", { target: "inbox:stream/main", text: "x" }),
+    ).toBe("denied");
+    expect(
+      await code("message_post", { target: "inbox:stream/y/1", text: "x" }),
+    ).toBe("denied");
+    expect(await code("inbox_done", { target: "inbox:stream/main" })).toBe(
+      "not_found",
+    );
+    // Recall is indexed as a turn ends.
+    for (const [run, id] of [
+      ["x", "x/1"],
+      [null, "main"],
+    ] as const) {
+      await w.at(run).call("message_post", { text: "ok" });
+      await w.end(run);
+      await pause(20);
+      await say(w.inbox, id, "go on");
+      await until(() => w.running(run), "again");
+    }
+    const found = await w
+      .at("x")
+      .call("context_search", { query: "word only main", scope: "all" });
+    expect(found.text).not.toContain("only main has");
+    expect((await w.at("x").call("inbox_check", {})).text).not.toContain(
+      "main",
+    );
+    expect(
+      await code("tool_call", { name: "secret_find", input: {} }),
+    ).not.toBe("ok");
+    expect(await code("tool_call", { name: "note_find", input: {} })).toBe(
+      "ok",
+    );
+    // The main one finds it all.
+    const all = await w
+      .at(null)
+      .call("context_search", { query: "word only main", scope: "all" });
+    expect(all.text).toContain("only main has");
+    // What it is to have of the runtime's own goes to the runtime.
+    expect(w.at("x").wants?.tools).toEqual(["Look"]);
+    expect(w.at(null).wants?.tools).toBeUndefined();
+    // A plugin that was made for one conversation is not in another.
+    await expect(w.agent.openRun("y")).rejects.toThrow(/single .*runs/);
+    expect(w.agent.activity().runs?.find((r) => r.run === "y")).toMatchObject({
+      state: "failed",
+      error: expect.stringContaining("single"),
+    });
+    await w.agent.close();
+  });
+
+  test("the main run reads and writes in another's stream: nothing moves there, and that run is told", async () => {
+    const w = await world();
+    await w.agent.start();
+    await say(w.inbox, "main", "go");
+    await say(w.inbox, "x/1", "first");
+    await until(() => w.running(null) && w.running("x"), "both");
+    await w.at("x").call("message_post", { text: "yes" });
+    await w.end("x");
+    // While x has no turn: something unread for it, seen by the main run.
+    const before = await w.inbox.cursor("a", "x/1");
+    const read = await w
+      .at(null)
+      .call("inbox_read", { target: "inbox:stream/x/1" });
+    expect(read.text).toContain("first");
+    const posted = await w
+      .at(null)
+      .call("message_post", { target: "inbox:stream/x/1", text: "from main" });
+    expect(posted.result.ok).toBe(true);
+    // Past its own entry alone, as anyone's who had read all before it.
+    expect(await w.inbox.cursor("a", "x/1")).toEqual({
+      ...before,
+      seen: before.seen + 1,
+      told: before.told + 1,
+    });
+    // The next turn there has it, once.
+    await say(w.inbox, "x/1", "second");
+    await until(() => w.running("x"), "x again");
+    const sent = w.at("x").sent().at(-1) as string;
+    expect(sent).toContain("from another conversation of yours");
+    expect(sent).toContain("from main");
+    expect(sent).toContain("second");
+    // During its turn it is told at once.
+    const more = () =>
+      w.at(null).call("message_post", {
+        target: "inbox:stream/x/1",
+        text: "also this",
+      });
+    // Held once: it had not read what came since.
+    expect((await more()).text).toContain("second");
+    await more();
+    await until(
+      () => w.at("x").driver.steered.some((t) => t.includes("also this")),
+      "notice",
+    );
+    // Its own is no news to it, and neither wakes the other.
+    await w.at("x").call("message_post", { text: "from x" });
+    await w.end("x");
+    await say(w.inbox, "x/1", "third");
+    await until(() => w.running("x"), "x a third time");
+    expect(w.at("x").sent().at(-1)).not.toContain(
+      "from another conversation of yours",
+    );
+    await w.end("x");
+    await w.at(null).call("message_post", { text: "done" });
+    await w.end(null);
+    await pause(40);
+    expect(w.running(null)).toBe(false);
+    await w.agent.close();
+  });
+
+  test("the main run's post into a stream with something newer than it read is held, and stays unread", async () => {
+    const w = await world({ max: 0 });
+    await w.agent.start();
+    await say(w.inbox, "main", "go");
+    await until(() => w.running(null), "main");
+    await say(w.inbox, "x/1", "not read by anyone");
+    const post = () =>
+      w
+        .at(null)
+        .call("message_post", { target: "inbox:stream/x/1", text: "late" });
+    const held = await post();
+    expect(held.text).toContain("not read by anyone");
+    expect(await texts(w.inbox, "x/1")).toEqual(["not read by anyone"]);
+    expect((await w.inbox.list("a")).find((i) => i.stream === "x/1")).toEqual(
+      expect.objectContaining({ unread: 1 }),
+    );
+    // It has read that now.
+    expect((await post()).result.ok).toBe(true);
+    expect(await texts(w.inbox, "x/1")).toHaveLength(2);
+    await w.agent.close();
+  });
+
+  test("closed when idle, and opened again with its session; what comes as it closes is not lost", async () => {
+    const w = await world({ idleMs: 30 });
+    await w.agent.start();
+    await say(w.inbox, "x/1", "one");
+    await until(() => w.running("x"), "turn");
+    await pause(60);
+    // A turn is no idleness.
+    expect(w.running("x")).toBe(true);
+    await w.at("x").call("message_post", { text: "ok" });
+    const first = w.at("x");
+    await w.end("x");
+    let sent: Promise<unknown> | undefined;
+    w.agent.on((e) => {
+      if (e.kind === "run" && e.event.kind === "closing")
+        sent ??= say(w.inbox, "x/1", "two");
+    });
+    await until(() => first.closed, "closed");
+    await sent;
+    await until(() => w.running("x"), "open again");
+    expect(w.at("x")).not.toBe(first);
+    expect(w.at("x").host.resumes).toHaveLength(1);
+    expect(w.at("x").host.opens).toHaveLength(0);
+    expect(w.at("x").sent()[0]).toContain("two");
+    expect(w.life()).toEqual([
+      "x:opening",
+      "x:open",
+      "x:closing",
+      "x:closed",
+      "x:opening",
+      "x:open",
+    ]);
+    await w.agent.close();
+  });
+
+  test("what a run let be does not open it again and again", async () => {
+    const w = await world({
+      idleMs: 20,
+      wake: { ...fast.wake, loopStrikes: 1 },
+      turnPolicies: [],
+      // Its inbox is not in its context, so nothing it is given is read.
+    });
+    await w.agent.start();
+    await w.agent.openRun("x");
+    await until(() => w.life().includes("x:closed"), "closed");
+    await pause(80);
+    expect(w.life().filter((l) => l === "x:open")).toHaveLength(1);
+    await w.agent.close();
+  });
+
+  test("no more than `max` open: an idle one goes, without one the new one waits", async () => {
+    const w = await world({
+      max: 1,
+      streams: ["main", "x/1", "y/1", "z/1"],
+    });
+    await w.agent.start();
+    await say(w.inbox, "x/1", "one");
+    await until(() => w.running("x"), "x");
+    await say(w.inbox, "y/1", "two");
+    await until(() => w.life().includes("y:waiting"), "y waits");
+    await pause(30);
+    expect(w.agent.runs().map((r) => r.id)).toEqual([null, "x"]);
+    expect(
+      (await w.inbox.list("a")).find((i) => i.stream === "y/1")?.unread,
+    ).toBe(1);
+    // The main one never waits.
+    await say(w.inbox, "main", "hi");
+    await until(() => w.running(null), "main");
+    await w.at("x").call("message_post", { text: "done" });
+    await w.end("x");
+    await until(() => w.running("y"), "y in its place");
+    expect(w.agent.runs().map((r) => r.id)).toEqual([null, "y"]);
+    // An idle one goes at once, whatever `idleMs`.
+    await w.at("y").call("message_post", { text: "done" });
+    await w.end("y");
+    await say(w.inbox, "z/1", "three");
+    await until(() => w.running("z"), "z");
+    await w.agent.close();
+  });
+
+  test("a restart: the turns under way go on in each run", async () => {
+    const store = memoryKv();
+    const inbox = createInbox({ store: createMemoryStore() });
+    const w = await world({ store, inbox });
+    await w.agent.start();
+    await say(inbox, "main", "for main");
+    await say(inbox, "x/1", "for x");
+    await until(() => w.running(null) && w.running("x"), "both");
+    await w.agent.close();
+    const keys = [...store.data.keys()];
+    expect(keys).toContain("run/a");
+    expect(keys).toContain("runs/a/x");
+    expect(keys.some((k) => k.startsWith("ctx/agent:a%2Frun%2Fx/"))).toBe(true);
+    const again = await world({ store, inbox });
+    await again.agent.start();
+    await until(() => again.running(null) && again.running("x"), "both again");
+    const recovered = again.events.flatMap((e) =>
+      e.kind === "recovered"
+        ? [`main ${e.action}`]
+        : e.kind === "run" && e.event.kind === "recovered"
+          ? [`${e.run} ${e.event.action}`]
+          : [],
+    );
+    expect(recovered.sort()).toEqual(["main resend", "x resend"]);
+    expect(again.at("x").sent()[0]).toContain("for x");
+    await again.agent.close();
+  });
+
+  test("turned on for an agent with a turn under way: what is another run's now is done there", async () => {
+    const store = memoryKv();
+    const inbox = createInbox({ store: createMemoryStore() });
+    await inbox.saveStream(stream("x/1"));
+    const runtime = scriptedAdapter();
+    const one = await createAgent({ id: "a", inbox, runtime, store, ...fast });
+    await one.start();
+    await say(inbox, "x/1", "for x");
+    await until(() => one.run.current()?.state === "active", "turn");
+    await one.close();
+    const w = await world({ store, inbox });
+    await w.agent.start();
+    await until(() => w.running("x"), "x");
+    expect(w.at("x").sent()[0]).toContain("for x");
+    await pause(30);
+    expect(w.running(null)).toBe(false);
+    expect(w.at(null).sent()).toEqual([]);
+    await w.agent.close();
+  });
+
+  test("`of` that fails wakes nobody and says so; a run the host does not know is tried when something new comes", async () => {
+    let known = false;
+    let fails = true;
+    const w = await world({
+      runs: {
+        of: (st) => {
+          if (st.id === "y/1" && fails) throw new Error("no idea");
+          return runOf(st);
+        },
+        spec: () => (known ? { plugins: [] } : null),
+      },
+    });
+    await w.agent.start();
+    await say(w.inbox, "y/1", "lost");
+    await say(w.inbox, "x/1", "early");
+    await until(() => w.life().includes("x:failed"), "failed");
+    await pause(30);
+    expect(w.running(null)).toBe(false);
+    expect(
+      w.events.filter((e) => e.kind === "error" && e.error.includes("no idea")),
+    ).toHaveLength(1);
+    expect(w.agent.activity().runs).toEqual([
+      expect.objectContaining({ run: "x", state: "failed" }),
+    ]);
+    expect(w.agent.activity().runs?.[0]?.retryAt).toBeUndefined();
+    known = true;
+    await say(w.inbox, "x/1", "later");
+    await until(() => w.running("x"), "x");
+    expect(w.at("x").sent()[0]).toContain("early");
+    fails = false;
+    await w.agent.runsChanged();
+    await until(() => w.running("y"), "y");
+    await w.agent.close();
+  });
+
+  test("one that cannot be opened is tried again, the others go on", async () => {
+    let bad = true;
+    const runtime = scriptedAdapter();
+    const attach = runtime.attach.bind(runtime);
+    runtime.attach = (c, ...rest) => {
+      if (bad && c.endsWith("/x")) throw new Error("no runtime");
+      return attach(c, ...rest);
+    };
+    const w = await world({ runtime });
+    await w.agent.start();
+    await say(w.inbox, "x/1", "one");
+    await say(w.inbox, "y/1", "two");
+    await until(
+      () => w.running("y") && w.life().includes("x:failed"),
+      "y, and x failed",
+    );
+    const state = w.agent.activity().runs?.find((r) => r.run === "x");
+    expect(state).toMatchObject({ state: "failed", error: "no runtime" });
+    expect(state?.retryAt).toBeGreaterThan(Date.now());
+    bad = false;
+    const x = await w.agent.openRun("x");
+    expect(x.id).toBe("x");
+    await until(() => w.running("x"), "x");
+    await w.agent.close();
+  });
+
+  test("a spec that changed: a tool taken away is refused in the running turn, and the run opens anew after it", async () => {
+    const tools = ["one", "two"].map((name) =>
+      defineTool({
+        name,
+        description: name,
+        input: s.object({}),
+        effect: "read",
+        run: () => ok({}, name),
+      }),
+    );
+    let has = ["one", "two"];
+    const w = await world({
+      plugins: [{ name: "p", runs: true, setup: () => ({ tools }) }],
+      spec: () => ({
+        plugins: has.includes("one") ? ["p"] : [],
+      }),
+    });
+    await w.agent.start();
+    await say(w.inbox, "x/1", "go");
+    await until(() => w.running("x"), "x");
+    // The same as data is no change.
+    await w.agent.runsChanged();
+    expect((await w.at("x").call("two", {})).result.ok).toBe(true);
+    has = [];
+    await w.agent.runsChanged();
+    expect(w.running("x")).toBe(true);
+    const r = (await w.at("x").call("two", {})).result;
+    expect(r.ok ? "ok" : r.error.code).toBe("denied");
+    expect(
+      (await w.at("x").call("message_post", { text: "hm" })).result.ok,
+    ).toBe(true);
+    const before = w.at("x");
+    await w.end("x");
+    await until(
+      () => before.closed && w.agent.runs().some((r) => r.id === "x"),
+      "opened anew",
+    );
+    expect(namesOf(w.at("x"))).not.toContain("two");
+    await w.agent.close();
+  });
+
+  test("forgotten: its record, context and storage go, its streams stay", async () => {
+    const store = memoryKv();
+    const w = await world({
+      store,
+      plugins: [
+        {
+          name: "p",
+          runs: true,
+          setup: () => ({
+            run: async (r: PluginRun) => {
+              await r.kv().put("k", r.id);
+              await r.kv("more").put("k", 1);
+              return null;
+            },
+          }),
+        },
+      ],
+      spec: () => ({ plugins: ["p"] }),
+    });
+    await w.agent.start();
+    await say(w.inbox, "x/1", "go");
+    await until(() => w.running("x"), "x");
+    await w.at("x").call("message_post", { text: "ok" });
+    const of = () =>
+      [...store.data.keys()].filter(
+        (k) => k.includes("runs/") || k.includes("run%2Fx"),
+      );
+    expect(of().length).toBeGreaterThan(3);
+    expect(store.data.has("kv/a/p/k")).toBe(true);
+    expect(store.data.has("kv/a/runs/x/p/k")).toBe(true);
+    await w.agent.forgetRun("x");
+    expect(of()).toEqual([]);
+    expect(store.data.has("kv/a/p/k")).toBe(true);
+    expect(w.agent.runs()).toHaveLength(1);
+    expect(await texts(w.inbox, "x/1")).toEqual(["go", "ok"]);
+    await w.agent.close();
+  });
+
+  test("a runtime that cannot be limited: the run opens, and shows it; the wish goes with each opening", async () => {
+    const runtime = scriptedAdapter();
+    runtime.carries = { mcp: true, deny: true };
+    const wants: unknown[] = [];
+    runtime.onAttach = (c, x) => {
+      if (c.includes("/run/")) wants.push(x.wants?.tools);
+    };
+    const w = await world({ runtime, idleMs: 20 });
+    await w.agent.start();
+    await say(w.inbox, "x/1", "go");
+    await until(() => w.running("x"), "x");
+    expect(w.agent.activity().runs?.[0]?.runtimeTools).toBe("unlimited");
+    expect(
+      w.events.find((e) => e.kind === "run" && e.event.kind === "open"),
+    ).toMatchObject({ event: { runtimeTools: "unlimited" } });
+    await w.at("x").call("message_post", { text: "ok" });
+    await w.end("x");
+    await until(() => w.life().includes("x:closed"), "closed");
+    await say(w.inbox, "x/1", "again");
+    await until(() => w.running("x"), "x again");
+    expect(w.at("x").host.resumes).toHaveLength(1);
+    expect(wants).toEqual(["none", "none"]);
+    await w.agent.close();
+  });
+
+  test("a plugin: what it keeps for each run, whose turns there are, whose a stream is", async () => {
+    const made: (string | null)[] = [];
+    const closed: (string | null)[] = [];
+    let turns: () => TurnScope[] = () => [];
+    const heard = new Set<string>();
+    const inner: Stream = { ...stream("of-the-plugin"), kind: "own" };
+    const w = await world({
+      plugins: [
+        {
+          name: "p",
+          runs: true,
+          setup: (ctx) => {
+            turns = ctx.turns;
+            return {
+              runOf: (st) => (st.kind === "own" ? "y" : undefined),
+              observe: { run: (e, run) => heard.add(`${run}:${e.kind}`) },
+              run: (r) => {
+                made.push(r.id);
+                r.signal.addEventListener("abort", () => closed.push(r.id));
+                return {
+                  tools: [
+                    defineTool({
+                      name: "whose",
+                      description: "x",
+                      input: s.object({}),
+                      effect: "read",
+                      run: (_i, c) =>
+                        ok(
+                          {},
+                          `${r.id} ${(c.scope as TurnScope).run} ${r.turn()?.run}`,
+                        ),
+                    }),
+                  ],
+                };
+              },
+            };
+          },
+        },
+        {
+          name: "q",
+          setup: () => ({
+            observe: { run: (_e, run) => heard.add(`q:${run}`) },
+          }),
+        },
+      ],
+      spec: () => ({ plugins: ["p"] }),
+    });
+    await w.inbox.saveStream(inner);
+    await w.agent.start();
+    await say(w.inbox, "of-the-plugin", "for y");
+    await say(w.inbox, "main", "for main");
+    await until(() => w.running("y") && w.running(null), "both");
+    expect(made).toEqual([null, "y"]);
+    expect((await w.at("y").call("whose", {})).text).toContain("y y y");
+    expect((await w.at(null).call("whose", {})).text).toContain(
+      "null undefined undefined",
+    );
+    expect(turns().map((t) => t.run ?? null)).toEqual([null, "y"]);
+    expect(heard).toContain("y:turn_started");
+    expect(heard).toContain("null:turn_started");
+    expect(heard).toContain("q:null");
+    expect(heard).not.toContain("q:y");
+    await w.agent.close();
+    expect(closed.sort()).toEqual(["y", null].sort());
+  });
+
+  test("mount points are asked for by run", async () => {
+    const w = await world({
+      mounts: {
+        plugins: ["host"],
+        points: (run) =>
+          ["m1", "m2"].map((id) => ({
+            id,
+            open: true,
+            plugins: run === "x" && id === "m2" ? [] : ["host"],
+          })),
+      },
+      tools: [
+        defineTool({
+          name: "where",
+          description: "x",
+          input: s.object({}),
+          effect: "read",
+          run: (_i, c) => ok({}, `at ${(c.scope as TurnScope).mount}`),
+        }),
+      ],
+      spec: () => ({ plugins: ["host"] }),
+    });
+    await w.agent.start();
+    await say(w.inbox, "x/1", "go");
+    await say(w.inbox, "main", "go");
+    await until(() => w.running("x") && w.running(null), "both");
+    expect((await w.at(null).call("where", { mount: "m2" })).text).toContain(
+      "at m2",
+    );
+    // The only one it has, so it need not say which.
+    expect((await w.at("x").call("where", {})).text).toContain("at m1");
+    const r = (await w.at("x").call("where", { mount: "m2" })).result;
+    expect(r.ok ? "ok" : r.error.code).toBe("invalid_input");
+    await w.agent.close();
+  });
+
+  test("without `runs`: no other run, and nothing says there could be", async () => {
+    const inbox = createInbox({ store: createMemoryStore() });
+    await inbox.saveStream(stream("x/1"));
+    const agent = await createAgent({
+      id: "a",
+      inbox,
+      runtime: scriptedAdapter(),
+      ...fast,
+    });
+    expect(agent.activity()).not.toHaveProperty("runs");
+    expect(agent.runs().map((r) => r.id)).toEqual([null]);
+    await expect(agent.openRun("x")).rejects.toThrow("no other runs");
+    await agent.close();
+  });
+});

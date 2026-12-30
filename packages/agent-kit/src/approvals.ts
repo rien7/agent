@@ -136,6 +136,8 @@ export interface ApprovalText {
   applied(tool: string, outcome: string): string;
   /** Told to the requester in its own stream: the call was not run within `applyMs`, or the "always" that allowed it was taken back first, and it will not be. */
   expired(tool: string): string;
+  /** The ask's last line: it was allowed, and the run it was made in is not there any more (`ApplyHeld`'s `gone`), so it was not run. */
+  gone(tool: string): string;
   /** Written in the requester's own stream: its work was stopped while the call was kept to be run on the answer. `began`: it was being run then. */
   withdrawn(tool: string, began: boolean): string;
   /** Told to the requester in its own stream when it was asked elsewhere: its held call was answered. */
@@ -143,6 +145,8 @@ export interface ApprovalText {
   /** The ask's last line once answered. */
   outcome(label: string, by: string): string;
   closed: string;
+  /** After what is told in the requester's own stream, where the call was about another (`ApprovalRouting.home`): which. */
+  about(stream: string): string;
   /** In the requester's stream while it is asked elsewhere. */
   waiting(title: string): string;
   /** In the requester's stream: a runtime request or question asked elsewhere was answered. */
@@ -208,6 +212,8 @@ export const defaultApprovalText: ApprovalText = {
     `The held call to ${tool} was allowed and has been run. Its outcome: ${outcome}`,
   expired: (tool) =>
     `The held call to ${tool} expired: it was not run, and an answer to it no longer counts. Call it again if it is still wanted.`,
+  gone: (tool) =>
+    `The call to ${tool} was not run: the conversation it was made in is not there any more.`,
   withdrawn: (tool, began) =>
     began
       ? `The held call to ${tool} was allowed, and was being run when the work it was for was stopped: it may have taken effect.`
@@ -218,6 +224,7 @@ export const defaultApprovalText: ApprovalText = {
       : `The held call to ${tool} was refused.`,
   outcome: (label, by) => `${label} · ${by}`,
   closed: "No longer waiting for an answer.",
+  about: (stream) => `(It was about inbox:stream/${stream}.)`,
   waiting: (t) => `Waiting for a person's answer: ${t}`,
   replied: (l) => `Answered: ${l}`,
   stopped: (t) => `Refused, and stopped: ${t}`,
@@ -430,8 +437,15 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
   // principal for one tool is nobody else's and nothing else's.
   const keyOf = (...names: string[]) => names.map(keySegment).join("|");
   /** What a call is of. One that is held for something alone is another call than the same for something else. */
-  const callOf = (r: ToolRequest) =>
-    r.onlyFor ? stable([r.onlyFor.id, null, inputOf(r)]) : inputOf(r);
+  const callOf = (r: ToolRequest) => {
+    const call = r.onlyFor
+      ? stable([r.onlyFor.id, null, inputOf(r)])
+      : inputOf(r);
+    // The same by two runs of one agent is two.
+    return r.turn.run === undefined
+      ? call
+      : stable([{ run: r.turn.run }, call]);
+  };
   /** Its input: for a mount point, by its id and not by the name the input has. */
   const inputOf = (r: ToolRequest) => {
     const { mount } = r.turn;
@@ -452,7 +466,10 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
   const heldKeyBefore = (r: ToolRequest) => {
     const names = [r.principal ?? r.agent, r.tool.name, r.agent];
     // It had none for a mount point, nor one that is limited.
-    return r.turn.mount === undefined && !r.onlyFor && single(...names)
+    return r.turn.mount === undefined &&
+      r.turn.run === undefined &&
+      !r.onlyFor &&
+      single(...names)
       ? `held|${names[0]}|${names[1]}|${hashBefore(stable(r.call.input))}${r.apply ? `|${r.agent}` : ""}`
       : null;
   };
@@ -774,7 +791,8 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     const who = options.who?.(r, st);
     if (who ? who.length === 0 : !st.members.some((m) => m.kind === "person"))
       return null;
-    const home = r.turn?.stream;
+    const home = r.home ?? r.turn?.stream;
+    const about = r.turn?.stream;
     const away = home !== undefined && home !== stream ? home : undefined;
     const stopKey = away && (await r.waitMarks?.stopKey?.());
     const data: AskData = {
@@ -791,6 +809,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
                 ? { stopped: r.waitMarks.stopped(id) }
                 : {}),
               ...(stopKey ? { stopKey } : {}),
+              ...(about !== undefined && about !== away ? { about } : {}),
             },
           }
         : {}),
@@ -798,7 +817,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     const e = await postAs(inbox, stream, member, askBody(data), undefined, {
       kind: "event",
       // The reply to it is for the requester (it wakes it where it is a member).
-      mentions: [r.agent],
+      mentions: [r.as ?? r.agent],
     });
     if (!e) return null;
     const note =
@@ -808,7 +827,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
         away,
         member,
         {
-          text: text.waiting(data.title),
+          text: atHome(data, text.waiting(data.title)),
           ...(r.waitMarks ? { data: r.waitMarks.waiting(id) } : {}),
         },
         undefined,
@@ -834,6 +853,12 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
       target: p.seq,
     });
 
+  /** What is told in a stream the call was not about says which it was: the turn it wakes is about this one. */
+  const atHome = (ask: AskData, said: string) =>
+    ask.home?.about === undefined
+      ? said
+      : `${said}\n${text.about(ask.home.about)}`;
+
   /** Tell the requester in its own stream, when it was asked elsewhere. */
   const tellHome = (ask: AskData, said: string, wake: boolean) =>
     ask.home
@@ -842,7 +867,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
           ask.home.stream,
           member,
           {
-            text: said,
+            text: atHome(ask, said),
             ...(ask.home.resumed ? { data: ask.home.resumed } : {}),
           },
           undefined,
@@ -964,7 +989,10 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
         inbox,
         ask.home?.stream ?? stream,
         member,
-        { text: said, data: { ...ask.home?.resumed, ...data } },
+        {
+          text: atHome(ask, said),
+          data: { ...ask.home?.resumed, ...data },
+        },
         `applied:${ask.id}`,
         { mentions: [ask.for] },
       );
@@ -1024,7 +1052,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
         if (grant)
           await grantLasting(grant, d, { id, stream: h.stream, seq: h.seq });
         busy.add(id);
-        void applyNow(run, agent, key, h.apply, s.ask, h.stream);
+        void applyNow(run, agent, key, h.apply, s.ask, h);
       }
       wakeAt(agent, next);
     });
@@ -1036,7 +1064,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     key: string,
     { ask: id, call }: ToApply,
     ask: AskData,
-    stream: string,
+    { stream, seq }: Pick<HeldAsk, "stream" | "seq">,
   ) {
     try {
       await run(call, {
@@ -1049,6 +1077,13 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
             ok: result.ok,
             ...(result.ok ? {} : { error: result.error.code }),
           });
+          await inOrder(agent, () => drop(agent, key));
+        },
+        async gone() {
+          // The ask shows the answer first.
+          await replying;
+          await store.put(offerKey(stream, seq), undefined);
+          await mark({ ask, stream, seq }, "closed", text.gone(call.tool));
           await inOrder(agent, () => drop(agent, key));
         },
       });
@@ -1092,7 +1127,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
       ask.home?.stream ?? stream,
       member,
       {
-        text: text.answered(ask.tool ?? "", "allow"),
+        text: atHome(ask, text.answered(ask.tool ?? "", "allow")),
         ...(ask.home?.resumed ? { data: ask.home.resumed } : {}),
       },
       `answered:${ask.id}`,
@@ -1418,8 +1453,13 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     e.replyTo !== undefined &&
     e.author.kind !== "system" &&
     e.author.kind !== "agent";
+  /** The reply that is being acted on. */
+  let replying: Promise<unknown> = Promise.resolve();
   const replies = inbox.consume(`approvals/${member.id}`, async (e) => {
-    if (isReply(e)) await onReply(e.stream, e.seq, e.replyTo);
+    if (!isReply(e)) return;
+    const acted = onReply(e.stream, e.seq, e.replyTo);
+    replying = acted.catch(() => undefined);
+    await acted;
   });
   // Another process may be the one that consumes a reply to an agent of this one.
   const unhear = inbox.on((e) => {

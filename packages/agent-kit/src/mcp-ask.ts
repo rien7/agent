@@ -129,8 +129,13 @@ export function formAsker(o: {
           ErrorCode.InvalidParams,
           "a message and a flat form of strings, numbers, booleans and choices is what can be asked for",
         );
-      const newest = mine.at(-1)?.call;
-      if (!newest) return done(DECLINE, "no_call");
+      const recent = mine.at(-1)?.call;
+      if (!recent) return done(DECLINE, "no_call");
+      // Of one of several runs' calls, and nobody knows whose: what one run does is not shown where another asks.
+      const newest = mine.every((c) => c.call.scope.run === recent.scope.run)
+        ? recent
+        : mine.filter((c) => c.call.scope.run === undefined).at(-1)?.call;
+      if (!newest) return done(DECLINE, "nobody");
       const { approve } = o;
       if (!approve) return done(DECLINE, "nobody");
 

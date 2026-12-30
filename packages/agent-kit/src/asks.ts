@@ -71,6 +71,8 @@ export interface AskData {
     stopped?: Record<string, unknown>;
     /** That entry's key. Taken by another: the work it was asked for is over already, and the refusal is only that. */
     stopKey?: string;
+    /** The stream the call was about, when that is not this one. */
+    about?: string;
   };
 }
 

@@ -21,6 +21,7 @@ export function screen(o: ScreenPluginOptions): AgentPlugin {
   const { when, ...judge } = o;
   return {
     name: "screen",
+    runs: true,
     setup: (ctx) => ({
       screen: judgeScreen({ ...judge, store: ctx.kv() }),
       classify: (item) =>

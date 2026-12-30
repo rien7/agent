@@ -71,10 +71,33 @@ export interface PartsActivity {
   workers: Activity[];
 }
 
-/** One agent now, as plain data. */
+/** One agent now, as plain data: its main run's, and what the agent has once. */
 export interface Activity extends RunActivity, PartsActivity {
   agent: string;
   conversation: string;
+  /** Its other runs (`AgentOptions.runs`) that are not closed; absent: it can have none. */
+  runs?: RunState[];
+}
+
+/** One of an agent's runs beside the main one. */
+export interface RunState {
+  run: string;
+  /**
+   * - `opening`, `open`, `closing`.
+   * - `waiting`: something came for it, as many as may be are open, and none
+   *   of them is idle. What came stays unread.
+   * - `failed`: it could not be opened (`error`), and is tried again at
+   *   `retryAt`; without one, when something new comes for it.
+   */
+  state: "opening" | "open" | "closing" | "waiting" | "failed";
+  since: number;
+  conversation?: string;
+  error?: string;
+  retryAt?: number;
+  /** It is to have less of the runtime's own tools than all (`RunSpec.runtimeTools`), and its adapter cannot limit them: it has all. */
+  runtimeTools?: "unlimited";
+  /** What it does, once it is open. */
+  activity?: RunActivity & Pick<PartsActivity, "calls">;
 }
 
 /** `started` is said again when the kit takes over a call the runtime told of first (one id). */
@@ -114,7 +137,24 @@ export interface ApproveWarning {
   text: string;
 }
 
+/** Something about one of its other runs (`AgentOptions.runs`): that it stands otherwise now (`Activity.runs` has it already), or an event of that run's own. */
+export interface RunsActivity {
+  kind: "run";
+  run: string;
+  event: RunLife | RunEvent | ToolActivity;
+}
+
+export type RunLife =
+  | { kind: "opening" | "closing" | "waiting" }
+  /** `runtimeTools`: as in `RunState`. */
+  | { kind: "open"; conversation: string; runtimeTools?: "unlimited" }
+  | { kind: "closed" }
+  | { kind: "failed"; error: string; retryAt?: number };
+
 export type PartsEvent =
+  | RunsActivity
+  /** `runs.of` or `runs.spec` gave no answer, or one could not be taken. */
+  | Extract<RunEvent, { kind: "error" }>
   | ToolActivity
   | WorkActivity
   | WorkerActivity

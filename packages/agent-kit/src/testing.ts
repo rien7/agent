@@ -53,7 +53,7 @@ const SURFACE: Surface = {
 export function scriptedAdapter(surface: Surface = SURFACE): ScriptedAdapter {
   const a: ScriptedAdapter = {
     conversations: new Map(),
-    carries: { mcp: true, deny: true },
+    carries: { mcp: true, deny: true, tools: true },
     attach(conversation, meta, wants) {
       const host = scriptedHost(surface);
       const c: ScriptedConversation = {
