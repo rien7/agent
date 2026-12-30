@@ -469,6 +469,12 @@ export interface Approve {
    * `wrapApprove` keeps it.
    */
   readonly knowsOnlyFor?: true;
+  /**
+   * The conversation whose own stream this is (`ApprovalRouting.home`) is
+   * forgotten: end what was asked for it. What is still open is closed, and
+   * no answer to it lets a call through or runs one. `inboxApprove` has it.
+   */
+  withdraw?(home: string): Promise<void>;
 }
 
 /** A held call as kept until it is answered. */

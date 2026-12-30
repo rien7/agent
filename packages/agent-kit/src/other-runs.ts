@@ -56,6 +56,7 @@ import type {
   ApprovalRequest,
   Approve,
   Assembled,
+  KeyValue,
   RunSpec,
   Runs,
   ToolEntry,
@@ -226,7 +227,12 @@ export function otherRuns(d: {
   const conversationOf = (run: string, spec: RunSpec | undefined) =>
     spec?.conversation ?? `${d.conversation}/run/${run}`;
   const nameOf = (run: string) => `${o.id}/run/${run}`;
-  const recordKey = (run: string) => `runs/${id}/${keySegment(run)}`;
+  /** Where their records are: in the host's table, else in the storage it gives by namespace; null: in memory. */
+  const rows: { kv: KeyValue; at: string } | null = o.store
+    ? { kv: o.store, at: `runs/${id}/` }
+    : o.kv
+      ? { kv: kvOf(o, `${id}/runs`), at: "" }
+      : null;
   const kvAt = (run: string) => `${id}/runs/${keySegment(run)}`;
   const kept = <V>(map: Map<string, V>, key: string, make: () => V): V => {
     const had = map.get(key);
@@ -321,6 +327,7 @@ export function otherRuns(d: {
       of,
       kv: kvOf(o, `${kvAt(run)}/told`),
       focus: late.focus,
+      chat: spec.chat,
       text: d.words,
     });
     /** As the host says now; null: it is no run any more. */
@@ -408,8 +415,8 @@ export function otherRuns(d: {
         approve: itsApprove,
         counts: countsOf(run, conversation),
         store: ownTurns(
-          o.store
-            ? kvRunStore(o.store, recordKey(run))
+          rows
+            ? kvRunStore(rows.kv, rows.at + keySegment(run))
             : kept(records, run, memoryRunStore),
           { inbox, agent: o.id, run, of },
         ),
@@ -526,6 +533,10 @@ export function otherRuns(d: {
     approve,
     async apply(run, held, how) {
       await ready;
+      // Its own stream was there when it was held, and goes when the run is forgotten.
+      const known = async () =>
+        (await inbox.stream(ownStreamOf(o.id, run))) !== null;
+      if (!(await known())) return gone(held, how);
       let r: Opened;
       try {
         r = await keeper.opened(run, { through: true });
@@ -533,6 +544,7 @@ export function otherRuns(d: {
         if (e instanceof UnknownRun) return gone(held, how);
         throw e;
       }
+      if (!(await known())) return gone(held, how);
       await r.apply(held, how);
     },
     turns: () =>
@@ -553,8 +565,10 @@ export function otherRuns(d: {
       const spec = specs.get(run) ?? (await specOf(run).catch(() => null));
       const conversation = conversationOf(run, spec ?? undefined);
       await keeper.forget(run, async () => {
+        const own = ownStreamOf(o.id, run);
+        await given?.withdraw?.(own);
+        await rows?.kv.put(rows.at + keySegment(run), undefined);
         if (o.store) {
-          await o.store.put(recordKey(run), undefined);
           const at = `ctx/${keySegment(conversation)}/`;
           for (const { key } of await o.store.list(at))
             await o.store.put(key, undefined);
@@ -573,7 +587,6 @@ export function otherRuns(d: {
           ].map((name) => `${kvAt(run)}/${name}`),
         );
         specs.delete(run);
-        const own = ownStreamOf(o.id, run);
         if (await inbox.stream(own)) await inbox.removeStream(own);
       });
     },
@@ -592,9 +605,11 @@ export function otherRuns(d: {
         ?.api.run.cancel(work, how);
     },
     async recount() {
-      const at = `runs/${id}/`;
-      for (const { key, value } of (await o.store?.list(at)) ?? []) {
-        const run = segmentName(key.slice(at.length));
+      for (const { key, value } of (await rows?.kv.list(rows.at)) ?? []) {
+        const name = key.slice(rows?.at.length);
+        // Below a run's name is what else is kept for it.
+        if (name.includes("/")) continue;
+        const run = segmentName(name);
         const rec = value as RunRecord;
         d.counts.used(conversationOf(run, undefined), rec.wake);
         if (rec.turn || rec.next || rec.owed) left.push(run);

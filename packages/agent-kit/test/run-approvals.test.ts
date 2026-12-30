@@ -7,6 +7,7 @@ import {
 } from "@rien7/agent-inbox";
 import { defineTool, holdWhen, ok, s } from "@rien7/agent-tools";
 import {
+  type ApprovalRequest,
   answerAsk,
   asksIn,
   inboxApprove,
@@ -15,7 +16,7 @@ import {
   type RunSpec,
   type TurnScope,
 } from "../src/index.ts";
-import { say, texts, until, world } from "./runs-world.ts";
+import { pause, say, texts, until, world } from "./runs-world.ts";
 
 const OWN = "run:a/x";
 
@@ -29,25 +30,33 @@ async function asked(
     asks?: (run: string) => RunSpec["asks"];
     spec?: (run: string) => RunSpec | null;
     idleMs?: number;
+    /** What a call waits for once it runs. */
+    during?: () => Promise<void>;
+    /** Without `Approve.withdraw`. */
+    bare?: boolean;
   } = {},
 ) {
   const inbox = createInbox({ store: o.store ?? createMemoryStore() });
   const kv = o.kv ?? memoryKv();
   const approvals = inboxApprove({ inbox, store: kv });
+  const { withdraw: _, ...said } = { ...approvals.approve };
   const ran: { text: string; run: string | undefined; turn: string }[] = [];
   const save = defineTool({
     name: "save",
     description: "Save a note.",
     input: s.object({ text: s.string() }),
     effect: "write",
-    run: ({ text }, c: { scope: TurnScope }) => {
+    run: async ({ text }, c: { scope: TurnScope }) => {
       ran.push({ text, run: c.scope.run, turn: c.scope.turn });
+      await o.during?.();
       return ok({ text }, `saved ${text}`);
     },
   });
   const w = await world({
     inbox,
-    approve: approvals.approve,
+    approve: o.bare
+      ? Object.assign((r: ApprovalRequest) => approvals.approve(r), said)
+      : approvals.approve,
     ...(o.state ? { store: o.state } : {}),
     ...(o.idleMs === undefined ? {} : { idleMs: o.idleMs }),
     tools: [save],
@@ -301,6 +310,98 @@ describe("approvals of a run", () => {
     );
     expect(w.ran).toEqual([]);
     expect([...(w.kv as ReturnType<typeof memoryKv>).data.keys()]).toEqual([]);
+    await w.stop();
+  });
+
+  test("a call being run on its answer is not cut off when what its run may have changes", async () => {
+    let release: () => void = () => undefined;
+    let has: (run: string) => RunSpec = () => ({
+      plugins: ["host"],
+      asks: { where: "main" },
+    });
+    const w = await asked({
+      apply: true,
+      spec: (run) => has(run),
+      during: () =>
+        new Promise<void>((r) => {
+          release = r;
+        }),
+    });
+    await w.turn("x");
+    await w.at("x").call("save", { text: "n" });
+    await w.at("x").call("message_post", { text: "asked" });
+    await w.end("x");
+    await answer(w.inbox, "allow");
+    await until(() => w.ran.length === 1, "the call");
+    has = () => ({
+      plugins: ["host"],
+      asks: { where: "main" },
+      instructions: "more",
+    });
+    await w.agent.runsChanged();
+    await pause(30);
+    expect(w.life()).not.toContain("x:closing");
+    release();
+    await until(
+      async () => (await texts(w.inbox, OWN)).some((t) => t.includes("saved")),
+      "told",
+    );
+    // It is told in a turn, and closes after that.
+    await until(() => w.running("x"), "x told");
+    expect(w.life()).not.toContain("x:closing");
+    await w.end("x");
+    await until(() => w.life().includes("x:closed"), "closed after it");
+    expect(w.ran).toHaveLength(1);
+    await w.stop();
+  });
+
+  test("the run is forgotten: what it asked is closed, and an answer runs nothing", async () => {
+    for (const apply of [true, false]) {
+      const w = await asked({ apply });
+      await w.turn("x");
+      await w.turn("y");
+      await w.at("x").call("save", { text: "n" });
+      await w.at("y").call("save", { text: "y's" });
+      await w.agent.forgetRun("x");
+      const [of, other] = await w.asks();
+      expect(of?.ask.done).toBe("closed");
+      expect(other?.decision.state).toBe("open");
+      if (!of) throw new Error("no ask");
+      await answerAsk(w.inbox, "main", {
+        ask: of.ask,
+        seq: of.seq,
+        by: "p",
+        choice: "allow",
+      }).catch(() => undefined);
+      await say(w.inbox, "main", "allow");
+      await pause(40);
+      expect(w.ran).toEqual([]);
+      expect(await w.inbox.stream(OWN)).toBeNull();
+      expect(w.life().filter((l) => l === "x:open")).toHaveLength(1);
+      // The other's stands, and is what is kept.
+      const kept = [...(w.kv as ReturnType<typeof memoryKv>).data.keys()];
+      expect(
+        kept.filter((k) => k.startsWith(apply ? "apply|" : "held|")),
+      ).toHaveLength(1);
+      await w.stop();
+    }
+  });
+
+  test("the run is forgotten with an approve that cannot take back what was asked: the call is not run", async () => {
+    const w = await asked({ apply: true, bare: true });
+    await w.turn("x");
+    await w.at("x").call("save", { text: "n" });
+    await w.agent.forgetRun("x");
+    await answer(w.inbox, "allow");
+    await until(
+      async () =>
+        (await texts(w.inbox, "main")).some((t) =>
+          t.includes("is not there any more"),
+        ),
+      "the ask says so",
+    );
+    expect(w.ran).toEqual([]);
+    expect(w.life().filter((l) => l === "x:open")).toHaveLength(1);
     await w.stop();
   });
 

@@ -288,35 +288,41 @@ export function saidElsewhere(o: {
   /** How far it was told, by stream. */
   kv: KeyValue;
   focus(): readonly string[];
+  /** The stream whose new messages are the turn's own text, which leaves out the agent's own. */
+  chat?: string | undefined;
   text: InboxText;
 }) {
   const { inbox, agent, run, kv } = o;
   const keyOf = (stream: string) => keySegment(stream);
-  /** What was shown for the turn being sent, taken as told once it is. */
-  let shown = new Map<string, number>();
+  /** How far what is shown for the turn being sent goes, taken as told once it is. */
+  let shown = new Map<string, { seq: number; had?: string }>();
+  /** By stream: the session that has had, since this run opened, the last of what was read there. The inbox gives that once. */
+  const had = new Map<string, string>();
+  const toldOf = async (stream: string) => {
+    const v = await kv.get(keyOf(stream));
+    return typeof v === "number" ? v : 0;
+  };
+  const tell = (stream: string, seq: number) =>
+    kv.update(keyOf(stream), (v) =>
+      typeof v === "number" ? Math.max(v, seq) : seq,
+    );
 
-  async function untold(stream: string) {
-    const st = await inbox.stream(stream);
-    if (!st || o.of(st) !== run) return null;
-    const kept = await kv.get(keyOf(stream));
-    const told = typeof kept === "number" ? kept : 0;
-    if (told >= st.seq) return null;
+  /** What it was not told of after `from`, up to `to`. */
+  async function untold(stream: string, from: number, to: number) {
+    if (from >= to) return [];
     const recent = await inbox.history(stream, {
-      before: st.seq + 1,
+      before: to + 1,
       limit: 100,
     });
     const said = recent.filter(
       (e: ViewEntry) =>
-        e.seq > told &&
+        e.seq > from &&
         e.kind === "message" &&
         e.author.id === agent &&
         !e.retracted &&
         writerRun(e) !== run,
     );
-    return {
-      upTo: st.seq,
-      lines: said.slice(-kitDefaults.runs.elsewhere).map(line),
-    };
+    return said.slice(-kitDefaults.runs.elsewhere).map(line);
   }
   const line = (e: ViewEntry) =>
     entryLine(
@@ -327,19 +333,35 @@ export function saidElsewhere(o: {
 
   const source: ContextSource = {
     id: "elsewhere",
-    async blocks() {
+    async blocks({ session }) {
       const out: Block[] = [];
       shown = new Map();
       for (const [i, stream] of o.focus().entries()) {
-        const u = await untold(stream);
-        if (!u) continue;
-        shown.set(stream, u.upTo);
-        if (u.lines.length > 0)
+        const st = await inbox.stream(stream);
+        if (!st || o.of(st) !== run) continue;
+        const { seen } = await inbox.cursor(agent, stream);
+        const told = await toldOf(stream);
+        const { entries: read } = await inbox.earlier(agent, stream, {
+          limit: 1,
+        });
+        // Until it had the last of what was read there, it gets that from the inbox in this turn.
+        const from =
+          session !== undefined && had.get(stream) === session
+            ? told
+            : Math.max(told, seen);
+        // And every turn what is unread, with what the agent wrote amid it.
+        const to = stream === o.chat ? st.seq : seen;
+        shown.set(stream, {
+          seq: st.seq,
+          ...(session !== undefined && read.length > 0 ? { had: session } : {}),
+        });
+        const lines = await untold(stream, from, to);
+        if (lines.length > 0)
           out.push({
             id: `elsewhere.${i}`,
             source: "elsewhere",
             delivery: "turn",
-            text: o.text.elsewhere(stream, u.lines),
+            text: o.text.elsewhere(stream, lines),
             standing: "record",
             priority: 11,
             attrs: { stream },
@@ -353,8 +375,11 @@ export function saidElsewhere(o: {
     /** The turn has it. */
     async commit() {
       const now = shown;
-      shown = new Map();
-      for (const [stream, seq] of now) await kv.put(keyOf(stream), seq);
+      for (const [stream, { seq, had: by }] of now) {
+        if (by !== undefined) had.set(stream, by);
+        await tell(stream, seq);
+      }
+      if (shown === now) shown = new Map();
     },
     /** Whether this is news for the run. */
     hears: (entry: Entry, stream: Stream) =>
@@ -364,10 +389,13 @@ export function saidElsewhere(o: {
       o.of(stream) === run,
     /** Tell a running turn; not taken, the next turn has it. */
     async notice(stream: string, steer: (text: string) => Promise<boolean>) {
-      const u = await untold(stream);
-      if (!u || u.lines.length === 0) return;
-      if (await steer(o.text.elsewhere(stream, u.lines)))
-        await kv.put(keyOf(stream), u.upTo);
+      const st = await inbox.stream(stream);
+      if (!st || o.of(st) !== run) return;
+      // The turn may be going on before what it was sent with is taken as told.
+      const told = shown.get(stream)?.seq ?? (await toldOf(stream));
+      const lines = await untold(stream, told, st.seq);
+      if (lines.length > 0 && (await steer(o.text.elsewhere(stream, lines))))
+        await tell(stream, st.seq);
     },
   };
 }

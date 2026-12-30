@@ -2040,6 +2040,10 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
         }),
       }
     : options;
+  if (o.runs && (o.runStore || o.contextStore) && !o.store && !o.kv)
+    throw new Error(
+      "`runStore` and `contextStore` have no place for the records of an agent's other runs (`runs`), which would be lost with the process: give `store`, or `kv`",
+    );
   const words = wordsOf(o);
   let agent: AgentParts | null = null;
   const report = (error: string) => agent?.live.tell({ kind: "error", error });

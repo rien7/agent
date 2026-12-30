@@ -80,8 +80,8 @@ interface Slot<R> {
   under?: Promise<void> | undefined;
   /** It is being looked at whether it can close. */
   resting?: boolean;
-  /** What it may have changed: it closes as soon as it has no turn, and opens anew. */
-  stale?: boolean;
+  /** What it may have changed, or there is no such run any more: it closes as soon as it is idle, and opens anew if it changed. */
+  stale?: "changed" | "gone";
   waiters: Waiter<R>[];
 }
 
@@ -254,18 +254,19 @@ export function keepRuns<R extends OpenedRun>(o: {
     next();
   }
 
-  /** Look again whether it can close, after `ms`. */
+  /** Look again whether it can close, after `ms`; sooner when it is to. */
   function rest(s: Slot<R>, ms: number) {
     if (closed) return;
     clearTimeout(s.timer);
-    s.timer = later(ms, () => {
+    s.timer = later(s.stale ? Math.min(ms, o.retryMs) : ms, () => {
       if (s.state !== "open" || !s.opened) return;
       const now = o.now();
       if (!isIdle(s.opened)) {
         const { due } = s.opened.activity();
         return rest(s, Math.max(o.idleMs, (due ?? now) - now));
       }
-      if (s.last + o.idleMs > now) return rest(s, s.last + o.idleMs - now);
+      if (!s.stale && s.last + o.idleMs > now)
+        return rest(s, s.last + o.idleMs - now);
       void sleep(s);
     });
   }
@@ -301,7 +302,7 @@ export function keepRuns<R extends OpenedRun>(o: {
       if (closed) return;
       if (forgetting.has(s.run)) return drop(s);
       for (const w of s.waiters) want(s.run, w);
-      if (s.stale) want(s.run);
+      if (s.stale === "changed") want(s.run);
       next();
       // Something may have come for it meanwhile.
       void sweep();
@@ -318,9 +319,9 @@ export function keepRuns<R extends OpenedRun>(o: {
   function heard(s: Slot<R>) {
     s.last = o.now();
     if (closed || s.state !== "open") return;
-    if (s.stale && !s.opened?.activity().turn) return void shut(s);
+    // After what it does now, here and below: at a turn's end it has still to decide what follows.
+    if (s.stale) rest(s, 1);
     if (![...slots.values()].some((x) => x.state === "waiting")) return;
-    // After what it does now: at a turn's end it has still to decide what follows.
     clearTimeout(room);
     room = later(1, next);
   }
@@ -420,11 +421,13 @@ export function keepRuns<R extends OpenedRun>(o: {
           });
           if (s.state !== "open") return;
           if (is === "same") return r.poke();
-          const idle = isIdle(r);
-          if (r.activity().turn) s.stale = true;
-          else {
-            s.stale = is === "changed" && !idle;
+          // What it has under way it ends: what was taken from it is refused already.
+          if (isIdle(r)) {
+            delete s.stale;
             await shut(s);
+          } else {
+            s.stale = is;
+            rest(s, o.retryMs);
           }
         }),
       );
@@ -445,7 +448,10 @@ export function keepRuns<R extends OpenedRun>(o: {
         forgetting.delete(run);
         left.delete(run);
       }
-      if (!closed) await sweep();
+      if (closed) return;
+      // It may have been asked for meanwhile.
+      next();
+      await sweep();
     },
 
     async close(options) {

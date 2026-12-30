@@ -961,6 +961,39 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
     });
   }
 
+  /** Nobody is there any more for what was asked with this as its own stream (`Approve.withdraw`). */
+  async function withdrawAll(home: string) {
+    const rows = [
+      ...(await store.list("apply|")),
+      ...(await store.list("held|")),
+    ];
+    for (const { key, value } of rows) {
+      const held = asHeld(value);
+      const s = held && (await askAt(inbox, held.stream, held.seq));
+      if (!held || s?.ask.home?.stream !== home) continue;
+      const { ask } = s;
+      await inOrder(ask.for, () => drop(ask.for, key));
+      if (!held.apply) continue;
+      const receipts = createReceipts(receiptsOf(ask.id));
+      // Allowed and not begun: the ask does not say that it was done.
+      if (s.decision.state === "answered" && !refused(s.decision))
+        if (!(await receipts.read()))
+          await mark(
+            { ask, stream: held.stream, seq: held.seq },
+            "closed",
+            text.gone(held.apply.call.tool),
+          );
+      await receipts.clear();
+    }
+    for (const s of await openAsks(inbox, { member: member.id })) {
+      if (s.by !== member.id || s.ask.home?.stream !== home) continue;
+      live.delete(s.ask.id);
+      stoppers.delete(s.ask.id);
+      await store.put(offerKey(s.stream, s.seq), undefined);
+      await mark(s, "closed", text.closed, `closed:${s.ask.id}`);
+    }
+  }
+
   /** Too late to run it, or its "always" was taken back. Each step is keyed, so one cut short is done again. */
   async function expire(
     ask: AskData,
@@ -1497,6 +1530,7 @@ export function inboxApprove(options: InboxApproveOptions): InboxApprover {
           : question(r),
     {
       knowsOnlyFor: true as const,
+      withdraw: withdrawAll,
       applies: (agent: string, run: ApplyHeld) => {
         appliers.set(agent, run);
         sweepSoon(agent);

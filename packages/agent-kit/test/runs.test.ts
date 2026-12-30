@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { memoryContextStore } from "@rien7/agent-context";
 import {
   createInbox,
   createMemoryStore,
   type Stream,
 } from "@rien7/agent-inbox";
+import { memoryRunStore } from "@rien7/agent-run";
 import { createTelemetry, memorySink } from "@rien7/agent-telemetry";
 import { defineTool, ok, s } from "@rien7/agent-tools";
 import {
@@ -24,6 +26,9 @@ import {
   until,
   world,
 } from "./runs-world.ts";
+
+const OTHER = "from another conversation of yours";
+const times = (text: string, part: string) => text.split(part).length - 1;
 
 const namesOf = (c: { tools: readonly { tool: { name: string } }[] }) =>
   c.tools.map((t) => t.tool.name).sort();
@@ -268,12 +273,12 @@ describe("runs", () => {
       seen: before.seen + 1,
       told: before.told + 1,
     });
-    // The next turn there has it, once.
+    // The next turn there has it, once: with what was read there, which its session had not had.
     await say(w.inbox, "x/1", "second");
     await until(() => w.running("x"), "x again");
     const sent = w.at("x").sent().at(-1) as string;
-    expect(sent).toContain("from another conversation of yours");
-    expect(sent).toContain("from main");
+    expect(sent).not.toContain(OTHER);
+    expect(times(sent, "from main")).toBe(1);
     expect(sent).toContain("second");
     // During its turn it is told at once.
     const more = () =>
@@ -302,6 +307,102 @@ describe("runs", () => {
     await pause(40);
     expect(w.running(null)).toBe(false);
     await w.agent.close();
+  });
+
+  test("a run's first turn in a stream: what the agent wrote there before is given once, with the inbox", async () => {
+    const inbox = createInbox({ store: createMemoryStore() });
+    for (const id of ["x/1", "y/1"]) await inbox.saveStream(stream(id));
+    const wrote = (id: string, text: string) =>
+      inbox.append(id, { author: "a", body: { text } }, { basis: null });
+    // In x it had read all before it wrote; in y something is unread still.
+    await say(inbox, "x/1", "asked x");
+    await inbox.seen("a", "x/1", 1);
+    await wrote("x/1", "old in x");
+    await say(inbox, "y/1", "asked y");
+    await wrote("y/1", "old in y");
+    const w = await world({ inbox });
+    await w.agent.start();
+    await say(inbox, "x/1", "more x");
+    await say(inbox, "y/1", "more y");
+    await until(() => w.running("x") && w.running("y"), "both");
+    for (const run of ["x", "y"]) {
+      const { host } = w.at(run);
+      const all = [
+        ...host.opens.map((o) => JSON.stringify(o)),
+        ...w.at(run).sent(),
+      ].join("\n");
+      expect(all).toContain(`more ${run}`);
+      expect(times(all, `old in ${run}`)).toBe(1);
+      expect(all).not.toContain(OTHER);
+    }
+    await w.agent.close();
+  });
+
+  test("what the main run writes amid what is unread for a run comes with that, once; in a chat, whose text leaves it out, it is told", async () => {
+    for (const chat of [false, true]) {
+      const w = await world({
+        max: 0,
+        spec: () => ({ plugins: [], ...(chat ? { chat: "x/1" } : {}) }),
+        wake: { quietMs: 5, maxWaitMs: 20 },
+      });
+      await w.agent.start();
+      await say(w.inbox, "main", "go");
+      await until(() => w.running(null), "main");
+      await say(w.inbox, "x/1", "first");
+      const post = () =>
+        w.at(null).call("message_post", {
+          target: "inbox:stream/x/1",
+          text: "from main",
+        });
+      await post();
+      expect((await post()).result.ok).toBe(true);
+      const { inbox } = w;
+      await w.agent.close();
+      const again = await world({
+        inbox,
+        spec: () => ({ plugins: [], ...(chat ? { chat: "x/1" } : {}) }),
+      });
+      await again.agent.start();
+      await until(() => again.running("x"), "x");
+      const sent = again.at("x").sent().join("\n");
+      expect(sent).toContain("first");
+      expect(times(sent, "from main")).toBe(1);
+      expect(sent.includes(OTHER)).toBe(chat);
+      await again.agent.close();
+    }
+  });
+
+  test("what the main run wrote between two turns of a run is given once: told as such to a session that had what was read there, else with that", async () => {
+    for (const closes of [false, true]) {
+      const w = await world(closes ? { idleMs: 20 } : {});
+      const ended = async () => {
+        await w.at("x").call("message_post", { text: "yes" });
+        const n = w.life().length;
+        await w.end("x");
+        if (closes)
+          await until(() => w.life().slice(n).includes("x:closed"), "closed");
+      };
+      await w.agent.start();
+      for (const text of ["first", "second"]) {
+        await say(w.inbox, "x/1", text);
+        await until(() => w.running("x"), "x");
+        await ended();
+      }
+      await say(w.inbox, "main", "go");
+      await until(() => w.running(null), "main");
+      await w.at(null).call("message_post", {
+        target: "inbox:stream/x/1",
+        text: "from main",
+      });
+      await say(w.inbox, "x/1", "third");
+      await until(() => w.running("x"), "x again");
+      const sent = w.at("x").sent().at(-1) as string;
+      expect(w.at("x").host.resumes).toHaveLength(closes ? 1 : 0);
+      expect(sent).toContain("third");
+      expect(times(sent, "from main")).toBe(1);
+      expect(sent.includes(OTHER)).toBe(!closes);
+      await w.agent.close();
+    }
   });
 
   test("the main run's post into a stream with something newer than it read is held, and stays unread", async () => {
@@ -553,6 +654,129 @@ describe("runs", () => {
     );
     expect(namesOf(w.at("x"))).not.toContain("two");
     await w.agent.close();
+  });
+
+  test("a spec that changed while it works without a turn: the work ends as it would, then the run opens anew", async () => {
+    let end: () => void = () => undefined;
+    let cut = false;
+    let done = 0;
+    let release: () => void = () => undefined;
+    const slow = defineTool({
+      name: "slow",
+      description: "slow",
+      input: s.object({}),
+      effect: "read",
+      run: async (_, c: { signal: AbortSignal }) => {
+        await new Promise<void>((r) => {
+          release = r;
+        });
+        return ok({ cut: c.signal.aborted }, `cut ${c.signal.aborted}`);
+      },
+    });
+    const works: AgentPlugin = {
+      name: "works",
+      runs: true,
+      setup: () => ({
+        tools: [slow],
+        run(r) {
+          if (r.id === "x" && done === 0)
+            r.background("tidy", async (signal) => {
+              await new Promise<void>((go) => {
+                end = go;
+                signal.addEventListener("abort", () => {
+                  cut = true;
+                  go();
+                });
+              });
+              done++;
+            });
+          return null;
+        },
+      }),
+    };
+    let allowTool = () => true;
+    const w = await world({
+      plugins: [works],
+      spec: () => ({ plugins: ["works"], allowTool }),
+    });
+    const change = () => {
+      allowTool = () => true;
+      return w.agent.runsChanged();
+    };
+    const closings = () => w.life().filter((l) => l === "x:closing").length;
+    const opens = () => w.life().filter((l) => l === "x:open").length;
+    await w.agent.start();
+    await w.agent.openRun("x");
+    const run = () => w.agent.runs().find((r) => r.id === "x")?.run;
+    // Its idle work.
+    await until(() => !!run()?.activity().background, "background");
+    await change();
+    await pause(30);
+    expect([closings(), cut]).toEqual([0, false]);
+    end();
+    await until(() => opens() === 2, "opened anew");
+    expect([done, cut]).toEqual([1, false]);
+    // The runtime's own, left behind by a turn that ends after the change.
+    await say(w.inbox, "x/1", "go");
+    await until(() => w.running("x"), "x");
+    await w.at("x").call("message_post", { text: "ok" });
+    w.at("x").driver.emit({ kind: "task_started", taskId: "t" });
+    await change();
+    await w.end("x");
+    await pause(30);
+    expect(closings()).toBe(1);
+    w.at("x").driver.emit({
+      kind: "task_ended",
+      taskId: "t",
+      status: "completed",
+    });
+    // It is told of that in a turn, and closes after it.
+    await until(() => w.running("x"), "told");
+    expect(closings()).toBe(1);
+    await w.end("x");
+    await until(() => opens() === 3, "opened anew again");
+    release();
+    await w.agent.close();
+  });
+
+  test("without `store`, the records are in the storage given by namespace; with no place for them, it does not start", async () => {
+    const spaces = new Map<string, ReturnType<typeof memoryKv>>();
+    const kv = (n: string) => {
+      const had = spaces.get(n) ?? memoryKv();
+      spaces.set(n, had);
+      return had;
+    };
+    const record = memoryRunStore();
+    const contexts = new Map<string, ReturnType<typeof memoryContextStore>>();
+    const contextStore = (c: string) => {
+      const had = contexts.get(c) ?? memoryContextStore();
+      contexts.set(c, had);
+      return had;
+    };
+    const inbox = createInbox({ store: createMemoryStore() });
+    const given = { inbox, kv, contextStore, runStore: record };
+    const one = await world(given);
+    await one.agent.start();
+    await say(inbox, "x/1", "for x");
+    await until(() => one.running("x"), "x");
+    await one.agent.close();
+    expect([...(spaces.get("a/runs")?.data.keys() ?? [])]).toEqual(["x"]);
+    const two = await world(given);
+    await two.agent.start();
+    await until(() => two.running("x"), "x again");
+    expect(
+      two.events.flatMap((e) =>
+        e.kind === "run" && e.event.kind === "recovered"
+          ? [e.event.action]
+          : [],
+      ),
+    ).toEqual(["resend"]);
+    await two.agent.forgetRun("x");
+    expect(spaces.get("a/runs")?.data.size).toBe(0);
+    await two.agent.close();
+    await expect(world({ runStore: memoryRunStore() })).rejects.toThrow(
+      /give `store`, or `kv`/,
+    );
   });
 
   test("forgotten: its record, context and storage go, its streams stay", async () => {

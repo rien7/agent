@@ -129,7 +129,7 @@ The inbox has no approvals (see decision 11 in `inbox.md`). An ask is an ordinar
   - An answer to one call is not one to the same call for something else.
   - A call that is for nothing (no mount point) is asked about every time.
   - An `approve` of the host's own that keeps grants has to look at `request.onlyFor` (`{ id, name? }`), and says that it does with `knowsOnlyFor: true` on the function. Without it such a request comes with `everyTime` as well, so its "always" is not taken for the tool everywhere: people are asked each time, and `agent.on` says so once (`{ kind: "warn", code: "approve_only_for", text }`). `inboxApprove` has it.
-  - Wrap an approve with `wrapApprove(approve, (request) => …)`, which answers some requests itself and asks `approve` for the rest, or with `routeApprove`, which changes them on their way. Both keep all that `approve` says of itself (`applies`, `knowsOnlyFor`, and what is added later). A plain closure loses it, and one that copies `applies` alone loses the rest.
+  - Wrap an approve with `wrapApprove(approve, (request) => …)`, which answers some requests itself and asks `approve` for the rest, or with `routeApprove`, which changes them on their way. Both keep all that `approve` says of itself (`applies`, `knowsOnlyFor`, `withdraw`, and what is added later). A plain closure loses it, and one that copies `applies` alone loses the rest.
   - A policy that wraps another's hold leaves `onlyFor` out where that hold has none: `onlyFor: undefined` is "limited, to nothing", and is asked every time.
 - **Several holds on one call.** Policies' holds are asked in order. A person's answer covers the call, so further holds on it are not asked again; a lasting grant covers only the holds it answers.
 - **Deny and stop** (option `stop`, on tool and runtime asks). It refuses the request and stops the requester's work, so it does not try another way.
@@ -321,15 +321,16 @@ createAgent({
 | Writes, by whatever tool | all | its own; another is `denied` |
 
 - What the main run does in another's stream moves nothing there: what is unread for that run stays so.
-- What a run other than the main one writes has `data.run`. What the agent said in a run's stream from another run is told to that run with its next turn there, or in the one that runs, since its session does not have it.
+- What a run other than the main one writes has `data.run`. What the agent said in a run's stream from another run is told to that run with its next turn there, or in the one that runs, since its session does not have it. It is left out where the inbox gives it in the same turn: amid what is unread, or with the last of what was read there, which a run gets at its first turn in a stream with something read, once each time it opens.
 - The main run is not told of what happens in the others. It can read it.
 
 **Opening and closing.** A run opens when something comes for it, when a call of it was allowed, when a task of it reports, at a start that finds a turn of it to finish, or by `agent.openRun(id)`. It is idle with no turn, nothing due, no background work and no call; its workers do not keep it open. After `idleMs` its session and process end. What it was is kept, and the next time the session is resumed.
 
 - With `max` open, the one that was idle the longest is closed for a new one. When none is idle the new one waits (`waiting`), and what came for it stays unread. The main run is not counted and never waits.
 - One that cannot be opened is `failed`, and tried again later each time. The others go on.
-- `agent.runsChanged()` takes what `of` and `spec` say now. A tool taken from a run is refused at once, and the run opens anew once its turn is over. Functions in a spec are the same only when they are the same object: a `spec` that makes new ones each time has every open run opened anew by each `runsChanged()`.
-- `agent.forgetRun(id)` closes one and deletes what is kept of it (`stores.md`). Its streams and notes are the host's to delete.
+- `agent.runsChanged()` takes what `of` and `spec` say now. A tool taken from a run is refused at once. The run closes as soon as it is idle, so what it has under way ends as it would, and then opens anew. Functions in a spec are the same only when they are the same object: a `spec` that makes new ones each time has every open run opened anew by each `runsChanged()`.
+- `agent.forgetRun(id)` closes one and deletes what is kept of it (`stores.md`). Its streams and notes are the host's to delete. What it had asked people is closed, and an answer runs nothing (`Approve.withdraw`; with an approve that has none, the ask stays open, and says so once it is answered).
+- **Where its record is:** in `store`, else in the storage `kv` gives for `<agent>/runs`. `runStore` is the main run's alone, so an agent with `runs` and a `runStore` or `contextStore` but neither of those does not start: a turn under way would be lost with the process.
 - The ceilings of `wake` (`agentPerMinute`, `autoPerHour`) count over all runs.
 
 **What it costs.** Each open run is a session, and with most runtimes a process. Measured on one Linux machine with a stand-in for the model that answers at once, from the send to the first request the runtime made, and 3 to 5 times each:
