@@ -549,7 +549,9 @@ export function otherRuns(d: {
       await keeper.changed();
     },
     async forget(run) {
-      const conversation = conversationOf(run, specs.get(run));
+      // One that was not open here: its conversation may be of the host's naming.
+      const spec = specs.get(run) ?? (await specOf(run).catch(() => null));
+      const conversation = conversationOf(run, spec ?? undefined);
       await keeper.forget(run, async () => {
         if (o.store) {
           await o.store.put(recordKey(run), undefined);

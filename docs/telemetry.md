@@ -116,7 +116,7 @@ An `error` or `aborted` span has status code 2 and `error.type` (the tool's outc
 
 | In a turn | Type | Facts |
 | --- | --- | --- |
-| the turn | `turn` span | `conversation`, `turn`, `reason`, `attempt`, `focus`, `parent`, `native`, `read` (the entries it was given: stream, from, to); at the end `outcome`, `failure`, `why`, `ms`, `firstOutputMs`, `posted`, `posts` (the entries it wrote: stream, seq), `unanswered`, `next`, `tokens.*`, `cost` (US dollars, where the runtime prices it); `note` from `masked` |
+| the turn | `turn` span | `conversation`, `run` (which of the agent's, when it is not the main one), `turn`, `reason`, `attempt`, `focus`, `parent`, `native`, `read` (the entries it was given: stream, from, to); at the end `outcome`, `failure`, `why`, `ms`, `firstOutputMs`, `posted`, `posts` (the entries it wrote: stream, seq), `unanswered`, `next`, `tokens.*`, `cost` (US dollars, where the runtime prices it); `note` from `masked` |
 | a session opened or resumed for it | `context.opened`, `context.resumed` | `session`, `reason`, `warm`, `previous`, `trigger`, `plan`, `chars`, the packing (below), `failed` sources; the opening's text at `full` |
 | what was sent | `context.sent` | `session`, `message`, `replayed`, `pending` (its turn has not started), `images`, `opening` (the opening went with it), `chars`, `drift.*`, `budget.turn`, `budget.used`, the packing, `failed` sources; the text at `full` |
 | a waiting message's turn started; a message the model never got | `context.committed`, `context.withdrawn` | `session`, `message` |

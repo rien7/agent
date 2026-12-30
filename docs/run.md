@@ -109,6 +109,9 @@ Entries not addressed to the agent (outside events, a group's other talk) can be
 - **One level.** Workers do not start workers: only the lead has the task tools.
 - **Origin.** `task_start` records the stream the lead started the task from (`Task.origin`, in the brief's data). People are asked there on the worker's behalf: its approvals, and its questions.
 - **Filed under.** `Task.mount` is an id of the host's that a task was started under: the lead's scope has it (`LeadScope.mount`), or `create({ mount })`. It is in the brief's data, so it lasts as long as the task's record. The lead's list shows it (`mountName` words it) and is of one where the scope of the call has one. The crew does nothing else with it.
+- **Tasks of a run.** One lead can have several conversations that are kept apart (`kit.md`, "Several runs"). `Task.run` is the one a task was started from: the lead's scope has it (`LeadScope.run`), or `create({ run })`; absent, the main one. It is in the brief's data. A run lists, instructs and stops its own tasks, and another's is `not_found` to it; the main one has them all, and its list says whose each is. `leadSource(run)` is the list of one, `runOf(stream)` whose a task's stream is.
+  - What the main one says to another's task is written whatever was said there since, as it moves nothing of what that run has read. A stop by it is written by the crew, so the run that started the task is told.
+  - Such a task's questions are that run's to answer, and are not put to people: it was not given who may be asked.
 - **Reports** (`task_report`):
 
   | Report | Entry | Wakes the lead |

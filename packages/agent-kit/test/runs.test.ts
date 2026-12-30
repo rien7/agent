@@ -593,6 +593,24 @@ describe("runs", () => {
     await w.agent.close();
   });
 
+  test("forgotten when it was not open since the start: its context goes too, under a name of the host's", async () => {
+    const store = memoryKv();
+    const inbox = createInbox({ store: createMemoryStore() });
+    const spec = () => ({ plugins: [], conversation: "own:x" });
+    const one = await world({ store, inbox, spec });
+    await one.agent.start();
+    await one.agent.openRun("x");
+    await say(inbox, "x/1", "go");
+    await until(() => one.running("x"), "x");
+    await one.agent.close();
+    const of = () => [...store.data.keys()].filter((k) => k.includes("own:x"));
+    expect(of().length).toBeGreaterThan(0);
+    const two = await world({ store, inbox, spec });
+    await two.agent.forgetRun("x");
+    expect(of()).toEqual([]);
+    await two.agent.close();
+  });
+
   test("a runtime that cannot be limited: the run opens, and shows it; the wish goes with each opening", async () => {
     const runtime = scriptedAdapter();
     runtime.carries = { mcp: true, deny: true };
