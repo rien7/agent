@@ -78,16 +78,18 @@ import {
   toolCatalog,
   toolDefaults,
 } from "@rien7/agent-tools";
-import {
-  type Activity,
-  type AgentCancelOptions,
-  type AgentEvent,
-  type AnyWork,
-  type CallsWatch,
-  type PartsWatch,
-  watchCalls,
-  watchParts,
+import type {
+  Activity,
+  AgentCancelOptions,
+  AgentEvent,
+  AnyWork,
 } from "./activity.ts";
+import {
+  type CallsWatch,
+  type WorkWatch,
+  watchCalls,
+  watchWork,
+} from "./activity-watch.ts";
 import { routeApprove } from "./approvals.ts";
 import { kitDefaults } from "./defaults.ts";
 import { keySegment } from "./keys.ts";
@@ -473,7 +475,7 @@ interface Opened {
  */
 interface AgentParts {
   given: readonly Given[];
-  live: PartsWatch;
+  live: WorkWatch;
   mounts: MountState | null;
   /** Counts the changes to the mount points. */
   mountsAt(): number;
@@ -535,7 +537,7 @@ async function openParts(
   const following = new Set<() => void | Promise<void>>();
 
   const closing = new AbortController();
-  const live = watchParts(() => now().getTime());
+  const live = watchWork(() => now().getTime());
   const background =
     spec.background ??
     ((_name: string, task: (signal: AbortSignal) => Promise<void>) => {
