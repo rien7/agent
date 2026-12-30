@@ -1004,3 +1004,11 @@ describe("repairTranscript", () => {
     await host.close("s");
   });
 });
+
+test("pi: it has no tools of its own, so a run without any is limited", () => {
+  const m = fauxModel();
+  expect(piAdapter({ session: m.session }).carries).toEqual({
+    deny: true,
+    tools: true,
+  });
+});

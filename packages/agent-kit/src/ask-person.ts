@@ -179,16 +179,20 @@ export function watchAgentAsks(
       d.choice !== undefined
         ? (st.ask.options.find((o) => o.id === d.choice)?.label ?? d.choice)
         : (d.text ?? "");
+    const body = askBody(
+      { ...st.ask, done: "answered" },
+      text.answered(label, d.by),
+    );
+    // What it says now stands for all it said: whose it is, of the agent's runs, stays.
+    const run = (await inbox.about(stream, st.seq))?.entry.data?.run;
     await inbox.append(
       stream,
       {
         author: agent,
         kind: "edit",
         target: st.seq,
-        body: askBody(
-          { ...st.ask, done: "answered" },
-          text.answered(label, d.by),
-        ),
+        body:
+          run === undefined ? body : { ...body, data: { ...body.data, run } },
       },
       { basis: null },
     );

@@ -6,6 +6,11 @@
  *
  * Profiles are kinds of worker the host declares (a model, a runtime,
  * tools); the lead picks one at task start, or `choose` does.
+ *
+ * Of several runs of the agent (`AgentOptions.runs`) each has the tasks it
+ * started, and the main one has them all. A worker has what `worker` and its
+ * profile give, whichever run sent it: where that is not for every run, give
+ * them as functions of the task (`Task.run`).
  */
 
 import type { Trace, TraceAction, TraceNote } from "@rien7/agent-context/core";
@@ -69,37 +74,55 @@ export interface WorkerProfile extends Capabilities {
   approvals?: WorkerApprovals;
 }
 
+/** What workers get on top of reporting (tools, MCP servers… given directly, or plugins). */
+export interface WorkerOptions extends Capabilities {
+  plugins?: readonly AgentPlugin[];
+  /** Recall over its task. Default: kitDefaults.crew.recall. */
+  recall?: boolean;
+  /** Tool policies for every worker, after the kit's. */
+  toolPolicies?: readonly ToolPolicy<TurnScope>[];
+  /** Default: kitDefaults.crew.approvals. */
+  approvals?: WorkerApprovals;
+}
+
 /**
  * A worker's approvals: `owner` (kitDefaults.crew.approvals) asks the kit's approve with the
  * task's origin as `where`, so people decide; `deny` refuses them all (work
- * nobody watches). Never the lead: an approval is a person's call.
+ * nobody watches). Never the lead: an approval is a person's call. For a task
+ * of another run than the main one, `owner` asks where that run asks
+ * (`RunSpec.asks`), and refuses where it has nowhere to.
  */
 export type WorkerApprovals = "owner" | "deny";
 
 /**
  * Who is asked what a worker asks: `origin`, the people of the stream its
  * task came from (an ask there, in the worker's words; the lead where nobody
- * can be asked), or always the `lead`.
+ * can be asked), or always the `lead`. A task of another run than the main one
+ * asks that run, whatever this says.
  */
 export type WorkerQuestions = "origin" | "lead";
 
 export interface CrewPluginOptions {
   /** Workers at once. Default: runDefaults.crew.max (`@rien7/agent/run`). */
   max?: number;
-  /** What every worker gets on top of reporting (tools, MCP servers… given directly, or plugins). */
-  worker?: Capabilities & {
-    plugins?: readonly AgentPlugin[];
-    /** Recall over its task. Default: kitDefaults.crew.recall. */
-    recall?: boolean;
-    /** Tool policies for every worker, after the kit's. */
-    toolPolicies?: readonly ToolPolicy<TurnScope>[];
-    /** Default: kitDefaults.crew.approvals. */
-    approvals?: WorkerApprovals;
-    /** Its member in the task; default `createCrew`'s (`@rien7/agent/run/crew`): `{ id: "worker:<task>", kind: "agent" }`. */
-    member?: (task: string) => Member;
-  };
-  /** Kinds of worker the lead may choose from. */
-  profiles?: Readonly<Record<string, WorkerProfile>>;
+  /** What every worker gets on top of reporting. A function: by its task, asked each time one starts. */
+  worker?:
+    | (WorkerOptions & {
+        /** Its member in the task; default `createCrew`'s (`@rien7/agent/run/crew`): `{ id: "worker:<task>", kind: "agent" }`. */
+        member?: (task: string) => Member;
+      })
+    | ((task: Task) => WorkerOptions);
+  /** Kinds of worker the lead may choose from. `of`: what one is, by its task, asked each time one starts. */
+  profiles?: Readonly<
+    Record<
+      string,
+      | WorkerProfile
+      | {
+          description: string;
+          of: (task: Task) => Omit<WorkerProfile, "description">;
+        }
+    >
+  >;
   /** The profile when the lead names none. */
   choose?: (input: { title: string; brief: string }) => string | undefined;
   /** Default: kitDefaults.crew.questions. */
@@ -166,12 +189,29 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
     { engine: { trace(c: string): Promise<Trace | null> } }
   >();
   const profiles = options.profiles ?? {};
-  const profileOf = (t: Task) =>
-    t.profile !== undefined && Object.hasOwn(profiles, t.profile)
-      ? profiles[t.profile]
-      : undefined;
+  const profileOf = (t: Task): Omit<WorkerProfile, "description"> => {
+    const p =
+      t.profile !== undefined && Object.hasOwn(profiles, t.profile)
+        ? profiles[t.profile]
+        : undefined;
+    return p && "of" in p ? p.of(t) : (p ?? {});
+  };
+  const { worker } = options;
+  const workerOf = (t: Task): WorkerOptions =>
+    typeof worker === "function" ? worker(t) : (worker ?? {});
+  /** One level: a worker does not start workers. */
+  const oneLevel = (
+    by: readonly (readonly [string, readonly AgentPlugin[] | undefined])[],
+  ) => {
+    const nested = by.find(([, all]) => all?.some((p) => p.name === "crew"));
+    if (nested)
+      throw new Error(
+        `workers do not start workers: the ${nested[0]} plugins include crew`,
+      );
+  };
   return {
     name: "crew",
+    runs: true,
     crew: () => {
       if (!made) throw new Error("crew is not set up");
       return made;
@@ -196,17 +236,13 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
     },
     setup(ctx) {
       traceOf = ctx.trace;
-      // One level: a worker does not start workers.
-      const nested = [
-        ...(options.worker?.plugins ?? []).map((p) => ["worker", p] as const),
-        ...Object.entries(profiles).flatMap(([name, pr]) =>
-          (pr.plugins ?? []).map((p) => [`profile ${name}`, p] as const),
+      oneLevel([
+        ["worker", typeof worker === "function" ? [] : worker?.plugins],
+        ...Object.entries(profiles).map(
+          ([name, p]) =>
+            [`profile ${name}`, "of" in p ? [] : p.plugins] as const,
         ),
-      ].find(([, p]) => p.name === "crew");
-      if (nested)
-        throw new Error(
-          `workers do not start workers: the ${nested[0]} plugins include crew`,
-        );
+      ]);
       const questions = options.questions ?? kitDefaults.crew.questions;
       const c: Crew = createCrew({
         inbox: ctx.inbox,
@@ -216,7 +252,9 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
           : {}),
         ...(options.max === undefined ? {} : { max: options.max }),
         ...(options.id ? { id: options.id } : {}),
-        ...(options.worker?.member ? { worker: options.worker.member } : {}),
+        ...(typeof worker === "object" && worker.member
+          ? { worker: worker.member }
+          : {}),
         ...(options.prefix ? { prefix: options.prefix } : {}),
         ...(options.text ? { text: options.text } : {}),
         ...(ctx.mounts ? { mountName: ctx.mounts.name } : {}),
@@ -234,14 +272,18 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
           : {}),
         start: async ({ task, conversation, policy, observe }) => {
           const profile = profileOf(task);
+          const common = workerOf(task);
+          oneLevel([
+            ["worker", common.plugins],
+            [`profile ${task.profile}`, profile.plugins],
+          ]);
           const { wake, policies, ...run } = options.run ?? {};
           const mode =
-            profile?.approvals ??
-            options.worker?.approvals ??
-            kitDefaults.crew.approvals;
+            profile.approvals ?? common.approvals ?? kitDefaults.crew.approvals;
           const kitApprove = ctx.approve;
           const approve: Approve | undefined =
-            mode === "deny" || (kitApprove && !task.origin)
+            mode === "deny" ||
+            (kitApprove && !task.origin && task.run === undefined)
               ? // It allows nothing, so nothing for good either.
                 Object.assign(async () => "deny" as const, {
                   knowsOnlyFor: true as const,
@@ -249,8 +291,12 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
               : kitApprove
                 ? routeApprove(kitApprove, (r) => ({
                     ...r,
-                    where: task.origin as string,
-                    principal: `${ctx.agent}/crew/${task.profile ?? "worker"}`,
+                    // Another run's: where is that run's to say.
+                    ...(task.run === undefined ? {} : { run: task.run }),
+                    ...(task.origin === undefined
+                      ? {}
+                      : { where: task.origin }),
+                    principal: `${ctx.agent}${task.run === undefined ? "" : `/run/${task.run}`}/crew/${task.profile ?? "worker"}`,
                     context: `${task.ref} ${task.title}`,
                     waitMarks: {
                       waiting: taskWaiting,
@@ -266,27 +312,25 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
             conversation,
             chat: task.id,
             inboxTools: false,
-            recall:
-              profile?.recall ??
-              options.worker?.recall ??
-              kitDefaults.crew.recall,
-            ...(profile?.runtime ? { runtime: profile.runtime } : {}),
+            recall: profile.recall ?? common.recall ?? kitDefaults.crew.recall,
+            ...(profile.runtime ? { runtime: profile.runtime } : {}),
             toolPolicies: [
-              ...(options.worker?.toolPolicies ?? []),
-              ...(profile?.toolPolicies ?? []),
+              ...(common.toolPolicies ?? []),
+              ...(profile.toolPolicies ?? []),
             ],
             meta: {
-              ...profile?.meta,
+              ...profile.meta,
               task: {
                 id: task.id,
                 title: task.title,
                 ...(task.mount === undefined ? {} : { mount: task.mount }),
+                ...(task.run === undefined ? {} : { run: task.run }),
               },
               ...(task.profile === undefined ? {} : { profile: task.profile }),
             },
             ...mergeCapabilities(
-              capabilitiesOf(options.worker ?? {}),
-              capabilitiesOf(profile ?? {}),
+              capabilitiesOf(common),
+              capabilitiesOf(profile),
             ),
             plugins: [
               {
@@ -307,8 +351,8 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
                   observe: { run: observe },
                 }),
               },
-              ...(options.worker?.plugins ?? []),
-              ...(profile?.plugins ?? []),
+              ...(common.plugins ?? []),
+              ...(profile.plugins ?? []),
             ],
             // No answer reminder: a worker answers by reporting.
             turnPolicies: policies ?? [retryTransient(), resendOverflow()],
@@ -369,6 +413,7 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
             stream: t.id,
             ...(t.origin === undefined ? {} : { origin: t.origin }),
             ...(t.mount === undefined ? {} : { mount: t.mount }),
+            ...(t.run === undefined ? {} : { run: t.run }),
             agent: t.worker,
             ...(Number.isNaN(startedAt) ? {} : { startedAt }),
           },
@@ -390,22 +435,23 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
       const isNews = (item: InboxItem) =>
         item.seen < (news.get(item.stream) ?? 0);
       return {
-        ...(options.instructions === false
-          ? {}
-          : {
-              instructions:
-                options.instructions ??
-                crewInstructions(crewToolNames(options.prefix), questions),
-            }),
-        ...(options.skill === false
-          ? {}
-          : {
-              skills: [
-                options.skill ??
-                  crewSkill(crewToolNames(options.prefix), questions),
-              ],
-            }),
-        sources: [c.leadSource()],
+        runOf: c.runOf,
+        run({ id }) {
+          // Only the main run's workers ask people.
+          const asks = id === null ? questions : "lead";
+          return {
+            ...(options.instructions === false
+              ? {}
+              : {
+                  instructions:
+                    options.instructions ?? crewInstructions(names, asks),
+                }),
+            ...(options.skill === false
+              ? {}
+              : { skills: [options.skill ?? crewSkill(names, asks)] }),
+            sources: [c.leadSource(id ?? undefined)],
+          };
+        },
         // Used by mount point, a task is filed under one, and stays the lead's to steer whatever is open.
         tools: (["label", "none"] as const).map((as) => ({
           tools: lead.filter(
@@ -420,6 +466,7 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
             ...(t.stream === undefined ? {} : { stream: t.stream }),
             ...(t.read ? { read: t.read } : {}),
             ...(t.mount === undefined ? {} : { mount: t.mount }),
+            ...(t.run === undefined ? {} : { run: t.run }),
           }),
         })),
         observe: {

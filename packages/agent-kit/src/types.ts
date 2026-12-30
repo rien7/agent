@@ -575,6 +575,8 @@ export interface WorkFacts {
   agent?: string;
   /** The mount point it is filed under (`MountPoint.id`). */
   mount?: string;
+  /** The agent's run it is for (`AgentOptions.runs`); absent: the main one. */
+  run?: string;
   /** Epoch milliseconds. Default: when it was first told of. */
   startedAt?: number;
 }

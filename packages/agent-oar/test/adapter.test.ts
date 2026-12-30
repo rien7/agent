@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HostTool } from "@botiverse/oar/mcp";
 import { scriptedRuntime } from "@botiverse/oar/testing";
+import { createContext, memoryContextStore } from "@rien7/agent-context";
 import {
   createInbox,
   createMemoryStore,
@@ -18,6 +19,7 @@ import {
 } from "@rien7/agent-kit";
 import { runtimeAdapterContract } from "@rien7/agent-kit/testkit";
 import { defineTool, denyNames, ok, s, type Tool } from "@rien7/agent-tools";
+import { limitTools } from "../src/context.ts";
 import { oarAdapter } from "../src/index.ts";
 
 const until = async (
@@ -467,4 +469,69 @@ test("oar: what the runtime refuses the adapter does not carry", async () => {
   expect(make({})).toEqual({ mcp: true, deny: true });
   expect(make({ mcpServers: { reason: "x" } })).toEqual({ deny: true });
   expect(make({ disallowedTools: { reason: "x" } })).toEqual({ mcp: true });
+});
+
+test("oar: a run's limit on the runtime's own tools goes with every session, opened or resumed; who takes no limit does not carry it", async () => {
+  const options: Record<string, unknown>[] = [];
+  const scripted = scriptedRuntime({
+    turn: async (t) => {
+      options.push(t.options as unknown as Record<string, unknown>);
+      t.say("ok");
+    },
+  });
+  const runtime = { ...scripted, id: "claude" } as typeof scripted;
+  const make = async (of: typeof scripted, refused = {}) =>
+    oarAdapter({
+      runtime: of,
+      installation: (await scripted.installation?.()) as never,
+      declaration: { refusedSessionOptions: refused },
+      sessionOptions: () => ({ cwd: process.cwd(), launchArgs: ["--x"] }),
+    });
+  const adapter = await make(runtime);
+  expect(adapter.carries?.tools).toBe(true);
+  expect((await make(scripted)).carries).not.toHaveProperty("tools");
+  expect(
+    (await make(runtime, { launchArgs: { reason: "x" } })).carries,
+  ).not.toHaveProperty("tools");
+
+  const store = memoryContextStore();
+  const send = async (id: string, tools?: "none" | readonly string[]) => {
+    const attached = await adapter.attach("c", undefined, {
+      mcp: [],
+      deny: [],
+      ...(tools ? { tools } : {}),
+    });
+    const engine = createContext({ host: attached.host, store, sources: [] });
+    // As the kit has it: closing ends the session of this engine.
+    attached.driver(engine);
+    const n = options.length;
+    await engine.send("c", { id, text: "hi" });
+    await until(() => options.length > n, "turn");
+    await attached.close();
+    return options.at(-1);
+  };
+  expect(await send("m1", "none")).toMatchObject({
+    launchArgs: ["--x", "--tools="],
+    userConfiguration: "exclude",
+  });
+  // The same conversation, taken up again.
+  expect(await send("m2", ["Read", "Grep"])).toMatchObject({
+    launchArgs: ["--x", "--tools=Read,Grep"],
+    resume: expect.any(String),
+  });
+  const free = await send("m3");
+  expect(free?.launchArgs).toEqual(["--x"]);
+  expect(free).not.toHaveProperty("userConfiguration");
+});
+
+test("oar: limitTools leaves a flag of the host's own, and what it says of the user's configuration", () => {
+  const claude = { id: "claude" };
+  const none = { refusedSessionOptions: {} };
+  expect(
+    limitTools(claude, none, "none", {
+      launchArgs: ["--tools=Read"],
+      userConfiguration: "include",
+    }),
+  ).toEqual({});
+  expect(limitTools({ id: "other" }, none, "none")).toBeNull();
 });

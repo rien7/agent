@@ -1177,6 +1177,7 @@ export function mcpPlugin(
   const terms = termsOf(name, o);
   return {
     name,
+    runs: true,
     async setup(ctx) {
       const say = sayOf(ctx);
       if (!terms.enabled) {
@@ -2682,6 +2683,7 @@ export async function loadPlugin(
 
   return {
     name,
+    runs: true,
     about,
     dir: root,
     manifest,
@@ -2856,6 +2858,7 @@ function brokenPlugin(dir: string, e: PluginLoadError): AgentPlugin {
       .replace(/^-+|-+$/g, "") || "plugin";
   return {
     name,
+    runs: true,
     about: { dir },
     setup(ctx) {
       sayOf(ctx)("manifest", {

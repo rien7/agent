@@ -22,6 +22,10 @@
  *
  * A part of a space (`narrowSpace`) as `space` has no upkeep: that is for
  * the whole space, by whoever holds it.
+ *
+ * All of this is for the agent's main run. Another run of it
+ * (`AgentOptions.runs`) has the notes `forRun` gives it, and no upkeep: what
+ * was said in its streams is no evidence for the main run's notes either.
  */
 
 import type { Member, StreamState } from "@rien7/agent-inbox";
@@ -37,6 +41,7 @@ import {
   memorySpaces,
   memoryTools,
   type NamedSpace,
+  narrowSpace,
   openMemory,
   type Stage,
 } from "@rien7/agent-memory";
@@ -55,7 +60,12 @@ import type { RunEvent } from "@rien7/agent-run";
 import { kitDefaults } from "../defaults.ts";
 import { postAs } from "../post.ts";
 import type { SkillInput } from "../skills.ts";
-import type { AgentPlugin, PluginContext } from "../types.ts";
+import type {
+  AgentPlugin,
+  PluginContext,
+  PluginRun,
+  RunParts,
+} from "../types.ts";
 
 export interface MemoryJobOptions {
   /** Edit `stage.files` (or through `stageTools(stage)`); return the report, if any. */
@@ -92,6 +102,14 @@ export interface MemoryPluginOptions {
    * the same `MemorySpace` to every agent that shares one.
    */
   spaces?: readonly NamedSpace[] | (() => readonly NamedSpace[]);
+  /**
+   * What another run of the agent has instead of `space` and `spaces`, asked
+   * as it is opened: its own notes and more spaces, of each a part where that
+   * is all it may have (`narrowSpace`). Null, or without this: no notes and
+   * none of the tools. Without `space` it has no notes of its own, only the
+   * spaces by name.
+   */
+  forRun?(run: string): RunNotes | null;
   /** False: the context does not list them, as the host tells of them itself. */
   listSpaces?: boolean;
   /** Search the notes through this index. */
@@ -107,6 +125,9 @@ export interface MemoryPluginOptions {
   /** How to keep notes, as a skill; false: none. */
   skill?: false | SkillInput;
 }
+
+/** The notes of one run (`MemoryPluginOptions.forRun`). */
+export type RunNotes = Pick<MemoryPluginOptions, "space" | "spaces">;
 
 /** What sessions are told about the notes, naming the tools. */
 export const memoryInstructions = (
@@ -163,10 +184,13 @@ export interface MemoryPlugin extends AgentPlugin {
    * the session: as with the memory's read tool, the session is told from
    * then on what others change in it, and of notes they make in the space
    * (also when there is no such note now). Null: no such space or note.
+   * `run`: whose session, and of its spaces; absent: the main run's. Null too
+   * when that one is not open.
    */
   read(
     space: string,
     key: string,
+    options?: { run?: string },
   ): Promise<{ content: string; version: number } | null>;
   /** Run an upkeep job now (with `upkeep.job`); null: nothing to do, or none configured. */
   upkeep(): Promise<{ outcome: string } | null>;
@@ -184,17 +208,27 @@ export const memoryStreamOf = (agent: string) => `memory:${agent}`;
 const defaultHint = (lines: readonly string[]) =>
   `Your notes have upkeep to do:\n${lines.map((l) => `- ${l}`).join("\n")}\nFix what is worth fixing with the memory tools. Nothing needs saying here: mark this stream done when finished.`;
 
+/** No notes, and none can be written: for a run that has only spaces by name. */
+const noNotes = () =>
+  narrowSpace(openMemory({ store: createMemoryStore() }), {
+    read: () => false,
+    write: () => false,
+  });
+
 export function memory(options: MemoryPluginOptions = {}): MemoryPlugin {
   let space: MemorySpace | null = options.space ?? null;
-  let more: MemorySpaces | null = null;
+  /** The named spaces of each open run, with what its session was given of them. */
+  const given = new Map<string | null, MemorySpaces>();
   let runJob: (() => Promise<{ outcome: string } | null>) | null = null;
   return {
     name: "memory",
+    runs: true,
     space: () => {
       if (!space) throw new Error("memory is not set up");
       return space;
     },
-    read: async (name, key) => more?.read(name, key) ?? null,
+    read: async (name, key, { run } = {}) =>
+      given.get(run ?? null)?.read(name, key) ?? null,
     upkeep: () => (runJob ? runJob() : Promise.resolve(null)),
     setup(ctx) {
       space ??= openMemory({
@@ -202,16 +236,6 @@ export function memory(options: MemoryPluginOptions = {}): MemoryPlugin {
         clock: ctx.now,
       });
       const s = space;
-      const { spaces } = options;
-      more = spaces
-        ? memorySpaces({
-            spaces: typeof spaces === "function" ? spaces : () => spaces,
-            store: ctx.kv("spaces"),
-            ...(options.listSpaces === undefined
-              ? {}
-              : { list: options.listSpaces }),
-          })
-        : null;
       if (s.part && options.upkeep)
         throw new Error(
           "memory: upkeep is for the whole space, and `space` is a part of one",
@@ -220,14 +244,13 @@ export function memory(options: MemoryPluginOptions = {}): MemoryPlugin {
         options.upkeep === false || s.part ? null : (options.upkeep ?? {});
       const keeper = up ? upkeeper(ctx, s, up) : null;
       runJob = keeper?.job ?? null;
-      return {
-        ...(keeper
-          ? {
-              observe: { run: keeper.observe },
-              start: keeper.start,
-              close: keeper.close,
-            }
-          : {}),
+      const stream = memoryStreamOf(ctx.agent);
+      /** The notes of one run: what it is told of them, and its tools. */
+      const notesFor = (
+        r: PluginRun,
+        own: MemorySpace | null,
+        more: MemorySpaces | null,
+      ): RunParts => ({
         ...(options.instructions === false
           ? {}
           : {
@@ -238,12 +261,14 @@ export function memory(options: MemoryPluginOptions = {}): MemoryPlugin {
         ...(options.skill === false
           ? {}
           : { skills: [options.skill ?? memoryNotesSkill(options.prefix)] }),
-        sources: [memorySource(s), ...(more ? [more.source] : [])],
-        resolvers: [memoryResolver(s)],
-        owns: { memory: true },
+        sources: [
+          ...(own ? [memorySource(own)] : []),
+          ...(more ? [more.source] : []),
+        ],
+        ...(own ? { resolvers: [memoryResolver(own)] } : {}),
         tools: [
           {
-            tools: memoryTools(s, {
+            tools: memoryTools(own ?? noNotes(), {
               ...(options.index ? { index: options.index } : {}),
               ...(more ? { spaces: more } : {}),
               ...(options.prefix === undefined
@@ -260,6 +285,41 @@ export function memory(options: MemoryPluginOptions = {}): MemoryPlugin {
             }),
           },
         ],
+        close: async () => void given.delete(r.id),
+      });
+      return {
+        ...(keeper
+          ? {
+              observe: { run: keeper.observe },
+              start: keeper.start,
+              close: keeper.close,
+            }
+          : {}),
+        owns: { memory: true },
+        // Its upkeep is the main run's, whatever the host says of the stream.
+        runOf: (st) => (st.id === stream ? null : undefined),
+        run(r) {
+          const has: RunNotes | null =
+            r.id === null
+              ? {
+                  space: s,
+                  ...(options.spaces ? { spaces: options.spaces } : {}),
+                }
+              : (options.forRun?.(r.id) ?? null);
+          if (!has) return null;
+          const { spaces } = has;
+          const more = spaces
+            ? memorySpaces({
+                spaces: typeof spaces === "function" ? spaces : () => spaces,
+                store: r.kv("spaces"),
+                ...(options.listSpaces === undefined
+                  ? {}
+                  : { list: options.listSpaces }),
+              })
+            : null;
+          if (more) given.set(r.id, more);
+          return notesFor(r, has.space ?? null, more);
+        },
       };
     },
   };
@@ -347,7 +407,7 @@ function upkeeper(ctx: PluginContext, s: MemorySpace, up: MemoryUpkeepOptions) {
     const out: Evidence[] = [];
     const streams: StreamState[] = await ctx.inbox.streams(ctx.agent);
     for (const st of streams) {
-      if (st.id === stream) continue;
+      if (st.id === stream || ctx.runOf(st) !== null) continue;
       const after = cursors[st.id] ?? 0;
       if (st.seq <= after) continue;
       for (const e of await ctx.inbox.history(st.id, { after, limit: 200 })) {
@@ -472,8 +532,8 @@ function upkeeper(ctx: PluginContext, s: MemorySpace, up: MemoryUpkeepOptions) {
 
   return {
     job: () => once("manual", ctx.signal),
-    observe: (e: RunEvent) => {
-      if (e.kind !== "turn_ended" || e.next) return;
+    observe: (e: RunEvent, run: string | null) => {
+      if (run !== null || e.kind !== "turn_ended" || e.next) return;
       if (up.hints ?? kitDefaults.memory.hints)
         void hint().catch(() => undefined);
     },

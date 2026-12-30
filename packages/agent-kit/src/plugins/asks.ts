@@ -20,20 +20,23 @@ export interface AsksPluginOptions {
 export function asks(o: AsksPluginOptions = {}): AgentPlugin {
   return {
     name: "asks",
+    runs: true,
     setup(ctx) {
       let unwatch = () => {};
       return {
-        tools: [
-          {
-            tools: [
-              askPersonTool(ctx.inbox, {
-                ...(o.prefix ? { prefix: o.prefix } : {}),
-                now: ctx.now,
-              }),
-            ],
-            scope: inboxScope,
-          },
-        ],
+        run: ({ inbox }) => ({
+          tools: [
+            {
+              tools: [
+                askPersonTool(inbox, {
+                  ...(o.prefix ? { prefix: o.prefix } : {}),
+                  now: ctx.now,
+                }),
+              ],
+              scope: inboxScope,
+            },
+          ],
+        }),
         async start() {
           unwatch();
           unwatch = watchAgentAsks(ctx.inbox, ctx.agent);

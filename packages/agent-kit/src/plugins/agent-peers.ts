@@ -49,7 +49,7 @@ import { kitDefaults } from "../defaults.ts";
 import { keySegment, nameBefore } from "../keys.ts";
 import { postAs } from "../post.ts";
 import { dictOf, isCount, isObject } from "../shape.ts";
-import type { AgentPlugin, PluginContext } from "../types.ts";
+import type { AgentPlugin, PluginContext, PluginRun } from "../types.ts";
 
 /** The levels of a budget, in turns. */
 export interface PeerLevels {
@@ -197,6 +197,7 @@ export function agentPeers(options: AgentPeersOptions = {}): AgentPeers {
   };
   return {
     name: "agent-peers",
+    runs: true,
     usage: (m) => installed().usage(m),
     attention: (m) => installed().looked(m),
     async setup(ctx) {
@@ -437,9 +438,12 @@ export function agentPeers(options: AgentPeersOptions = {}): AgentPeers {
     }
 
     /** What peers wrote and the agent read no longer waits, unless someone else does there too. */
-    async function release() {
+    async function release(run: string | null) {
       for (const it of await inbox.list(ctx.agent)) {
-        if (!talks.has(it.stream) || it.waiting === 0) continue;
+        const t = talks.get(it.stream);
+        if (!t || it.waiting === 0) continue;
+        // What another run has read is that one's to be done with.
+        if (ctx.runOf(t.stream) !== run) continue;
         if (it.waitingUnread > 0 || it.waiting > it.waitingBy.agent) continue;
         await inbox.done(ctx.agent, it.stream, {
           through: it.seen,
@@ -469,7 +473,7 @@ export function agentPeers(options: AgentPeersOptions = {}): AgentPeers {
       }
     };
 
-    function onRun(e: RunEvent) {
+    function onRun(e: RunEvent, run: string | null) {
       if (e.kind === "turn_started" && e.turn.attempt === 1) {
         const { focus } = e.turn;
         count(focus.filter((id) => talks.has(id)));
@@ -493,7 +497,8 @@ export function agentPeers(options: AgentPeersOptions = {}): AgentPeers {
               await settle(peer, streams);
           }),
         );
-        if (options.readIsEnough ?? d.readIsEnough) quietly(later(release));
+        if (options.readIsEnough ?? d.readIsEnough)
+          quietly(later(() => release(run)));
       }
     }
 
@@ -591,7 +596,7 @@ export function agentPeers(options: AgentPeersOptions = {}): AgentPeers {
     }
 
     /** Live status in the context: only where one peer is all of the other side. */
-    const source = {
+    const sourceFor = (run: string | null) => ({
       id: "agent-peers",
       async blocks(scope: ContextScope): Promise<Block[]> {
         if (scope.opening) return [];
@@ -599,7 +604,8 @@ export function agentPeers(options: AgentPeersOptions = {}): AgentPeers {
         for (const [id, state] of states) {
           const t = talks.get(id);
           const [peer, ...more] = peersIn(t?.stream);
-          if (!peer || more.length > 0 || t?.group) continue;
+          if (!t || !peer || more.length > 0 || t.group) continue;
+          if (run !== null && ctx.runOf(t.stream) !== run) continue;
           lines.push(
             `${called(peer)} (${ref.stream(id)}) ${text.status(peer, state)}`,
           );
@@ -617,7 +623,7 @@ export function agentPeers(options: AgentPeersOptions = {}): AgentPeers {
             ]
           : [];
       },
-    };
+    });
 
     const known = () => [
       ...new Set(
@@ -634,7 +640,9 @@ export function agentPeers(options: AgentPeersOptions = {}): AgentPeers {
           await save(peer);
         }),
       parts: {
-        ...((options.status ?? d.status) ? { sources: [source] } : {}),
+        ...((options.status ?? d.status)
+          ? { run: ({ id }: PluginRun) => ({ sources: [sourceFor(id)] }) }
+          : {}),
         agentPerMinute: options.agentPerMinute ?? d.agentPerMinute,
         classify,
         posting,
