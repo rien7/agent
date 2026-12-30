@@ -93,6 +93,42 @@ describe("references", () => {
     ).toEqual(["agent:message/abc", "memory:note/notes/a.md"]);
   });
 
+  test("an id in any script is one; a bare one is ASCII, and ends where other text goes on", () => {
+    for (const id of [
+      "notes/c-妈妈.md",
+      "妈妈",
+      "ノート/がくせい.md",
+      "notes/été.v2.md",
+      "заметки/план.md",
+      "notes/👩‍👧.md",
+      "notes/𠮷野.md",
+    ])
+      expect(parseRef(`memory:note/${id}`, {})).toMatchObject({
+        kind: "memory:note",
+        id,
+      });
+    for (const bad of [
+      "memory:note/妈妈.",
+      "memory:note/妈妈/../a.md",
+      "memory:note/妈妈//a",
+      "memory:note/妈\u3000妈",
+      "memory:note/妈\u0085妈",
+      "memory:note/妈\ud800",
+      "memory:note/妈%妈",
+    ])
+      expect(parseRef(bad, {})).toBeNull();
+    expect(
+      extractRefs(
+        "见[她](memory:note/notes/c-妈妈.md)和agent:message/abc，再看agent:message/def然后",
+        {},
+      ).map((f) => [f.ref.text, f.label]),
+    ).toEqual([
+      ["memory:note/notes/c-妈妈.md", "她"],
+      ["agent:message/abc", null],
+      ["agent:message/def", null],
+    ]);
+  });
+
   test("pages: whole lines, an overlong line is cut, the cursor walks to the end", () => {
     const text = "one\ntwo\nthree";
     expect(pageText(text, 100)).toEqual({ text });

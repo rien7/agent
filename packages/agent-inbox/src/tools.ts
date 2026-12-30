@@ -1,5 +1,5 @@
 /**
- * The inbox as tools (`@rien7/agent/tools`), scope `{ reader, stream?, turn? }`:
+ * The inbox as tools (`@rien7/agent/tools`), scope `{ reader, stream?, turn?, run? }`:
  * the binding says who is reading and which stream the turn is about.
  *
  * - `inbox_check`: what needs attention, in order; lists, reads nothing.
@@ -15,7 +15,9 @@
  * Files are the host's: `files.attach` turns what the agent names (a path
  * it wrote, a URL) into an attachment it may send, or refuses it;
  * `files.open` brings an attachment to a local path. Without them,
- * `message_post` takes no files and `attachment_open` is not offered.
+ * `message_post` takes no files and `attachment_open` is not offered. Both
+ * are told what the call is for (`FileUse`), for a host that allows one
+ * stream, or one run of an agent, other files than the next.
  *
  * A post with a turn gets a key from the turn, stream and text, so a
  * repeated call writes once.
@@ -45,16 +47,68 @@ export interface InboxScope {
   /** The stream the turn is about: the default target. */
   stream?: string;
   turn?: string;
+  /** The run of the reader's it is; absent: its main or only one. */
+  run?: string;
 }
 
 export type InboxTool = Tool<InboxScope>;
 
+/** What a file is wanted for. */
+export interface FileUse {
+  /** The inbox as the caller has it: a run other than the main one has only its own streams there. */
+  inbox: Inbox;
+  /** To send: the stream it is posted to. To open: the one its entry is in. */
+  stream: string;
+  /** To open: the entry it is attached to. */
+  seq?: number;
+  /** The run that asks (`InboxScope.run`). */
+  run?: string;
+}
+
 /** Where files come from and go: the host's (see the header). */
 export interface InboxFiles {
   /** What the agent names to send, as an attachment; null: not sendable (outside what it may send, missing). */
-  attach?(file: string, reader: string): Promise<Attachment | null>;
+  attach?(
+    file: string,
+    reader: string,
+    use: FileUse,
+  ): Promise<Attachment | null>;
   /** An attachment as a local path the agent can read; null: not available. */
-  open?(attachment: Attachment, reader: string): Promise<string | null>;
+  open?(
+    attachment: Attachment,
+    reader: string,
+    use: FileUse,
+  ): Promise<string | null>;
+}
+
+/**
+ * The newest attachment `is` holds for among those in the reader's streams,
+ * as `inbox` has them; null: none. With `FileUse.inbox`, an `attach` can so
+ * let a run send on what is in its own streams and nothing else.
+ */
+export async function findAttachment(
+  inbox: Inbox,
+  reader: string,
+  is: (attachment: Attachment) => boolean | Promise<boolean>,
+): Promise<Attachment | null> {
+  let found: { at: string; attachment: Attachment } | null = null;
+  for (const st of await inbox.streams(reader)) {
+    let before = st.seq + 1;
+    stream: while (before > 1) {
+      const page = await inbox.history(st.id, { before, limit: 200 });
+      for (const e of [...page].reverse()) {
+        // The rest of this stream is older than what was found in another.
+        if (found && e.at <= found.at) break stream;
+        for (const attachment of e.attachments ?? [])
+          if (await is(attachment)) {
+            found = { at: e.at, attachment };
+            break stream;
+          }
+      }
+      before = page[0]?.seq ?? 0;
+    }
+  }
+  return found?.attachment ?? null;
 }
 
 /** An entry a post answers, as seen in its stream. */
@@ -489,7 +543,11 @@ export function inboxTools(
         if (!proposal && named.length > 0 && files?.attach) {
           attachments = [];
           for (const [i, f] of named.entries()) {
-            const a = await files.attach(f, reader);
+            const a = await files.attach(f, reader, {
+              inbox,
+              stream,
+              ...(ctx.scope.run === undefined ? {} : { run: ctx.scope.run }),
+            });
             if (!a)
               return fail("invalid_input", `cannot send ${f}`, {
                 issues: [{ path: `files.${i}`, message: "not sendable" }],
@@ -677,8 +735,14 @@ function openTool(
           { retry: "fix_input" },
         );
       const out: { name: string; path: string | null }[] = [];
+      const use: FileUse = {
+        inbox,
+        stream,
+        seq: entry.seq,
+        ...(ctx.scope.run === undefined ? {} : { run: ctx.scope.run }),
+      };
       for (const a of picked)
-        out.push({ name: a.name, path: await open(a, reader) });
+        out.push({ name: a.name, path: await open(a, reader, use) });
       const lines = out.map((f) => `${f.name}: ${f.path ?? "not available"}`);
       if (out.every((f) => f.path === null))
         return fail("unavailable", lines.join("\n"));

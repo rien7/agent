@@ -1773,6 +1773,7 @@ export const inboxScope = (t: TurnScope) => ({
   reader: t.agent,
   turn: t.turn,
   ...(t.stream === undefined ? {} : { stream: t.stream }),
+  ...(t.run === undefined ? {} : { run: t.run }),
 });
 
 export interface AgentOptions extends KitOptions, Capabilities {

@@ -10,6 +10,7 @@ import {
   createSqliteStore,
   entryLine,
   entryText,
+  findAttachment,
   type InboxEvent,
   type InboxItem,
   type InboxText,
@@ -1326,4 +1327,53 @@ describe("what goes with entries (carry)", () => {
     expect(own).toMatchObject({ edited: true, data: { by: "p" } });
     expect(own).not.toHaveProperty("editedBy");
   });
+});
+
+test("findAttachment: the newest that fits in the reader's streams, however far back; none in others' or taken back", async () => {
+  let clock = Date.parse("2026-12-25T00:00:00.000Z");
+  const inbox = createInbox({
+    store: createMemoryStore(),
+    now: () => {
+      clock += 1_000;
+      return new Date(clock).toISOString();
+    },
+  });
+  const of = (id: string, ...members: string[]): Stream => ({
+    id,
+    kind: "chat",
+    members: members.map((m) => ({ id: m, kind: "agent" as const })),
+    bindings: [],
+  });
+  for (const st of [of("one", "a", "b"), of("two", "a", "b"), of("other", "b")])
+    await inbox.saveStream(st);
+  const post = (stream: string, name: string, uri: string) =>
+    inbox.append(
+      stream,
+      { author: "b", body: { text: "", attachments: [{ name, uri }] } },
+      { basis: null },
+    );
+  await post("one", "old", "u1");
+  for (let i = 0; i < 450; i++)
+    await inbox.append("one", { author: "b", body: { text: `${i}` } });
+  await post("two", "earlier", "u2");
+  await post("one", "later", "u2");
+  await post("other", "theirs", "u3");
+  const back = await post("two", "back", "u4");
+  if (back.status === "held") throw new Error("held");
+  await inbox.append(
+    "two",
+    {
+      author: "b",
+      kind: "retract",
+      target: back.entry.seq,
+      body: { text: "" },
+    },
+    { basis: null },
+  );
+  const named = async (uri: string) =>
+    (await findAttachment(inbox, "a", (a) => a.uri === uri))?.name ?? null;
+  expect(await named("u1")).toBe("old");
+  expect(await named("u2")).toBe("later");
+  expect(await named("u3")).toBeNull();
+  expect(await named("u4")).toBeNull();
 });

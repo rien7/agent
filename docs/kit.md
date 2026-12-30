@@ -221,7 +221,7 @@ interface AgentPlugin { name: string; about?: PluginAbout; requires?: string[]; 
 
 | Part | Effect |
 | --- | --- |
-| `toolPolicies` | over every kit tool of the agent, after the host's |
+| `toolPolicies` | over every kit tool of the agent, in every run, after the host's |
 | `turnPolicies` | turn policies, before the defaults |
 | `owns` | capabilities the host takes from the runtime's context (`memory`, `schedule`) |
 | `classify(item)` | a wake class for an inbox item, or undefined to pass to the next plugin and then the default |
@@ -302,7 +302,7 @@ createAgent({
 | `instructions`, `tools`, `sources`, `skills`… | `Capabilities` of this run alone |
 | `runtimeTools` | the runtime's own tools it has, in the runtime's names. Best effort, see below |
 | `asks: { where, principal? }` | where people are asked what it asks, and whom an "always" belongs to (default `<agent>/run/<id>`) |
-| `toolPolicies` | after the agent's |
+| `toolPolicies` | after the agent's, which are those of all its plugins, also the ones this run does not have |
 | `runtime`, `meta`, `context` | default: the agent's |
 | `chat` | one of its streams, that it is texted in |
 | `conversation` | its context conversation (default `<the main one's>/run/<id>`) |
@@ -368,6 +368,7 @@ type RunParts = Capabilities & { turnPolicies?, toolPolicies?, close? };
 
 - `run` is called for the main run too (`id: null`), also in an agent without `runs`. What it gives is beside the plugin's other parts; null: nothing.
 - **The mark is needed because the mistake is silent.** A source that keeps state in `setup` works with one conversation and leaks with two.
+- **A plugin's `toolPolicies` are over every run**, whether or not `spec.plugins` names it. They are limits of the agent, so leaving a plugin out of a run takes its tools away and loosens nothing. The same goes for the host's. A policy that is only for the runs that have the plugin is given by `run`, and one that differs by run looks at `scope.run`.
 - `ctx.turn()`, `ctx.conversation` and `ctx.poke()` are the main run's. `ctx.turns()` gives the turns of all, and `ctx.runOf(stream)` whose a stream is. `ctx.inbox` is the whole inbox: what acts for a turn takes the one of `run`. A policy that reads the trace passes `scope.conversation` to `ctx.trace`.
 - `observe.run(event, run)` is given the run; for `observe.tool` it is in the scope.
 
@@ -665,8 +666,17 @@ for (const w of agent.activity().work)
 ## Files
 
 `files: InboxFiles` is the host's say over files, and both members are optional:
-- `attach(file, reader)` turns what the agent names in `message_post`'s `files` (a path it wrote, a URL) into an `Attachment`. Returning null refuses it. Without `attach`, `message_post` takes no files.
-- `open(attachment, reader)` brings an attachment to a local path. With it, the agent gets `attachment_open` (an entry's files, by `#seq` and `name`), and image attachments reach the runtime as images, unless `run.image` is given.
+- `attach(file, reader, use)` turns what the agent names in `message_post`'s `files` (a path it wrote, a URL) into an `Attachment`. Returning null refuses it. Without `attach`, `message_post` takes no files.
+- `open(attachment, reader, use)` brings an attachment to a local path. With it, the agent gets `attachment_open` (an entry's files, by `#seq` and `name`), and image attachments reach the runtime as images, unless `run.image` is given.
+
+`use` says what the call is for: `{ inbox, stream, seq?, run? }`. `stream` is the one posted to, or the one the opened entry (`seq`) is in. `run` is the run that asks, absent for the main one, and `inbox` is as that run has it (see "Several runs"). A run other than the main one opens only what is attached in its own streams, and posts only into those. What it may *send* is for `attach` to say, since only the host knows what a path or a URL is. `findAttachment(inbox, reader, is)` (`@rien7/agent/inbox`) gives the newest attachment in those streams that fits:
+
+```ts
+attach: async (file, reader, { inbox, run }) =>
+  run === undefined ? local(file) : findAttachment(inbox, reader, (a) => a.uri === file)
+```
+
+An agent names a file by the path `open` gave it. Where that is not the attachment's `uri`, as with `fileCache`, compare with the path.
 
 Helpers for a host on one machine:
 - `localFiles({ roots })` is an `attach` that allows existing files under those directories only. It follows symlinks first.

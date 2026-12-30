@@ -2,9 +2,10 @@
  * Reference grammar: how text points at a record.
  *
  * - A full reference is `<domain>:<noun>/<id>`, e.g. `agent:message/0193…`.
- *   The id is letters, digits, `_` and `-`; written as a link target it may
- *   also be a path (`memory:note/notes/trips.md`): segments joined by `/`,
- *   with `.` inside a segment, never `.`/`..` segments or a trailing dot.
+ *   The id is letters, digits, `_` and `-`, and any character outside ASCII
+ *   but spaces and controls; written as a link target it may also be a path
+ *   (`memory:note/notes/trips.md`): segments joined by `/`, with `.` inside
+ *   a segment, never `.`/`..` segments or a trailing dot.
  * - A short reference is `<alias>:<suffix>`: the alias stands for a
  *   `<domain>:<noun>` kind (the host configures the table) and the suffix is
  *   the last {@link SHORT_LENGTH} hex digits of the record's UUID. Short
@@ -13,7 +14,8 @@
  *
  * In Markdown a reference is written as a link target, `[label](ref)`. Bare
  * full references are recognised too; bare short references are not, because
- * `x:0123456789` is too easy to hit by accident.
+ * `x:0123456789` is too easy to hit by accident. A bare one has an ASCII id:
+ * text that is written without spaces would run on into any other.
  *
  * Pure: no IO, no runtime imports.
  */
@@ -35,9 +37,11 @@ export type Ref =
     };
 
 const NAME = "[a-z][a-z0-9_-]*";
-const SEGMENT = "[A-Za-z0-9_-](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?";
+const CHARS = "(?:[A-Za-z0-9_-]|[^\\u{0}-\\u{7F}\\s\\p{Cc}\\p{Cs}])+";
+const SEGMENT = `${CHARS}(?:\\.+${CHARS})*`;
 const FULL = new RegExp(
   `^(${NAME}):([a-z][a-z0-9_]*)/(${SEGMENT}(?:/${SEGMENT})*)$`,
+  "u",
 );
 const SHORT = new RegExp(`^(${NAME}):([0-9a-f]{${SHORT_LENGTH}})$`);
 

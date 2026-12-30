@@ -398,6 +398,7 @@ export function otherRuns(d: {
         options: o,
         conversation,
         late,
+        run,
         inbox: view,
         parts: {
           ...parts,

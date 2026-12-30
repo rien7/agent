@@ -93,6 +93,12 @@ describe("a resource's reference", () => {
     });
     for (const bad of ["s/_", "s/_G0", "s/_FF", "_2"])
       expect(readResourceId(bad)).toBeNull();
+    // Written by hand, a name in another script may be left as it is.
+    const plain = parseRef("mcp:m/s/x_3A日本/é🙂", {});
+    expect(readResourceId(plain?.form === "full" ? plain.id : "")).toEqual({
+      server: "s",
+      uri: "x:日本/é🙂",
+    });
   });
 
   test("each plugin has a kind of its own", () => {
