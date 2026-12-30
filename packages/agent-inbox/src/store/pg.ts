@@ -16,6 +16,7 @@ import {
   sqlTx,
   startAfter,
   viaMigration,
+  wakeMigration,
   wipedMigration,
 } from "./sql.ts";
 import { type InboxStore, revBefore, type StoreOptions } from "./types.ts";
@@ -39,14 +40,20 @@ const execOf =
       unknown
     >[];
 
-/** Bring an older database up to date (`bridgeMigration`, `viaMigration`, `wipedMigration`); nothing to do in any other. */
+/** Bring an older database up to date (`bridgeMigration`, `viaMigration`, `wipedMigration`, `wakeMigration`); nothing to do in any other. */
 async function migrate(tx: PgQueryable, p: string): Promise<void> {
   const q = execOf(tx);
   const m = bridgeMigration(p, "pg");
   const via = viaMigration(p, "pg");
   const is = async (old: string) => (await q(old)).length > 0;
   const wiped = wipedMigration(p, "pg");
-  if (!(await is(m.old)) && !(await is(via.old)) && !(await is(wiped.old)))
+  const wake = wakeMigration(p, "pg");
+  if (
+    !(await is(m.old)) &&
+    !(await is(via.old)) &&
+    !(await is(wiped.old)) &&
+    !(await is(wake.old))
+  )
     return;
   await q(
     `LOCK TABLE ${p}stream, ${p}binding, ${p}entry, ${p}cursor IN ACCESS EXCLUSIVE MODE`,
@@ -59,6 +66,7 @@ async function migrate(tx: PgQueryable, p: string): Promise<void> {
   }
   if (await is(via.old)) for (const s of via.steps) await q(s);
   if (await is(wiped.old)) for (const s of wiped.steps) await q(s);
+  if (await is(wake.old)) for (const s of wake.steps) await q(s);
 }
 
 export async function createPgStore({

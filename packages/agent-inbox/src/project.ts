@@ -7,7 +7,13 @@
  * Pure: no IO.
  */
 
-import type { Attachment, Entry, EntryKind, Member } from "./types.ts";
+import type {
+  Attachment,
+  Entry,
+  EntryKind,
+  EntryWake,
+  Member,
+} from "./types.ts";
 import { ref } from "./types.ts";
 
 export interface ViewEntry {
@@ -29,6 +35,8 @@ export interface ViewEntry {
   target?: number;
   /** The writer's idempotency key (unique per stream). */
   key?: string;
+  /** How it wakes its reader, when not by who wrote it. */
+  wake?: EntryWake;
   edited?: true;
   /** Who last edited it, when that is not its author: what it says now (`text`, `data`) is theirs. */
   editedBy?: Member;
@@ -72,6 +80,7 @@ export function view(e: Entry): ViewEntry {
   if (e.replyTo !== undefined) v.replyTo = e.replyTo;
   if (e.target !== undefined) v.target = e.target;
   if (e.key !== undefined) v.key = e.key;
+  if (e.wake !== undefined) v.wake = e.wake;
   if (e.wiped) v.wiped = true;
   return v;
 }

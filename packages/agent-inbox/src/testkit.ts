@@ -82,6 +82,65 @@ export function storeContract(
     });
   });
 
+  register("entries: how one wakes is kept, and counted by how", async () => {
+    const store = await make();
+    const inbox = createInbox({ store });
+    const clock = { id: "clock", kind: "system" as const };
+    await inbox.saveStream({ ...pair, members: [...pair.members, clock] });
+    const post = (text: string, wake?: "auto" | "screen" | "never") =>
+      inbox.append(
+        "s1",
+        {
+          author: "clock",
+          kind: "event",
+          body: { text },
+          ...(wake ? { wake } : {}),
+        },
+        { basis: null },
+      );
+    await post("due", "auto");
+    await post("maybe", "screen");
+    await post("later", "never");
+    await post("plain");
+    const kept = await store.transaction((tx) =>
+      tx.entries("s1", { after: 0, limit: 10 }),
+    );
+    eq(
+      kept.map((e) => e.wake ?? null),
+      ["auto", "screen", "never", null],
+      "kept",
+    );
+    eq(
+      (await inbox.history("s1", { limit: 10 })).map((e) => e.wake ?? null),
+      ["auto", "screen", "never", null],
+      "shown",
+    );
+    const [item] = await inbox.list("a");
+    // A plain event waits on nobody; the three that say how they wake wait on the reader.
+    eq(item?.waitingUnread, 3, "waiting");
+    eq(item?.waitingUnreadAs, { auto: 1, screen: 1, never: 1 }, "by how");
+    eq(
+      item?.waitingUnreadPlainBy,
+      { person: 0, agent: 0, system: 0 },
+      "the rest",
+    );
+    const bad = await inbox
+      .append(
+        "s1",
+        {
+          author: "clock",
+          body: { text: "x" },
+          wake: "soon" as unknown as "auto",
+        },
+        { basis: null },
+      )
+      .then(
+        () => "added",
+        (e: Error) => e.message,
+      );
+    eq(bad, "wake soon is none of auto, screen, never", "an unknown one");
+  });
+
   register("entries: seq order, queries, ids, keys, counts", async () => {
     const inbox = await setup();
     for (const text of ["one", "two", "three"])

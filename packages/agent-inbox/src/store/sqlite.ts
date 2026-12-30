@@ -16,6 +16,7 @@ import {
   sqlTx,
   startAfter,
   viaMigration,
+  wakeMigration,
   wipedMigration,
 } from "./sql.ts";
 import {
@@ -31,13 +32,14 @@ export interface SqliteInboxOptions extends StoreOptions {
   prefix?: string;
 }
 
-/** Bring an older database up to date (`bridgeMigration`, `viaMigration`, `wipedMigration`); nothing to do in any other. */
+/** Bring an older database up to date (`bridgeMigration`, `viaMigration`, `wipedMigration`, `wakeMigration`); nothing to do in any other. */
 function migrate(db: SqlDatabase, p: string): void {
   const m = bridgeMigration(p, "sqlite");
   const via = viaMigration(p, "sqlite");
   const wiped = wipedMigration(p, "sqlite");
+  const wake = wakeMigration(p, "sqlite");
   const is = (old: string) => db.prepare(old).all().length > 0;
-  if (!is(m.old) && !is(via.old) && !is(wiped.old)) return;
+  if (!is(m.old) && !is(via.old) && !is(wiped.old) && !is(wake.old)) return;
   db.exec("BEGIN IMMEDIATE");
   try {
     // Another process may have done it while this one waited for the lock.
@@ -52,6 +54,7 @@ function migrate(db: SqlDatabase, p: string): void {
     }
     if (is(via.old)) for (const s of via.steps) db.exec(s);
     if (is(wiped.old)) for (const s of wiped.steps) db.exec(s);
+    if (is(wake.old)) for (const s of wake.steps) db.exec(s);
     db.exec("COMMIT");
   } catch (e) {
     db.exec("ROLLBACK");

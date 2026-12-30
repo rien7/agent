@@ -1,13 +1,14 @@
 /**
  * Writing into a stream as a system member (a clock, a job runner): the
  * member joins the stream first if it is not in it. Such an entry wakes the
- * agent like any other: one way in.
+ * agent like any other: one way in, unless it says how it wakes (`wake`).
  */
 
 import type {
   Entry,
   EntryBody,
   EntryKind,
+  EntryWake,
   Inbox,
   Member,
 } from "@rien7/agent-inbox";
@@ -23,6 +24,8 @@ export async function postAs(
     replyTo?: number;
     target?: number;
     mentions?: string[];
+    /** How it wakes its reader, when not by who wrote it (`Entry.wake`). */
+    wake?: EntryWake;
   } = {},
 ): Promise<Entry | null> {
   const st = await inbox.stream(stream);

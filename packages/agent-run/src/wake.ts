@@ -7,7 +7,10 @@
  *   now), `never` (it waits in the inbox for the next turn) or `parked` (as
  *   `never`, and not told during a turn either). Default: an unread entry
  *   waiting → person or agent by who wrote it, else never. What was read and
- *   still waits wakes nobody again.
+ *   still waits wakes nobody again. An entry may say how it wakes instead
+ *   (`Entry.wake` in `@rien7/agent/inbox`): those that do not come first, so
+ *   what a person or an agent waits with is never held for the rest; then
+ *   `auto`, then `screen`; one that says `never` wakes nobody.
  * - Person items wait for a burst to end: quiet for `quietMs` after the
  *   newest, at most `maxWaitMs` after the oldest unread one that waits. They are not
  *   capped and ignore quiet hours.
@@ -60,13 +63,23 @@ export interface WakePolicy {
   screenWindowMs: number;
 }
 
-/** Someone waits on the reader with something unread: `person`, unless only other agents do (`agent`). Nobody: `never`. */
-export const defaultClassify = (item: InboxItem): WakeClass =>
-  item.waitingUnread === 0
-    ? "never"
-    : item.waitingUnread > item.waitingUnreadBy.agent
-      ? "person"
-      : "agent";
+/**
+ * Someone waits on the reader with something unread: `person`, unless only
+ * other agents do (`agent`). Of entries that say how they wake, the first of
+ * `auto` and `screen` there is. Nothing: `never`.
+ */
+export const defaultClassify = (item: InboxItem): WakeClass => {
+  if (item.waitingUnread === 0) return "never";
+  const as = item.waitingUnreadAs;
+  const by = item.waitingUnreadPlainBy ?? item.waitingUnreadBy;
+  const plain = as
+    ? item.waitingUnread - as.auto - as.screen - as.never
+    : item.waitingUnread;
+  if (plain > 0) return plain > by.agent ? "person" : "agent";
+  if (as && as.auto > 0) return "auto";
+  if (as && as.screen > 0) return "screen";
+  return "never";
+};
 
 export const defaultWakePolicy: WakePolicy = {
   classify: defaultClassify,

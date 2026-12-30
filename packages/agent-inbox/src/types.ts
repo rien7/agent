@@ -73,6 +73,15 @@ export interface EntryBody {
  */
 export type EntryKind = "message" | "event" | "edit" | "retract";
 
+/**
+ * How an entry that waits on its reader wakes it, when it says (`Entry.wake`):
+ * as something that happened and is to be handled now (`auto`), as something
+ * a screen decides on (`screen`), or not at all: it is there when the reader
+ * next looks (`never`). Without it, an entry wakes by who wrote it. These are
+ * the run's wake classes of the same names (`@rien7/agent/run`).
+ */
+export type EntryWake = "auto" | "screen" | "never";
+
 export interface Entry {
   stream: string;
   seq: number;
@@ -97,6 +106,8 @@ export interface Entry {
   target?: number;
   /** The writer's idempotency key (unique per stream). */
   key?: string;
+  /** How it wakes its reader, when not by who wrote it. */
+  wake?: EntryWake;
   /** What it said is gone (`Inbox.wipe`): `body` is empty, everything else is as it was. */
   wiped?: Wiped;
 }

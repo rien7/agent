@@ -1117,6 +1117,64 @@ describe("a database from before entries could be wiped", () => {
   );
 });
 
+describe("a database from before entries could say how they wake", () => {
+  let n = 0;
+  const dialects: Record<
+    string,
+    () => Promise<{ open: () => Promise<InboxStore>; age(): Promise<void> }>
+  > = {
+    sqlite: async () => {
+      const file = join(mkdtempSync(join(tmpdir(), "bridges-")), "inbox.db");
+      return {
+        open: async () => createSqliteStore({ db: new Database(file) }),
+        async age() {
+          const db = new Database(file);
+          db.exec("ALTER TABLE inbox_entry DROP COLUMN wake");
+          db.close();
+        },
+      };
+    },
+    pg: async () => {
+      const prefix = `Woke${n++}_`;
+      return {
+        open: () => createPgStore({ client: pglite, prefix }),
+        async age() {
+          await pglite.query(`ALTER TABLE ${prefix}entry DROP COLUMN wake`);
+        },
+      };
+    },
+  };
+
+  test.each(Object.keys(dialects))(
+    "%s: is migrated in place when opened",
+    async (name) => {
+      const { open, age } = await (
+        dialects[name] as (typeof dialects)[keyof typeof dialects]
+      )();
+      const first = createInbox({ store: await open() });
+      await first.saveStream(S);
+      await first.append("s", { author: "a", body: { text: "one" } });
+      await age();
+      const inbox = createInbox({ store: await open() });
+      const r = await inbox.append("s", {
+        author: "a",
+        body: { text: "two" },
+        wake: "auto",
+      });
+      expect(r.status).toBe("added");
+      expect(
+        (await inbox.history("s", { limit: 10 })).map((e) => [
+          e.text,
+          e.wake ?? null,
+        ]),
+      ).toEqual([
+        ["one", null],
+        ["two", "auto"],
+      ]);
+    },
+  );
+});
+
 describe("what happens to a delivery while it is being sent", () => {
   /** A send of two parts that the test answers. */
   const slow = async (text = `${"x".repeat(10)} ${"y".repeat(10)}`) => {
