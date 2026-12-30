@@ -15,6 +15,7 @@ import {
   type PluginRun,
   type TurnScope,
 } from "../src/index.ts";
+import { keepRuns, type OpenedRun } from "../src/runs.ts";
 import { scriptedAdapter } from "../src/testing.ts";
 import {
   fast,
@@ -730,13 +731,175 @@ describe("runs", () => {
       taskId: "t",
       status: "completed",
     });
-    // It is told of that in a turn, and closes after it.
-    await until(() => w.running("x"), "told");
-    expect(closings()).toBe(1);
-    await w.end("x");
-    await until(() => opens() === 3, "opened anew again");
+    // The one that opens after it is told of that.
+    await until(() => opens() === 3 && w.running("x"), "opened anew again");
+    expect(w.at("x").sent().join()).toContain("- t: completed");
     release();
     await w.agent.close();
+  });
+
+  /** A run with tool `one`, then `two`, or none at all. */
+  async function changing(options: Parameters<typeof world>[0] = {}) {
+    const has = { tool: "one" as string | null };
+    const tools = ["one", "two"].map((name) =>
+      defineTool({
+        name,
+        description: name,
+        input: s.object({}),
+        effect: "read",
+        run: () => ok({}, name),
+      }),
+    );
+    const w = await world({
+      plugins: [{ name: "p", runs: true, setup: () => ({ tools }) }],
+      spec: () =>
+        has.tool === null
+          ? null
+          : { plugins: [], tools: tools.filter((t) => t.name === has.tool) },
+      ...options,
+    });
+    await w.agent.start();
+    const opens = () => w.life().filter((l) => l === "x:open").length;
+    return { ...w, has, opens };
+  }
+
+  test("a spec that changed: no turn begins with the old one; what came in and what was due goes to the run that opens", async () => {
+    let follow = true;
+    const w = await changing({
+      turnPolicies: [
+        (end) => {
+          if (end.turn.reason === "follow_up" || !follow) return null;
+          follow = false;
+          return { note: "the follow-up", delayMs: 150 };
+        },
+      ],
+    });
+    await say(w.inbox, "x/1", "first");
+    await until(() => w.running("x"), "x");
+    const old = w.at("x");
+    w.has.tool = "two";
+    await w.agent.runsChanged();
+    // What comes meanwhile is not told to the turn, which would go on with it.
+    await say(w.inbox, "x/1", "meanwhile");
+    await pause(40);
+    expect(old.driver.steered).toEqual([]);
+    // It is waited for as long as the turn takes, and no longer.
+    const opened = w.agent.openRun("x");
+    await w.end("x");
+    expect(namesOf({ tools: (await opened).tools() })).toContain("two");
+    expect(w.opens()).toBe(2);
+    expect(old.sent()).toHaveLength(1);
+    const now = w.at("x");
+    await until(() => w.running("x"), "the follow-up");
+    expect(now.sent()[0]).toContain("the follow-up");
+    expect(now.sent()[0]).toContain("meanwhile");
+    expect(old.sent()).toHaveLength(1);
+    await w.agent.close();
+  });
+
+  test("a spec that changed while something is held for later: the run opens anew at once", async () => {
+    const later = Date.now() + 3_600_000;
+    const w = await changing({
+      wake: { ...fast.wake, classify: () => "auto", quietHours: () => later },
+    });
+    await w.agent.openRun("x");
+    await say(w.inbox, "x/1", "late");
+    const run = () => w.agent.runs().find((r) => r.id === "x")?.run;
+    const held = () => (run()?.activity().held.length ?? 0) > 0;
+    await until(
+      () => held() && (run()?.activity().due ?? 0) > Date.now() + 1_000_000,
+      "held",
+    );
+    w.has.tool = "two";
+    await w.agent.runsChanged();
+    await until(() => w.opens() === 2, "opened anew");
+    await until(held, "held there");
+    await w.agent.close();
+  });
+
+  test("a run that is gone rejects at once, also while its turn goes on; one that is as it was goes on", async () => {
+    const w = await changing();
+    await say(w.inbox, "x/1", "first");
+    await until(() => w.running("x"), "x");
+    w.has.tool = "two";
+    await w.agent.runsChanged();
+    const waits = w.agent.openRun("x").then(
+      () => "opened",
+      (e) => String(e),
+    );
+    w.has.tool = null;
+    await w.agent.runsChanged();
+    expect(await waits).toContain("there is no run x");
+    await expect(w.agent.openRun("x")).rejects.toThrow("there is no run x");
+    await expect(w.agent.call("one", {}, { run: "x" })).rejects.toThrow(
+      "there is no run x",
+    );
+    expect(w.running("x")).toBe(true);
+    // Back before it closed, with what it opened with.
+    w.has.tool = "one";
+    await w.agent.runsChanged();
+    expect((await w.agent.openRun("x")).id).toBe("x");
+    await say(w.inbox, "x/1", "more");
+    await until(() => w.at("x").driver.steered.length === 1, "told again");
+    await w.end("x");
+    await pause(30);
+    expect(w.opens()).toBe(1);
+    expect(w.life()).not.toContain("x:closing");
+    // Gone for good, its turn ends and it closes.
+    await say(w.inbox, "x/1", "last");
+    await until(() => w.running("x"), "x once more");
+    w.has.tool = null;
+    await w.agent.runsChanged();
+    await w.end("x");
+    await until(() => w.life().includes("x:closed"), "closed");
+    expect(w.opens()).toBe(1);
+    await w.agent.close();
+  });
+
+  test("work beside turns keeps a run that is to close, but not for long once something waits for it", async () => {
+    let waiting = false;
+    const life: string[] = [];
+    const opened = (): OpenedRun => ({
+      conversation: "c",
+      unlimited: false,
+      activity: () => ({
+        turn: null,
+        next: null,
+        held: [],
+        approvals: [],
+        tasks: [{ taskId: "t", startedAt: 0 }],
+        background: null,
+        calls: [],
+      }),
+      busy: () => false,
+      poke: () => undefined,
+      pause: () => undefined,
+      asked: async () => "changed",
+      close: async () => undefined,
+    });
+    const runs = keepRuns({
+      max: 1,
+      idleMs: 10_000,
+      retryMs: 5,
+      retryMaxMs: 5,
+      workMs: 60,
+      sweepMs: 0,
+      now: Date.now,
+      wanted: async () => (waiting ? [{ run: "x", stream: "s", seq: 1 }] : []),
+      open: async () => opened(),
+      tell: (_, e) => life.push(e.kind),
+      report: (e) => life.push(String(e)),
+    });
+    await runs.opened("x");
+    await runs.changed();
+    await pause(120);
+    expect(life).toEqual(["opening", "open"]);
+    waiting = true;
+    await pause(20);
+    expect(life).toEqual(["opening", "open"]);
+    await until(() => life.length >= 5, "opened anew");
+    expect(life.slice(2, 6)).toEqual(["closing", "closed", "opening", "open"]);
+    await runs.close();
   });
 
   test("without `store`, the records are in the storage given by namespace; with no place for them, it does not start", async () => {

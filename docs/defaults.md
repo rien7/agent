@@ -351,6 +351,7 @@ Every value a package uses when an option is not given, by package. Each package
 | `max` | `4` | Most open at once, the main one not counted. |
 | `retryMs` | `5_000` | After one could not be opened, it is tried again after this long; each failure in a row doubles it, up to `retryMaxMs`. |
 | `retryMaxMs` | `10 * 60_000` |  |
+| `workMs` | `60_000` | A run whose spec changed closes once its turn and its calls are over. Work beside them (idle work, the runtime's own) it ends first too, but for this long at most once something waits for the run. |
 | `lookMs` | `10 * 60_000` | How often to look for what another process wrote for a run that is closed (`run.tickMs`, where the host gives it). |
 | `elsewhere` | `10` | Of what the agent wrote in a run's streams from another run: most entries it is told at once. |
 

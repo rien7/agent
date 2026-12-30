@@ -1068,3 +1068,83 @@ describe("activity", () => {
     expect(r.run.activity().turn).toBeNull();
   });
 });
+
+describe("paused", () => {
+  test("no turn begins, the running one is told of nothing new; it goes on from there when it is said, or at the next start", async () => {
+    const store = memoryRunStore();
+    let follow = true;
+    const r = await setup({
+      store,
+      policies: [
+        () => {
+          if (!follow) return null;
+          follow = false;
+          return { note: "go on" };
+        },
+      ],
+    });
+    await r.run.start();
+    await r.say("one");
+    await r.active();
+    r.run.pause(true);
+    await r.say("two");
+    await new Promise((d) => setTimeout(d, 30));
+    expect(r.driver.steered).toEqual([]);
+    r.run.pause(false);
+    await until(() => r.driver.steered.length === 1, "told");
+    r.run.pause(true);
+    r.driver.emit({ kind: "turn_ended", outcome: "completed" });
+    await until(() => r.run.current() === null, "the end");
+    await r.say("three");
+    await new Promise((d) => setTimeout(d, 80));
+    expect(r.run.current()).toBeNull();
+    expect(r.run.activity().next?.reason).toBe("follow_up");
+    expect(r.run.activity().due).toBeUndefined();
+    // Its record has it for the next.
+    await r.run.close();
+    const next = createRun({
+      reader: "a",
+      conversation: "c",
+      inbox: r.inbox,
+      driver: r.driver,
+      engine: { send: async () => undefined },
+      policies: [],
+      store,
+      tickMs: 0,
+    });
+    next.pause(true);
+    await next.start();
+    await new Promise((d) => setTimeout(d, 30));
+    expect(next.current()).toBeNull();
+    next.pause(false);
+    await until(() => next.current()?.reason === "follow_up", "goes on");
+    await next.close();
+  });
+
+  test("idle work under way goes on, and one that waits does not begin", async () => {
+    const r = await setup();
+    await r.run.start();
+    let end: () => void = () => undefined;
+    const began: string[] = [];
+    r.run.background("one", (signal) => {
+      began.push("one");
+      signal.addEventListener("abort", () => began.push("cut"));
+      return new Promise<void>((d) => {
+        end = d;
+      });
+    });
+    r.run.background("two", async () => void began.push("two"));
+    await until(() => began.length === 1, "one");
+    r.run.pause(true);
+    await r.say();
+    await new Promise((d) => setTimeout(d, 80));
+    end();
+    await until(() => r.run.activity().background === null, "its end");
+    await new Promise((d) => setTimeout(d, 20));
+    expect(began).toEqual(["one"]);
+    expect(r.run.current()).toBeNull();
+    r.run.pause(false);
+    await r.active();
+    await r.run.close();
+  });
+});

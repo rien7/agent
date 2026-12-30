@@ -346,11 +346,12 @@ describe("approvals of a run", () => {
       async () => (await texts(w.inbox, OWN)).some((t) => t.includes("saved")),
       "told",
     );
-    // It is told in a turn, and closes after that.
-    await until(() => w.running("x"), "x told");
-    expect(w.life()).not.toContain("x:closing");
-    await w.end("x");
-    await until(() => w.life().includes("x:closed"), "closed after it");
+    // The run that opens after it is told in a turn.
+    await until(
+      () => w.life().includes("x:closed") && w.running("x"),
+      "opened anew, and told",
+    );
+    expect(w.at("x").sent().at(-1)).toContain("saved n");
     expect(w.ran).toHaveLength(1);
     await w.stop();
   });

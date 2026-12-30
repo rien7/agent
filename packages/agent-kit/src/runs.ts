@@ -33,6 +33,8 @@ export interface OpenedRun {
   busy(): boolean;
   /** Decide again whether to wake. */
   poke(): void;
+  /** Begin no turn, until said otherwise. */
+  pause(paused: boolean): void;
   /** What it may have as the host says now; `changed`: what is no longer among it is refused from here on. */
   asked(): Promise<"same" | "changed" | "gone">;
   close(options?: { forget?: boolean }): Promise<void>;
@@ -80,8 +82,10 @@ interface Slot<R> {
   under?: Promise<void> | undefined;
   /** It is being looked at whether it can close. */
   resting?: boolean;
-  /** What it may have changed, or there is no such run any more: it closes as soon as it is idle, and opens anew if it changed. */
+  /** What it may have changed, or there is no such run any more: it begins no turn, closes once what it has under way is over, and opens anew if it changed. */
   stale?: "changed" | "gone";
+  /** Since when something was found to wait for it to close. */
+  waits?: number;
   waiters: Waiter<R>[];
 }
 
@@ -96,6 +100,8 @@ export function keepRuns<R extends OpenedRun>(o: {
   idleMs: number;
   retryMs: number;
   retryMaxMs: number;
+  /** How long work beside turns may keep one from closing that is to, while something waits for it. */
+  workMs: number;
   /** Look for what came this often, as another process may have written it; 0: never. */
   sweepMs: number;
   now(): number;
@@ -260,13 +266,13 @@ export function keepRuns<R extends OpenedRun>(o: {
     clearTimeout(s.timer);
     s.timer = later(s.stale ? Math.min(ms, o.retryMs) : ms, () => {
       if (s.state !== "open" || !s.opened) return;
+      if (s.stale) return void leave(s);
       const now = o.now();
       if (!isIdle(s.opened)) {
         const { due } = s.opened.activity();
         return rest(s, Math.max(o.idleMs, (due ?? now) - now));
       }
-      if (!s.stale && s.last + o.idleMs > now)
-        return rest(s, s.last + o.idleMs - now);
+      if (s.last + o.idleMs > now) return rest(s, s.last + o.idleMs - now);
       void sleep(s);
     });
   }
@@ -285,6 +291,46 @@ export function keepRuns<R extends OpenedRun>(o: {
     } catch (e) {
       o.report(e);
       rest(s, o.idleMs);
+    } finally {
+      s.resting = false;
+    }
+  }
+
+  /**
+   * What one that is to close has under way. What only waits, a turn that is
+   * due or what came in, is for the run that opens after it.
+   */
+  function under(r: R): "work" | "beside" | null {
+    const a = r.activity();
+    if (a.turn || a.calls.length > 0 || r.busy()) return "work";
+    return a.background || a.tasks.length > 0 ? "beside" : null;
+  }
+
+  /** Close one that is to, when what it has under way is over; else look again. */
+  async function leave(s: Slot<R>) {
+    const r = s.opened;
+    if (s.resting || !r) return;
+    s.resting = true;
+    try {
+      if (under(r) === "beside" && s.waits === undefined) {
+        const { next } = r.activity();
+        if (
+          s.stale === "gone" ||
+          s.waiters.length > 0 ||
+          (next && next.at <= o.now()) ||
+          (await o.wanted()).some((w) => w.run === s.run)
+        )
+          s.waits = o.now();
+      }
+      if (s.state !== "open" || !s.stale || closed) return;
+      const work = under(r);
+      const left =
+        s.waits === undefined ? o.workMs : s.waits + o.workMs - o.now();
+      if (!work || (work === "beside" && left <= 0)) void shut(s);
+      else rest(s, work === "beside" ? left : o.retryMs);
+    } catch (e) {
+      o.report(e);
+      rest(s, o.retryMs);
     } finally {
       s.resting = false;
     }
@@ -380,6 +426,8 @@ export function keepRuns<R extends OpenedRun>(o: {
         const s = slots.get(run);
         if (s?.state === "open" && s.opened && !s.stale)
           return resolve(s.opened);
+        if (s?.state === "open" && s.stale === "gone")
+          return reject(new UnknownRun(run));
         want(run, { through, resolve, reject });
       }),
     open: () =>
@@ -420,15 +468,32 @@ export function keepRuns<R extends OpenedRun>(o: {
             return "same" as const;
           });
           if (s.state !== "open") return;
-          if (is === "same") return r.poke();
-          // What it has under way it ends: what was taken from it is refused already.
-          if (isIdle(r)) {
-            delete s.stale;
-            await shut(s);
-          } else {
-            s.stale = is;
-            rest(s, o.retryMs);
+          if (is === "same") {
+            // It was to close, and is as it was again.
+            if (s.stale) {
+              delete s.stale;
+              delete s.waits;
+              r.pause(false);
+              settle(s, (w) => {
+                w.resolve(r);
+                return true;
+              });
+              rest(s, o.idleMs);
+            }
+            return r.poke();
           }
+          const idle = isIdle(r);
+          r.pause(true);
+          s.stale = is;
+          if (is === "gone")
+            settle(s, (w) => {
+              w.reject(new UnknownRun(run));
+              return true;
+            });
+          // What it has under way it ends: what was taken from it is refused already.
+          if (under(r)) return rest(s, 1);
+          if (idle) delete s.stale;
+          await shut(s);
         }),
       );
       await sweep();

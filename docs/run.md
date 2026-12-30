@@ -206,6 +206,7 @@ const run = createRun({
   watchdogMs?, noticeMs?, graceMs?, tickMs?, recoverAttempts?, now?, id?,
 })
 run.start() / stop() / close({ forget? }) / poke()   // forget: no turn of it comes again at the next start
+run.pause(paused)  // true: no turn begins, and the running one is told of nothing new; closed meanwhile, the next start has it
 run.scope()        // for toHostTools(tools, { scope: () => run.scope() })
 run.focus()        // for inboxSource({ focus: () => run.focus() })
 run.background(name, task) / current() / activity() / on(listener)

@@ -465,7 +465,14 @@ export function otherRuns(d: {
         turn: late.turn,
         stop: late.stop,
         poke: late.poke,
-        call: parts.call,
+        pause: driven.run.pause,
+        async call(name, input) {
+          try {
+            return await parts.call(name, input);
+          } finally {
+            heard();
+          }
+        },
         async apply(held, how) {
           applying++;
           try {
@@ -521,6 +528,7 @@ export function otherRuns(d: {
     idleMs: runs.idleMs ?? kitDefaults.runs.idleMs,
     retryMs: kitDefaults.runs.retryMs,
     retryMaxMs: kitDefaults.runs.retryMaxMs,
+    workMs: kitDefaults.runs.workMs,
     sweepMs: o.run?.tickMs ?? kitDefaults.runs.lookMs,
     now: () => (o.now?.() ?? new Date()).getTime(),
     wanted,
