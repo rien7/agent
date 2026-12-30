@@ -112,6 +112,23 @@ describe("in", () => {
     await until(() => lk.state.acks.length === 3, "all answered");
   });
 
+  test("in a group, whom a message @s is mentioned, and the bot is who the bridge speaks for", async () => {
+    const { view } = await setup({}, true, { chat: "oc_g" });
+    const bot = { key: "@_user_1", name: "Bot", id: { open_id: "ou_bot" } };
+    const bob = { key: "@_user_2", name: "Bob", id: { open_id: "ou_bob" } };
+    lk.say("@_user_1 @_user_2 look", { group: "oc_g", mentions: [bot, bob] });
+    lk.say("@_user_2 not you", { group: "oc_g", mentions: [bob] });
+    lk.say("among us", { group: "oc_g" });
+    await until(async () => (await view()).length === 3, "all three");
+    expect((await view()).map((e) => e.mentions)).toEqual([
+      ["lark:ou_bob", "me"],
+      ["lark:ou_bob"],
+      undefined,
+    ]);
+    // Who the bot is was asked once.
+    expect(lk.state.botAsked).toBe(1);
+  });
+
   test("a group is its chat, a topic its thread; mentions read as names; an answer quotes and points at what it answers", async () => {
     const group = { chat: "oc_g" };
     const bridge = make();

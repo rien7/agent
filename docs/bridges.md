@@ -188,4 +188,4 @@ These came up with the first messenger adapters (`messengers.md`).
 
 9. **A delivery that failed for good cannot be sent again.** `window_closed` and `disconnected` end when the person writes or signs in, and then the message could go. The record has no way to say so: a host appends it anew. An operation of the inbox (`resend` of failed deliveries of a stream) is the obvious step; open is whether old messages should go at all once the window opens, which is the host's to say.
 10. **Quick replies as buttons.** Lark has them: its cards keep their labels in `kv`, a press is said in the person's name, and an edit takes them away. Telegram has them too (inline keyboards), not yet used: the same would be needed there.
-11. **Groups on messengers.** A bot added to a group is only heard through `from`, and mentions of it are plain text. Goes with 1.
+11. **Groups on messengers.** A bot added to a group is only heard through `from`. Telegram and Lark say whom a message names (`mentions`, by their platform ids) and whether it names the bot (`mentionsSelf`, a mention of the agent); what wakes it in a group is the host's `awaits`. Several agents in one group go with 1.

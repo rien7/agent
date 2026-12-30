@@ -38,6 +38,21 @@ const hosted = (options: Partial<InboxOptions> = {}) =>
   });
 
 describe("contacts: who someone is", () => {
+  test("whom a message names is the member they are; naming the agent's own account there mentions the agent", async () => {
+    const r = await rig({ contacts: [BOB, PAT] });
+    await r.x.say({
+      chat: "c1",
+      externalId: "named",
+      author: { id: "b-1", kind: "agent" },
+      body: { text: "@pat @bot" },
+      mentions: ["u-7"],
+      mentionsSelf: true,
+    });
+    const [e] = await r.inbox.history(STREAM, { limit: 1 });
+    expect(e?.mentions).toEqual(["pat", "a"]);
+    await r.agent.close();
+  });
+
   test("a contact's identities are one member, on every bridge, with the host's word for kind and name", async () => {
     const y = scriptedBridge({ id: "y", connect: true });
     const r = await rig({ contacts: [BOB, PAT] });

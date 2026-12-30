@@ -51,7 +51,7 @@ The inbox is the list derived from positions. The outbox is the pending deliveri
    - Outbound, an append's `key` is unique per stream: the same content returns the entry, other content is `conflict` (`InboxError.entry`: the entry that has the key). So a key also settles which of two writers was first, for events too, which `basis` does not hold. A read entry shows its `key`.
    - Entries carry ids, and the tools tell the model that an id already handled needs nothing more.
 8. **Sync is one table in two directions.**
-   - Inbound: a bridge calls `ingest` (through its port, below). The author a bridge reports is its platform's identity; `createInbox({ identify })` says which member that is, before anything else is done with it (`null`, or no hook: the identity itself is the member). An unbound chat goes to `route`, which may create its stream. The author becomes a member. The entry keeps the bridge it came through (`via`, a column of its own: an entry's `ExternalRef`s do not tell the chat it came from from those it was sent to), and the reader sees it with the author (`Ann via telegram`). Replies and edits are resolved through `ExternalRef`.
+   - Inbound: a bridge calls `ingest` (through its port, below). The author a bridge reports is its platform's identity; `createInbox({ identify })` says which member that is, before anything else is done with it (`null`, or no hook: the identity itself is the member). Whom it names (`mentions`) is identified the same way; `mentionsSelf` says it names the bridge's own account (an @ of the bot), which mentions the port's `self`, the member that account speaks for. An unbound chat goes to `route`, which may create its stream. The author becomes a member. The entry keeps the bridge it came through (`via`, a column of its own: an entry's `ExternalRef`s do not tell the chat it came from from those it was sent to), and the reader sees it with the author (`Ann via telegram`). Replies and edits are resolved through `ExternalRef`.
    - Outbound: an entry is said when appended. `sync` then sends it where `createInbox({ deliver })` says. Default (`defaultDeliver`): every binding but the one it came from, and events nowhere. `append(…, { deliver: [...] })` names the chats itself; `[]` keeps the entry in the record.
      - The hook gets `{ entry, stream, from, recent(limit) }` and returns bindings. It runs in the transaction that writes the entry, so an entry and where it goes are kept together or not at all: what it throws leaves nothing written, and what it may use is limited ("Inside a transaction" below; `recent` reads what was said before). Rules such as "answer where they last wrote" are the host's.
      - An edit or a retraction goes only to chats that have the message it changes.
@@ -131,7 +131,7 @@ Notifying people (push, mutes, quiet hours, collapse) is not a bridge. A bridge 
 const inbox = createInbox({ store, awaits?, identify?, route?, deliver?, actions?, now?, id?, backoff?, maxAttempts?, pollMs? })
 
 inbox.saveStream(stream) / stream(id)
-inbox.ingest({ bridge, chat, thread?, externalId, author, kind?, body, at?, mentions?, replyTo?, target? })
+inbox.ingest({ bridge, chat, thread?, externalId, author, kind?, body, at?, mentions?, mentionsSelf?, replyTo?, target? })
 inbox.append(stream, { author, kind?, body, mentions?, replyTo?, target?, key? }, { basis?, keep?, deliver? })
 inbox.get(id) / history(stream, { after?, before?, limit })   // the stream view, edits folded
 inbox.about(stream, seq)                                      // { entry, replies } as they read now, wherever they are; or null
@@ -143,7 +143,7 @@ inbox.seen / tell(reader, stream, upTo) / cursor(reader, stream)
 inbox.unseen(reader, stream, from)                            // take a `seen` back: that content never got there
 inbox.done(reader, stream, { through?, reason?, answer? })
 inbox.sync(bridges, { limit?, reader? })
-inbox.port(bridge, { kv, secrets?, identify?, route? })       // what a bridge's `connect` gets: { ingest, read, status, kv, secrets? }
+inbox.port(bridge, { kv, secrets?, identify?, route?, self? })       // what a bridge's `connect` gets: { ingest, read, status, kv, secrets? }
 inbox.bound({ bridge, chat, thread? })                        // the stream of an outside chat, or null
 inbox.find({ bridge, chat, externalId }) / refs(stream, seq)  // an entry by its outside id; an entry's outside ids
 inbox.on(listener)   // appended { entry, stream, behind } | seen { reader, stream, seen } | status | synced | sync_failed
@@ -190,7 +190,7 @@ inbox.unattached(uris, use)                                   // use(free): no k
     - `ingest` is `inbox.ingest` with the bridge's id filled in. A bridge catches up from its own place (`kv`) after a restart, and reading back too far adds nothing.
     - `read(target, externalId, by)` moves the `seen` of the member `by` is (`identify`) to the message's entry; any part of a longer entry counts for the entry. Someone who is not a member moves nothing. A receipt that comes before the send has stored the message's id is kept in memory until it has.
     - `status(target, "working" | "idle" | "gone")` is a `status` event with the bound stream. It is never recorded.
-  - `runBridges({ inbox, bridges, kv, secrets?, identify?, route?, reconnectMs?, closeMs?, onError?, onLink? })` gives `{ links, retry, close }`. It keeps each bridge with `connect` connected, for anything that has an inbox: an agent (the kit does it), a relay, a host with only a record.
+  - `runBridges({ inbox, bridges, kv, secrets?, identify?, route?, self?, reconnectMs?, closeMs?, onError?, onLink? })` gives `{ links, retry, close }`. It keeps each bridge with `connect` connected, for anything that has an inbox: an agent (the kit does it), a relay, a host with only a record.
     - `kv(bridge)` is each bridge's own place, the caller's to keep. `secrets(bridge)` is where its tokens go, by the host's means for secrets; without it a bridge has them in memory only, and never in `kv`.
     - A bridge whose `connect` ended is connected again after 1 s, 5 s, 30 s, then every minute. A `status` it had reported is `idle` from then.
     - **`links()` says how each stands**, so that "it cannot be reached" is told from "nobody wrote": `{ bridge, state, since }`, where `state` is `connecting`, `connected`, `down` or `idle` (it has no account). While it fails there are also `downSince` (the first failure, however often it was tried since), `failures`, `error` (token-masked), and `retryAt` when it is `down`. `onLink` hears each change. `retry(bridge)` tries one that is `down` again at once.

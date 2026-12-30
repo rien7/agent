@@ -179,7 +179,10 @@ export interface IngestInput {
   body: EntryBody;
   /** When it was written there; default now. */
   at?: string;
+  /** Whom it names, as the bridge names authors: each is the member `identify` makes of them, or that id itself. */
   mentions?: string[];
+  /** It names the bridge's own account (an @ of the bot): it mentions `PortHooks.self`. */
+  mentionsSelf?: boolean;
   /** The bridge's id of the message this answers. */
   replyTo?: string;
   /** `edit` / `retract`: the bridge's id of the message it changes. */
@@ -438,6 +441,8 @@ export type Route = (
 export interface PortHooks {
   identify?: Identify;
   route?: Route;
+  /** The member the bridge's account speaks for there: what names that account mentions it (`IngestInput.mentionsSelf`). */
+  self?: string;
 }
 
 export interface InboxOptions {
@@ -1441,7 +1446,21 @@ export function createInbox(options: InboxOptions): Inbox {
     const member = opts.identified
       ? null
       : await identified(reported, reported.author, opts);
-    const input = { ...reported, author: member ?? reported.author };
+    const { mentionsSelf, mentions: _, ...rest } = reported;
+    const named = opts.identified
+      ? (reported.mentions ?? [])
+      : await Promise.all(
+          (reported.mentions ?? []).map(
+            async (id) => (await identified(reported, { id }, opts))?.id ?? id,
+          ),
+        );
+    if (mentionsSelf && opts.self) named.push(opts.self);
+    const mentions = [...new Set(named)];
+    const input: IngestInput = {
+      ...rest,
+      author: member ?? reported.author,
+      ...(mentions.length ? { mentions } : {}),
+    };
     const routed =
       (await store.transaction((tx) =>
         tx.bound(input.bridge, input.chat, input.thread ?? null),

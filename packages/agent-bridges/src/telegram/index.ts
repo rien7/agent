@@ -5,7 +5,9 @@
  * - A chat is Telegram's chat id (a person's own id in a private chat), a
  *   thread a forum topic; an external id is the message id, which both
  *   directions share.
- * - An author is `telegram:<user id>`.
+ * - An author is `telegram:<user id>`. Whom a message names by a mention
+ *   without a username is in its `mentions` the same way; an @ of the bot,
+ *   a command to it, or an answer to what it said is `mentionsSelf`.
  * - A bot cannot write first: there is no `open`. Someone it knows is reached
  *   in the chat they began (`{ chat: "<user id>" }`).
  */
@@ -42,6 +44,7 @@ import {
 } from "../messenger/text.ts";
 import {
   botOf,
+  type TgEntity,
   type TgFile,
   type TgMessage,
   type TgUpdate,
@@ -242,6 +245,53 @@ export function telegramBridge(options: TelegramBridgeOptions): TelegramBridge {
     return updates.length;
   }
 
+  /** The bot's username, by its id, once it was told. */
+  const usernames = new Map<string, string>();
+  async function usernameOf(token: string, bot: string) {
+    const known = usernames.get(bot);
+    if (known) return known;
+    try {
+      const me = await api.call<TgUser>(token, "getMe");
+      if (me.username) usernames.set(bot, me.username.toLowerCase());
+      return me.username?.toLowerCase() ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Whom it names, and whether that is the bot (`bot`: its id). */
+  async function namedIn(token: string, bot: string, msg: TgMessage) {
+    const out: Pick<IngestInput, "mentions" | "mentionsSelf"> = {};
+    const all: [string, TgEntity][] = [
+      ...(msg.entities ?? []).map((e): [string, TgEntity] => [
+        msg.text ?? "",
+        e,
+      ]),
+      ...(msg.caption_entities ?? []).map((e): [string, TgEntity] => [
+        msg.caption ?? "",
+        e,
+      ]),
+    ];
+    const people = all.flatMap(([, e]) =>
+      e.type === "text_mention" && e.user ? [String(e.user.id)] : [],
+    );
+    const others = [...new Set(people.filter((id) => id !== bot))];
+    if (others.length) out.mentions = others.map((id) => `telegram:${id}`);
+    const by = all.flatMap(([text, e]) => {
+      const it = text.slice(e.offset, e.offset + e.length).toLowerCase();
+      if (e.type === "mention") return [it.slice(1)];
+      if (e.type === "bot_command" && it.includes("@"))
+        return [it.slice(it.indexOf("@") + 1)];
+      return [];
+    });
+    const self =
+      people.includes(bot) ||
+      String(msg.reply_to_message?.from?.id) === bot ||
+      (by.length > 0 && by.includes((await usernameOf(token, bot)) ?? ""));
+    if (self) out.mentionsSelf = true;
+    return out;
+  }
+
   /** False: it was given up on the way, and comes again. */
   async function take(
     token: string,
@@ -308,6 +358,7 @@ export function telegramBridge(options: TelegramBridgeOptions): TelegramBridge {
     const answers = msg.reply_to_message?.message_id;
     await port.ingest({
       ...input,
+      ...(await namedIn(token, bot, msg)),
       externalId: String(msg.message_id),
       body: { text: body, ...(attachments.length ? { attachments } : {}) },
       ...(msg.date === undefined

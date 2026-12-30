@@ -92,6 +92,8 @@ export function fakeLark() {
     unreacted: [] as string[],
     /** Voice written down: how much PCM, and in what format. */
     heard: [] as { bytes: number; format: string; fileId: string }[],
+    /** How often who the bot is was asked. */
+    botAsked: 0,
     /** What a voice message is written down as. */
     words: "words said",
     /** Messages that came, by id: their type and content. */
@@ -188,12 +190,14 @@ export function fakeLark() {
     if (req.headers.get("authorization") !== `Bearer ${token()}`)
       return error(400, 99991663, "Invalid access token for authorization");
 
-    if (path === "/open-apis/bot/v3/info")
+    if (path === "/open-apis/bot/v3/info") {
+      state.botAsked++;
       return json({
         code: 0,
         msg: "ok",
         bot: { open_id: "ou_bot", app_name: "Bot" },
       });
+    }
     const user = path.match(/^\/open-apis\/contact\/v3\/users\/([^/]+)$/);
     if (user) {
       const name = state.names.get(decodeURIComponent(user[1] as string));

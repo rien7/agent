@@ -73,6 +73,8 @@ export async function home(
       ...(secrets ? { secrets: () => secrets } : {}),
       reconnectMs: [5],
       onError: (_, e) => errors.push(e),
+      // The bridge's own account speaks for the agent here.
+      self: "me",
     });
   const view = () => inbox.history("s", { limit: 50 });
   const texts = async () =>

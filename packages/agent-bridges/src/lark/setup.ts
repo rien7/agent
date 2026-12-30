@@ -18,9 +18,10 @@ export interface LarkNeeds {
 /** All the bridge uses. Without one, only what it is for goes missing. */
 export const larkNeeds: Readonly<LarkNeeds> = Object.freeze({
   scopes: [
-    // What people send the bot, alone and in groups where it is mentioned.
+    // What people send the bot alone, and what is said in its groups: what @s it, and the rest (a sensitive one, approved by the tenant's admin).
     "im:message.p2p_msg:readonly",
     "im:message.group_at_msg:readonly",
+    "im:message.group_msg",
     "im:message:send_as_bot",
     // Files, both ways.
     "im:resource",

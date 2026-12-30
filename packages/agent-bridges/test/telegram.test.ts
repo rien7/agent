@@ -53,6 +53,51 @@ describe("the bridge contract", () => {
 });
 
 describe("in", () => {
+  test("whom a message names is mentioned; an @ of the bot, a command to it or an answer to it names the bot", async () => {
+    const { view, say } = await setup();
+    const at = (
+      type: string,
+      offset: number,
+      length: number,
+      user?: object,
+    ) => ({
+      type,
+      offset,
+      length,
+      ...(user ? { user } : {}),
+    });
+    tg.say({ text: "hi @A_Bot", entities: [at("mention", 3, 6)] });
+    tg.say({ text: "/go@a_bot now", entities: [at("bot_command", 0, 9)] });
+    tg.say({
+      caption: "Bob, see",
+      caption_entities: [
+        at("text_mention", 0, 3, { id: 9, first_name: "Bob" }),
+      ],
+    });
+    tg.say({
+      text: "hi @other_bot /go",
+      entities: [at("mention", 3, 10), at("bot_command", 14, 3)],
+    });
+    await until(async () => (await view()).length === 4, "four");
+    await say("ok");
+    tg.say({
+      text: "yes",
+      reply_to_message: {
+        message_id: tg.state.sent[0]?.id,
+        from: { id: 4242, is_bot: true },
+      },
+    });
+    await until(async () => (await view()).length === 6, "the answer");
+    expect((await view()).map((e) => e.mentions)).toEqual([
+      ["me"],
+      ["me"],
+      ["telegram:9"],
+      undefined,
+      undefined,
+      ["me"],
+    ]);
+  });
+
   test("a message, with who wrote it, when, and what it answers", async () => {
     const { view, say } = await setup();
     const seq = await say("which one?");
