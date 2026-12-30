@@ -30,7 +30,7 @@ export const bridgesDefaults = {
     /** Most items of each list in an activity; the rest is cut (of messages, the oldest). */
     activityItems: 100,
   },
-  /** What `telegramBridge` and `wechatBridge` have in common. */
+  /** What `telegramBridge`, `wechatBridge` and `larkBridge` have in common. */
   messenger: {
     /** An ordinary request taking longer fails, and may be retried. */
     timeoutMs: 15_000,
@@ -78,5 +78,20 @@ export const bridgesDefaults = {
     loginGapMs: 1_000,
     /** What the client calls itself to iLink (`bot_agent`). */
     botAgent: "agent",
+  },
+  /** `larkBridge` (`LarkBridgeOptions`) and `larkBot`. */
+  lark: {
+    /** The open platform of Feishu (`region: "feishu"`). */
+    feishuUrl: "https://open.feishu.cn",
+    /** The open platform of Lark (`region: "lark"`). */
+    larkUrl: "https://open.larksuite.com",
+    /** Most characters of a message: the platform takes 150 KB, this keeps each one readable. */
+    maxChars: 10_000,
+    /** A larger image goes as a file (the platform's own limit for images). */
+    imageBytes: 10_485_760,
+    /** A larger file is not sent (the platform's own limit for files). */
+    fileBytes: 31_457_280,
+    /** How often the long connection is pinged, until the platform says. */
+    pingMs: 120_000,
   },
 } as const;

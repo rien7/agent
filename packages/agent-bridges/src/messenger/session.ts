@@ -29,12 +29,16 @@ export interface SessionOptions<A> {
    * next poll may wait a little. `first`: nothing answered on this connection
    * yet, so one that can answer at once should, instead of waiting for
    * something to come: until then nobody knows whether it works.
+   *
+   * A poll that is one long connection calls `opened` once it is open: it
+   * works from then on, though the poll goes on.
    */
   poll(
     account: A,
     port: BridgePort,
     signal: AbortSignal,
     first: boolean,
+    opened: () => void,
   ): Promise<number>;
   expiredPauseMs: number;
   emptyPollGapMs: number;
@@ -121,9 +125,15 @@ export function session<A>(options: SessionOptions<A>): Session<A> {
           continue;
         }
         const asked = Date.now();
+        const opened = () => {
+          if (either.aborted) return;
+          become("open");
+          first = false;
+          port.link?.("connected");
+        };
         let came: number;
         try {
-          came = await options.poll(used, port, either, first);
+          came = await options.poll(used, port, either, first, opened);
         } catch (e) {
           if (signal.aborted) return;
           if (changed.aborted) continue;
