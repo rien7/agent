@@ -34,5 +34,7 @@ The run has a screen (see "Screening" in `run.md`). The kit's `judgeScreen({ jud
 - It asks one predicate per stream. A yes at `threshold` (default 0.6) or above wakes the agent; anything else, a refusal included, skips.
 - A transient failure holds the stream and is retried at most `retries` times; any other failure skips.
 - Over the call budget (default 60 an hour, 500 a day), streams are skipped without asking.
+- `instructions` may be a function, read at each screening: what the agent or its owner changed holds from then on.
+- A host asks more after `wake` (`questions`: which of its concerns, how urgent; a function too), shows the judge its own `evidence(item)`, and decides itself with `verdict(judgment, item)`: wake and say why (`{ wake: true, why }`, told at the turn), skip, or `{ laterMs }` (out of quiet hours, say). Instructions or questions that cannot be read, or a question of its called `wake`, hold the streams as a failure of the judge's does.
 
 The design: Decisions-style questions, thresholds, nothing guessed, and failures that skip. The product rules for what is worth a turn stay with the host, in `instructions`.

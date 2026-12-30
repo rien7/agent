@@ -68,8 +68,16 @@ export interface ScreenItem {
   entries: ViewEntry[];
 }
 
-/** `wake`: a turn for it; `skip`: marked read for the reader, told at its next turn; `later`: screen again after this long. */
-export type ScreenVerdict = "wake" | "skip" | { laterMs: number };
+/**
+ * `wake`: a turn for it; `{ wake, why }` too, and the turn is told why (a
+ * line, in the reader's terms); `skip`: marked read for the reader, told at
+ * its next turn; `later`: screen again after this long.
+ */
+export type ScreenVerdict =
+  | "wake"
+  | { wake: true; why: string }
+  | "skip"
+  | { laterMs: number };
 
 /**
  * Decides, for `screen` items, whether they are worth a turn: one verdict
@@ -347,6 +355,8 @@ export type RunEvent =
       results: {
         stream: string;
         verdict: "wake" | "skip" | "later";
+        /** `wake`: why, as the screen said. */
+        why?: string;
         /** `skip`: the entries marked read. */
         from?: number;
         to?: number;
@@ -597,6 +607,8 @@ export function createRun(options: RunOptions): Run {
       };
   const toImage = options.image ?? defaultImage;
   const words = options.words ?? inboxText();
+  /** A host's own words may leave this out. */
+  const wokenLine = words.woken ?? inboxText().woken;
   const policies = options.policies ?? [
     answerReminder({ text: words }),
     retryTransient(),
@@ -1009,10 +1021,12 @@ export function createRun(options: RunOptions): Run {
       const v = verdicts[i] ?? "skip";
       const stream = b.item.stream;
       const extra = error === undefined ? {} : { error };
-      if (v === "wake") {
+      if (v === "wake" || (typeof v === "object" && "wake" in v)) {
+        const why =
+          typeof v === "object" && v.why.trim() ? { why: v.why.trim() } : {};
         woke.push(stream);
-        notes.push({ stream, verdict: "wake" });
-        results.push({ stream, verdict: "wake", ...extra });
+        notes.push({ stream, verdict: "wake", ...why });
+        results.push({ stream, verdict: "wake", ...why, ...extra });
       } else if (v === "skip") {
         const from = b.item.seen + 1;
         const to = b.item.seq;
@@ -1039,6 +1053,8 @@ export function createRun(options: RunOptions): Run {
     const k = options.screenContext ?? runDefaults.run.screenContext;
     const parts: string[] = [];
     for (const s of focus) {
+      const why = wake.woken?.[s];
+      if (why?.length && wokenLine) parts.push(wokenLine(s, why));
       const sc = wake.screened?.[s];
       if (!sc) continue;
       const last =

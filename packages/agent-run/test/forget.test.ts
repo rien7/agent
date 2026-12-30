@@ -16,6 +16,7 @@ import {
   noteWake,
   park,
   runDefaults,
+  tellScreened,
   type WakeState,
 } from "../src/index.ts";
 import { scriptedDriver } from "../src/testing.ts";
@@ -154,4 +155,19 @@ test("a run drops them from what it stored before", async () => {
   expect(wake?.screening ?? {}).toEqual({});
   // Not told yet, and there is room: it stays.
   expect(wake?.screened).toEqual({ gone: { from: 1, to: 2, count: 2 } });
+});
+
+test("why a screen woke for a stream is kept, newest last and once each, until its turn, or until the stream is gone", () => {
+  let s = emptyWakeState();
+  for (const why of ["money", "a bill", "money", "1", "2", "3", "4"])
+    s = noteScreen(s, [{ stream: "a", verdict: "wake", why }]);
+  s = noteScreen(s, [
+    { stream: "b", verdict: "wake", why: "people" },
+    { stream: "c", verdict: "wake" },
+  ]);
+  expect(s.woken).toEqual({ a: ["money", "1", "2", "3", "4"], b: ["people"] });
+  const told = tellScreened(s, ["a"]);
+  expect(told.woken).toEqual({ b: ["people"] });
+  expect(forget(told, [item("a")]).woken).toEqual({});
+  expect(forget(told, [item("b")])).toBe(told);
 });
