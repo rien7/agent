@@ -920,7 +920,7 @@ export interface Assembled {
   mountsChanged(): Promise<void>;
   classify(item: InboxItem): WakeClass | undefined;
   /** The plugins' `identify` and `route`, as one. */
-  hooks: Required<PortHooks>;
+  hooks: Required<Pick<PortHooks, "identify" | "route">>;
   /** The least of the plugins'; absent: none gave one. */
   agentPerMinute?: number;
   turnPolicies: readonly TurnPolicy[];

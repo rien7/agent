@@ -2209,6 +2209,8 @@ export async function createAgent(options: AgentOptions): Promise<Agent> {
         },
         ...(o.secrets ? { secrets: secretsOf(o.secrets, o.id) } : {}),
         ...a.hooks,
+        // Its bridges are its own: their account speaks for it.
+        self: o.id,
       });
     },
     sync: (options) => o.inbox.sync(bridges, { ...options, reader: o.id }),

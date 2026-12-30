@@ -789,6 +789,42 @@ describe("runBridges", () => {
     await running.close();
   });
 
+  test("a stream without a title takes the chat's name; one it has stays", async () => {
+    const { inbox, port } = await setup();
+    await port.ingest({ ...said(1, "1"), chatName: "Team" });
+    await port.ingest({ ...said(2, "1"), chatName: "Renamed" });
+    expect((await inbox.stream("s"))?.title).toBe("Team");
+    expect((await inbox.history("s", { limit: 5 })).length).toBe(2);
+  });
+
+  test("whom it names is a member as an author is; naming the bridge's own account mentions whom it speaks for", async () => {
+    const inbox = createInbox({ store: createMemoryStore() });
+    await inbox.saveStream({ ...S, bindings: [{ bridge: "tg", chat: "7" }] });
+    const tg = scriptedBridge({ id: "tg", connect: true });
+    const running = runBridges({
+      inbox,
+      bridges: [tg],
+      kv,
+      identify: (who) =>
+        who.id === "tg:9" ? { id: "pat", kind: "person" } : null,
+      self: "a",
+    });
+    await until(() => tg.connected, "connected");
+    await tg.say({ ...said(1, "7"), mentions: ["tg:9", "tg:5", "tg:9"] });
+    await tg.say({ ...said(2, "7"), mentionsSelf: true });
+    await tg.say(said(3, "7"));
+    expect((await inbox.read("a", "s")).entries.map((e) => e.mentions)).toEqual(
+      [["pat", "tg:5"], ["a"], undefined],
+    );
+    await running.close();
+    // Without whom it speaks for, it names nobody.
+    const { inbox: other, port } = await setup();
+    await port.ingest({ ...said(4, "1"), mentionsSelf: true });
+    const [alone] = (await other.read("a", "s")).entries;
+    expect(alone?.text).toBe("said 4");
+    expect(alone?.mentions).toBeUndefined();
+  });
+
   test("how each stands is known: tried, connected, down since when and why, nothing to connect with", async () => {
     const { inbox } = await setup();
     const key = `sk-${"aB3".repeat(8)}`;

@@ -66,7 +66,7 @@ export interface RunningBridges {
 }
 
 export function runBridges(options: RunBridgesOptions): RunningBridges {
-  const { inbox, bridges, identify, route } = options;
+  const { inbox, bridges, identify, route, self } = options;
   if (new Set(bridges.map((b) => b.id)).size < bridges.length)
     throw new Error("two bridges have one id");
   const waits = options.reconnectMs ?? inboxDefaults.bridges.reconnectMs;
@@ -124,6 +124,7 @@ export function runBridges(options: RunBridgesOptions): RunningBridges {
       ...(options.secrets ? { secrets: options.secrets(bridge.id) } : {}),
       ...(identify ? { identify } : {}),
       ...(route ? { route } : {}),
+      ...(self === undefined ? {} : { self }),
     });
     /** Chats whose other side was last said to be working, or gone. */
     const live = new Map<string, BridgeTarget>();

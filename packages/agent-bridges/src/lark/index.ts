@@ -9,7 +9,11 @@
  *   group's `chat_id` (`oc_…`) in a group; a thread is a topic, by its first
  *   message. An external id is the message id, which both directions share.
  * - An author is `lark:<open_id>`. The name is asked of the contacts API,
- *   when the app may.
+ *   when the app may. Whom a message @s is in its `mentions` the same way,
+ *   and an @ of the app's own bot is `mentionsSelf`. In a group, the bot is
+ *   told every message once the app may read them all
+ *   (`im:message.group_msg`), else only those that @ it. A group's name is
+ *   `chatName`, when the app may read it (`im:chat:readonly`).
  * - The bot can write first to anyone the app is available to: a contact is
  *   reached by `{ chat: "<open_id>" }`.
  * - Text goes as Markdown (a post's `md`), and `@name` of someone who wrote
@@ -544,6 +548,52 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
     return name;
   }
 
+  /** The app's bot's open_id, once it was told; null: not now (asked again next time). */
+  const bots = new Map<string, string>();
+  async function botOf(account: LarkAccount, signal: AbortSignal) {
+    const known = bots.get(account.appId);
+    if (known) return known;
+    try {
+      const got = await api.call<{ bot?: { open_id?: string } }>(
+        account,
+        "GET",
+        "/open-apis/bot/v3/info",
+        undefined,
+        { signal },
+      );
+      if (got.bot?.open_id) bots.set(account.appId, got.bot.open_id);
+      return got.bot?.open_id ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** A group's name, by its chat id, for an hour; null: not known (nor asked again within that hour). */
+  const chatNames = new Map<string, { name: string | null; at: number }>();
+  async function chatNameOf(
+    account: LarkAccount,
+    chat: string,
+    signal: AbortSignal,
+  ) {
+    const known = chatNames.get(chat);
+    if (known && Date.now() - known.at < NAME_MS) return known.name;
+    let name: string | null = null;
+    try {
+      const got = await api.call<{ name?: string }>(
+        account,
+        "GET",
+        `/open-apis/im/v1/chats/${encodeURIComponent(chat)}`,
+        undefined,
+        { signal },
+      );
+      name = got.name || null;
+    } catch {
+      // The app may not see groups' names (`im:chat:readonly`): then they have none.
+    }
+    chatNames.set(chat, { name, at: Date.now() });
+    return name;
+  }
+
   /** False: it was given up on the way, and comes again. */
   async function take(
     account: LarkAccount,
@@ -614,9 +664,21 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
       chat,
       author: { id: `lark:${user}`, kind: "person", ...(name ? { name } : {}) },
     };
-    if (msg.thread_id && msg.root_id) input.thread = msg.root_id;
+    // A topic is known by its first message, which is where an answer goes; that one is its own.
+    if (msg.thread_id) input.thread = msg.root_id || msg.message_id;
     know(chat, name ?? undefined, user);
     for (const m of msg.mentions ?? []) know(chat, m.name, m.id?.open_id);
+    const named = (msg.mentions ?? []).flatMap((m) =>
+      m.id?.open_id ? [m.id.open_id] : [],
+    );
+    const bot = named.length ? await botOf(account, signal) : null;
+    const others = named.filter((id) => id !== bot);
+    if (others.length) input.mentions = others.map((id) => `lark:${id}`);
+    if (bot !== null && named.includes(bot)) input.mentionsSelf = true;
+    if (msg.chat_type !== "p2p") {
+      const called = await chatNameOf(account, msg.chat_id, signal);
+      if (called) input.chatName = called;
+    }
 
     const read = readOf(msg);
     /** Each file is fetched once, also when it is both kept and written down. */

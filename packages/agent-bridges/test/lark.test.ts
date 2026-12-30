@@ -112,6 +112,39 @@ describe("in", () => {
     await until(() => lk.state.acks.length === 3, "all answered");
   });
 
+  test("in a group, whom a message @s is mentioned, and the bot is who the bridge speaks for", async () => {
+    const { view } = await setup({}, true, { chat: "oc_g" });
+    const bot = { key: "@_user_1", name: "Bot", id: { open_id: "ou_bot" } };
+    const bob = { key: "@_user_2", name: "Bob", id: { open_id: "ou_bob" } };
+    lk.say("@_user_1 @_user_2 look", { group: "oc_g", mentions: [bot, bob] });
+    lk.say("@_user_2 not you", { group: "oc_g", mentions: [bob] });
+    lk.say("among us", { group: "oc_g" });
+    await until(async () => (await view()).length === 3, "all three");
+    expect((await view()).map((e) => e.mentions)).toEqual([
+      ["lark:ou_bob", "me"],
+      ["lark:ou_bob"],
+      undefined,
+    ]);
+    // Who the bot is was asked once.
+    expect(lk.state.botAsked).toBe(1);
+  });
+
+  test("a group's name is the stream's title, once it has none; a group whose name it may not read is not asked again at once", async () => {
+    const { inbox } = await setup({}, true, { chat: "oc_g" });
+    lk.say("hello", { group: "oc_g" });
+    lk.say("again", { group: "oc_g" });
+    lk.say("over there", { group: "oc_other" });
+    lk.say("and again", { group: "oc_other" });
+    lk.say("alone");
+    await until(
+      async () => (await inbox.history("s", { limit: 5 })).length === 2,
+      "both",
+    );
+    await until(() => lk.state.acks.length === 5, "all taken");
+    expect((await inbox.stream("s"))?.title).toBe("Team");
+    expect(lk.state.chatsAsked).toBe(2);
+  });
+
   test("a group is its chat, a topic its thread; mentions read as names; an answer quotes and points at what it answers", async () => {
     const group = { chat: "oc_g" };
     const bridge = make();
@@ -132,6 +165,28 @@ describe("in", () => {
       replyTo: seq,
     });
     expect(lk.state.sent[0]).toMatchObject({ chat: "oc_g" });
+  });
+
+  test("a topic is one conversation from its first message on, and what is said there goes into it", async () => {
+    // The first message of the next topic is om_1: its stream waits for it.
+    const topic = { chat: "oc_g", thread: "om_1" };
+    const { say, texts } = await setup({}, true, topic);
+    const first = lk.say("a new topic", { group: "oc_g", thread: "omt_1" });
+    expect(first).toBe("om_1");
+    lk.say("more in it", {
+      group: "oc_g",
+      thread: "omt_1",
+      root: first,
+      parent: first,
+    });
+    await until(async () => (await texts()).length === 2, "both");
+    expect(await texts()).toEqual(["a new topic", "more in it"]);
+    await say("answered there");
+    expect(lk.state.sent[0]).toMatchObject({
+      answers: first,
+      inThread: true,
+      text: "answered there",
+    });
   });
 
   test("files are handed over lazily, by a key that stays; a post reads as text", async () => {

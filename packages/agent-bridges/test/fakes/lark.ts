@@ -92,6 +92,8 @@ export function fakeLark() {
     unreacted: [] as string[],
     /** Voice written down: how much PCM, and in what format. */
     heard: [] as { bytes: number; format: string; fileId: string }[],
+    /** How often who the bot is was asked. */
+    botAsked: 0,
     /** What a voice message is written down as. */
     words: "words said",
     /** Messages that came, by id: their type and content. */
@@ -110,6 +112,10 @@ export function fakeLark() {
     /** What a message's files are, by key. */
     files: new Map<string, Uint8Array>(),
     names: new Map<string, string>([["ou_ann", "Ann Lee"]]),
+    /** Groups' names, by chat id; one without is refused. */
+    chats: new Map<string, string>([["oc_g", "Team"]]),
+    /** How often a group's name was asked. */
+    chatsAsked: 0,
     /** Answers to events: their message id and code. */
     acks: [] as { id: string; code: number }[],
     /** Answers instead of the platform, once each, by `METHOD /path` (without the query). */
@@ -188,12 +194,22 @@ export function fakeLark() {
     if (req.headers.get("authorization") !== `Bearer ${token()}`)
       return error(400, 99991663, "Invalid access token for authorization");
 
-    if (path === "/open-apis/bot/v3/info")
+    if (path === "/open-apis/bot/v3/info") {
+      state.botAsked++;
       return json({
         code: 0,
         msg: "ok",
         bot: { open_id: "ou_bot", app_name: "Bot" },
       });
+    }
+    const chat = path.match(/^\/open-apis\/im\/v1\/chats\/([^/]+)$/);
+    if (chat && req.method === "GET") {
+      state.chatsAsked++;
+      const name = state.chats.get(decodeURIComponent(chat[1] as string));
+      return name
+        ? answer({ name, chat_mode: "group" })
+        : error(400, 232011, "operator not in chat");
+    }
     const user = path.match(/^\/open-apis\/contact\/v3\/users\/([^/]+)$/);
     if (user) {
       const name = state.names.get(decodeURIComponent(user[1] as string));

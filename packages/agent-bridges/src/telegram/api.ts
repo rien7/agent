@@ -19,15 +19,26 @@ export interface TgFile {
   mime_type?: string;
 }
 
+/** A part of a message's text that means something: an @, a command, a link. Offsets in UTF-16 units. */
+export interface TgEntity {
+  type: string;
+  offset: number;
+  length: number;
+  /** `text_mention`: who, when they have no username. */
+  user?: TgUser;
+}
+
 export interface TgMessage {
   message_id: number;
   message_thread_id?: number;
   is_topic_message?: boolean;
   date?: number;
   from?: TgUser;
-  chat: { id: number; type?: string };
+  chat: { id: number; type?: string; title?: string };
   text?: string;
   caption?: string;
+  entities?: TgEntity[];
+  caption_entities?: TgEntity[];
   photo?: (TgFile & { width?: number; height?: number })[];
   animation?: TgFile;
   document?: TgFile;
@@ -36,7 +47,12 @@ export interface TgMessage {
   video?: TgFile;
   video_note?: TgFile;
   sticker?: { emoji?: string };
-  reply_to_message?: { message_id: number; text?: string; caption?: string };
+  reply_to_message?: {
+    message_id: number;
+    from?: TgUser;
+    text?: string;
+    caption?: string;
+  };
   quote?: { text?: string };
 }
 
