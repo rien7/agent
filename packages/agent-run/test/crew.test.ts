@@ -1485,3 +1485,79 @@ describe("what a task is filed under", () => {
     await r.crew.close();
   });
 });
+
+describe("a lead with several runs", () => {
+  test("a task is of the run that started it: known at once and after a restart, and what each says there is told apart", async () => {
+    const r = rig();
+    await r.inbox.saveStream(CHAT);
+    const own: Stream = { ...CHAT, id: "own" };
+    await r.inbox.saveStream(own);
+    await r.crew.start();
+    // Whose it is is known by the first thing that is said of it.
+    const heard: (string | null | undefined)[] = [];
+    r.inbox.on((e) => {
+      if (e.kind === "appended") heard.push(r.crew.runOf(e.stream));
+    });
+    const t = await r.crew.create({ title: "t", brief: "do", run: "x" });
+    const m = await r.crew.create({ title: "m", brief: "do" });
+    expect([t.run, m.run]).toEqual(["x", undefined]);
+    expect(heard.slice(0, 1)).toEqual(["x"]);
+    const at = async (id: string) => {
+      const st = await r.inbox.stream(id);
+      if (!st) throw new Error("no stream");
+      return st;
+    };
+    expect(r.crew.runOf(await at(m.id))).toBeNull();
+    expect(r.crew.runOf(own)).toBeUndefined();
+
+    const now = new Date().toISOString();
+    const shown = async (run?: string) =>
+      (await r.crew.leadSource(run).blocks({ conversation: "c", now }))
+        .map((b) => b.text)
+        .join();
+    expect(await shown("x")).toMatch(/ t( |$)/);
+    expect(await shown("x")).not.toMatch(/ m( |$)/);
+    expect(await shown()).not.toMatch(/ t( |$)/);
+
+    await r.crew.send(t.id, "from x", { run: "x" });
+    await r.crew.send(t.id, "from main");
+    const said = await r.inbox.history(t.id, { limit: 10 });
+    expect(
+      said.filter((e) => e.author.id === "lead").map((e) => [e.text, e.data]),
+    ).toEqual([
+      ["do", { run: "x" }],
+      ["from x", { run: "x" }],
+      ["from main", undefined],
+    ]);
+    // Its own stop is no news to it; another run's is said by the crew.
+    await r.crew.stop(m.id, undefined, { by: "lead" });
+    await r.crew.stop(t.id, "enough", { by: "lead" });
+    const last = async (id: string) =>
+      (await r.inbox.history(id, { limit: 50 })).at(-1);
+    expect((await last(m.id))?.author.id).toBe("lead");
+    expect(await last(t.id)).toMatchObject({
+      author: { id: CREW.id },
+      data: { by: "lead" },
+    });
+    await r.crew.close();
+
+    const again = rig({ inbox: r.inbox });
+    await again.crew.start();
+    expect(again.crew.runOf(await at(t.id))).toBe("x");
+    expect(again.crew.runOf(await at(m.id))).toBeNull();
+    await again.crew.close();
+  });
+
+  test("what the run has not read holds its message, and none of another run's", async () => {
+    const r = rig();
+    await r.inbox.saveStream(CHAT);
+    await r.crew.start();
+    const t = await r.crew.create({ title: "t", brief: "do", run: "x" });
+    await r.crew.send(t.id, "a person's", { by: "p" });
+    const { seen } = await r.inbox.cursor("lead", t.id);
+    expect((await r.crew.send(t.id, "main's")).status).toBe("added");
+    expect((await r.inbox.cursor("lead", t.id)).seen).toBe(seen);
+    expect((await r.crew.send(t.id, "x's", { run: "x" })).status).toBe("held");
+    await r.crew.close();
+  });
+});

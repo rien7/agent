@@ -4,6 +4,7 @@ import {
   createMemoryStore,
   type Stream,
 } from "@rien7/agent-inbox";
+import { createTelemetry, memorySink } from "@rien7/agent-telemetry";
 import { defineTool, ok, s } from "@rien7/agent-tools";
 import {
   type AgentPlugin,
@@ -732,5 +733,33 @@ describe("runs", () => {
     expect(agent.runs().map((r) => r.id)).toEqual([null]);
     await expect(agent.openRun("x")).rejects.toThrow("no other runs");
     await agent.close();
+  });
+
+  test("telemetry says whose a turn was", async () => {
+    const sink = memorySink();
+    const telemetry = createTelemetry({ sinks: [sink] });
+    const w = await world({ telemetry });
+    await w.agent.start();
+    for (const [run, id] of [
+      ["x", "x/1"],
+      [null, "main"],
+    ] as const) {
+      await say(w.inbox, id, "go");
+      await until(() => w.running(run), "turn");
+      await w.at(run).call("message_post", { text: "ok" });
+      await w.end(run);
+    }
+    await w.agent.close();
+    await telemetry.flush();
+    const turns = (await sink.traces()).filter((t) => t.type === "turn");
+    const roots = await Promise.all(
+      turns.map(async (t) => (await sink.tree(t.trace)).roots[0]),
+    );
+    expect(
+      roots.map((r) => [r?.attrs?.conversation, r?.attrs?.run]).sort(),
+    ).toEqual([
+      ["agent:a", undefined],
+      ["agent:a/run/x", "x"],
+    ]);
   });
 });
