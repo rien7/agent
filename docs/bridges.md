@@ -187,5 +187,5 @@ The rest came up in the first relay in use (a member's app on several devices, a
 These came up with the first messenger adapters (`messengers.md`).
 
 9. **A delivery that failed for good cannot be sent again.** `window_closed` and `disconnected` end when the person writes or signs in, and then the message could go. The record has no way to say so: a host appends it anew. An operation of the inbox (`resend` of failed deliveries of a stream) is the obvious step; open is whether old messages should go at all once the window opens, which is the host's to say.
-10. **Quick replies as buttons.** Telegram has them (inline keyboards). Pressing one is not a message there: the bridge would have to say in the person's name what the button said, know the labels of messages sent long ago, and take the buttons away once used.
+10. **Quick replies as buttons.** Lark has them: its cards keep their labels in `kv`, a press is said in the person's name, and an edit takes them away. Telegram has them too (inline keyboards), not yet used: the same would be needed there.
 11. **Groups on messengers.** A bot added to a group is only heard through `from`, and mentions of it are plain text. Goes with 1.

@@ -12,14 +12,21 @@
  *   when the app may.
  * - The bot can write first to anyone the app is available to: a contact is
  *   reached by `{ chat: "<open_id>" }`.
+ * - Text goes as Markdown (a post's `md`), and `@name` of someone who wrote
+ *   in the chat mentions them. A message with buttons (`OutPart.actions`) is
+ *   a card; pressing one is a reply with its label, from who pressed it.
+ * - "Typing" is a reaction on their last message, taken away once something
+ *   is sent. What they take back is taken back here.
  */
 
 import { createHash } from "node:crypto";
 import type { Attachment, IngestInput } from "@rien7/agent-inbox";
 import type {
   Bridge,
+  BridgeKv,
   BridgePort,
   BridgeTarget,
+  OutAction,
   OutPart,
 } from "@rien7/agent-inbox/bridges";
 import { bridgesDefaults } from "../defaults.ts";
@@ -42,13 +49,18 @@ import {
   type MessengerText,
   messengerText,
   plainText,
+  quoted,
 } from "../messenger/text.ts";
 import {
   type LarkAccount,
+  type LarkCardAction,
   type LarkMessage,
   type LarkRead,
+  type LarkRecalled,
   type LarkReceived,
+  type LarkStored,
   larkApi,
+  type Method,
   platform,
 } from "./api.ts";
 import {
@@ -62,6 +74,7 @@ import {
 
 export { bridgesDefaults } from "../defaults.ts";
 export type { LarkAccount } from "./api.ts";
+export { type LarkNeeds, larkNeeds, larkSetupUrl } from "./setup.ts";
 
 export interface LarkBridgeOptions {
   /** The bridge's id here (`Binding.bridge`). Default: `lark`. */
@@ -77,8 +90,25 @@ export interface LarkBridgeOptions {
   files?: MessengerFiles;
   /** Default: `messengerText`, in English. */
   text?: Partial<MessengerText>;
-  /** What is written here, as the platform shows a text message. Must not make it longer. Default: `plainText`. */
+  /**
+   * Whether text goes as Markdown, in a post (or the card of a message with
+   * buttons), where `@name` of someone who wrote in the chat mentions them.
+   * False: as a text message, through `format`. Default: true.
+   */
+  markdown?: boolean;
+  /** With `markdown: false`: what is written here, as the platform shows a text message. Must not make it longer. Default: `plainText`. */
   format?: (text: string) => string;
+  /** The reaction that shows a reply is being written, on their last message (`emoji_type`). Null: none. Default: bridgesDefaults.lark.typingEmoji. */
+  typingEmoji?: string | null;
+  /**
+   * A voice message as 16 kHz 16-bit mono PCM, the only audio the platform
+   * writes down (`speech_to_text`), or null. The host's: it has the decoder.
+   * Absent: voice messages are not written down.
+   */
+  transcribe?: (audio: {
+    bytes: Uint8Array;
+    mediaType?: string;
+  }) => Promise<Uint8Array | null>;
   /** Instead of the platform's own address, for both regions. */
   baseUrl?: string;
   fetch?: Fetch;
@@ -145,22 +175,80 @@ const TOGETHER_MS = 7 * 86_400_000;
 const NAME_MS = 3_600_000;
 /** Parts of an event that wait for the rest; more is given up on. */
 const PARTS_MS = 10_000;
+/** Cards sent: what they say and their buttons, for an edit and a press. */
+const CARDS = "cards";
+/** As long as the platform takes a press of a card's button. */
+const CARDS_MS = 30 * 86_400_000;
+/** Messages that came: where, and whose, for when they are taken back. */
+const CAME = "came";
+const CAME_MS = 7 * 86_400_000;
+const CAME_MAX = 500;
+/** The platform writes down at most this much of a voice message. */
+const VOICE_MS = 60_000;
 
-type Together = Map<string, { ids: string[]; at: number }>;
-
-/** What of it was stored and is what it should be. */
-function togetherOf(stored: unknown): Together {
-  const all: Together = new Map();
-  if (typeof stored !== "object" || stored === null) return all;
-  for (const [key, v] of Object.entries(stored))
-    if (
-      Array.isArray(v?.ids) &&
-      v.ids.every((id: unknown) => typeof id === "string") &&
-      typeof v.at === "number"
-    )
-      all.set(key, v);
-  return all;
+interface Dated {
+  at: number;
 }
+
+/**
+ * A map kept in the bridge's `kv` under `key`: what was stored and is what it
+ * should be, entries younger than `ms`, the newest `max`. In memory until
+ * there is storage (the bridge was connected).
+ */
+function keptMap<V extends Dated>(
+  kv: () => BridgeKv | null,
+  key: string,
+  ms: number,
+  valid: (v: Partial<V> | null) => boolean,
+  max = Number.POSITIVE_INFINITY,
+) {
+  let all: Map<string, V> | null = null;
+  let read = false;
+  const load = async (): Promise<Map<string, V>> => {
+    const store = kv();
+    if (all && (read || !store)) return all;
+    const kept = new Map<string, V>();
+    const stored = await store?.get(key);
+    if (typeof stored === "object" && stored !== null)
+      for (const [k, v] of Object.entries(stored))
+        if (typeof v === "object" && valid(v) && typeof v?.at === "number")
+          kept.set(k, v as V);
+    read = store !== null;
+    all = new Map([...kept, ...(all ?? [])]);
+    return all;
+  };
+  return {
+    all: load,
+    get: async (k: string) => (await load()).get(k),
+    async set(k: string, v: V) {
+      const m = await load();
+      m.delete(k);
+      m.set(k, v);
+      const now = Date.now();
+      for (const [x, y] of m) if (now - y.at > ms || m.size > max) m.delete(x);
+      await kv()?.set(key, Object.fromEntries(m));
+    },
+  };
+}
+
+const strings = (v: unknown): v is string[] =>
+  Array.isArray(v) && v.every((x) => typeof x === "string");
+
+interface Card extends Dated {
+  chat: string;
+  thread?: string;
+  text: string;
+  actions: OutAction[];
+}
+
+interface Came extends Dated {
+  chat: string;
+  thread?: string;
+  author: string;
+}
+
+/** Targets that mean something outside this record. */
+const outside = /^(https?:\/\/|mailto:|tel:)/i;
 
 const utf8 = new TextEncoder();
 const fromUtf8 = new TextDecoder();
@@ -193,9 +281,32 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
     poll,
   });
 
+  const together = keptMap<{ ids: string[]; at: number }>(
+    live.kv,
+    TOGETHER,
+    TOGETHER_MS,
+    (v) => strings(v?.ids),
+  );
+  const cards = keptMap<Card>(
+    live.kv,
+    CARDS,
+    CARDS_MS,
+    (v) =>
+      typeof v?.chat === "string" &&
+      typeof v.text === "string" &&
+      Array.isArray(v.actions),
+  );
+  const came = keptMap<Came>(
+    live.kv,
+    CAME,
+    CAME_MS,
+    (v) => typeof v?.chat === "string" && typeof v.author === "string",
+    CAME_MAX,
+  );
+
   /** A request for what the record wants done, with the app there is. */
   async function ask<T>(
-    method: "GET" | "POST" | "PUT" | "DELETE",
+    method: Method,
     path: string,
     body?: Record<string, unknown> | FormData,
     ms?: number,
@@ -452,6 +563,45 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
         );
       return true;
     }
+    if (type === "card.action.trigger") {
+      const a = e.event as LarkCardAction;
+      const user = a.operator?.open_id;
+      const message = a.context?.open_message_id;
+      const value = a.action?.value as { action?: unknown } | undefined;
+      const card = message ? await cards.get(message) : undefined;
+      const action = card?.actions.find((x) => x.id === value?.action);
+      if (!user || !message || !card || !action || !accepts(user)) return true;
+      const name = await nameOf(account, user, signal);
+      // Pressed twice, it is said once.
+      await port.ingest({
+        chat: card.chat,
+        ...(card.thread === undefined ? {} : { thread: card.thread }),
+        author: {
+          id: `lark:${user}`,
+          kind: "person",
+          ...(name ? { name } : {}),
+        },
+        externalId: `action:${message}:${user}:${action.id}`,
+        body: { text: action.label },
+        replyTo: await firstOf(card.chat, message),
+      });
+      return true;
+    }
+    if (type === "im.message.recalled_v1") {
+      const r = e.event as LarkRecalled;
+      const was = r.message_id ? await came.get(r.message_id) : undefined;
+      if (!r.message_id || !was) return true;
+      await port.ingest({
+        chat: was.chat,
+        ...(was.thread === undefined ? {} : { thread: was.thread }),
+        author: { id: was.author, kind: "person" },
+        kind: "retract",
+        externalId: `recall:${r.message_id}`,
+        target: r.message_id,
+        body: { text: "" },
+      });
+      return true;
+    }
     if (type !== "im.message.receive_v1") return true;
     const { sender, message: msg } = e.event as LarkReceived;
     const user = sender?.sender_id?.open_id;
@@ -464,8 +614,22 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
       author: { id: `lark:${user}`, kind: "person", ...(name ? { name } : {}) },
     };
     if (msg.thread_id && msg.root_id) input.thread = msg.root_id;
+    know(chat, name ?? undefined, user);
+    for (const m of msg.mentions ?? []) know(chat, m.name, m.id?.open_id);
 
     const read = readOf(msg);
+    /** Each file is fetched once, also when it is both kept and written down. */
+    const fetched = new Map<
+      string,
+      Promise<{ bytes: Uint8Array; mediaType?: string }>
+    >();
+    const fetch_ = (key: string, type: "image" | "file") => {
+      const got =
+        fetched.get(key) ??
+        api.download(account, msg.message_id, key, type, maxFileBytes, signal);
+      fetched.set(key, got);
+      return got;
+    };
     const found = read.files.map(
       ({ kind, key, name, type }, i): InboundFile => ({
         key: `lark:${account.appId}:${msg.message_id}:${i}`,
@@ -473,17 +637,7 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
         name,
         from: input.author.id,
         chat,
-        bytes: async () =>
-          (
-            await api.download(
-              account,
-              msg.message_id,
-              key,
-              type,
-              maxFileBytes,
-              signal,
-            )
-          ).bytes,
+        bytes: async () => (await fetch_(key, type)).bytes,
       }),
     );
     const { attachments, notes } = await takeFiles(found, {
@@ -495,9 +649,21 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
     });
     // Given up in the middle of a file: that is no reason to go without it.
     if (signal.aborted) return false;
+    const voice = read.voice && (await words(account, read.voice, fetch_));
+    // Written down, it needs no word that it was not kept.
+    if (voice) for (const f of found) if (f.kind === "voice") notes.delete(f);
+    // In a topic every message answers its first one: that is the thread, and no answer.
+    const answers =
+      msg.parent_id && !(input.thread && msg.parent_id === msg.root_id)
+        ? msg.parent_id
+        : undefined;
+    const quote = answers ? await quoteOf(account, answers, signal) : null;
+    if (signal.aborted) return false;
     const body = [
+      quote,
       read.text,
       ...notes.values(),
+      voice ? text.voice(voice) : "",
       read.sticker ? text.sticker(null) : "",
       read.other ? text.other() : "",
     ]
@@ -505,11 +671,6 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
       .join("\n")
       .trim();
     if (!body && !attachments.length) return true;
-    // In a topic every message answers its first one: that is the thread, and no answer.
-    const answers =
-      msg.parent_id && !(input.thread && msg.parent_id === msg.root_id)
-        ? msg.parent_id
-        : undefined;
     const at = Number(msg.create_time);
     await port.ingest({
       ...input,
@@ -522,37 +683,249 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
         ? {}
         : { replyTo: await firstOf(chat, answers) }),
     });
+    lastIn.set(keyOf(input), msg.message_id);
+    await came.set(msg.message_id, {
+      chat,
+      ...(input.thread === undefined ? {} : { thread: input.thread }),
+      author: input.author.id,
+      at: Date.now(),
+    });
     return true;
+  }
+
+  /** What a message they answer says, before their own; null: nothing to quote. */
+  async function quoteOf(
+    account: LarkAccount,
+    message: string,
+    signal: AbortSignal,
+  ): Promise<string | null> {
+    try {
+      const got = await api.call<{ items?: LarkStored[] }>(
+        account,
+        "GET",
+        `/open-apis/im/v1/messages/${encodeURIComponent(message)}`,
+        undefined,
+        { signal },
+      );
+      const m = got.items?.[0];
+      if (
+        !m ||
+        m.deleted ||
+        (m.msg_type !== "text" &&
+          m.msg_type !== "post" &&
+          m.msg_type !== "interactive")
+      )
+        return null;
+      const said =
+        m.msg_type === "interactive"
+          ? ((await cards.get(message))?.text ?? "")
+          : readOf({
+              message_id: message,
+              chat_id: "",
+              message_type: m.msg_type,
+              content: m.body?.content ?? "{}",
+              mentions: (m.mentions ?? []).map((x) => ({
+                key: x.key,
+                ...(x.name ? { name: x.name } : {}),
+              })),
+            }).text;
+      return said.trim() ? text.quote(quoted(said.trim())) : null;
+    } catch {
+      // The app may not read it: then only the link says what it answers.
+      return null;
+    }
+  }
+
+  /** A voice message, written down by the platform once the host made PCM of it; null when it was not. */
+  async function words(
+    account: LarkAccount,
+    voice: { key: string; ms: number },
+    fetch_: (
+      key: string,
+      type: "file",
+    ) => Promise<{ bytes: Uint8Array; mediaType?: string }>,
+  ): Promise<string | null> {
+    if (!options.transcribe || voice.ms > VOICE_MS) return null;
+    try {
+      const pcm = await options.transcribe(await fetch_(voice.key, "file"));
+      if (!pcm?.length) return null;
+      const got = await api.call<{ recognition_text?: string }>(
+        account,
+        "POST",
+        "/open-apis/speech_to_text/v1/speech/file_recognize",
+        {
+          speech: { speech: Buffer.from(pcm).toString("base64") },
+          config: {
+            file_id: createHash("sha256")
+              .update(voice.key)
+              .digest("hex")
+              .slice(0, 16),
+            format: "pcm",
+            engine_type: "16k_auto",
+          },
+        },
+        { timeoutMs: fileTimeoutMs },
+      );
+      return got.recognition_text?.trim() || null;
+    } catch (e) {
+      onError(e);
+      return null;
+    }
   }
 
   // ----------------------------------------------------------------- out
 
   const once = onceEach();
 
-  let together: Together | null = null;
-  /** What was kept from before is in `together`: there is no storage until the bridge is connected. */
-  let kvRead = false;
-  async function sentTogether(): Promise<Together> {
-    const kv = live.kv();
-    if (together && (kvRead || !kv)) return together;
-    const kept = togetherOf(await kv?.get(TOGETHER));
-    kvRead = kv !== null;
-    together = new Map([...kept, ...(together ?? [])]);
-    return together;
-  }
-  async function rememberTogether(chat: string, ids: string[]) {
-    const all = await sentTogether();
-    const now = Date.now();
-    all.set(`${chat}:${ids[0]}`, { ids, at: now });
-    for (const [k, v] of all) if (now - v.at > TOGETHER_MS) all.delete(k);
-    await live.kv()?.set(TOGETHER, Object.fromEntries(all));
-  }
+  const sentTogether = () => together.all();
+  const rememberTogether = (chat: string, ids: string[]) =>
+    together.set(`${chat}:${ids[0]}`, { ids, at: Date.now() });
   /** The id the record knows a message of ours by. */
   async function firstOf(chat: string, message: string): Promise<string> {
     for (const [k, v] of await sentTogether())
       if (k.startsWith(`${chat}:`) && v.ids.includes(message))
         return v.ids[0] ?? message;
     return message;
+  }
+
+  // Markdown, and who is named in it.
+
+  const markdown = options.markdown !== false;
+  /** Who wrote, or was named, in each chat: by name, their open_id. */
+  const people = new Map<string, Map<string, string>>();
+  const know = (
+    chat: string,
+    name: string | undefined,
+    user: string | undefined,
+  ) => {
+    if (!name || !user || user === "all") return;
+    const of = people.get(chat) ?? new Map<string, string>();
+    people.delete(chat);
+    people.set(chat, of);
+    of.delete(name);
+    of.set(name, user);
+    if (of.size > 200) of.delete(of.keys().next().value as string);
+    if (people.size > 500) people.delete(people.keys().next().value as string);
+  };
+  /**
+   * What the record has, as the platform's Markdown: a link to something
+   * that is not on the web is its text, a picture its link; `@name` of one
+   * who is known in the chat is a mention, outside code.
+   */
+  function md(words: string, chat: string, as: "post" | "card"): string {
+    const code: string[] = [];
+    const keep = (t: string) => `\uE000${code.push(t) - 1}\uE000`;
+    let out = words
+      .replaceAll("\uE000", "")
+      .replace(/```[\s\S]*?```|`[^`\n]+`/g, keep)
+      .replace(
+        /(!?)\[([^\]]*)\]\(([^)\s]+)\)/g,
+        (all, pic: string, t: string, u: string) =>
+          !outside.test(u) ? t : pic ? `[${t || u}](${u})` : all,
+      );
+    const named = [...(people.get(chat) ?? [])].sort(
+      (a, b) => b[0].length - a[0].length,
+    );
+    for (const [name, user] of named)
+      out = out.replaceAll(
+        `@${name}`,
+        keep(
+          as === "post"
+            ? `<at user_id="${user}">${name}</at>`
+            : `<at id=${user}></at>`,
+        ),
+      );
+    return out.replace(
+      /\uE000(\d+)\uE000/g,
+      (_, n: string) => code[Number(n)] ?? "",
+    );
+  }
+  const postOf = (words: string, chat: string) => ({
+    zh_cn: { content: [[{ tag: "md", text: md(words, chat, "post") }]] },
+  });
+  /** A card of JSON 2.0: the text, and a button for each action, the first the main one. */
+  const cardOf = (
+    words: string,
+    actions: readonly OutAction[],
+    chat: string,
+  ) => ({
+    schema: "2.0",
+    config: { update_multi: true },
+    body: {
+      elements: [
+        ...(words.trim()
+          ? [{ tag: "markdown", content: md(words, chat, "card") }]
+          : []),
+        ...actions.map((a, i) => ({
+          tag: "button",
+          text: { tag: "plain_text", content: a.label },
+          type: i === 0 ? "primary" : "default",
+          behaviors: [{ type: "callback", value: { action: a.id } }],
+        })),
+      ],
+    },
+  });
+  /** A text message's type and content. */
+  const textOf = (
+    words: string,
+    chat: string,
+  ): [string, Record<string, unknown>] =>
+    markdown
+      ? ["post", postOf(words || " ", chat)]
+      : ["text", { text: format(words) || words || " " }];
+
+  // Typing: a reaction on their last message.
+
+  const emoji =
+    options.typingEmoji === undefined ? d.typingEmoji : options.typingEmoji;
+  const keyOf = (t: BridgeTarget) => `${t.chat}\n${t.thread ?? ""}`;
+  /** Their last message in each chat. */
+  const lastIn = new Map<string, string>();
+  const reacting = new Map<
+    string,
+    {
+      message: string;
+      reaction: Promise<string | null>;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  function unreact(key: string) {
+    const r = reacting.get(key);
+    if (!r) return;
+    reacting.delete(key);
+    clearTimeout(r.timer);
+    void r.reaction
+      .then(
+        (id) =>
+          id &&
+          ask(
+            "DELETE",
+            `/open-apis/im/v1/messages/${encodeURIComponent(r.message)}/reactions/${encodeURIComponent(id)}`,
+          ),
+      )
+      .catch(() => undefined);
+  }
+  async function typing(target: BridgeTarget) {
+    const key = keyOf(target);
+    const message = lastIn.get(key);
+    if (!emoji || !message) return;
+    const shown = reacting.get(key);
+    // It goes by itself when it is not said again.
+    const timer = setTimeout(() => unreact(key), d.typingMs * 3);
+    (timer as { unref?: () => void }).unref?.();
+    if (shown?.message === message) {
+      clearTimeout(shown.timer);
+      shown.timer = timer;
+      return;
+    }
+    if (shown) unreact(key);
+    const reaction = ask<{ reaction_id?: string }>(
+      "POST",
+      `/open-apis/im/v1/messages/${encodeURIComponent(message)}/reactions`,
+      { reaction_type: { emoji_type: emoji } },
+    ).then((r) => r.reaction_id ?? null);
+    reacting.set(key, { message, reaction: reaction.catch(() => null), timer });
+    await reaction;
   }
 
   /**
@@ -655,10 +1028,11 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
     }
   }
 
-  /** The messages a part becomes: its text, then each file. The first is the part's id. */
+  /** The messages a part becomes: its text (a card, with buttons), then each file. The first is the part's id. */
   function unitsOf(target: BridgeTarget, part: OutPart, key: string) {
     const attachments = files?.open ? (part.attachments ?? []) : [];
-    const words = part.text ? format(part.text) || part.text : "";
+    const words = part.text;
+    const actions = part.actions ?? [];
     const account = live.account();
     const uuid = (i: number) =>
       createHash("sha256")
@@ -670,11 +1044,30 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
     const units: (() => Promise<string>)[] = [];
     // Only the first answers.
     const answers = () => (units.length ? undefined : part.replyTo);
-    if (words || !attachments.length) {
+    if (actions.length) {
+      const to = answers();
+      units.push(async () => {
+        const id = await post(
+          target,
+          to,
+          uuid(0),
+          "interactive",
+          cardOf(words, actions, target.chat),
+        );
+        await cards.set(id, {
+          chat: target.chat,
+          ...(target.thread === undefined ? {} : { thread: target.thread }),
+          text: words,
+          actions,
+          at: Date.now(),
+        });
+        return id;
+      });
+    } else if (words || !attachments.length) {
       const to = answers();
       const n = units.length;
       units.push(() =>
-        post(target, to, uuid(n), "text", { text: words || " " }),
+        post(target, to, uuid(n), ...textOf(words, target.chat)),
       );
     }
     for (const a of attachments) {
@@ -683,7 +1076,7 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
       units.push(
         async () =>
           (await sendFile(target, to, uuid(n), a)) ??
-          post(target, to, uuid(n), "text", { text: text.notSent(a) }),
+          post(target, to, uuid(n), ...textOf(text.notSent(a), target.chat)),
       );
     }
     return units;
@@ -721,15 +1114,17 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
         `${target.chat}\n${target.thread ?? ""}\n${key}`,
         unitsOf(target, part, key),
       );
+      // Something was said: it is no longer being written.
+      unreact(keyOf(target));
       if (ids.length > 1) await rememberTogether(target.chat, ids);
       return { externalId: ids[0] as string };
     },
-    async edit(_target, ids, parts) {
+    async edit(target, ids, parts) {
       const last = ids.length - 1;
       const words = ids.map((_, i) =>
         // More parts than messages: the last says the rest.
         (i === last ? parts.slice(i) : parts.slice(i, i + 1))
-          .map((p) => format(p.text) || p.text)
+          .map((p) => p.text)
           .join("\n\n"),
       );
       if (words.some((w) => w.length > maxChars))
@@ -737,18 +1132,34 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
           "refused",
           "the new text does not fit in the messages there are",
         );
-      for (const [i, message] of ids.entries())
-        if (words[i])
-          await ask(
-            "PUT",
-            `/open-apis/im/v1/messages/${encodeURIComponent(message)}`,
-            {
-              msg_type: "text",
-              content: JSON.stringify({ text: words[i] }),
-            },
-          );
-        else await remove(message);
+      for (const [i, message] of ids.entries()) {
+        const now = words[i] as string;
+        const at = `/open-apis/im/v1/messages/${encodeURIComponent(message)}`;
+        const card = await cards.get(message);
+        if (card) {
+          // Its buttons stay, unless they are said anew: `[]` takes them away.
+          const actions =
+            (i === 0 ? parts[0]?.actions : undefined) ?? card.actions;
+          await ask("PATCH", at, {
+            content: JSON.stringify(cardOf(now, actions, card.chat)),
+          });
+          await cards.set(message, {
+            ...card,
+            text: now,
+            actions,
+            at: Date.now(),
+          });
+        } else if (now) {
+          const [msgType, content] = textOf(now, target.chat);
+          await ask("PUT", at, {
+            msg_type: msgType,
+            content: JSON.stringify(content),
+          });
+        } else await remove(message);
+      }
     },
+    typingMs: d.typingMs,
+    typing,
     async retract(target, ids) {
       const all = await sentTogether();
       for (const first of ids)
@@ -762,6 +1173,8 @@ export function larkBridge(options: LarkBridgeOptions): LarkBridge {
 
 interface Read {
   text: string;
+  /** A voice message: its file, and how long it is. */
+  voice?: { key: string; ms: number };
   files: {
     kind: FileKind;
     key: string;
@@ -869,6 +1282,8 @@ function readOf(msg: LarkMessage): Read {
         });
       break;
     case "audio":
+      if (c.file_key)
+        out.voice = { key: s(c.file_key), ms: Number(c.duration) || 0 };
       if (c.file_key)
         out.files.push({
           kind: "voice",
