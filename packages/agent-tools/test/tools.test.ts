@@ -764,16 +764,21 @@ describe("holds", () => {
       each,
       each,
     ]);
-    // A policy's own hold: null and "" name nothing, undefined says nothing.
+    // A policy's own hold: all of these name nothing. Without the key it is not limited.
     asked.length = 0;
-    for (const onlyFor of [null, "", undefined])
+    for (const hold of [
+      { onlyFor: null },
+      { onlyFor: "" },
+      { onlyFor: undefined },
+      {},
+    ])
       await invoke(
         t,
         {},
         {
           scope: {},
           policies: [
-            { id: "own", before: () => ({ hold: { reason: "r", onlyFor } }) },
+            { id: "own", before: () => ({ hold: { reason: "r", ...hold } }) },
           ],
           ask: async ({ onlyFor, everyTime }) => {
             asked.push({ onlyFor, everyTime });
@@ -782,6 +787,7 @@ describe("holds", () => {
         },
       );
     expect(asked).toEqual([
+      each,
       each,
       each,
       { onlyFor: undefined, everyTime: undefined },

@@ -442,14 +442,15 @@ export interface Approve {
    * An agent that started says how its held calls are run once allowed:
    * those answered while it was away at once, others as they are. Returns
    * the unsubscribe. Absent: holds that ask for it are ordinary ones (the
-   * agent calls again). Wrap an approve with `routeApprove`, which keeps it.
+   * agent calls again). Wrap an approve with `wrapApprove`, which keeps it.
    */
   applies?(agent: string, run: ApplyHeld): () => void;
   /**
    * It keeps the lasting grants of a request with `onlyFor` apart from the
    * tool's others. Absent: such requests come with `everyTime`, so that an
-   * "always" for one thing is not taken for the tool everywhere.
-   * `inboxApprove` has it, and `routeApprove` keeps it.
+   * "always" for one thing is not taken for the tool everywhere, and the
+   * agent says so once (`ApproveWarning`). `inboxApprove` has it, and
+   * `wrapApprove` keeps it.
    */
   readonly knowsOnlyFor?: true;
 }

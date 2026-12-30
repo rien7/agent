@@ -961,6 +961,13 @@ async function openConversation(
   let forOne = new Set<string>();
   const ask: Ask<TurnScope> | undefined = approve
     ? async (r) => {
+        // One that may not look at the limit would allow it everywhere.
+        const unlimited = r.onlyFor !== undefined && !approve.knowsOnlyFor;
+        if (unlimited && !r.everyTime)
+          live.warn(
+            "approve_only_for",
+            `a call to ${r.tool.name} can be allowed for good for one thing alone (onlyFor), but \`approve\` does not say that it keeps such grants apart (knowsOnlyFor), so it is asked every time; wrap an approve with wrapApprove, which keeps what it says of itself`,
+          );
         const answered = calls.asking(r.call.id);
         let answer: AskAnswer | undefined;
         try {
@@ -975,11 +982,7 @@ async function openConversation(
               : {}),
             reason: r.reason,
             ...(r.details === undefined ? {} : { details: r.details }),
-            // One that may not look at the limit would allow it everywhere.
-            ...(r.everyTime ||
-            (r.onlyFor !== undefined && !approve.knowsOnlyFor)
-              ? { everyTime: true as const }
-              : {}),
+            ...(r.everyTime || unlimited ? { everyTime: true as const } : {}),
             ...(r.onlyFor === undefined
               ? {}
               : {

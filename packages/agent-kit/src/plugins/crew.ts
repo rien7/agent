@@ -242,7 +242,10 @@ export function crew(options: CrewPluginOptions = {}): CrewPlugin {
           const kitApprove = ctx.approve;
           const approve: Approve | undefined =
             mode === "deny" || (kitApprove && !task.origin)
-              ? async () => "deny"
+              ? // It allows nothing, so nothing for good either.
+                Object.assign(async () => "deny" as const, {
+                  knowsOnlyFor: true as const,
+                })
               : kitApprove
                 ? routeApprove(kitApprove, (r) => ({
                     ...r,

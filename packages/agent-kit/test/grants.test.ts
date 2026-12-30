@@ -20,6 +20,7 @@ import {
   memoryKv,
   routeApprove,
   type TurnScope,
+  wrapApprove,
 } from "../src/index.ts";
 import { scriptedAdapter } from "../src/testing.ts";
 
@@ -474,6 +475,20 @@ describe("a lasting grant for one thing alone", () => {
     expect(r.approvals.approve.knowsOnlyFor).toBe(true);
     expect(route(r.approvals.approve).knowsOnlyFor).toBe(true);
     expect(route(async () => "allow").knowsOnlyFor).toBeUndefined();
+  });
+
+  test("a wrapped approve is what it was, with what is added later; what it does not answer goes on", async () => {
+    const r = await rig();
+    const inner = Object.assign(r.approvals.approve, { later: "kept" });
+    const outer = wrapApprove(inner, async (q) =>
+      q.kind === "tool" && q.tool.name === "free" ? "allow" : inner(q),
+    );
+    expect(outer).not.toBe(inner);
+    expect(outer).toMatchObject({ knowsOnlyFor: true, later: "kept" });
+    expect(outer.applies).toBe(inner.applies as never);
+    expect(await outer(hold("x", one))).toMatchObject(HELD);
+    const free = { ...hold("x"), tool: work("free").tool } as ApprovalRequest;
+    expect(await outer(free)).toBe("allow");
   });
 
   const one = { onlyFor: { id: "m/1", name: "north" } };

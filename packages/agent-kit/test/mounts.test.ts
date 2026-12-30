@@ -624,11 +624,27 @@ describe("policies and approvals by mount point", () => {
   test("an approve that does not say it looks at `onlyFor` is asked every time", async () => {
     for (const knows of [true, false]) {
       const r = await ask(false, undefined, true, knows);
+      const warned: string[] = [];
+      r.agent.on((e) => {
+        if (e.kind === "warn") warned.push(`${e.code}: ${e.text}`);
+      });
       await r.call("note_add", { mount: "garden", text: "x" });
       expect(r.asked[0]?.onlyFor).toEqual({ id: "2", name: "garden" });
       expect(r.asked[0]?.everyTime).toBe(knows ? undefined : true);
       expect((await r.answer("allow")).options.map((o) => o.id)).toEqual(
         knows ? ["allow", "always", "deny", "stop"] : ["allow", "deny", "stop"],
+      );
+      // Why, and once.
+      await r.call("note_add", { mount: "garden", text: "y" });
+      expect(r.asked).toHaveLength(2);
+      expect(warned).toEqual(
+        knows
+          ? []
+          : [
+              expect.stringMatching(
+                /^approve_only_for: .*note_add.*knowsOnlyFor/,
+              ),
+            ],
       );
       await r.close();
     }

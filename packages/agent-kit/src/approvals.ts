@@ -321,20 +321,27 @@ interface HeldAsk {
 }
 
 /**
+ * `answer` in place of `approve`, which it asks for what it does not answer
+ * itself. All that `approve` says of itself beside being called (`applies`,
+ * `knowsOnlyFor`, what is added later) holds for it too; a plain closure, or
+ * a copy of one of them by name, loses the rest.
+ */
+export function wrapApprove(
+  approve: Approve,
+  answer: (r: ApprovalRequest) => Promise<AskAnswer>,
+): Approve {
+  return Object.assign((r: ApprovalRequest) => answer(r), approve);
+}
+
+/**
  * An approve that changes each request before `approve` sees it (where it is
- * asked, for whom), and stays able to run held calls on their answer and to
- * keep limited grants apart.
+ * asked, for whom). As `wrapApprove`, it is otherwise what `approve` is.
  */
 export function routeApprove(
   approve: Approve,
   route: (r: ApprovalRequest) => ApprovalRequest,
 ): Approve {
-  const { applies, knowsOnlyFor } = approve;
-  return Object.assign(
-    (r: ApprovalRequest) => approve(route(r)),
-    applies ? { applies } : {},
-    knowsOnlyFor ? { knowsOnlyFor } : {},
-  );
+  return wrapApprove(approve, (r) => approve(route(r)));
 }
 
 const stable = (v: unknown): string =>
