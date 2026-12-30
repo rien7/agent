@@ -9,6 +9,7 @@ import {
   emptyWakeState,
   memoryRunStore,
   type RunOptions,
+  type RunRecord,
   type RunStore,
   retryTransient,
   type ScreenItem,
@@ -228,6 +229,81 @@ describe("wakes counted together", () => {
     await run?.start();
     await until(() => r.awake().length === 1, "awake");
     await r.close();
+  });
+
+  test("one whose record is read and cannot be stored starts when tried again, and tells what it took up once", async () => {
+    const inner = memoryRunStore();
+    await inner.put({
+      turn: {
+        id: "t",
+        focus: ["s-x"],
+        reason: "auto",
+        attempt: 1,
+        startedAt: T0,
+        state: "active",
+      },
+      wake: emptyWakeState(),
+      tasks: { job: { startedAt: T0 } },
+    } as RunRecord);
+    let fails = true;
+    const store: RunStore = {
+      get: () => inner.get(),
+      put: async (rec) => {
+        if (fails) throw new Error("full");
+        await inner.put(rec);
+      },
+    };
+    const r = await runs(wakeCounts(), () => ({ store }), ["x"]);
+    const run = r.all[0]?.run as ReturnType<typeof createRun>;
+    const told: string[] = [];
+    run.on((e) => {
+      if (e.kind === "recovered") told.push(e.action);
+      if (e.kind === "task") told.push(`${e.taskId} ${e.state}`);
+    });
+    await expect(run.start()).rejects.toThrow("full");
+    expect(run.activity()).toMatchObject({ turn: null, next: null });
+    expect(told).toEqual([]);
+    fails = false;
+    await run.start();
+    await until(() => run.current() !== null, "the turn is sent again");
+    expect(run.current()).toMatchObject({ reason: "recover", attempt: 2 });
+    expect(told).toEqual(["job ended", "resend"]);
+    await r.close();
+  });
+
+  test("one closed while its record is read stays closed: it hears nothing and writes nothing", async () => {
+    for (const fails of [false, true]) {
+      const kept = { turn: null, wake: emptyWakeState() };
+      let read: () => void = () => undefined;
+      const gate = new Promise<void>((ok) => {
+        read = ok;
+      });
+      let puts = 0;
+      const store: RunStore = {
+        get: async () => {
+          await gate;
+          if (fails) throw new Error("gone");
+          return kept;
+        },
+        put: async () => {
+          puts++;
+        },
+      };
+      const r = await runs(wakeCounts(), () => ({ store }), ["x"]);
+      const run = r.all[0]?.run as ReturnType<typeof createRun>;
+      const first = run.start().then(
+        () => "ok",
+        () => "failed",
+      );
+      await run.close();
+      read();
+      expect(await first).toBe(fails ? "failed" : "ok");
+      await run.start();
+      await r.say("x");
+      await new Promise((ok) => setTimeout(ok, 10));
+      expect(puts).toBe(0);
+      expect(run.current()).toBeNull();
+    }
   });
 
   for (const screened of [false, true])

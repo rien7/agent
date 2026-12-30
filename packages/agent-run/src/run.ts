@@ -524,6 +524,7 @@ function addRead(
 }
 
 export interface Run {
+  /** Rejects when its record cannot be read or stored: it is not started then, and can be again. Closed, it does nothing. */
   start(): Promise<void>;
   /** Stop the running turn. */
   stop(): Promise<void>;
@@ -1938,9 +1939,71 @@ export function createRun(options: RunOptions): Run {
     }
   }
 
+  /** Take up what the record says, and store what came of it. */
+  async function recover() {
+    const rec = await store.get();
+    if (rec) {
+      wake = rec.wake;
+      share(wake);
+    }
+    if (closed) {
+      // It takes nothing up any more. Closed for good, that is stored with the wakes it had.
+      if (rec && forgotten) await save();
+      return;
+    }
+    /** Told once it is stored: a start that fails and is tried again tells it once. */
+    const said: RunEvent[] = [];
+    if (rec) {
+      owed = rec.owed;
+      // Background work dies with the runtime process: what was running is lost.
+      const lost = Object.keys(rec.tasks ?? {});
+      if (lost.length > 0) {
+        owed = {
+          since: owed?.since ?? now(),
+          ended: [
+            ...(owed?.ended ?? []),
+            ...lost.map((taskId) => ({ taskId, status: "lost" as const })),
+          ],
+        };
+        for (const taskId of lost)
+          said.push({ kind: "task", state: "ended", taskId, status: "lost" });
+      }
+      const next = rec.next;
+      // The turn that is `next` too was not sent: it is still to come.
+      const t = rec.turn?.id === next?.turn.id ? null : rec.turn;
+      if (t?.native)
+        said.push({ kind: "recovered", turn: t, action: "dropped" });
+      else if (t) {
+        if (t.state === "starting")
+          said.push({ kind: "recovered", turn: t, action: "dropped" });
+        else if (t.attempt >= recoverAttempts) {
+          said.push({ kind: "recovered", turn: t, action: "gave_up" });
+        } else {
+          follow = {
+            turn: {
+              ...t,
+              attempt: t.attempt + 1,
+              reason: "recover",
+              state: "starting",
+            },
+            at: now(),
+          };
+          said.push({ kind: "recovered", turn: t, action: "resend" });
+        }
+      }
+      if (next && !follow) {
+        follow = next;
+        said.push({ kind: "recovered", turn: next.turn, action: "restored" });
+      }
+      kept = follow;
+      await save();
+      for (const e of said) emit(e);
+    }
+  }
+
   return {
     async start() {
-      if (started) return;
+      if (started || closed) return;
       started = true;
       offs.push(driver.events(onDriver));
       if (options.counts)
@@ -1981,60 +2044,17 @@ export function createRun(options: RunOptions): Run {
           } else if (!turn) pump();
         }),
       );
-      let rec: RunRecord | null;
       try {
-        rec = await store.get();
+        await recover();
       } catch (e) {
-        // Not started, then: it can be again.
-        for (const off of offs.splice(0)) off();
-        started = false;
+        // Not started, then: it can be again, and reads all of it anew.
+        if (!closed) {
+          for (const off of offs.splice(0)) off();
+          follow = kept = null;
+          owed = undefined;
+          started = false;
+        }
         throw e;
-      }
-      if (rec) {
-        wake = rec.wake;
-        share(wake);
-        owed = rec.owed;
-        // Background work dies with the runtime process: what was running is lost.
-        const lost = Object.keys(rec.tasks ?? {});
-        if (lost.length > 0) {
-          owed = {
-            since: owed?.since ?? now(),
-            ended: [
-              ...(owed?.ended ?? []),
-              ...lost.map((taskId) => ({ taskId, status: "lost" as const })),
-            ],
-          };
-          for (const taskId of lost)
-            emit({ kind: "task", state: "ended", taskId, status: "lost" });
-        }
-        const next = rec.next;
-        // The turn that is `next` too was not sent: it is still to come.
-        const t = rec.turn?.id === next?.turn.id ? null : rec.turn;
-        if (t?.native) emit({ kind: "recovered", turn: t, action: "dropped" });
-        else if (t) {
-          if (t.state === "starting")
-            emit({ kind: "recovered", turn: t, action: "dropped" });
-          else if (t.attempt >= recoverAttempts) {
-            emit({ kind: "recovered", turn: t, action: "gave_up" });
-          } else {
-            follow = {
-              turn: {
-                ...t,
-                attempt: t.attempt + 1,
-                reason: "recover",
-                state: "starting",
-              },
-              at: now(),
-            };
-            emit({ kind: "recovered", turn: t, action: "resend" });
-          }
-        }
-        if (next && !follow) {
-          follow = next;
-          emit({ kind: "recovered", turn: next.turn, action: "restored" });
-        }
-        kept = follow;
-        await save();
       }
       // With what came in meanwhile.
       loaded = true;
