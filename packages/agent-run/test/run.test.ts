@@ -168,6 +168,85 @@ describe("decide", () => {
     expect(by(0, 0, 0)).toBe("never");
   });
 
+  test("entries that say how they wake: plain ones first, then auto, then screen; never wakes nobody", () => {
+    const of = (
+      plain: { person: number; agent: number },
+      as: { auto: number; screen: number; never: number },
+    ) => {
+      const n = plain.person + plain.agent;
+      const all = n + as.auto + as.screen + as.never;
+      return defaultClassify(
+        item({
+          waiting: all,
+          waitingBy: {
+            person: plain.person,
+            agent: plain.agent,
+            system: all - n,
+          },
+          waitingUnreadBy: {
+            person: plain.person,
+            agent: plain.agent,
+            system: all - n,
+          },
+          waitingUnreadAs: as,
+          waitingUnreadPlainBy: { ...plain, system: 0 },
+        }),
+      );
+    };
+    const none = { person: 0, agent: 0 };
+    expect(of(none, { auto: 1, screen: 0, never: 0 })).toBe("auto");
+    expect(of(none, { auto: 0, screen: 2, never: 0 })).toBe("screen");
+    expect(of(none, { auto: 1, screen: 1, never: 1 })).toBe("auto");
+    expect(of(none, { auto: 0, screen: 0, never: 2 })).toBe("never");
+    // What a person or an agent waits with is not held for the rest.
+    expect(of({ person: 1, agent: 0 }, { auto: 1, screen: 1, never: 0 })).toBe(
+      "person",
+    );
+    expect(of({ person: 0, agent: 1 }, { auto: 0, screen: 1, never: 1 })).toBe(
+      "agent",
+    );
+    // An item from before (no counts by how): as it was.
+    expect(defaultClassify(item({}))).toBe("person");
+  });
+
+  test("from the inbox: auto entries wake up to the hourly cap, never ones not, a person's at once", async () => {
+    let t = T0;
+    const inbox = createInbox({
+      store: createMemoryStore(),
+      now: () => {
+        t += 1_000;
+        return new Date(t).toISOString();
+      },
+    });
+    const members: Stream["members"] = [
+      { id: "o", kind: "person" },
+      { id: "me", kind: "agent" },
+      { id: "feed", kind: "system" },
+    ];
+    await inbox.saveStream({ id: "c", kind: "chat", members, bindings: [] });
+    const tell = (wake: "auto" | "never") =>
+      inbox.append(
+        "c",
+        { author: "feed", kind: "event", body: { text: wake }, wake },
+        { basis: null },
+      );
+    let s = emptyWakeState();
+    const now = async (at = t) => decide(await inbox.list("me"), s, at, d).wake;
+    await tell("never");
+    expect(await now()).toBeUndefined();
+    await tell("auto");
+    expect(await now()).toEqual({ focus: ["c"], reason: "auto" });
+    // The hour's auto wakes, used up elsewhere.
+    for (let i = 0; i < d.autoPerHour; i++)
+      s = noteWake(s, { focus: ["elsewhere"], reason: "auto" }, [], t);
+    expect(await now()).toBeUndefined();
+    await inbox.append("c", { author: "o", body: { text: "hi" } });
+    expect(await now(t + d.maxWaitMs)).toEqual({
+      focus: ["c"],
+      reason: "person",
+    });
+  });
+
   test("agents' messages gather like a burst and honour quiet hours, outside the hourly cap", () => {
     let s = emptyWakeState();
     expect(decide([agents()], s, T0 + 1_000, d).nextAt).toBe(T0 + 2_000);

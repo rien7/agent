@@ -47,7 +47,7 @@ export function schema(p: string, dialect: Dialect): string[] {
       stream TEXT NOT NULL, seq INTEGER NOT NULL, id TEXT NOT NULL UNIQUE,
       author TEXT NOT NULL, author_id TEXT NOT NULL, at TEXT NOT NULL, kind TEXT NOT NULL,
       body TEXT NOT NULL, mentions TEXT, reply_to INTEGER, target INTEGER, key TEXT, via TEXT,
-      wiped_at TEXT, wiped_hash TEXT, rev ${rev} NOT NULL UNIQUE, PRIMARY KEY (stream, seq))`,
+      wiped_at TEXT, wiped_hash TEXT, wake TEXT, rev ${rev} NOT NULL UNIQUE, PRIMARY KEY (stream, seq))`,
     `CREATE TABLE IF NOT EXISTS ${p}rev (id INTEGER PRIMARY KEY, rev ${rev} NOT NULL)`,
     `INSERT INTO ${p}rev (id, rev) VALUES (1, 0) ON CONFLICT (id) DO NOTHING`,
     `CREATE TABLE IF NOT EXISTS ${p}consumer (name TEXT PRIMARY KEY, rev ${rev} NOT NULL)`,
@@ -151,6 +151,25 @@ export function wipedMigration(p: string, dialect: Dialect) {
 }
 
 /**
+ * Databases from before entries could say how they wake (`Entry.wake`): the
+ * column is added; what is there woke by who wrote it, and still does.
+ * Versions before it still open such a database. Runs like
+ * `bridgeMigration`, after `wipedMigration`.
+ */
+export function wakeMigration(p: string, dialect: Dialect) {
+  const table = `${p}entry`;
+  return {
+    old:
+      dialect === "pg"
+        ? `SELECT 1 AS x WHERE to_regclass('${table}') IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('${table}') AND attname = 'wake' AND NOT attisdropped)`
+        : `SELECT 1 AS x FROM pragma_table_info('${table}') WHERE name = 'rev' AND NOT EXISTS (
+            SELECT 1 FROM pragma_table_info('${table}') WHERE name = 'wake')`,
+    steps: [`ALTER TABLE ${table} ADD COLUMN wake TEXT`],
+  };
+}
+
+/**
  * An unused record set to give `last` + 1 as its first rev; nothing in one
  * that is used. On Postgres a database from before revs were BIGINT is
  * widened then: it is empty, so that costs nothing.
@@ -221,6 +240,8 @@ function toEntry(r: Record<string, unknown>): Entry {
   if (key !== undefined) e.key = key;
   const via = opt(r.via);
   if (via !== undefined) e.via = via;
+  const wake = opt(r.wake);
+  if (wake === "auto" || wake === "screen" || wake === "never") e.wake = wake;
   const at = opt(r.wiped_at);
   if (at !== undefined) e.wiped = { at, hash: opt(r.wiped_hash) ?? "" };
   return e;
@@ -253,7 +274,7 @@ const toExternal = (r: Record<string, unknown>): ExternalRef => ({
 });
 
 const WRITTEN =
-  "stream, seq, id, author, author_id, at, kind, body, mentions, reply_to, target, key, via, rev";
+  "stream, seq, id, author, author_id, at, kind, body, mentions, reply_to, target, key, via, wake, rev";
 const ENTRY_COLS = `${WRITTEN}, wiped_at, wiped_hash`;
 
 export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
@@ -343,7 +364,7 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
       if (!st) throw new Error(`no stream ${e.stream}`);
       if (e.seq !== num(st.seq) + 1) throw new Error("seq out of order");
       await q(
-        `INSERT INTO ${p}entry (${WRITTEN}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO ${p}entry (${WRITTEN}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           e.stream,
           e.seq,
@@ -358,6 +379,7 @@ export function sqlTx(q: Exec, dialect: Dialect, p: string): InboxTx {
           e.target ?? null,
           e.key ?? null,
           e.via ?? null,
+          e.wake ?? null,
           e.rev,
         ],
       );

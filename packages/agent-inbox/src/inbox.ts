@@ -58,6 +58,7 @@ import {
   type Entry,
   type EntryBody,
   type EntryKind,
+  type EntryWake,
   type ExternalRef,
   type Member,
   ref,
@@ -78,9 +79,13 @@ export type Awaits = (
  * entry, or, mentioning nobody, one in a two-party stream. A reply to a
  * system member's entry (a card it posted) is for that member and whoever
  * the entry mentions, unless the reply mentions the reader.
+ * An entry that says how it wakes (`Entry.wake`) is written for whoever reads
+ * it: it expects every reader but its author, of any kind.
  */
 export const defaultAwaits: Awaits = (entry, stream, reader, replied) => {
-  if (entry.kind !== "message" || entry.author.id === reader) return false;
+  if (entry.author.id === reader) return false;
+  if (entry.wake !== undefined) return true;
+  if (entry.kind !== "message") return false;
   const mentioned = (entry.mentions ?? []).includes(reader);
   if (mentioned) return true;
   if (replied?.author.id === reader) return true;
@@ -198,6 +203,8 @@ export interface AppendInput {
   target?: number;
   /** Idempotency key, unique per stream. */
   key?: string;
+  /** How it wakes its reader, when not by who wrote it (`EntryWake`). */
+  wake?: EntryWake;
 }
 
 export interface AppendOptions {
@@ -244,6 +251,10 @@ export interface InboxItem {
   waitingUnread: number;
   /** The same, by who wrote them. */
   waitingUnreadBy: Record<AuthorKind, number>;
+  /** Of those, the ones that say how they wake (`Entry.wake`), by how. Absent: none do. */
+  waitingUnreadAs?: Record<EntryWake, number>;
+  /** And those that do not, by who wrote them: what wakes as before. Absent: all of them. */
+  waitingUnreadPlainBy?: Record<AuthorKind, number>;
   /** When the oldest of those was written. */
   waitingUnreadSince?: string;
   mentionsYou: boolean;
@@ -1180,6 +1191,8 @@ export function createInbox(options: InboxOptions): Inbox {
       waitingBy: byKind(waitingOn),
       waitingUnread: fresh.length,
       waitingUnreadBy: byKind(fresh),
+      waitingUnreadAs: byWake(fresh),
+      waitingUnreadPlainBy: byKind(fresh.filter((e) => e.wake === undefined)),
       messagesBy: byKind(recent.filter((e) => e.kind === "message")),
       mentionsYou: recent.some((e) => e.mentions?.includes(reader)),
       newestAt: st.lastAt,
@@ -1624,6 +1637,11 @@ export function createInbox(options: InboxOptions): Inbox {
             input.target === undefined
           )
             throw new InboxError("invalid", `${kind} needs a target`);
+          if (input.wake !== undefined && !WAKES.has(input.wake))
+            throw new InboxError(
+              "invalid",
+              `wake ${String(input.wake)} is none of auto, screen, never`,
+            );
           const cursor =
             (await tx.cursor(input.author, stream)) ??
             zero(input.author, stream);
@@ -1666,6 +1684,7 @@ export function createInbox(options: InboxOptions): Inbox {
           if (input.replyTo !== undefined) entry.replyTo = input.replyTo;
           if (input.target !== undefined) entry.target = input.target;
           if (input.key !== undefined) entry.key = input.key;
+          if (input.wake !== undefined) entry.wake = input.wake;
           const ev = await write(tx, st, entry, null, opts.deliver);
           events.push(ev);
           return { status: "added", entry: ev.entry };
@@ -2071,6 +2090,18 @@ export function createInbox(options: InboxOptions): Inbox {
       };
     },
   };
+}
+
+const WAKES = new Set<string>([
+  "auto",
+  "screen",
+  "never",
+] satisfies EntryWake[]);
+
+function byWake(entries: readonly Entry[]): Record<EntryWake, number> {
+  const out = { auto: 0, screen: 0, never: 0 };
+  for (const e of entries) if (e.wake !== undefined) out[e.wake]++;
+  return out;
 }
 
 function byKind(entries: readonly Entry[]): Record<AuthorKind, number> {
