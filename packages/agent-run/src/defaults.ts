@@ -20,6 +20,8 @@ export const runDefaults = {
     screenContext: 3,
     /** Streams with screened-out entries not yet told that are remembered; the oldest are forgotten, untold. */
     keepScreened: 500,
+    /** Turn failures that say the runtime refused the turn as it would be opened: its streams are parked, not woken for again (`RunOptions.refusedFailures`). */
+    refusedFailures: ["refused"],
   },
   /** `defaultWakePolicy` (`WakePolicy`, the run's `wake`). */
   wake: {

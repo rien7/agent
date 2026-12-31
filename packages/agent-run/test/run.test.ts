@@ -22,9 +22,12 @@ import {
   type RunEvent,
   type RunOptions,
   type RunRecord,
+  refuse,
   retryTransient,
   type ScreenVerdict,
+  unrefuse,
   type WakePolicy,
+  weigh,
 } from "../src/index.ts";
 import { scriptedDriver } from "../src/testing.ts";
 
@@ -334,6 +337,38 @@ describe("decide", () => {
     );
     expect(moved.streams.s1?.strikes).toBe(1);
   });
+
+  test("a refused stream is held as refused with why, until it grows; a new run lets go of it", () => {
+    const it = item({});
+    const s = refuse(
+      noteWake(emptyWakeState(), { focus: ["s1"], reason: "person" }, [it], T0),
+      ["s1", "gone"],
+      [it],
+      "no credentials here",
+    );
+    expect(s.streams.s1).toMatchObject({
+      parkedAt: 1,
+      refused: "no credentials here",
+    });
+    expect(s.streams.gone).toBeUndefined();
+    const d = weigh([it], s, T0 + 5_000, p);
+    expect(d.wake).toBeUndefined();
+    expect(d.held).toEqual([
+      { stream: "s1", by: "refused", why: "no credentials here" },
+    ]);
+    expect(weigh([item({ seq: 2 })], s, T0 + 5_000, p).wake?.focus).toEqual([
+      "s1",
+    ]);
+    // A loop guard's park is not a refusal.
+    expect(park(s, [{ stream: "s1", seq: 1 }]).streams.s1?.refused).toBe(
+      undefined,
+    );
+    const again = unrefuse(s);
+    expect(again.streams.s1).toEqual({ seen: 0, strikes: 0 });
+    expect(decide([it], again, T0 + 5_000, p).wake?.focus).toEqual(["s1"]);
+    const plain = emptyWakeState();
+    expect(unrefuse(plain)).toBe(plain);
+  });
 });
 
 const P = { id: "p", kind: "person" as const, name: "P" };
@@ -347,6 +382,8 @@ const S1: Stream = {
 function setup(
   opts: {
     failSend?: () => boolean;
+    /** What the send throws instead of sending, when it gives one. */
+    sendError?: () => unknown;
     store?: ReturnType<typeof memoryRunStore>;
     chat?: boolean;
     carry?: RunOptions["carry"];
@@ -386,6 +423,8 @@ function setup(
       },
     ) => {
       if (opts.failSend?.()) throw new Error("rejected");
+      const error = opts.sendError?.();
+      if (error !== undefined) throw error;
       const blocks = await source.blocks({
         conversation,
         now: new Date().toISOString(),
@@ -706,6 +745,52 @@ describe("run", () => {
       next: { resend: true, delayMs: 30_000 },
     });
     expect(run.current()).toBeNull();
+  });
+
+  test("a refused open parks its streams at once, held as refused with why; something new tries again", async () => {
+    let refusing = true;
+    const { inbox, run, sends, say, ends, events } = setup({
+      sendError: () =>
+        refusing
+          ? Object.assign(new Error("mcpServers: no credentials here"), {
+              failure: "refused",
+            })
+          : undefined,
+    });
+    await inbox.saveStream(S1);
+    await run.start();
+    await say("hi");
+    await until(() => ends().length === 1, "refused");
+    expect(ends()[0]).toMatchObject({
+      end: {
+        outcome: "failed",
+        failure: "refused",
+        reason: "mcpServers: no credentials here",
+      },
+      next: null,
+    });
+    // Not tried again as it is: no strikes to burn, held for why it was refused.
+    await until(
+      () =>
+        events.some(
+          (e) =>
+            e.kind === "held" &&
+            e.held.some(
+              (h) =>
+                h.by === "refused" &&
+                h.why === "mcpServers: no credentials here",
+            ),
+        ),
+      "held as refused",
+    );
+    await sleep(60);
+    expect(ends()).toHaveLength(1);
+    expect(events.some((e) => e.kind === "parked")).toBe(true);
+    // Something new in the stream: tried again, once.
+    refusing = false;
+    await say("again");
+    await until(() => sends.length === 1, "tried again");
+    expect(sends[0]?.shown).toContain("again");
   });
 
   test("the watchdog stops a quiet turn as stalled; an approval pauses it", async () => {

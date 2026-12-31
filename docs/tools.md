@@ -1,6 +1,6 @@
 # agent-tools
 
-`@rien7/agent/tools`: tools an agent calls, independent of the runtime and the transport. A definition carries its schema, effect and limits. `invoke` is the one call path, and binding to a runtime (oar's `serveMcpTools` today, a stdio bridge later) only adapts that path.
+`@rien7/agent/tools`: tools an agent calls, independent of the runtime and the transport. A definition carries its schema, effect and limits. `invoke` is the one call path, and binding to a runtime (oar's `serveMcpTools`, and `mcpBridge` in `@rien7/agent/oar` for a runtime that takes no credentialed entry) only adapts that path.
 
 ## Decisions
 

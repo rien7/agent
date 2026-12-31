@@ -79,6 +79,34 @@ function rig(o: JournalOptions = {}, kv?: KeyValue) {
 }
 
 describe("when the journal is stored", () => {
+  test("a turn that ended before it started (its session would not open) is kept with why; an unknown one that ran is not", async () => {
+    const r = rig();
+    r.j.run({
+      kind: "turn_ended",
+      end: {
+        turn: turn("t0", { state: "starting" }),
+        outcome: "failed",
+        failure: "refused",
+        reason: "mcpServers: refused",
+        ms: 0,
+      },
+      next: null,
+    } as unknown as RunEvent);
+    // One that ran, but not in this journal's memory (another process began it): nothing to say of it.
+    r.j.run(ended("t9"));
+    await r.j.flush();
+    const list = await r.j.list();
+    expect(list.map((t) => t.turn)).toEqual(["t0"]);
+    expect(list[0]).toMatchObject({
+      outcome: "failed",
+      failure: "refused",
+      why: "mcpServers: refused",
+      focus: ["s1"],
+      steps: [],
+    });
+    expect(list[0]?.endedAt).toBeDefined();
+  });
+
   test("a turn of many steps: its start, its steps together, its end; the index once", async () => {
     const r = rig();
     r.j.run(started("t1"));

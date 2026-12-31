@@ -55,7 +55,9 @@ import {
   noteScreening,
   noteWake,
   park,
+  refuse,
   tellScreened,
+  unrefuse,
   type WakeCounts,
   type WakePolicy,
   type WakeState,
@@ -453,6 +455,14 @@ export interface RunOptions {
   counts?: WakeCounts;
   /** Default: an answer reminder, then retries of transient failures. */
   policies?: readonly TurnPolicy[];
+  /**
+   * Turn failures that say the runtime refused the turn as it would be
+   * opened: sent again as it is, it is refused again. A turn that ends so,
+   * with nothing to follow it, parks its streams (`refuse`) until something
+   * new comes in them, held as `refused`; a run that starts tries them again.
+   * Default: runDefaults.run.refusedFailures.
+   */
+  refusedFailures?: readonly string[];
   store?: RunStore;
   /** A turn's text; default: which streams it is about (the content is in its context). */
   text?: (turn: Turn) => string;
@@ -623,6 +633,8 @@ export function createRun(options: RunOptions): Run {
   const noticeMs = options.noticeMs ?? runDefaults.run.noticeMs;
   const graceMs = options.graceMs ?? runDefaults.run.graceMs;
   const tickMs = options.tickMs ?? runDefaults.run.tickMs;
+  const refusedFailures: readonly string[] =
+    options.refusedFailures ?? runDefaults.run.refusedFailures;
   const recoverAttempts =
     options.recoverAttempts ?? runDefaults.run.recoverAttempts;
   const listeners = new Set<(e: RunEvent) => void>();
@@ -1199,7 +1211,7 @@ export function createRun(options: RunOptions): Run {
         await finish({
           kind: "turn_ended",
           outcome: "failed",
-          failure: "unknown",
+          failure: failureOf(e) ?? "unknown",
           reason: e instanceof Error ? e.message : String(e),
         });
       return;
@@ -1446,6 +1458,14 @@ export function createRun(options: RunOptions): Run {
             },
             at,
           };
+    }
+    // Opened so again, it is refused again: its streams wait for something new.
+    if (!next && failure !== undefined && refusedFailures.includes(failure)) {
+      const items = await inbox.list(reader).catch(() => null);
+      if (items) {
+        wake = refuse(wake, t.focus, items, reason ?? failure);
+        emit({ kind: "parked", streams: [...t.focus] });
+      }
     }
     // One save: the turn is over, and this is what comes next.
     kept = follow;
@@ -1972,7 +1992,8 @@ export function createRun(options: RunOptions): Run {
   async function recover() {
     const rec = await store.get();
     if (rec) {
-      wake = rec.wake;
+      // This run may open turns otherwise than the one before: what it refused is tried again.
+      wake = unrefuse(rec.wake);
       share(wake);
     }
     if (closed) {
@@ -2235,4 +2256,11 @@ export function createRun(options: RunOptions): Run {
       return () => listeners.delete(listener);
     },
   };
+}
+
+/** The failure an error names (`failure`, a string), as an adapter tags one: `refused`, say. */
+function failureOf(e: unknown): string | undefined {
+  if (typeof e !== "object" || e === null) return undefined;
+  const f = (e as { failure?: unknown }).failure;
+  return typeof f === "string" && f !== "" ? f : undefined;
 }

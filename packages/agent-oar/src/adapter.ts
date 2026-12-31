@@ -15,6 +15,15 @@
  * the runtime refuses them); requests are read off the session's records
  * (`describe`) and answered through `Session.answerApproval` and
  * `answerQuestion`.
+ *
+ * What the runtime refuses is read from its declaration
+ * (`declarationOf`). The served tools' entry carries a bearer token in its
+ * `headers`; a runtime that attaches no entry with a credential
+ * (`mcpServerCredentials`) gets them through `bridge` instead: a stdio entry
+ * with no `env` that starts the host's `mcpBridge`, the token in the
+ * session's environment (`SessionOptions.env`, which the runtime's own tools
+ * can read too). Without a bridge, such a runtime cannot have the tools:
+ * `setTools` says so, before any session opens.
  */
 
 import { resolve } from "node:path";
@@ -54,13 +63,25 @@ import { hostTool } from "./tools.ts";
 export interface OarAdapterOptions {
   runtime: Runtime;
   installation: AvailableInstallation;
-  declaration: SessionCapabilityDeclaration;
+  /**
+   * What the runtime declares for the installation. Default:
+   * `runtime.sessionCapabilities(installation)`. The runtime's static
+   * `refusedSessionOptions` go under it either way (`declarationOf`).
+   */
+  declaration?: SessionCapabilityDeclaration;
   /** A conversation's session options (cwd, model…); `meta.session` (a profile's) is laid over them, then its MCP servers are added. */
   sessionOptions(conversation: string, meta?: AttachMeta): SessionOptions;
   /** Serve tools over MCP; absent: sessions get none (tools are still callable). */
   serve?: (o: { name: string; tools: HostTool[] }) => Promise<ServedMcpTools>;
   /** The MCP server's name in sessions. Default: oarDefaults.adapter.serverName. */
   serverName?: string;
+  /**
+   * How to start this host's `mcpBridge` (its own program, say, with an
+   * argument that has it run `runMcpBridge`), for a runtime that refuses MCP
+   * entries with credentials and takes stdio ones. The served URL goes
+   * after `args`. Absent: such a runtime cannot have the served tools.
+   */
+  bridge?: { command: string; args?: readonly string[] };
   /** See `surfaceFromOar`. Default: oarDefaults.surface.prefer. */
   prefer?: "replace" | "append";
   window?: number;
@@ -88,7 +109,9 @@ export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
   const metas = new Map<string, AttachMeta | undefined>();
   const wanted = new Map<string, RuntimeWants>();
   const place = o.skills ? skillPlacer(o.skills) : null;
-  const refused = o.declaration.refusedSessionOptions ?? {};
+  const declaration = declarationOf(o.runtime, o.installation, o.declaration);
+  const refused = declaration.refusedSessionOptions ?? {};
+  const via = servedVia(declaration, o.bridge);
   const dirOf = (conversation: string) => {
     if (!o.skills) return null;
     const meta = metas.get(conversation);
@@ -104,7 +127,7 @@ export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
   const inner = oarHost({
     runtime: o.runtime,
     installation: o.installation,
-    declaration: o.declaration,
+    declaration,
     ...(o.prefer ? { prefer: o.prefer } : {}),
     ...(o.window === undefined ? {} : { window: o.window }),
     ...(o.gone ? { gone: o.gone } : {}),
@@ -117,11 +140,12 @@ export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
         ...(over && typeof over === "object" ? (over as SessionOptions) : {}),
       };
       const s = served.get(conversation);
+      const own = s && via ? attachServed(s.server, via) : null;
       const w = wanted.get(conversation);
       const mcp = [
         ...(base.mcpServers ?? []),
         ...(w?.mcp ?? []).map(toMcp),
-        ...(s ? [s.server] : []),
+        ...(own ? [own.server] : []),
       ];
       const deny = [...(base.disallowedTools ?? []), ...(w?.deny ?? [])];
       // The host answers, where the runtime lets it and the host did not choose otherwise.
@@ -131,13 +155,14 @@ export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
         w?.host && base.userQuestions === undefined && !refused.userQuestions;
       return {
         ...base,
+        ...(own?.env ? { env: { ...base.env, ...own.env } } : {}),
         ...(mcp.length ? { mcpServers: mcp } : {}),
         ...(deny.length ? { disallowedTools: [...new Set(deny)] } : {}),
         ...(approvals ? { approvals: "host" as const } : {}),
         ...(questions ? { userQuestions: "host" as const } : {}),
         ...(w?.tools === undefined
           ? {}
-          : limitTools(o.runtime, o.declaration, w.tools, base)),
+          : limitTools(o.runtime, declaration, w.tools, base)),
       };
     },
   });
@@ -180,7 +205,7 @@ export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
       ...(refused.mcpServers ? {} : { mcp: true as const }),
       ...(refused.disallowedTools ? {} : { deny: true as const }),
       ...(o.skills ? { skills: true as const } : {}),
-      ...(limitTools(o.runtime, o.declaration, "none")
+      ...(limitTools(o.runtime, declaration, "none")
         ? { tools: true as const }
         : {}),
     },
@@ -205,6 +230,7 @@ export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
         },
         async setTools(tools) {
           if (!o.serve) return;
+          if (!via && tools.length) throw unservable(declaration);
           const s = served.get(conversation);
           const host = hostTools(conversation, tools);
           // The same set again changes nothing the runtime sees: it is not told.
@@ -301,6 +327,86 @@ export function oarAdapter(o: OarAdapterOptions): RuntimeAdapter {
       };
     },
   };
+}
+
+/**
+ * A runtime's declaration for one installation with its static
+ * `refusedSessionOptions` and `manualCompaction` under it, as oar's
+ * `installedSessionCapabilities` gives it (without loading oar's root
+ * entry): a runtime made without `defineRuntime` declares them only there.
+ * `given`, when there is one, stands in for `runtime.sessionCapabilities`.
+ */
+export function declarationOf(
+  runtime: Pick<
+    Runtime,
+    "sessionCapabilities" | "refusedSessionOptions" | "manualCompaction"
+  >,
+  installation: AvailableInstallation,
+  given?: SessionCapabilityDeclaration,
+): SessionCapabilityDeclaration {
+  const declared = given ?? runtime.sessionCapabilities?.(installation) ?? {};
+  const refused = {
+    ...runtime.refusedSessionOptions,
+    ...declared.refusedSessionOptions,
+  };
+  const manualCompaction =
+    declared.manualCompaction ?? runtime.manualCompaction;
+  return {
+    ...declared,
+    ...(Object.keys(refused).length ? { refusedSessionOptions: refused } : {}),
+    ...(manualCompaction === undefined ? {} : { manualCompaction }),
+  };
+}
+
+/** How served tools reach the runtime: their entry as it is, through a bridge, or (null) not at all. */
+type ServedVia =
+  | { kind: "entry" }
+  | { kind: "bridge"; command: string; args: readonly string[] };
+
+function servedVia(
+  declaration: SessionCapabilityDeclaration,
+  bridge: OarAdapterOptions["bridge"],
+): ServedVia | null {
+  const refused = declaration.refusedSessionOptions ?? {};
+  if (refused.mcpServers !== undefined) return null;
+  if (refused.mcpServerCredentials === undefined) return { kind: "entry" };
+  const stdio = declaration.mcpTransports?.includes("stdio") ?? true;
+  if (!bridge || !stdio || refused.env !== undefined) return null;
+  return { kind: "bridge", command: bridge.command, args: bridge.args ?? [] };
+}
+
+/** The served entry as the runtime takes it, and what goes into the session's environment for it. */
+function attachServed(
+  server: McpServer,
+  via: ServedVia,
+): { server: McpServer; env?: Record<string, string> } {
+  if (via.kind === "entry" || !("url" in server)) return { server };
+  const authorization = Object.entries(server.headers ?? {}).find(
+    ([k]) => k.toLowerCase() === "authorization",
+  )?.[1];
+  return {
+    server: {
+      name: server.name,
+      command: via.command,
+      args: [...via.args, server.url],
+    },
+    ...(authorization
+      ? { env: { [oarDefaults.adapter.bridgeEnv]: authorization } }
+      : {}),
+  };
+}
+
+/** Why the runtime cannot have the served tools. */
+function unservable(declaration: SessionCapabilityDeclaration): Error {
+  const refused = declaration.refusedSessionOptions ?? {};
+  const why =
+    refused.mcpServers !== undefined
+      ? `it attaches no MCP servers (${refused.mcpServers})`
+      : `it attaches no MCP server with a credential (${refused.mcpServerCredentials}), and there is no bridge it takes`;
+  return Object.assign(
+    new Error(`the runtime cannot have the agent's tools: ${why}`),
+    { failure: "refused" },
+  );
 }
 
 /** What the runtime is shown of a set of tools: names, descriptions, schemas, annotations. */

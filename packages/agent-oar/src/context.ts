@@ -355,6 +355,32 @@ const OTHER: Record<OpeningOption, OpeningOption> = {
   appendSystemPrompt: "systemPrompt",
 };
 
+/**
+ * The error, with `failure: "refused"` when the runtime refused an option
+ * the session was to open with (`UnsupportedOptionError`): opened the same
+ * way, it is refused again, so the run does not try it again as it is (see
+ * agent-run's `refusedFailures`). Not when it could not list sessions to
+ * check a working directory: that passes. Read by `name`, like `resumeGone`.
+ */
+export function asRefused(error: unknown): unknown {
+  if (typeof error !== "object" || error === null) return error;
+  const e = error as {
+    name?: unknown;
+    option?: unknown;
+    reason?: unknown;
+    failure?: unknown;
+  };
+  if (e.name !== "UnsupportedOptionError" || e.failure !== undefined)
+    return error;
+  if (e.option === "cwd" && e.reason === "listing_unavailable") return error;
+  if (Object.isExtensible(error))
+    Object.defineProperty(error, "failure", {
+      value: "refused",
+      enumerable: true,
+    });
+  return error;
+}
+
 /** The opening option an open was refused for, when it was one (`UnsupportedOptionError`). */
 const refusedOpening = (
   error: unknown,
@@ -443,13 +469,17 @@ export function oarHost(input: OarHostOptions): ContextHost & {
         refusedAtOpen.has(other) ||
         declared[other] !== undefined
       )
-        throw e;
+        throw asRefused(e);
       refusedAtOpen.add(key);
       const { [key]: text, ...rest } = options;
-      return await input.runtime.session(input.installation, {
-        ...rest,
-        [other]: text,
-      } as SessionOptions);
+      return await input.runtime
+        .session(input.installation, {
+          ...rest,
+          [other]: text,
+        } as SessionOptions)
+        .catch((again: unknown) => {
+          throw asRefused(again);
+        });
     }
   };
 
