@@ -4,6 +4,8 @@ export const oarDefaults = {
   adapter: {
     /** The MCP server's name in sessions (runtimes prefix tools with it). */
     serverName: "agent",
+    /** The session environment variable a bridged server's `Authorization` goes in (`OarAdapterOptions.bridge`); `mcpBridge` reads it. */
+    bridgeEnv: "AGENT_MCP_AUTHORIZATION",
   },
   /** `oarDriver` (`OarDriverOptions`). */
   driver: {

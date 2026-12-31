@@ -277,9 +277,11 @@ test("oar: with an approve, sessions open with host approvals and questions unle
       seen.push(t.options as unknown as Record<string, unknown>);
     },
   });
+  // Its own refusals (approvals, questions) out of the way: the declaration given is all it refuses.
+  const open = { ...runtime, refusedSessionOptions: {} };
   const make = async (refused: Record<string, string>) => {
     const adapter = oarAdapter({
-      runtime,
+      runtime: open,
       installation: (await runtime.installation?.()) as never,
       declaration: { refusedSessionOptions: refused },
       sessionOptions: () => ({ cwd: process.cwd() }),

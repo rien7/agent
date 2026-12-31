@@ -705,6 +705,7 @@ Every value a package uses when an option is not given, by package. Each package
 | Key | Default | What |
 | --- | --- | --- |
 | `serverName` | `"agent"` | The MCP server's name in sessions (runtimes prefix tools with it). |
+| `bridgeEnv` | `"AGENT_MCP_AUTHORIZATION"` | The session environment variable a bridged server's `Authorization` goes in (`OarAdapterOptions.bridge`); `mcpBridge` reads it. |
 
 ### `driver`: `oarDriver` (`OarDriverOptions`).
 
@@ -760,6 +761,7 @@ Every value a package uses when an option is not given, by package. Each package
 | `screenOnError` | `"skip"` | The verdict when the screen fails or times out (screened items are not addressed to the reader). |
 | `screenContext` | `3` | Screened-out entries shown at the next turn. |
 | `keepScreened` | `500` | Streams with screened-out entries not yet told that are remembered; the oldest are forgotten, untold. |
+| `refusedFailures` | `["refused"]` | Turn failures that say the runtime refused the turn as it would be opened: its streams are parked, not woken for again (`RunOptions.refusedFailures`). |
 
 ### `wake`: `defaultWakePolicy` (`WakePolicy`, the run's `wake`).
 

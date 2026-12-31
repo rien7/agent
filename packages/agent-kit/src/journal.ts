@@ -16,7 +16,7 @@
  */
 
 import type { ReadSpan } from "@rien7/agent-inbox";
-import type { RunEvent, Tokens } from "@rien7/agent-run";
+import type { RunEvent, Tokens, Turn } from "@rien7/agent-run";
 import { addUsage } from "@rien7/agent-run";
 import { maskDeep, type ToolEvent } from "@rien7/agent-tools";
 import { kitDefaults } from "./defaults.ts";
@@ -197,6 +197,18 @@ export function createJournal(kv: KeyValue, o: JournalOptions = {}): Journal {
     disarm = null;
     for (const j of [...unsaved]) save(j);
   };
+  const fresh = (t: Turn, of: { run?: string }, at: string): TurnJournal => ({
+    turn: t.id,
+    ...of,
+    reason: t.reason,
+    focus: [...t.focus],
+    attempt: t.attempt,
+    ...(t.parent ? { parent: t.parent } : {}),
+    ...(t.note ? { note: t.note } : {}),
+    ...(t.read?.length ? { read: t.read } : {}),
+    startedAt: at,
+    steps: [],
+  });
   const step = (turn: string | undefined, s: JournalStep) => {
     const j = turn ? live.get(turn) : undefined;
     if (!j) return;
@@ -240,18 +252,7 @@ export function createJournal(kv: KeyValue, o: JournalOptions = {}): Journal {
                 attempt: t.attempt,
                 ...(t.read?.length ? { read: t.read } : {}),
               }
-            : {
-                turn: t.id,
-                ...of,
-                reason: t.reason,
-                focus: [...t.focus],
-                attempt: t.attempt,
-                ...(t.parent ? { parent: t.parent } : {}),
-                ...(t.note ? { note: t.note } : {}),
-                ...(t.read?.length ? { read: t.read } : {}),
-                startedAt: at,
-                steps: [],
-              };
+            : fresh(t, of, at);
           delete j.endedAt;
           delete j.errorShape;
           delete j.next;
@@ -341,7 +342,12 @@ export function createJournal(kv: KeyValue, o: JournalOptions = {}): Journal {
           return step(e.turn.id, { at, kind: "recovered", action: e.action });
         case "turn_ended": {
           const end = e.end;
-          const j = live.get(end.turn.id);
+          // One that never started (its session would not open, say) is kept too: how it ended is all there is of it.
+          const j =
+            live.get(end.turn.id) ??
+            (end.turn.state === "starting"
+              ? fresh(end.turn, of, at)
+              : undefined);
           if (!j) return;
           j.endedAt = at;
           j.outcome = end.outcome;

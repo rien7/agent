@@ -94,6 +94,8 @@ export interface StreamMemo {
   strikes: number;
   /** Parked at this seq: skipped until the stream grows past it. */
   parkedAt?: number;
+  /** Parked because the runtime refused to take the turn as it would be opened (`refuse`): why, as the turn's end said. */
+  refused?: string;
 }
 
 /** A stream's entries a screen let pass without the reader: told once, at its next turn. */
@@ -203,7 +205,8 @@ export interface WakeDecision {
  * `burst` (it may not be over), `quiet_hours`, `agent_rate`
  * (`agentPerMinute`), `auto_rate` (`autoPerHour`), `screen_window` (gathering
  * for the screen), `screen_later` (the screen said later), `screening` (the
- * screen has it now), `parked` (by `classify`), `loop_guard`.
+ * screen has it now), `parked` (by `classify`), `loop_guard`, `refused`
+ * (the runtime refused how its turn was to be opened: `why` says what).
  */
 export type HeldBy =
   | "burst"
@@ -214,13 +217,16 @@ export type HeldBy =
   | "screen_later"
   | "screening"
   | "parked"
-  | "loop_guard";
+  | "loop_guard"
+  | "refused";
 
 export interface Held {
   stream: string;
   by: HeldBy;
   /** When the rule lets go (ms), if time alone does it. */
   until?: number;
+  /** For `refused`: what the runtime said. */
+  why?: string;
 }
 
 const HOUR = 3_600_000;
@@ -251,8 +257,13 @@ export function weigh(
     if (at > now && (out.nextAt === undefined || at < out.nextAt))
       out.nextAt = at;
   };
-  const hold = (stream: string, by: HeldBy, until?: number) => {
-    out.held.push({ stream, by, ...(until === undefined ? {} : { until }) });
+  const hold = (stream: string, by: HeldBy, until?: number, why?: string) => {
+    out.held.push({
+      stream,
+      by,
+      ...(until === undefined ? {} : { until }),
+      ...(why === undefined ? {} : { why }),
+    });
     if (until !== undefined) later(until);
   };
   const person: string[] = [];
@@ -277,7 +288,9 @@ export function weigh(
     let memo = state.streams[it.stream];
     if (memo?.parkedAt !== undefined) {
       if (it.seq <= memo.parkedAt) {
-        if (it.unread > 0) hold(it.stream, "loop_guard");
+        if (it.unread > 0)
+          if (memo.refused === undefined) hold(it.stream, "loop_guard");
+          else hold(it.stream, "refused", undefined, memo.refused);
         continue;
       }
       memo = undefined;
@@ -470,11 +483,53 @@ export function park(
 ): WakeState {
   if (parked.length === 0) return state;
   const streams = { ...state.streams };
-  for (const p of parked)
-    streams[p.stream] = {
-      ...(streams[p.stream] ?? { seen: 0, strikes: 0 }),
-      parkedAt: p.seq,
-    };
+  for (const p of parked) {
+    const { refused: _, ...was } = streams[p.stream] ?? { seen: 0, strikes: 0 };
+    streams[p.stream] = { ...was, parkedAt: p.seq };
+  }
+  return { ...state, streams };
+}
+
+/**
+ * The state after the runtime refused a turn for these streams (`why`):
+ * each is parked at its newest seq, so it is not woken for again until
+ * something new comes in it, and held as `refused`. One that is not in
+ * `items` has nothing to park.
+ */
+export function refuse(
+  state: WakeState,
+  streams: readonly string[],
+  items: readonly InboxItem[],
+  why: string,
+): WakeState {
+  const parked = streams.flatMap((s) => {
+    const it = items.find((i) => i.stream === s);
+    return it ? [{ stream: s, seq: it.seq }] : [];
+  });
+  if (parked.length === 0) return state;
+  const next = park(state, parked);
+  for (const p of parked) {
+    const memo = next.streams[p.stream];
+    if (memo) next.streams[p.stream] = { ...memo, refused: why };
+  }
+  return next;
+}
+
+/**
+ * The state without what the runtime refused before (`refuse`): a run that
+ * starts may open its turns otherwise (another runtime, other settings), so
+ * those streams are tried again, once each.
+ */
+export function unrefuse(state: WakeState): WakeState {
+  const refused = Object.entries(state.streams).filter(
+    ([, m]) => m.refused !== undefined,
+  );
+  if (refused.length === 0) return state;
+  const streams = { ...state.streams };
+  for (const [s, m] of refused) {
+    const { parkedAt: _, refused: __, ...rest } = m;
+    streams[s] = { ...rest, strikes: 0 };
+  }
   return { ...state, streams };
 }
 
