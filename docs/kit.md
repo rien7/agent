@@ -261,6 +261,7 @@ Ours, each its own entry point (`@rien7/agent/kit/<name>`), so a host pulls in o
   | `quote` | how much of what people said goes with a brief or an instruction as written (`run.md`, "People's words go as written") |
   | `run` | worker run options (`wake`, watchdog…); their `policies` come after the crew's report reminder (default transient retries; no answer reminder: a worker answers by reporting) |
 - `reminders({ store?, stream?, clock? })` adds `remind`, `reminder_list` and `reminder_cancel`. A due reminder is written into the stream the turn was about, as a `system` clock, which wakes the agent. Reminders are kept in the plugin's `kv` by default (or a `ReminderStore`), so they survive restarts when the host's `kv` does; overdue ones fire at start. Used by mount point, `remind` takes one (or none), `reminder_list` lists all or one's, and the entry of a due one says which it is for: under its text (`text(reminder, mountName)` words it) and in its data (`mount`).
+- `watches({ store?, stream?, clock?, look?, text?, wake?, retryMs? })` (`@rien7/agent/kit/watches`) is for looking at something again later, where a reminder says a fixed thing. The agent sets one with `watch` (at, about) and has `watch_list` and `watch_cancel` for its own; the host sets, moves (same `id`), cancels and lists its own with the plugin's `set`, `cancel` and `list` (`by: "host"`, `of`: the host's tag). When one is due, `look(watch, signal)` says what is the case now: its `text` is written under the watch's `about`, as the watch clock (`kind: "event"`, `data: { watch, by, at, of? }`), and woken as `wake` says (default `auto`, as something that happened; `screen` has the host's screen decide whether it is worth a turn, and without one it never wakes); its `again` keeps the watch, due then; `skip` writes nothing this time; null writes nothing and drops it; a `look` that throws is tried again after `retryMs`. Kept in the plugin's `kv` (or a `WatchStore`); one that came due while down is looked at on start. Of several runs, each lists and cancels its own, the main run all.
 - `asks({ prefix? })` adds `ask_person` (see "Approvals through the inbox").
 - `journal({ keep?, maxSteps?, flushMs? })` keeps the agent's recent turns (see "Journal"); read it through the value.
 - `screen({ judge, instructions, when?, threshold?, perHour?, perDay?, … })` puts streams where nothing waits on the agent to a judge before they cost a turn (`judgeScreen`, "Screening" in `run.md`). `when(item)` picks which of them (default all). Its budget counts in the plugin's kv, so a restart does not reset it.
@@ -376,6 +377,7 @@ type RunParts = Capabilities & { turnPolicies?, toolPolicies?, close? };
 | --- | --- |
 | `crew` | lists and steers the tasks it started, the main run all (`run.md`, "Tasks of a run"). `worker`, and a profile's `of`, may be functions of the task, so a worker gets what fits the run that sent it |
 | `reminders` | lists and cancels its own, the main run all. A due one goes where it was set, which wakes the right run |
+| `watches` | the same, for the agent's own; the host's are the host's |
 | `memory` | has what `forRun(run)` gives: `{ space?, spaces? }`, or null for no notes (the default). A part of a space is `narrowSpace` (`memory.md`). Upkeep is the main run's, on what was said in its streams |
 | `contacts` | sends only into its own streams. `contact_list` shows every contact: leave it out with `allowTool` |
 | `agentPeers`, `asks`, `journal`, `screen` | go by the stream and the turn |
@@ -536,7 +538,7 @@ Not kept, since it ends with the process: a runtime's wait for an approval, time
 
 | Keys | |
 | --- | --- |
-| `reminders/<id>`, `book/<name>` (contacts), `skill/<name>`, `apply\|<agent>\|…` (calls to run on their answer) | one key each, found with `list`. A skill's `base` is checked as it is written |
+| `reminders/<id>`, `watches/<id>`, `book/<name>` (contacts), `skill/<name>`, `apply\|<agent>\|…` (calls to run on their answer) | one key each, found with `list`. A skill's `base` is checked as it is written |
 | `opened/<name>` (contacts), `calls` (the screen's budget), `running` (jobs), `turn` (receipts), `state/<peer>` (`agentPeers`) | changed with `update`. A peer's turns count in every process, and a person's attention in one starts the count again in all |
 
 - **Bounds.** Of the chats opened with a contact the newest are kept (kitDefaults.contacts.opened), and none once the contact is removed. A peer's place is kept in the streams it is still in, the last written in first (kitDefaults.agentPeers.marks). An older chat is still the contact's by its stream; attention shown in an older stream while the agent was down is not looked for.

@@ -180,6 +180,17 @@ export const kitDefaults = {
     /** The key of the default store, `kvReminderStore(ctx.kv(), storeKey)`. */
     storeKey: "reminders",
   },
+  /** The `watches` plugin (`WatchesOptions`). */
+  watches: {
+    /** Who writes them. */
+    clock: { id: "watch", kind: "system", name: "watch" },
+    /** The key of the default store, `kvWatchStore(ctx.kv(), storeKey)`. */
+    storeKey: "watches",
+    /** How a due one wakes the agent: as something that happened. A host with a screen may have it decide (`screen`). */
+    wake: "auto",
+    /** After a `look` that threw, try again this long after (ms). */
+    retryMs: 300_000,
+  },
   /** The `contacts` plugin (`ContactsOptions`, `Contact`). */
   contacts: {
     /** Before the tools' names. */
