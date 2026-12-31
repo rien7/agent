@@ -54,6 +54,7 @@ One row per key. Names in a key are escaped (`%`, `/`, `|`). `<agent>` is the ag
 | `kv/<agent>/runs/<run>/told/…` | the kit: how far that run was told of what the agent wrote in its streams from another | it is told some of it again | one per stream |
 | `kv/<agent>/runs/<run>/<plugin>/…` | a plugin, what it keeps for that run (`memory()`: `memory/spaces`, what was told of which notes) | by the plugin; for `memory()`, changes of notes it read are not told | the plugin's |
 | `kv/<agent>/reminders/reminders/<id>` | `reminders()` | the reminder never fires | the agent's own |
+| `kv/<agent>/watches/watches/<id>` | `watches()` | the watch is never looked at | the agent's own, and the host's |
 | `kv/<agent>/<plugin>/jobs/<tool>/running` | an async tool | the agent is never told that the job was interrupted | what is running |
 | `kv/<agent>/contacts/book/<name>` | `contacts()`, for those added while it runs | they are strangers again. Those the host configured are not here | one per contact |
 | `kv/<agent>/contacts/opened/<name>` | `contacts()` | chats opened with them are found by their stream only | `kitDefaults.contacts.opened` |

@@ -11,6 +11,7 @@
     "./crew": "./src/plugins/crew.ts",
     "./memory": "./src/plugins/memory.ts",
     "./reminders": "./src/plugins/reminders.ts",
+    "./watches": "./src/plugins/watches.ts",
     "./journal": "./src/plugins/journal.ts",
     "./asks": "./src/plugins/asks.ts",
     "./screen": "./src/plugins/screen.ts",

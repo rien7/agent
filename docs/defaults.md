@@ -506,6 +506,15 @@ Every value a package uses when an option is not given, by package. Each package
 | `clock` | `{ id: "clock", kind: "system", name: "reminder" }` | Who writes them. |
 | `storeKey` | `"reminders"` | The key of the default store, `kvReminderStore(ctx.kv(), storeKey)`. |
 
+### `watches`: The `watches` plugin (`WatchesOptions`).
+
+| Key | Default | What |
+| --- | --- | --- |
+| `clock` | `{ id: "watch", kind: "system", name: "watch" }` | Who writes them. |
+| `storeKey` | `"watches"` | The key of the default store, `kvWatchStore(ctx.kv(), storeKey)`. |
+| `wake` | `"auto"` | How a due one wakes the agent: as something that happened. A host with a screen may have it decide (`screen`). |
+| `retryMs` | `300_000` | After a `look` that threw, try again this long after (ms). |
+
 ### `contacts`: The `contacts` plugin (`ContactsOptions`, `Contact`).
 
 | Key | Default | What |
