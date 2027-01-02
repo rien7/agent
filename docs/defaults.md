@@ -550,6 +550,7 @@ Every value a package uses when an option is not given, by package. Each package
 | Key | Default | What |
 | --- | --- | --- |
 | `hints` | `true` | Hints at idle points (`upkeep.hints`). |
+| `hintKinds` | `[ "entry_over_budget", "note_too_large", "stray_file", "unsourced" ]` | The findings a hint tells the agent of (`upkeep.hintKinds`). Not `stale`: whether a note still holds is for a person to say. |
 | `timeZone` | `"UTC"` | For evidence times and the daily run (`upkeep.timeZone`). |
 | `maxFailures` | `3` | Failed daily runs a day before it waits for the next (`upkeep.job.maxFailures`). |
 
@@ -593,9 +594,6 @@ Every value a package uses when an option is not given, by package. Each package
 | Key | Default | What |
 | --- | --- | --- |
 | `staleDays` | `90` | A note neither changed nor confirmed for this many days is stale. |
-| `duplicateThreshold` | `0.85` | Lines at least this similar (and not identical) are near-duplicates. |
-| `duplicateMinChars` | `6` | Lines shorter than this (normalised characters) are not compared for near-duplicates. |
-| `maxDuplicates` | `20` | Most duplicate findings. |
 
 ### `upkeep`: `UpkeepPolicy` (`defaultUpkeepPolicy`).
 

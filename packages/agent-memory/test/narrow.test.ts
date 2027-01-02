@@ -112,7 +112,7 @@ for (const [name, open] of backends)
         [...(await view.meta())],
         await view.blame(SHUT),
         await view.catalog(),
-        await view.findings({ shared: ["The zebra is secret."] }),
+        await view.findings(),
         await view.entryTokens(),
         heard,
         await memorySource(view).blocks({ conversation: "c" } as ContextScope),

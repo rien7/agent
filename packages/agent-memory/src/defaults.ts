@@ -52,12 +52,6 @@ export const memoryDefaults = {
   health: {
     /** A note neither changed nor confirmed for this many days is stale. */
     staleDays: 90,
-    /** Lines at least this similar (and not identical) are near-duplicates. */
-    duplicateThreshold: 0.85,
-    /** Lines shorter than this (normalised characters) are not compared for near-duplicates. */
-    duplicateMinChars: 6,
-    /** Most duplicate findings. */
-    maxDuplicates: 20,
   },
   /** `UpkeepPolicy` (`defaultUpkeepPolicy`). */
   upkeep: {

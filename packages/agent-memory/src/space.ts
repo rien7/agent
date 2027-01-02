@@ -167,7 +167,7 @@ export interface MemorySpace {
   clear?(attribution: Attribution): Promise<void>;
   blame(key: string): Promise<Array<{ line: Line; meta: LineMeta | null }>>;
   catalog(): Promise<Catalog>;
-  findings(options?: { shared?: readonly string[] }): Promise<Finding[]>;
+  findings(): Promise<Finding[]>;
   entryTokens(): Promise<number>;
 
   checkpoint(): Promise<Checkpoint>;
@@ -177,7 +177,6 @@ export interface MemorySpace {
     id: string;
     trigger: Trigger;
     evidence: readonly Evidence[];
-    shared?: readonly string[];
   }): Promise<Job | null>;
   /** Open a staged copy for a job; `begin` is recorded. */
   stage(job: Job): Promise<Stage>;
@@ -492,7 +491,7 @@ export function openMemory(deps: {
       .filter((d) => !d.deleted)
       .map((d) => ({ path: d.key, modifiedAt: d.updatedAt }));
 
-  const findings: MemorySpace["findings"] = async (options = {}) => {
+  const findings: MemorySpace["findings"] = async () => {
     const { snapshot, docs } = await load();
     const { live } = await metaFor(snapshot);
     return assess({
@@ -503,7 +502,6 @@ export function openMemory(deps: {
       now: clock(),
       layout: policy.layout,
       policy: policy.health,
-      ...(options.shared ? { shared: options.shared } : {}),
     });
   };
 
@@ -562,7 +560,7 @@ export function openMemory(deps: {
       await setState(CHECKPOINT, cp);
       return cp;
     },
-    async plan({ id, trigger, evidence, shared }) {
+    async plan({ id, trigger, evidence }) {
       const { snapshot } = await load();
       const { live } = await metaFor(snapshot);
       return plan({
@@ -572,7 +570,7 @@ export function openMemory(deps: {
         snapshot,
         meta: live,
         links: links(snapshot, policy.aliases),
-        findings: await findings(shared ? { shared } : {}),
+        findings: await findings(),
         evidence,
         checkpoint: await checkpoint(),
         policy: policy.upkeep,

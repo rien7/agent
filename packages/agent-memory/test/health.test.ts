@@ -112,28 +112,30 @@ describe("assess", () => {
     ]);
   });
 
-  test("exact and near duplicates among notes; the entry note may repeat a note", () => {
+  test("lines repeated among notes are no finding: a heading, a source line, the same line with another number", () => {
     const snap = new Map([
       ["MEMORY.md", "- 每周三下午开组会"],
-      ["notes/a.md", "- 每周三下午开组会\n- 主人喜欢喝美式咖啡不加糖"],
-      ["notes/b.md", "- 每周三下午开组会\n- 主人喜欢喝美式咖啡不加糖。。"],
-      ["notes/c.md", "- 主人喜欢喝美式咖啡不加糖呢"],
+      [
+        "notes/a.md",
+        "## 来源\n- 每周三下午开组会\n- 房租 3000 元，每月五号前交",
+      ],
+      [
+        "notes/b.md",
+        "## 来源\n- 每周三下午开组会\n- 房租 3200 元，每月五号前交",
+      ],
     ]);
-    const f = assess({
-      snapshot: snap,
-      stats: [],
-      meta: new Map(),
-      budget: deriveBudget(),
-      now,
-    }).filter((x) => x.kind === "duplicate");
-    expect(f.map((x) => ("exact" in x ? x.exact : null))).toEqual([
-      true,
-      true,
-      false,
-    ]);
+    expect(
+      assess({
+        snapshot: snap,
+        stats: [],
+        meta: new Map(),
+        budget: deriveBudget(),
+        now,
+      }),
+    ).toEqual([]);
   });
 
-  test("repeats of a shared space and unsourced verdicts", () => {
+  test("unsourced verdicts", () => {
     const snap = new Map([["notes/a.md", "- 主人住在杭州西湖区\n- 另一条"]]);
     const meta = lineage(new Map(), new Map(), snap, turn).meta;
     const other = lineId("另一条") as string;
@@ -144,8 +146,7 @@ describe("assess", () => {
       meta,
       budget: deriveBudget(),
       now,
-      shared: ["主人住在杭州西湖区。"],
     });
-    expect(kinds(f)).toEqual(["duplicate_shared", "unsourced"]);
+    expect(kinds(f)).toEqual(["unsourced"]);
   });
 });
