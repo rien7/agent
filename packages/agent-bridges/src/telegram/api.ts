@@ -12,6 +12,16 @@ export interface TgUser {
   username?: string;
 }
 
+/** What `getChat` tells of a chat; of a private one, who it is with. */
+export interface TgChat {
+  id: number;
+  type?: string;
+  title?: string;
+  username?: string;
+  first_name?: string;
+  last_name?: string;
+}
+
 export interface TgFile {
   file_id: string;
   file_size?: number;
@@ -81,6 +91,12 @@ export function botOf(token: string): string {
   if (!id) throw new Error("this is not a Telegram bot token");
   return id;
 }
+
+const BOT_TO_BOT = [
+  "user_bot_to_bot_disabled",
+  "bot_to_bot",
+  "can't send messages to bots",
+];
 
 const NOT_STARTED = [
   "blocked by the user",
@@ -239,6 +255,12 @@ function failure(
       `the bot token is refused (${why})`,
     );
   const lower = description.toLowerCase();
+  // Bots write to each other only when both turned it on (Bot API 10.0).
+  if (BOT_TO_BOT.some((x) => lower.includes(x)))
+    return new MessengerError(
+      "refused",
+      `both bots must turn on Bot-to-Bot Communication Mode in @BotFather (${why})`,
+    );
   if (status === 403 || NOT_STARTED.some((x) => lower.includes(x)))
     return new MessengerError(
       "window_closed",

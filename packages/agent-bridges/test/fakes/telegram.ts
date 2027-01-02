@@ -24,6 +24,15 @@ export function fakeTelegram() {
     actions: [] as Record<string, unknown>[],
     files: new Map<string, Uint8Array>(),
     offsets: [] as (number | undefined)[],
+    /** Whom `getChat` knows, by id and by @username. */
+    chats: [
+      {
+        id: 5151,
+        type: "private",
+        username: "other_bot",
+        first_name: "Other",
+      },
+    ] as Record<string, unknown>[],
     polls: 0,
     /** Answers instead of the server, once each, by method. */
     fail: [] as {
@@ -105,6 +114,18 @@ export function fakeTelegram() {
             username: "a_bot",
           },
         });
+      case "getChat": {
+        const at = String(p.chat_id);
+        const chat = state.chats.find(
+          (c) =>
+            String(c.id) === at ||
+            (typeof c.username === "string" &&
+              `@${c.username}`.toLowerCase() === at.toLowerCase()),
+        );
+        return chat
+          ? json({ ok: true, result: chat })
+          : error(400, "Bad Request: chat not found");
+      }
       case "getUpdates": {
         const offset = p.offset as number | undefined;
         state.offsets.push(offset);

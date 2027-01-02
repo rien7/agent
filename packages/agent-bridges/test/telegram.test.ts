@@ -5,6 +5,7 @@ import {
   type TelegramBridgeOptions,
   telegramBot,
   telegramBridge,
+  telegramPeer,
 } from "../src/telegram/index.ts";
 import { home, until } from "./fakes/home.ts";
 import { fakeTelegram, TOKEN } from "./fakes/telegram.ts";
@@ -44,6 +45,7 @@ describe("the bridge contract", () => {
   bridgeContract(test, () => ({
     bridge: make(),
     target: CHAT,
+    peer: "@other_bot",
     other: {
       say: async (text) => {
         tg.say(text);
@@ -149,13 +151,29 @@ describe("in", () => {
     });
   });
 
-  test("only from whom it is told to, and never from bots", async () => {
-    const { texts } = await setup();
+  test("only from whom it is told to; another bot is an agent, and the bot's own is never taken", async () => {
+    const { texts, inbox, given } = await setup({
+      from: ["7", "5151", "4242"],
+    });
     tg.say({ text: "from a stranger", chat: { id: 7 } }, 8);
-    tg.say("from a bot", { id: 7, is_bot: true });
+    tg.say("from itself", { id: 4242, is_bot: true, first_name: "Bot" });
+    tg.say(
+      { text: "from another bot", chat: { id: 7 } },
+      {
+        id: 5151,
+        is_bot: true,
+        first_name: "Other",
+      },
+    );
     tg.say("from Ann");
-    await until(async () => (await texts()).length > 0, "a message");
-    expect(await texts()).toEqual(["from Ann"]);
+    await until(async () => (await texts()).length > 1, "two messages");
+    expect(await texts()).toEqual(["from another bot", "from Ann"]);
+    const entries = await inbox.history("s", { limit: 5 });
+    expect(entries.map((e) => e.author.id)).toEqual([
+      "telegram:5151",
+      "telegram:7",
+    ]);
+    expect(given.map((g) => g.author.kind)).toEqual(["agent", "person"]);
     // One bot is polled by one: with two, the first to ask takes the update.
     for (const x of open.splice(0)) await x.close();
     const anyone = await setup({ id: "open", from: "anyone" });
@@ -621,6 +639,59 @@ describe("out", () => {
       retryable: true,
       retryAfterMs: 9_000,
     });
+  });
+
+  test("another bot is opened by its @username or id; a person, a group or nobody is not", async () => {
+    const bridge = make();
+    expect(await bridge.open?.("@Other_Bot")).toEqual({ chat: "5151" });
+    expect(await bridge.open?.("other_bot")).toEqual({ chat: "5151" });
+    expect(await bridge.open?.("5151")).toEqual({ chat: "5151" });
+    tg.state.chats.push({ id: -100, type: "group", title: "Family" });
+    expect(await bridge.open?.("-100").catch((e) => e.message)).toMatch(
+      /^refused: that is a group/,
+    );
+    expect(await bridge.open?.("@nobody_here").catch((e) => e.code)).toBe(
+      "window_closed",
+    );
+    expect(await bridge.open?.("not a name!").catch((e) => e.code)).toBe(
+      "refused",
+    );
+  });
+
+  test("whose chat an @username is, for a host", async () => {
+    expect(
+      await telegramPeer(TOKEN, "@other_bot", { baseUrl: tg.url }),
+    ).toEqual({ id: "5151", username: "other_bot", name: "Other" });
+    expect(
+      await telegramPeer(TOKEN, "@nobody_here", { baseUrl: tg.url }).catch(
+        (e) => e.code,
+      ),
+    ).toBe("window_closed");
+  });
+
+  test("a bot that has not turned bot-to-bot on is said so, for good", async () => {
+    const { say, delivery } = await setup();
+    tg.state.fail.push({
+      method: "sendMessage",
+      status: 400,
+      description: "Bad Request: USER_BOT_TO_BOT_DISABLED",
+    });
+    expect(await delivery(await say("hi"))).toMatchObject({
+      state: "failed",
+      reason: expect.stringMatching(
+        /^refused: both bots must turn on Bot-to-Bot Communication Mode/,
+      ),
+    });
+    tg.state.fail.push({
+      method: "sendMessage",
+      status: 403,
+      description: "Forbidden: bot can't send messages to bots",
+    });
+    expect(
+      await make()
+        .send(CHAT, { text: "x" }, { key: "y" })
+        .catch((e) => e.message),
+    ).toMatch(/^refused: both bots/);
   });
 
   test("an edit of several messages: fewer, the same again, more than fit", async () => {
