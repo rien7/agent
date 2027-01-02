@@ -221,6 +221,47 @@ describe("domains", () => {
     await r.agent.close();
   });
 
+  test("a result too long to read, through tool_call: the host keeps it once, in the turn's scope, and the model reads where", async () => {
+    const long = defineTool({
+      name: "ledger_list",
+      description: "Lists a lot.",
+      input: s.object({}),
+      effect: "read",
+      run: () => ok("row\n".repeat(20_000)),
+    }) as Tool<unknown>;
+    const kept: { tool: string; chars: number; turn: string }[] = [];
+    const cuts: unknown[] = [];
+    const r = await rig([plugin("ledger", [set([long])])], {
+      calls: {
+        spill: ({ text, call, scope }) => {
+          kept.push({ tool: call.tool, chars: text.length, turn: scope.turn });
+          return `/work/results/${call.id}.txt`;
+        },
+        onEvent: (e) => {
+          if (e.kind === "ended" && e.cut) cuts.push([e.tool, e.cut.chars]);
+        },
+      },
+    });
+    await r.turn();
+    const { result, text } = await r.conv().call("tool_call", {
+      name: "ledger_list",
+    });
+    expect(result.ok).toBe(true);
+    expect(text.length).toBeLessThanOrEqual(24_000);
+    expect(text.startsWith("row\nrow\n")).toBe(true);
+    expect(text).toContain("the result is 80000 characters");
+    expect(text).toMatch(/in \/work\/results\/.+\.txt: read the rest/);
+    expect(kept).toEqual([
+      {
+        tool: "tool_call",
+        chars: 80_000,
+        turn: r.agent.run.current()?.id as string,
+      },
+    ]);
+    expect(cuts).toEqual([["tool_call", 80_000]]);
+    await r.agent.close();
+  });
+
   test("the list is the host's to word or to leave out", async () => {
     const mail = () => plugin("mail", [set([tool("mail_list")])]);
     const worded = await rig([mail()], {

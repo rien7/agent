@@ -938,6 +938,7 @@ export function watchAgent(
             outcome: e.outcome,
             ...(e.retry ? { retry: e.retry } : {}),
             ...(e.issues ? { issues: e.issues } : {}),
+            ...(e.cut ? { cutFrom: e.cut.chars } : {}),
             ...(e.policy ? { policy: e.policy } : {}),
             ...(e.asked ? { asked: e.asked } : {}),
             chars: e.chars,

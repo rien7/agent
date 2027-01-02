@@ -33,6 +33,8 @@ export type JournalStep =
       outcome: string;
       summary: string;
       ms: number;
+      /** The result was longer than the model reads: its length (`ToolEvent.cut`). Absent in records from before it was kept. */
+      cut?: number;
     }
   | { at: string; kind: "notice"; streams: string[]; steered: boolean }
   | { at: string; kind: "approval"; requestId: string; type: string }
@@ -385,6 +387,7 @@ export function createJournal(kv: KeyValue, o: JournalOptions = {}): Journal {
         outcome: e.outcome,
         summary: e.summary,
         ms: e.ms,
+        ...(e.cut ? { cut: e.cut.chars } : {}),
       });
     },
     flush() {

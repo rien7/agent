@@ -65,6 +65,7 @@ import {
   invoke,
   redact,
   resultText,
+  type Spill,
   type Tool,
   type ToolEvent,
   ToolFailure,
@@ -174,6 +175,13 @@ export interface KitCalls {
   widening?: Parameters<typeof holdWidening>[0];
   /** Every call's start and end. */
   onEvent?: (event: ToolEvent, turn: TurnScope | null) => void;
+  /**
+   * Where the whole of a result longer than its tool's `maxChars` is kept,
+   * somewhere the agent can read in that turn (its working directory, for a
+   * runtime with file tools); the model reads the start and where the rest
+   * is. Absent: the start alone, and that the rest is not kept.
+   */
+  spill?: Spill<TurnScope>;
   /** The catalog over discoverable sets (prefix, budgets, ranking), and how its domains are listed. */
   catalog?: Omit<
     CatalogOptions<TurnScope>,
@@ -1286,6 +1294,7 @@ async function buildConversation(
           outer ??= e.id;
         onEvent(e, o.allowed);
       },
+      ...(kit.calls?.spill ? { spill: kit.calls.spill } : {}),
       ...(kit.now ? { now: () => now().getTime() } : {}),
     });
     return watch.awaitsOutput()

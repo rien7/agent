@@ -4,6 +4,7 @@ import {
   type CallInfo,
   type CatalogOptions,
   callClock,
+  cutText,
   defineTool,
   denyNames,
   fail,
@@ -230,11 +231,6 @@ describe("calls", () => {
     expect((await invoke(slow, {}, { scope })).result).toMatchObject({
       ok: false,
       error: { code: "timeout", retry: "later" },
-    });
-    const big = mk(() => ok("x".repeat(50)), { maxChars: 10 });
-    expect((await invoke(big, {}, { scope })).result).toMatchObject({
-      ok: false,
-      error: { code: "too_large", details: { chars: 50, max: 10 } },
     });
     const ac = new AbortController();
     const p = invoke(slow, {}, { scope, signal: ac.signal });
@@ -1271,5 +1267,122 @@ describe("a call's own scope", () => {
       ).result,
     ).toMatchObject({ error: { code: "internal" } });
     expect(asked).toBe(0);
+  });
+});
+
+describe("a result longer than maxChars", () => {
+  const scope = {};
+  const long = `${"line\n".repeat(400)}${"y".repeat(2000)}`;
+  const big = defineTool({
+    name: "big",
+    description: "Gives a long text.",
+    input: s.object({}),
+    effect: "read",
+    maxChars: 1000,
+    run: () => ok({ long }),
+  });
+  const whole = JSON.stringify({ long });
+
+  test("is cut, not failed, and kept whole where the host says", async () => {
+    const kept: { text: string; tool: string }[] = [];
+    const events: ToolEvent[] = [];
+    const r = await invoke(
+      big,
+      {},
+      {
+        scope,
+        spill: ({ text, call }) => {
+          kept.push({ text, tool: call.tool });
+          return "/tmp/x/big.json";
+        },
+        onEvent: (e) => events.push(e),
+      },
+    );
+    expect(r.result.ok).toBe(true);
+    expect(r.text.length).toBeLessThanOrEqual(1000);
+    expect(whole.startsWith(r.text.slice(0, r.text.indexOf("\n\n[cut:")))).toBe(
+      true,
+    );
+    expect(r.text).toContain(`the result is ${whole.length} characters`);
+    expect(r.text).toContain("/tmp/x/big.json");
+    expect(kept).toEqual([{ text: whole, tool: "big" }]);
+    expect(events.at(-1)).toMatchObject({
+      kind: "ended",
+      outcome: "ok",
+      chars: r.text.length,
+      cut: { chars: whole.length, at: "/tmp/x/big.json" },
+    });
+  });
+
+  test("without a place, or when keeping fails, the start alone, and asking for less", async () => {
+    for (const spill of [
+      undefined,
+      () => null,
+      () => {
+        throw new Error("disk");
+      },
+    ]) {
+      const events: ToolEvent[] = [];
+      const r = await invoke(
+        big,
+        {},
+        {
+          scope,
+          ...(spill ? { spill } : {}),
+          onEvent: (e) => events.push(e),
+        },
+      );
+      expect(r.result.ok).toBe(true);
+      expect(r.text.length).toBeLessThanOrEqual(1000);
+      expect(r.text).toContain("the rest is not kept. Ask for less");
+      expect(events.at(-1)).toMatchObject({ cut: { chars: whole.length } });
+      expect((events.at(-1) as { cut: object }).cut).not.toHaveProperty("at");
+    }
+  });
+
+  test("a call made inside another is not cut: the outer one is, once", async () => {
+    const kept: string[] = [];
+    const outer = defineTool({
+      name: "outer",
+      description: "Runs big.",
+      input: s.object({}),
+      effect: "read",
+      dispatches: true,
+      maxChars: 1000,
+      run: (_i, ctx) => ctx.invoke(big, {}),
+    });
+    const events: ToolEvent[] = [];
+    const r = await invoke(
+      outer,
+      {},
+      {
+        scope,
+        spill: ({ call }) => {
+          kept.push(call.tool);
+          return "/tmp/x/outer.json";
+        },
+        onEvent: (e) => events.push(e),
+      },
+    );
+    expect(kept).toEqual(["outer"]);
+    expect(r.text.length).toBeLessThanOrEqual(1000);
+    const ended = events.filter((e) => e.kind === "ended");
+    expect(ended.map((e) => [e.tool, "cut" in e])).toEqual([
+      ["big", false],
+      ["outer", true],
+    ]);
+  });
+
+  test("the start ends at a line when one is near, and never inside a surrogate pair", () => {
+    const lines = cutText("a\n".repeat(1000), 500, null);
+    expect(lines.length).toBeLessThanOrEqual(500);
+    expect(lines.slice(0, lines.indexOf("\n\n[cut:"))).toMatch(/^(a\n)*a$/);
+    const emoji = "😀".repeat(1000);
+    for (let max = 300; max < 310; max++) {
+      const t = cutText(emoji, max, null);
+      const head = t.slice(0, t.indexOf("\n\n[cut:"));
+      expect(head.length % 2).toBe(0);
+      expect(t.length).toBeLessThanOrEqual(max);
+    }
   });
 });
