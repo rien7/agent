@@ -10,8 +10,13 @@
  *   a command to it, or an answer to what it said is `mentionsSelf`. A
  *   group's title is `chatName`. The bot being added to a group is an event
  *   from whoever added it (`added`).
- * - A bot cannot write first: there is no `open`. Someone it knows is reached
- *   in the chat they began (`{ chat: "<user id>" }`).
+ * - Another bot is an author of kind `agent`; the bot's own messages are
+ *   never taken. Telegram gives a bot another bot's messages only where both
+ *   turned on Bot-to-Bot Communication Mode in @BotFather (in a group: one of
+ *   them, and then only a command to it or an answer to it).
+ * - A bot cannot write first to a person: someone it knows is reached in the
+ *   chat they began (`{ chat: "<user id>" }`). It can to another bot, by its
+ *   @username: `open` finds the chat (`telegramPeer` does for a host).
  */
 
 import type { IngestInput } from "@rien7/agent-inbox";
@@ -46,6 +51,7 @@ import {
 } from "../messenger/text.ts";
 import {
   botOf,
+  type TgChat,
   type TgEntity,
   type TgFile,
   type TgMessage,
@@ -115,6 +121,49 @@ export async function telegramBot(
     id: String(me.id),
     username: me.username ?? null,
     name: me.first_name ?? null,
+  };
+}
+
+/**
+ * Who an @username or an id is, as the chat with them: a bot's is where two
+ * bots talk. Rejects when Telegram does not know them, or will not say.
+ */
+export async function telegramPeer(
+  token: string,
+  peer: string,
+  options: Pick<TelegramBridgeOptions, "baseUrl" | "fetch" | "timeoutMs"> = {},
+): Promise<{ id: string; username: string | null; name: string | null }> {
+  botOf(token);
+  const chat = await telegramApi({
+    baseUrl: options.baseUrl ?? bridgesDefaults.telegram.baseUrl,
+    fetch: options.fetch ?? ((r) => fetch(r)),
+    timeoutMs: options.timeoutMs ?? bridgesDefaults.messenger.timeoutMs,
+    fileTimeoutMs: bridgesDefaults.messenger.fileTimeoutMs,
+  }).call<TgChat>(token, "getChat", { chat_id: peerOf(peer) });
+  return chatPeer(chat);
+}
+
+/** What Telegram takes for a chat: an id, or an @username. */
+function peerOf(peer: string): string {
+  const it = peer.trim();
+  if (/^-?\d+$/.test(it)) return it;
+  const name = /^@?([A-Za-z]\w{3,31})$/.exec(it)?.[1];
+  if (!name)
+    throw new MessengerError(
+      "refused",
+      `${JSON.stringify(peer)} is no Telegram id or @username`,
+    );
+  return `@${name}`;
+}
+
+function chatPeer(chat: TgChat) {
+  if (chat.type !== undefined && chat.type !== "private")
+    throw new MessengerError("refused", `that is a ${chat.type}, not someone`);
+  const name = [chat.first_name, chat.last_name].filter(Boolean).join(" ");
+  return {
+    id: String(chat.id),
+    username: chat.username ?? null,
+    name: name || null,
   };
 }
 
@@ -304,14 +353,15 @@ export function telegramBridge(options: TelegramBridgeOptions): TelegramBridge {
   ): Promise<boolean> {
     const msg = u.message ?? u.edited_message;
     const from = msg?.from;
-    if (!msg || !from || from.is_bot || !accepts(String(from.id))) return true;
+    if (!msg || !from || String(from.id) === bot || !accepts(String(from.id)))
+      return true;
     const chat = String(msg.chat.id);
     const name = [from.first_name, from.last_name].filter(Boolean).join(" ");
     const input: Omit<IngestInput, "bridge" | "externalId" | "body"> = {
       chat,
       author: {
         id: `telegram:${from.id}`,
-        kind: "person",
+        kind: from.is_bot ? "agent" : "person",
         ...(name || from.username ? { name: name || `${from.username}` } : {}),
       },
     };
@@ -568,6 +618,11 @@ export function telegramBridge(options: TelegramBridgeOptions): TelegramBridge {
       live.use(token);
     },
     connect: live.connect,
+    // One chat a pair: a title has nowhere to go.
+    async open(peer) {
+      const chat = await ask<TgChat>("getChat", { chat_id: peerOf(peer) });
+      return { chat: chatPeer(chat).id };
+    },
     async send(target, part, { key }) {
       const ids = await once(`${target.chat}\n${key}`, unitsOf(target, part));
       if (ids.length > 1) await rememberTogether(target.chat, ids);
