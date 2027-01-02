@@ -131,6 +131,24 @@ describe("when the journal is stored", () => {
     expect(stored).toMatchObject({ outcome: "completed" });
   });
 
+  test("a step whose result was cut keeps how long it was; one that was not, nothing", async () => {
+    const r = rig();
+    r.j.run(started("t1"));
+    r.j.tool(
+      {
+        ...(called("big") as object),
+        cut: { chars: 90_000, at: "/x" },
+      } as ToolEvent,
+      at("t1"),
+    );
+    r.j.tool(called("small"), at("t1"));
+    r.j.run(ended("t1"));
+    await r.j.flush();
+    const steps = (await r.j.get("t1"))?.steps ?? [];
+    expect(steps[0]).toMatchObject({ tool: "big", cut: 90_000 });
+    expect(steps[1]).not.toHaveProperty("cut");
+  });
+
   test("reading has the steps not stored yet; a crash leaves the turn listed without them", async () => {
     const kv = memoryKv();
     const r = rig({}, kv);

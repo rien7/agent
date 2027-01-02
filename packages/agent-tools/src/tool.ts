@@ -89,7 +89,7 @@ export interface Tool<S = unknown> {
    * call skips the `before` policies, the inner call meets them.
    */
   readonly dispatches?: boolean;
-  /** Most characters of text the model reads; over it the call fails `too_large`. Default: toolDefaults.tool.maxChars. */
+  /** Most characters of text the model reads; a longer result is cut, and kept whole where the host says (`CallOptions.spill`). Default: toolDefaults.tool.maxChars. */
   readonly maxChars?: number;
   /** A call taking longer fails `timeout`. Default: toolDefaults.tool.timeoutMs. */
   readonly timeoutMs?: number;

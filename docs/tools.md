@@ -16,7 +16,7 @@
    A resolver that returns `null` means no turn is running, and the call is denied. Identity never comes from the model's input.
    - A tool with an input that says what the call is for gives the call's own scope: `scopeFor(input, scope)`, after the input is checked and before any policy. The policies, the ask, the handler, `observe` and the calls it makes have that one; a `ToolFailure` it throws is the call's error. `withField(input, field)` adds such a field to an object schema, which itself never sees it.
 6. **Budgets are part of the definition.** Each tool has two limits:
-   - `maxChars` on the text the model reads, default 24 000. Over it the call fails with `too_large` and is not truncated, so the model can ask for less.
+   - `maxChars` on the text the model reads, default 24 000. A longer result does not fail: the model reads its start and a line on the rest. With `spill` the host keeps the whole text where the agent can read it (a file, say) and the line says where; without it, or when the host keeps nothing, the line says the rest is not kept and to ask for less. A call made inside another (`ctx.invoke`) is not cut: its result goes to the outer call, which is.
    - `timeoutMs`, default 45 s, under the shortest common MCP client timeout.
 
    Cancellation follows the call's `signal`. A call that waits for something that is not its own time (a person who fills in a form) stops its clock with `ctx.pause()`, and that of the call it was made in; what it returns starts them again.
@@ -27,7 +27,7 @@
    - A hold may ask to be run on the answer (`apply: "on_answer"`): the host then runs the allowed call itself instead of having the agent call again, where it can. `ask` gets it, with `raw`, the input as given. This package only passes it on; the kit does it (`kit.md`, "Run on the answer").
    - Each hold is asked. From the second on, `further` says that another hold on this very call was just allowed.
    - Dispatcher tools (`dispatches: true`, such as `tool_call`) skip `before`. The inner call goes through the policies itself, with `call.parent` set.
-8. **Events with secrets masked.** `onEvent` receives `started` and `ended`. `ended` carries the outcome, summary, chars, `maxChars` and ms, plus a failure's `retry`, the `issues` paths (no values), the `policy` that denied or held the call, and `asked` (what the ask answered). Fields marked `.secret()` and token-shaped strings are masked as `•••`.
+8. **Events with secrets masked.** `onEvent` receives `started` and `ended`. `ended` carries the outcome, summary, chars, `maxChars` and ms, `cut` when the result was longer (its length, and where it was kept), plus a failure's `retry`, the `issues` paths (no values), the `policy` that denied or held the call, and `asked` (what the ask answered). Fields marked `.secret()` and token-shaped strings are masked as `•••`.
    - A tool's own facts come with `ended` as `facts`. `observe(input, result, scope)` returns ids, keys, counts and versions about the finished call, never the content. `input` is masked; a throw gives none. The catalog tools give theirs (`hits`, `names`, `found`). See `telemetry.md`.
 9. **Discovery for big tool sets.** `toolCatalog({ always, discover })` exposes the `always` tools plus meta tools:
    - `tools_search` returns lexical hits; it scores CJK by character, and you can swap in your own ranker with `rank`;

@@ -80,11 +80,25 @@ export type ToolEvent =
       chars: number;
       /** Most characters the model may read (`maxChars`). */
       maxChars: number;
+      /** The result was longer than `maxChars`: how long it was, and where it is kept whole (`Spill`). */
+      cut?: { chars: number; at?: string };
       /** The tool's own facts about the call (`Tool.observe`). */
       facts?: Facts;
       ms: number;
       at: number;
     };
+
+/**
+ * Where the whole of a result too long for the model goes: the host keeps
+ * `text` where the agent can read it (a file in its working directory, say)
+ * and says where. Null, or a throw: it is not kept, and the model reads the
+ * start alone.
+ */
+export type Spill<S> = (kept: {
+  text: string;
+  call: CallInfo;
+  scope: S;
+}) => Promise<string | null> | string | null;
 
 export interface CallOptions<S> {
   scope: S;
@@ -94,6 +108,8 @@ export interface CallOptions<S> {
   policies?: readonly ToolPolicy<S>[];
   ask?: Ask<S>;
   onEvent?: (event: ToolEvent) => void;
+  /** Where a result over `maxChars` is kept whole (`Spill`); absent: it is cut and not kept. */
+  spill?: Spill<S>;
   now?: () => number;
   /** `ToolContext.pause` of the call this one is made in: that one's time stands still with its own. */
   pause?: () => () => void;
@@ -138,21 +154,28 @@ export async function invoke<S>(
   let scope = o.scope;
   const result = await run();
   const text = resultText(result);
-  const final =
-    result.ok && text.length > maxChars
-      ? fail(
-          "too_large",
-          `the result is ${text.length} characters, over ${maxChars}; ask for less (a narrower query, a smaller limit, a page)`,
-          { details: { chars: text.length, max: maxChars } },
-        )
-      : result;
-  const finalText = final === result ? text : resultText(final);
   const call: CallInfo = {
     id,
     tool: tool.name,
     ...(o.parent ? { parent: o.parent } : {}),
     input: masked,
   };
+  // A call made inside another gives its result to that one, not to the
+  // model: the outer call is the one cut.
+  let cut: { chars: number; at?: string } | undefined;
+  let final = result;
+  let finalText = text;
+  if (result.ok && !o.parent && text.length > maxChars) {
+    let at: string | null = null;
+    try {
+      at = (await o.spill?.({ text, call, scope })) ?? null;
+    } catch {
+      // Not kept: the model reads the start alone.
+    }
+    finalText = cutText(text, maxChars, at);
+    final = { ...result, text: finalText };
+    cut = { chars: text.length, ...(at ? { at } : {}) };
+  }
   for (const p of o.policies ?? []) {
     try {
       await p.after?.(call, tool, scope, final);
@@ -187,6 +210,7 @@ export async function invoke<S>(
       summary: summary(maskTokens(finalText), 120),
       chars: finalText.length,
       maxChars,
+      ...(cut ? { cut } : {}),
       ...(facts ? { facts } : {}),
       ms: now() - started,
       at: now(),
@@ -325,5 +349,25 @@ const lasting = (hold: Hold): { everyTime?: true; onlyFor?: string } =>
     : hold.onlyFor
       ? { onlyFor: hold.onlyFor }
       : {};
+
+/**
+ * The start of `text` and what became of the rest, in at most `max`
+ * characters: cut at a line's end when one is near, never inside a pair of
+ * UTF-16 halves.
+ */
+export function cutText(text: string, max: number, at: string | null): string {
+  const note = (shown: number) =>
+    at
+      ? `\n\n[cut: the result is ${text.length} characters; the first ${shown} are above. The whole of it is in ${at}: read the rest from there, in parts or by searching it.]`
+      : `\n\n[cut: the result is ${text.length} characters; the first ${shown} are above, the rest is not kept. Ask for less (a narrower query, a smaller limit, a page) to see it.]`;
+  // The note's own length, with the count it will carry.
+  const room = Math.max(0, max - note(max).length);
+  let end = room;
+  const line = text.lastIndexOf("\n", end);
+  if (line > room * 0.9) end = line;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  return `${text.slice(0, end)}${note(end)}`;
+}
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));

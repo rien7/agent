@@ -870,7 +870,7 @@ Every value a package uses when an option is not given, by package. Each package
 
 | Key | Default | What |
 | --- | --- | --- |
-| `maxChars` | `24_000` | Most characters of text the model reads; over it the call fails `too_large` (`DEFAULT_MAX_CHARS`). |
+| `maxChars` | `24_000` | Most characters of text the model reads; a longer result is cut, and kept whole where the host says (`DEFAULT_MAX_CHARS`, `CallOptions.spill`). |
 | `timeoutMs` | `45_000` | A call taking longer fails `timeout`; under the shortest common MCP client timeout, 60 s (`DEFAULT_TIMEOUT_MS`). |
 
 ### `catalog`: `toolCatalog` (`CatalogOptions`).

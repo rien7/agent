@@ -2,7 +2,7 @@
 export const toolDefaults = {
   /** `Tool` (`defineTool`, run by `invoke`). */
   tool: {
-    /** Most characters of text the model reads; over it the call fails `too_large` (`DEFAULT_MAX_CHARS`). */
+    /** Most characters of text the model reads; a longer result is cut, and kept whole where the host says (`DEFAULT_MAX_CHARS`, `CallOptions.spill`). */
     maxChars: 24_000,
     /** A call taking longer fails `timeout`; under the shortest common MCP client timeout, 60 s (`DEFAULT_TIMEOUT_MS`). */
     timeoutMs: 45_000,

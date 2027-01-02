@@ -23,6 +23,7 @@ import {
   fail,
   invoke,
   resultText,
+  type Spill,
   type ToolEvent,
 } from "@rien7/agent-tools";
 
@@ -31,6 +32,8 @@ export interface BindOptions<S> {
   policies?: readonly ToolPolicy<S>[];
   ask?: Ask<S>;
   onEvent?: (event: ToolEvent) => void;
+  /** Where a result over its tool's `maxChars` is kept whole (`CallOptions.spill`). */
+  spill?: Spill<S>;
 }
 
 /** MCP annotations from a tool's effect. */
@@ -107,6 +110,7 @@ export function toHostTools<S>(
         ...(options.policies ? { policies: options.policies } : {}),
         ...(options.ask ? { ask: options.ask } : {}),
         ...(options.onEvent ? { onEvent: options.onEvent } : {}),
+        ...(options.spill ? { spill: options.spill } : {}),
       };
       return invoke(tool, input, o);
     }),
