@@ -234,6 +234,13 @@ export const kitDefaults = {
   memory: {
     /** Hints at idle points (`upkeep.hints`). */
     hints: true,
+    /** The findings a hint tells the agent of (`upkeep.hintKinds`). Not `stale`: whether a note still holds is for a person to say. */
+    hintKinds: [
+      "entry_over_budget",
+      "note_too_large",
+      "stray_file",
+      "unsourced",
+    ],
     /** For evidence times and the daily run (`upkeep.timeZone`). */
     timeZone: "UTC",
     /** Failed daily runs a day before it waits for the next (`upkeep.job.maxFailures`). */

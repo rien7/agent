@@ -9,6 +9,7 @@ import {
   narrowSpace,
   openMemory,
 } from "@rien7/agent-memory";
+import { defaultHealthPolicy } from "@rien7/agent-memory/core";
 import { type AgentPlugin, createAgent } from "../src/index.ts";
 import { journal } from "../src/plugins/journal.ts";
 import { memory, memoryStreamOf } from "../src/plugins/memory.ts";
@@ -123,6 +124,39 @@ describe("memory upkeep", () => {
       1,
     );
     await r.agent.close();
+  });
+
+  test("a stale note is no hint by default: whether it still holds is for a person; a host may have it told", async () => {
+    const stale = async (hintKinds?: ("stale" | "stray_file")[]) => {
+      const space = openMemory({
+        store: createMemoryStore(),
+        policy: { health: { ...defaultHealthPolicy, staleDays: 0 } },
+      });
+      await space.write("notes/a.md", "- kept\n", {
+        kind: "owner",
+        id: "o1",
+        author: "owner",
+        at: new Date().toISOString(),
+      });
+      expect((await space.findings()).map((f) => f.kind)).toEqual(["stale"]);
+      const r = await rig([
+        memory({ space, ...(hintKinds ? { upkeep: { hintKinds } } : {}) }),
+      ]);
+      await r.say("hi");
+      await until(() => r.turns() === 1, "turn");
+      await r.agent.call("message_post", { text: "hello" });
+      await r.end();
+      const hinted = () =>
+        r.inbox.stream(memoryStreamOf("a")).then((x) => x !== null);
+      if (hintKinds?.includes("stale")) await until(hinted, "hint");
+      else await sleep(100);
+      const said = await hinted();
+      await r.agent.close();
+      return said;
+    };
+    expect(await stale()).toBe(false);
+    expect(await stale(["stray_file"])).toBe(false);
+    expect(await stale(["stale"])).toBe(true);
   });
 
   test("a part of a space has no upkeep: the agent starts, and asking for it is refused", async () => {

@@ -130,7 +130,7 @@ export function narrowSpace(
       const { snapshot, docs } = await load();
       return catalog(snapshot, statsOf(docs), policy.layout);
     },
-    async findings({ shared } = {}) {
+    async findings() {
       const { snapshot, docs, live } = await metaIn();
       return assess({
         snapshot,
@@ -140,7 +140,6 @@ export function narrowSpace(
         now: clock(),
         layout: policy.layout,
         policy: policy.health,
-        ...(shared ? { shared } : {}),
       });
     },
     async entryTokens() {
